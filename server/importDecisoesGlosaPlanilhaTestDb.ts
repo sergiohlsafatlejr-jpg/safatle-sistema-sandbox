@@ -12,9 +12,12 @@ for (const [key, column] of Object.entries(decisoesGlosa)) {
 }
 const scalar = (v: unknown) => v instanceof Date ? v.toISOString().slice(0, 19).replace("T", " ")
   : typeof v === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.000$/.test(v) ? v.slice(0, 19) : v ?? null;
+const compiladas = new WeakMap<object, ReturnType<typeof dialect.sqlToQuery>>();
 function matches(condition: any, row: any) {
   if (!condition) return true;
-  const q = dialect.sqlToQuery(condition);
+  // Cache por objeto de condição: mesma semântica, sem recompilar o SQL a cada linha.
+  let q = compiladas.get(condition);
+  if (!q) { q = dialect.sqlToQuery(condition); compiladas.set(condition, q); }
   let index = 0;
   let ok = true;
   const predicates = [...q.sql.matchAll(/(?:BINARY )?`(?:demonstrativo|decisoesGlosa)`\.`([^`]+)`\s*(= \?|<=> (?:BINARY )?\?|in \((?:\?,?\s*)+\))/g)];

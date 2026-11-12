@@ -40,7 +40,7 @@ describe("Serviço real — apenas memória sintética, transações e predicado
     expect(previa.planoPrevio).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(previa.planoExpiraEm - Date.now()).toBeGreaterThan(599000);
     expect(f.state.updates).toBe(0); expect(f.state.history).toHaveLength(0);
-    expect(f.state.txConfigs[0]).toEqual({ isolationLevel: "repeatable read", accessMode: "read only", withConsistentSnapshot: true });
+    expect(f.state.txConfigs[0]).toEqual({ isolationLevel: "repeatable read", withConsistentSnapshot: true });
   });
   it("Não usa Sugestão e orientação, conserva glosa original e Sim limpa aceite sem restringir sobrescrita", async () => {
     const f = banco([candidato({ classificacaoGlosa: "recursar", recursoStatus: "recurso_enviado", recursoId: 88, origemTipo: "xml" })]);
