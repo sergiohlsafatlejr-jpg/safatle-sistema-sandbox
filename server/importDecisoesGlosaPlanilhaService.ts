@@ -259,13 +259,36 @@ function estadoEsperado(item: Item) {
       ? sql`${column} <=> ${valor}` : sql`BINARY ${column} <=> BINARY ${valor}`;
   }));
 }
-async function versao(tx: Executor, input: ImportarDecisoesInput, item: Item, lock: boolean): Promise<Versao> {
-  const q = tx.select(colunas).from(demonstrativo).where(escopo(input, item));
-  const rows = await (lock ? q.for("update") : q);
-  if (rows.length !== 1) conflito();
-  const h = tx.select().from(decisoesGlosa).where(eq(decisoesGlosa.procedimentoId, item.id)).orderBy(asc(decisoesGlosa.id));
-  const historicos = await (lock ? h.for("update") : h);
-  return { item: rows[0], historicos };
+/** Históricos por item em lotes (ordem por id preservada dentro de cada item). */
+async function historicosPorItem(tx: Executor, ids: number[], lock: boolean): Promise<Map<number, Historico[]>> {
+  const mapa = new Map<number, Historico[]>(ids.map(id => [id, []]));
+  for (let i = 0; i < ids.length; i += TAMANHO_LOTE) {
+    const q = tx.select().from(decisoesGlosa)
+      .where(inArray(decisoesGlosa.procedimentoId, ids.slice(i, i + TAMANHO_LOTE))).orderBy(asc(decisoesGlosa.id));
+    for (const h of await (lock ? q.for("update") : q)) mapa.get(h.procedimentoId!)?.push(h);
+  }
+  return mapa;
+}
+/**
+ * Versões (item + histórico) de vários itens em lotes, com o mesmo escopo de
+ * escopo(): hospital, convênio do filtro e convênio original do item (NULL-safe).
+ */
+async function versoesEmLote(tx: Executor, input: ImportarDecisoesInput, itens: Item[], lock: boolean): Promise<Versao[]> {
+  const ids = itens.map(i => i.id);
+  const encontrados = new Map<number, Item>();
+  for (let i = 0; i < ids.length; i += TAMANHO_LOTE) {
+    const q = tx.select(colunas).from(demonstrativo).where(and(
+      inArray(demonstrativo.id, ids.slice(i, i + TAMANHO_LOTE)),
+      eq(demonstrativo.estabelecimentoId, input.estabelecimentoId),
+      ...(input.convenioId !== undefined ? [eq(demonstrativo.convenioId, input.convenioId)] : [])));
+    for (const row of await (lock ? q.for("update") : q)) encontrados.set(row.id, row);
+  }
+  const historicos = await historicosPorItem(tx, ids, lock);
+  return itens.map(item => {
+    const atual = encontrados.get(item.id);
+    if (!atual || (atual.convenioId ?? null) !== (item.convenioId ?? null)) conflito();
+    return { item: atual!, historicos: historicos.get(item.id)! };
+  });
 }
 function limparPlanos() {
   for (const [token, plano] of planos) if (!plano.emCurso && plano.expiraEm <= Date.now()) planos.delete(token);
@@ -295,13 +318,13 @@ async function previa(db: Banco, input: ImportarDecisoesInput, payload: string):
     candidatos.sort((a, b) => a.id - b.id);
     const casamentos = casarDecisoesComDemonstrativo(input.linhas, candidatos);
     const ids = new Set(casamentos.flatMap(r => r.demonstrativoId === null ? [] : [r.demonstrativoId]));
-    const versoes: Versao[] = [];
-    for (const item of candidatos.filter(c => ids.has(c.id))) {
-      const historicos = await tx.select().from(decisoesGlosa).where(eq(decisoesGlosa.procedimentoId, item.id)).orderBy(asc(decisoesGlosa.id));
-      versoes.push({ item, historicos });
-    }
+    const vinculados = candidatos.filter(c => ids.has(c.id));
+    const historicos = await historicosPorItem(tx, vinculados.map(c => c.id), false);
+    const versoes: Versao[] = vinculados.map(item => ({ item, historicos: historicos.get(item.id)! }));
     return { candidatos, casamentos, versoes };
-  }, { isolationLevel: "repeatable read", accessMode: "read only", withConsistentSnapshot: true });
+    // Sem accessMode "read only": no TiDB, START TRANSACTION ... READ ONLY é "noop function" e falha
+    // (erro 1235) sem tidb_enable_noop_functions. A prévia continua sem escritas e sem locks.
+  }, { isolationLevel: "repeatable read", withConsistentSnapshot: true });
   const porId = new Map(observado.candidatos.map(c => [c.id, c]));
   const linhaPorNumero = new Map(input.linhas.map(l => [l.linha, l]));
   const casados = observado.casamentos.filter(r => r.status === "casado");
@@ -338,7 +361,7 @@ async function aplicar(db: Banco, input: ImportarDecisoesInput, payload: string)
     return await db.transaction(async tx => {
       const observadas: Versao[] = [];
       // Locks individuais pela PK em ordem estável; hospital + convênio revalidados em cada leitura/escrita.
-      for (const v of plano.versoes) observadas.push(await versao(tx, input, v.item, true));
+      observadas.push(...await versoesEmLote(tx, input, plano.versoes.map(v => v.item), true));
       if (plano.expiraEm <= Date.now()) conflito();
       if (repeticao) {
         if (!plano.confirmado || fingerprint(observadas) !== fingerprint(plano.confirmado)) conflito();
@@ -349,7 +372,7 @@ async function aplicar(db: Banco, input: ImportarDecisoesInput, payload: string)
       const dataAceite = new Date(Math.floor(Date.now() / 1000) * 1000);
       const linhas = new Map(input.linhas.map(l => [l.linha, l]));
       const casamentos = new Map(plano.resultado.resultados.filter(r => r.demonstrativoId !== null).map(r => [r.demonstrativoId!, r]));
-      const confirmadas: Versao[] = [];
+      const esperados: Array<{ v: Versao; alteracoes: Record<string, unknown>; historico: Record<string, unknown>; insertId: number }> = [];
       for (const v of observadas) {
         const item = v.item;
         const r = casamentos.get(item.id)!;
@@ -368,15 +391,20 @@ async function aplicar(db: Banco, input: ImportarDecisoesInput, payload: string)
         };
         const h = headerEscrita(await tx.insert(decisoesGlosa).values(historico));
         confirmar(Number.isSafeInteger(h.insertId) && h.insertId! > 0);
-        const post = await versao(tx, input, item, true);
-        confirmar(fingerprint(post.item) === fingerprint({ ...item, ...alteracoes }));
-        const novo = post.historicos.find(historico => historico.id === h.insertId);
+        esperados.push({ v, alteracoes, historico, insertId: h.insertId! });
+      }
+      // Relê todos os itens gravados (com lock) e confirma estado + histórico item a item.
+      const posts = await versoesEmLote(tx, input, esperados.map(e => e.v.item), true);
+      const confirmadas: Versao[] = posts.map((post, idx) => {
+        const { v, alteracoes, historico, insertId } = esperados[idx];
+        confirmar(fingerprint(post.item) === fingerprint({ ...v.item, ...alteracoes }));
+        const novo = post.historicos.find(hh => hh.id === insertId);
         confirmar(post.historicos.length === v.historicos.length + 1 &&
-          fingerprint(post.historicos.filter(historico => historico.id !== h.insertId)) === fingerprint(v.historicos));
+          fingerprint(post.historicos.filter(hh => hh.id !== insertId)) === fingerprint(v.historicos));
         confirmar(!!novo && Object.entries(historico).every(([key, valor]) =>
           fingerprint(novo![key as keyof Historico]) === fingerprint(valor)));
-        confirmadas.push(post);
-      }
+        return post;
+      });
       // Guardado antes do COMMIT para permitir apenas verificação após resposta perdida/COMMIT incerto.
       plano.confirmado = confirmadas;
       return { ...structuredClone(plano.resultado), aplicados: confirmadas.length, jaAplicados: 0 };
