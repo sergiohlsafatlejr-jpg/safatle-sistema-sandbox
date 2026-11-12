@@ -16,8 +16,10 @@
  *   Protocolo (quando ambos possuem, precisa ser igual), Seq. do item e Valor glosado
  *   são usados para desempate / pontuação.
  */
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "./db";
+import { createHash, randomBytes } from "node:crypto";
+import { erroImportacao, importarDecisoesPlanilhaSchema, sanitizarErroImportacao } from "./importDecisoesGlosaGuardas";
 import { decisoesGlosa, demonstrativo } from "../drizzle/schema";
 
 export type DecisaoPlanilha = "aceitar" | "recursar";
@@ -183,9 +185,9 @@ export interface ImportarDecisoesInput {
   convenioId?: number;
   linhas: LinhaDecisaoPlanilha[];
   aplicar: boolean;
+  planoPrevio?: string;
   userId: number;
 }
-
 export interface ImportarDecisoesResultado {
   totalLinhas: number;
   casados: number;
@@ -194,117 +196,208 @@ export interface ImportarDecisoesResultado {
   aRecursar: number;
   aAceitar: number;
   aplicados: number;
+  jaAplicados: number;
+  planoPrevio: string;
+  planoExpiraEm: number;
   resultados: Array<ResultadoCasamento & { codigoItem: string; guia: string; descricaoItem: string; classificacaoAtual: string | null }>;
 }
 
+type Banco = NonNullable<Awaited<ReturnType<typeof getDb>>>;
+type Executor = Pick<Banco, "select" | "update" | "insert">;
+const colunas = {
+  id: demonstrativo.id, estabelecimentoId: demonstrativo.estabelecimentoId,
+  convenioId: demonstrativo.convenioId, arquivoId: demonstrativo.arquivoId,
+  origemTipo: demonstrativo.origemTipo, protocolo: demonstrativo.protocolo,
+  numeroGuia: demonstrativo.numeroGuia, sequencialItem: demonstrativo.sequencialItem,
+  codigoItem: demonstrativo.codigoItem, valorGlosa: demonstrativo.valorGlosa,
+  codigoGlosa: demonstrativo.codigoGlosa, tipoLancamento: demonstrativo.tipoLancamento,
+  classificacaoGlosa: demonstrativo.classificacaoGlosa,
+  classificacaoConfianca: demonstrativo.classificacaoConfianca,
+  classificacaoMotivo: demonstrativo.classificacaoMotivo,
+  motivoAceite: demonstrativo.motivoAceite, dataAceite: demonstrativo.dataAceite,
+  recursoStatus: demonstrativo.recursoStatus, recursoId: demonstrativo.recursoId,
+  dataImportacaoSistema: demonstrativo.dataImportacaoSistema,
+};
+type Item = Pick<typeof demonstrativo.$inferSelect, keyof typeof colunas>;
+type Historico = typeof decisoesGlosa.$inferSelect;
+type Versao = { item: Item; historicos: Historico[] };
+type Plano = {
+  payload: string;
+  expiraEm: number;
+  resultado: ImportarDecisoesResultado;
+  versoes: Versao[];
+  tentado: boolean;
+  emCurso: boolean;
+  confirmado?: Versao[];
+};
 const TAMANHO_LOTE = 500;
-
-export async function importarDecisoesGlosaPlanilha(input: ImportarDecisoesInput): Promise<ImportarDecisoesResultado> {
-  const db = await getDb();
-  if (!db) throw new Error("Banco de dados indisponível");
-
-  // Busca candidatos pelas guias presentes na planilha (valores originais e normalizados)
+const TTL_PLANO_MS = 10 * 60 * 1000;
+const MAX_PLANOS = 100;
+const planos = new Map<string, Plano>();
+const fingerprint = (valor: unknown) => createHash("sha256").update(JSON.stringify(valor)).digest("hex");
+const conflito = (): never => { throw erroImportacao("CONFLICT"); };
+const confirmar = (ok: boolean): void => { if (!ok) throw erroImportacao("PRECONDITION_FAILED"); };
+function headerEscrita(result: unknown): { affectedRows: number; insertId?: number } {
+  // mysql2/Drizzle devolvem [ResultSetHeader, FieldPacket[]]; também aceita header direto.
+  const header = Array.isArray(result) ? result[0] : result;
+  confirmar(!!header && typeof header === "object");
+  const h = header as { affectedRows: number; insertId?: number };
+  confirmar(Number.isSafeInteger(h.affectedRows) && h.affectedRows === 1);
+  return h;
+}
+function escopo(input: ImportarDecisoesInput, item: Item) {
+  return and(eq(demonstrativo.id, item.id), eq(demonstrativo.estabelecimentoId, input.estabelecimentoId),
+    sql`${demonstrativo.convenioId} <=> ${item.convenioId}`,
+    ...(input.convenioId !== undefined ? [eq(demonstrativo.convenioId, input.convenioId)] : []));
+}
+function estadoEsperado(item: Item) {
+  // Comparação binária e NULL-safe; sql.param usa encoder real Drizzle (incluindo timestamps).
+  return and(...Object.entries(colunas).map(([key, column]) => {
+    const valor = sql.param(item[key as keyof Item], column);
+    // Timestamp encoder envia fração .000; comparação temporal não pode ser BINARY textual.
+    return key === "dataAceite" || key === "dataImportacaoSistema"
+      ? sql`${column} <=> ${valor}` : sql`BINARY ${column} <=> BINARY ${valor}`;
+  }));
+}
+async function versao(tx: Executor, input: ImportarDecisoesInput, item: Item, lock: boolean): Promise<Versao> {
+  const q = tx.select(colunas).from(demonstrativo).where(escopo(input, item));
+  const rows = await (lock ? q.for("update") : q);
+  if (rows.length !== 1) conflito();
+  const h = tx.select().from(decisoesGlosa).where(eq(decisoesGlosa.procedimentoId, item.id)).orderBy(asc(decisoesGlosa.id));
+  const historicos = await (lock ? h.for("update") : h);
+  return { item: rows[0], historicos };
+}
+function limparPlanos() {
+  for (const [token, plano] of planos) if (!plano.emCurso && plano.expiraEm <= Date.now()) planos.delete(token);
+  // Nunca expulsar execução em curso; saturação falha fechado, sem aumentar memória indefinidamente.
+  if (planos.size >= MAX_PLANOS) throw erroImportacao("PRECONDITION_FAILED");
+}
+async function previa(db: Banco, input: ImportarDecisoesInput, payload: string): Promise<ImportarDecisoesResultado> {
+  limparPlanos();
   const guias = new Set<string>();
-  for (const l of input.linhas) {
-    for (const g of [l.guiaOperadora, l.guiaPrestador]) {
-      const t = s(g);
-      if (t) {
-        guias.add(t);
-        guias.add(normalizarIdentificador(t));
-      }
-    }
+  for (const l of input.linhas) for (const g of [l.guiaOperadora, l.guiaPrestador]) {
+    const t = s(g);
+    if (t) { guias.add(t); guias.add(normalizarIdentificador(t)); }
   }
   const listaGuias = Array.from(guias).filter(Boolean);
-
-  type Linha = CandidatoDemonstrativo & {
-    convenioId: number | null; codigoGlosa: string | null; tipoLancamento: string | null; classificacaoGlosa: string | null;
-  };
-  const candidatos: Linha[] = [];
-  for (let i = 0; i < listaGuias.length; i += TAMANHO_LOTE) {
-    const lote = listaGuias.slice(i, i + TAMANHO_LOTE);
-    const condicoes = [
-      eq(demonstrativo.estabelecimentoId, input.estabelecimentoId),
-      inArray(demonstrativo.numeroGuia, lote),
-      sql`COALESCE(${demonstrativo.valorGlosa}, 0) > 0`,
-    ];
-    if (input.convenioId) condicoes.push(eq(demonstrativo.convenioId, input.convenioId));
-    const rows = await db
-      .select({
-        id: demonstrativo.id,
-        protocolo: demonstrativo.protocolo,
-        numeroGuia: demonstrativo.numeroGuia,
-        sequencialItem: demonstrativo.sequencialItem,
-        codigoItem: demonstrativo.codigoItem,
-        valorGlosa: demonstrativo.valorGlosa,
-        convenioId: demonstrativo.convenioId,
-        codigoGlosa: demonstrativo.codigoGlosa,
-        tipoLancamento: demonstrativo.tipoLancamento,
-        classificacaoGlosa: demonstrativo.classificacaoGlosa,
-      })
-      .from(demonstrativo)
-      .where(and(...condicoes));
-    candidatos.push(...rows);
-  }
-  // Ordem estável para o desempate por id
-  candidatos.sort((a, b) => a.id - b.id);
-  const porId = new Map(candidatos.map((c) => [c.id, c]));
-
-  const casamentos = casarDecisoesComDemonstrativo(input.linhas, candidatos);
-  const linhaPorNumero = new Map(input.linhas.map((l) => [l.linha, l]));
-
-  let aplicados = 0;
-  if (input.aplicar) {
-    for (const r of casamentos) {
-      if (r.status !== "casado" || !r.demonstrativoId || !r.decisao) continue;
-      const item = porId.get(r.demonstrativoId)!;
-      const linhaOrigem = linhaPorNumero.get(r.linha);
-      const { motivo, motivoAceite } = montarMotivosDecisao(r.decisao, linhaOrigem?.justificativa, linhaOrigem?.observacao);
-      await db
-        .update(demonstrativo)
-        .set({
-          classificacaoGlosa: r.decisao,
-          classificacaoConfianca: 100,
-          classificacaoMotivo: motivo,
-          motivoAceite,
-          dataAceite: r.decisao === "aceitar" ? new Date() : null,
-        })
-        .where(eq(demonstrativo.id, item.id));
-      await db.insert(decisoesGlosa).values({
-        convenioId: item.convenioId || 0,
-        codigoGlosa: (s(item.codigoGlosa).match(/^(\d+)/)?.[1] || "0000").slice(0, 20),
-        codigoProcedimento: s(item.codigoItem).slice(0, 50) || null,
-        tipoProcedimento: item.tipoLancamento ? s(item.tipoLancamento).slice(0, 50) : null,
-        decisao: r.decisao,
-        valorGlosado: item.valorGlosa !== null && item.valorGlosa !== undefined ? String(item.valorGlosa) : undefined,
-        motivoDecisao: motivo,
-        procedimentoId: item.id,
-        userId: input.userId,
-      });
-      aplicados++;
+  // Snapshot único para casamento e versões do histórico. Nenhuma escrita/lock na prévia.
+  const observado = await db.transaction(async tx => {
+    const candidatos: Item[] = [];
+    for (let i = 0; i < listaGuias.length; i += TAMANHO_LOTE) {
+      const condicoes = [eq(demonstrativo.estabelecimentoId, input.estabelecimentoId),
+        inArray(demonstrativo.numeroGuia, listaGuias.slice(i, i + TAMANHO_LOTE)),
+        sql`COALESCE(${demonstrativo.valorGlosa}, 0) > 0`];
+      if (input.convenioId !== undefined) condicoes.push(eq(demonstrativo.convenioId, input.convenioId));
+      candidatos.push(...await tx.select(colunas).from(demonstrativo).where(and(...condicoes)));
     }
-  }
-
-  const resultados = casamentos.map((r) => {
-    const l = linhaPorNumero.get(r.linha);
-    const item = r.demonstrativoId ? porId.get(r.demonstrativoId) : undefined;
-    return {
-      ...r,
-      codigoItem: s(l?.codigoItem),
-      guia: s(l?.guiaOperadora) || s(l?.guiaPrestador),
-      descricaoItem: s(l?.descricaoItem),
-      classificacaoAtual: item ? item.classificacaoGlosa ?? "pendente" : null,
-    };
-  });
-
-  const casados = casamentos.filter((r) => r.status === "casado");
-  return {
-    totalLinhas: input.linhas.length,
-    casados: casados.length,
-    naoEncontrados: casamentos.filter((r) => r.status === "nao_encontrado").length,
-    ignorados: casamentos.filter((r) => r.status === "decisao_invalida").length,
-    aRecursar: casados.filter((r) => r.decisao === "recursar").length,
-    aAceitar: casados.filter((r) => r.decisao === "aceitar").length,
-    aplicados,
-    resultados,
+    // Guia original/normalizada em lotes diferentes pode devolver a mesma PK duas vezes.
+    candidatos.splice(0, candidatos.length, ...new Map(candidatos.map(c => [c.id, c])).values());
+    candidatos.sort((a, b) => a.id - b.id);
+    const casamentos = casarDecisoesComDemonstrativo(input.linhas, candidatos);
+    const ids = new Set(casamentos.flatMap(r => r.demonstrativoId === null ? [] : [r.demonstrativoId]));
+    const versoes: Versao[] = [];
+    for (const item of candidatos.filter(c => ids.has(c.id))) {
+      const historicos = await tx.select().from(decisoesGlosa).where(eq(decisoesGlosa.procedimentoId, item.id)).orderBy(asc(decisoesGlosa.id));
+      versoes.push({ item, historicos });
+    }
+    return { candidatos, casamentos, versoes };
+  }, { isolationLevel: "repeatable read", accessMode: "read only", withConsistentSnapshot: true });
+  const porId = new Map(observado.candidatos.map(c => [c.id, c]));
+  const linhaPorNumero = new Map(input.linhas.map(l => [l.linha, l]));
+  const casados = observado.casamentos.filter(r => r.status === "casado");
+  const token = randomBytes(32).toString("base64url");
+  const expiraEm = Date.now() + TTL_PLANO_MS;
+  const resultado: ImportarDecisoesResultado = {
+    totalLinhas: input.linhas.length, casados: casados.length,
+    naoEncontrados: observado.casamentos.filter(r => r.status === "nao_encontrado").length,
+    ignorados: observado.casamentos.filter(r => r.status === "decisao_invalida").length,
+    aRecursar: casados.filter(r => r.decisao === "recursar").length,
+    aAceitar: casados.filter(r => r.decisao === "aceitar").length,
+    aplicados: 0, jaAplicados: 0, planoPrevio: token, planoExpiraEm: expiraEm,
+    resultados: observado.casamentos.map(r => {
+      const l = linhaPorNumero.get(r.linha)!;
+      const item = r.demonstrativoId === null ? undefined : porId.get(r.demonstrativoId);
+      return { ...r, codigoItem: s(l.codigoItem), guia: s(l.guiaOperadora) || s(l.guiaPrestador),
+        descricaoItem: s(l.descricaoItem), classificacaoAtual: item ? item.classificacaoGlosa ?? "pendente" : null };
+    }),
   };
+  // Revalidar capacidade após a espera da prévia evita corrida entre solicitações.
+  limparPlanos();
+  planos.set(token, { payload, expiraEm, resultado: structuredClone(resultado), versoes: observado.versoes,
+    tentado: false, emCurso: false });
+  return resultado;
+}
+async function aplicar(db: Banco, input: ImportarDecisoesInput, payload: string): Promise<ImportarDecisoesResultado> {
+  const plano = planos.get(input.planoPrevio!);
+  if (!plano || plano.expiraEm <= Date.now() || plano.payload !== payload || plano.emCurso) return conflito();
+  const repeticao = plano.tentado;
+  // Marcar antes de qualquer await: falha/commit incerto jamais permite reescrita automática.
+  plano.emCurso = true;
+  plano.tentado = true;
+  try {
+    return await db.transaction(async tx => {
+      const observadas: Versao[] = [];
+      // Locks individuais pela PK em ordem estável; hospital + convênio revalidados em cada leitura/escrita.
+      for (const v of plano.versoes) observadas.push(await versao(tx, input, v.item, true));
+      if (plano.expiraEm <= Date.now()) conflito();
+      if (repeticao) {
+        if (!plano.confirmado || fingerprint(observadas) !== fingerprint(plano.confirmado)) conflito();
+        return { ...structuredClone(plano.resultado), aplicados: 0, jaAplicados: plano.versoes.length };
+      }
+      if (fingerprint(observadas) !== fingerprint(plano.versoes)) conflito();
+      // Aceite reflete esta aplicação, não a prévia; replay lê o postestado e não recalcula/grava.
+      const dataAceite = new Date(Math.floor(Date.now() / 1000) * 1000);
+      const linhas = new Map(input.linhas.map(l => [l.linha, l]));
+      const casamentos = new Map(plano.resultado.resultados.filter(r => r.demonstrativoId !== null).map(r => [r.demonstrativoId!, r]));
+      const confirmadas: Versao[] = [];
+      for (const v of observadas) {
+        const item = v.item;
+        const r = casamentos.get(item.id)!;
+        const l = linhas.get(r.linha)!;
+        const { motivo, motivoAceite } = montarMotivosDecisao(r.decisao!, l.justificativa, l.observacao);
+        const alteracoes = { classificacaoGlosa: r.decisao!, classificacaoConfianca: 100,
+          classificacaoMotivo: motivo, motivoAceite, dataAceite: r.decisao === "aceitar" ? dataAceite : null };
+        headerEscrita(await tx.update(demonstrativo).set(alteracoes).where(and(escopo(input, item), estadoEsperado(item))));
+        const historico = {
+          convenioId: item.convenioId ?? 0,
+          codigoGlosa: (s(item.codigoGlosa).match(/^(\d+)/)?.[1] || "0000").slice(0, 20),
+          codigoProcedimento: s(item.codigoItem).slice(0, 50) || null,
+          tipoProcedimento: item.tipoLancamento ? s(item.tipoLancamento).slice(0, 50) : null,
+          decisao: r.decisao!, valorGlosado: item.valorGlosa,
+          motivoDecisao: motivo, procedimentoId: item.id, userId: input.userId,
+        };
+        const h = headerEscrita(await tx.insert(decisoesGlosa).values(historico));
+        confirmar(Number.isSafeInteger(h.insertId) && h.insertId! > 0);
+        const post = await versao(tx, input, item, true);
+        confirmar(fingerprint(post.item) === fingerprint({ ...item, ...alteracoes }));
+        const novo = post.historicos.find(historico => historico.id === h.insertId);
+        confirmar(post.historicos.length === v.historicos.length + 1 &&
+          fingerprint(post.historicos.filter(historico => historico.id !== h.insertId)) === fingerprint(v.historicos));
+        confirmar(!!novo && Object.entries(historico).every(([key, valor]) =>
+          fingerprint(novo![key as keyof Historico]) === fingerprint(valor)));
+        confirmadas.push(post);
+      }
+      // Guardado antes do COMMIT para permitir apenas verificação após resposta perdida/COMMIT incerto.
+      plano.confirmado = confirmadas;
+      return { ...structuredClone(plano.resultado), aplicados: confirmadas.length, jaAplicados: 0 };
+    });
+  } finally {
+    plano.emCurso = false;
+  }
+}
+
+/** Limite sanitizado: sem cause, SQL, payload, token ou logs de falhas internas. */
+export async function importarDecisoesGlosaPlanilha(input: ImportarDecisoesInput): Promise<ImportarDecisoesResultado> {
+  try {
+    const parsed = importarDecisoesPlanilhaSchema.safeParse(input);
+    if (!parsed.success || !Number.isSafeInteger(input.userId) || input.userId <= 0) throw erroImportacao("BAD_REQUEST");
+    const seguro: ImportarDecisoesInput = { ...parsed.data, userId: input.userId };
+    const payload = fingerprint({ estabelecimentoId: seguro.estabelecimentoId, convenioId: seguro.convenioId ?? null,
+      userId: seguro.userId, linhas: seguro.linhas });
+    const db = await getDb();
+    if (!db) throw erroImportacao("INTERNAL_SERVER_ERROR");
+    return seguro.aplicar ? await aplicar(db, seguro, payload) : await previa(db, seguro, payload);
+  } catch (error) {
+    throw sanitizarErroImportacao(error);
+  }
 }
