@@ -63,7 +63,15 @@ fs.mkdirSync(OUT, { recursive: true });
       await api('select', 'Decisão registrada', 'aceitar'); await expand(); const s = await snap();
       const cells = await page.evaluate(() => [...document.querySelectorAll('[data-decisao-registrada]')].map(n => n.innerText));
       await page.screenshot({ path: path.join(OUT, 'nao-conferencia-sintetica.png'), fullPage: true });
-      return [cells.length === 1 && cells[0].includes('Glosa aceita (Não)') && cells[0].includes('Motivo Não sintético') && cells[0].includes('13/11/2026') && s.text.includes('Não marcado') && s.text.includes('DEFESA ANTIGA preservada') && s.text.includes('podem divergir') && noWrites(s), { cells, snapshot: s }];
+      const visual = await page.evaluate(() => {
+        const row = document.querySelector('[data-detalhe-id="802"]');
+        const badge = row?.querySelector('[data-aceite-origem] [data-slot=badge]');
+        const props = badge?.[Object.keys(badge).find(k => k.startsWith('__reactProps$'))];
+        return { value: row?.querySelector('[data-valor-recurso-exibicao]')?.textContent, badge: badge?.textContent.trim(), clickable: !!props?.onClick };
+      });
+      // Adaptação intencional: Não marcado -> Aceita (decisão) / valor potencial 0;
+      // valor e flag originais da fixture continuam inalterados, nunca persistidos.
+      return [cells.length === 1 && cells[0].includes('Glosa aceita (Não)') && cells[0].includes('Motivo Não sintético') && cells[0].includes('13/11/2026') && s.text.includes('Decisão da análise (Não)') && visual.value === 'R$ 0,00' && visual.badge === 'Aceita' && !visual.clickable && s.text.includes('DEFESA ANTIGA preservada') && s.text.includes('podem divergir') && noWrites(s), { cells, visual, snapshot: s }];
     });
     for (const [tab, name] of [['Por Item','itensGlosadosDetalhePorItemDemonstrativo'], ['Por Motivo','itensGlosadosDetalhePorMotivoDemonstrativo']]) {
       await test(`query_filter_${name}`, async () => {

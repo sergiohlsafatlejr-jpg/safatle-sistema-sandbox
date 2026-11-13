@@ -2,7 +2,7 @@
 import { useSyncExternalStore } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 export const calls: any[] = [], queries: any[] = [], pending: any[] = [];
-export const state = { hospital: 101, delayDetails: false };
+export const state = { hospital: 101, delayDetails: false, visualCases: false };
 let version = 0;
 const listeners = new Set<() => void>();
 const subscribe = (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn); };
@@ -32,6 +32,15 @@ export const rows = freeze([
   { ...base, id: 810, guia: 'GUIA-SEM', codigo: 'COD-OUTRA', descricao: 'ITEM FICTÍCIO OUTRA', classificacaoGlosa: 'auto_recursar', glosaAceita: false },
   { ...base, id: 811, guia: 'GUIA-INDISPONIVEL', codigo: 'COD-INDISP', descricao: 'ITEM FICTÍCIO SEM CONTAGENS', classificacaoGlosa: undefined, glosaAceita: false },
 ]);
+// Decisões JÁ recebidas na abertura da página: nenhuma importação/callback/sessão.
+export const visualRows = freeze([
+  { ...base, id: 901, guia: 'GUIA-MISTA', codigo: 'NAO-FLAG-0', descricao: 'FICTÍCIO NÃO JÁ IMPORTADO', classificacaoGlosa: 'aceitar', glosaAceita: 0, valorRecurso: 125.5, glosaAceitaPor: 'OPERADOR FICTÍCIO NÃO EXIBIR COMO MANUAL' },
+  { ...base, id: 902, guia: 'GUIA-MISTA', codigo: 'SIM-FLAG-0', descricao: 'FICTÍCIO SIM PRESERVADO', classificacaoGlosa: 'recursar', glosaAceita: '0', valorRecurso: 80 },
+  { ...base, id: 903, guia: 'GUIA-MISTA', codigo: 'SEM-FLAG-0', descricao: 'FICTÍCIO SEM DECISÃO', classificacaoGlosa: null, glosaAceita: 0, valorRecurso: 65 },
+  { ...base, id: 904, guia: 'GUIA-MISTA', codigo: 'OPERACIONAL', descricao: 'FICTÍCIO OPERACIONAL LEGADO', classificacaoGlosa: 'recursar', glosaAceita: true, valorRecurso: 50, glosaAceitaPor: 'OPERADOR FICTÍCIO LEGADO' },
+  { ...base, id: 905, guia: 'GUIA-MISTA', codigo: 'INVALIDA', descricao: 'FICTÍCIO CLASSIFICAÇÃO INVÁLIDA', classificacaoGlosa: 'Aceitar', glosaAceita: '0', valorRecurso: 43 },
+  { ...base, id: 906, guia: 'GUIA-MISTA', codigo: 'NAO-OPERACIONAL', descricao: 'FICTÍCIO NÃO COM FLAG LEGADA', classificacaoGlosa: 'aceitar', glosaAceita: true, valorRecurso: 140, glosaAceitaPor: 'OPERADOR FICTÍCIO NÃO EXIBIR COMO MANUAL' },
+]);
 const groupBase = { paciente: 'PACIENTE FICTÍCIO', convenio: 'CONVÊNIO FICTÍCIO', lote: 'LOTE-FICTICIO', protocolo: 'PROTO-FICTICIO', carteirinha: 'FICTICIA',
   valorFaturado: '240', valorPago: '40', valorGlosa: '200', valorRecursado: '75', valorGlosaAceita: '25', justificativasPreenchidas: 1,
   codigo: 'COD-FICTICIO', descricao: 'GRUPO FICTÍCIO', codigoGlosa: '1701', motivoGlosa: 'MOTIVO FICTÍCIO' };
@@ -45,7 +54,7 @@ export const groups = freeze([
   { ...groupBase, guia: 'GUIA-INDISPONIVEL', itensGlosados: 1, classificacaoGlosa: 'recursar', statusRecurso: 'Iniciado', glosaAceita: true },
 ]);
 export const resumo = freeze({ totalValorGlosa: 800, totalValorRecurso: 250, totalValorAceite: 120, totalValorNaoTrabalhado: 430, percentualAnalise: 46.25 });
-export const raw = () => JSON.stringify({ rows, groups, resumo });
+export const raw = () => JSON.stringify({ rows, groups, resumo, visualRows });
 export function dataFor(name: string, input: any) {
   if (name === 'motivosGlosa.list') return [];
   if (name.endsWith('competenciasDemonstrativo')) return [{ competencia: '2026-10', total: 11 }, { competencia: '2026-09', total: 1 }];
@@ -57,10 +66,12 @@ export function dataFor(name: string, input: any) {
     // Contagens explícitas: fixture propositalmente contraria URL/filtro para
     // provar que a exibição não infere decisão a partir deles.
     const list = otherScope ? [{ ...groupBase, guia: otherRow.guia, itensGlosados: 1, qtdDecisaoRecursar: 0, qtdDecisaoAceitar: 1, qtdSemDecisao: 0, statusRecurso: 'Pendente' }] : groups;
-    return { items: input.agrupamento === 'guia' ? list : [{ ...list[0], codigo: 'COD-FICTICIO' }], total: list.length, totalPages: 1, resumo };
+    const visible = state.visualCases && !otherScope ? [{ ...groupBase, guia: 'GUIA-MISTA', itensGlosados: 6, qtdDecisaoRecursar: 2, qtdDecisaoAceitar: 2, qtdSemDecisao: 2, statusRecurso: 'Iniciado' }] : list;
+    return { items: input.agrupamento === 'guia' ? visible : [{ ...visible[0], codigo: 'COD-FICTICIO' }], total: visible.length, totalPages: 1, resumo };
   }
   if (name.startsWith('faturamentoUnificado.itensGlosadosDetalhe')) {
     if (otherScope) return [otherRow];
+    if (state.visualCases) return visualRows;
     return input.guia ? rows.filter(r => r.guia === input.guia) : rows;
   }
   return null;

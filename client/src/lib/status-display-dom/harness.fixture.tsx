@@ -23,7 +23,7 @@ function render() {
 function fresh(path = '/recurso-glosa-demonstrativo') {
   path ||= '/recurso-glosa-demonstrativo';
   if (client) { client.cancelQueries(); client.clear(); }
-  key++; state.hospital = 101; state.delayDetails = false;
+  key++; state.hospital = 101; state.delayDetails = false; state.visualCases = false;
   calls.length = 0; queries.length = 0; pending.length = 0; commits.length = 0; observe = false;
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity }, mutations: { retry: false } } });
   location = memoryLocation({ path, record: true }); refresh(); render();
@@ -39,6 +39,9 @@ function select(label: string, value: string) {
 }
 const api = {
   fresh, select,
+  visual(path = '/recurso-glosa-demonstrativo') {
+    fresh(path); state.visualCases = true; client.clear(); flushSync(refresh);
+  },
   observe() { observe = true; commits.length = 0; },
   hospital(id: number) { state.hospital = id; flushSync(refresh); },
   navigate(path: string) { flushSync(() => location.navigate(path)); },
@@ -54,6 +57,19 @@ const api = {
       groups: groupRows.map(n => ({ guia: n.children[1].textContent, money: [...n.children].slice(8, 13).map(c => c.textContent),
         decision: n.querySelector('[data-status-decisao]')?.innerText, operational: n.lastElementChild.textContent })),
       decisions: [...document.querySelectorAll('[data-decisao-registrada]')].map(n => ({ text: n.innerText, badge: n.querySelector('[data-slot=badge]')?.textContent || n.querySelector('span')?.textContent })),
+      visual: [...document.querySelectorAll('[data-detalhe-id]')].map(n => {
+        const value = n.querySelector('[data-valor-recurso-exibicao]'), accept = n.querySelector('[data-aceite-origem]') || value?.nextElementSibling;
+        const badge = accept?.querySelector('[data-slot=badge]');
+        const props = el => el?.[Object.keys(el).find(k => k.startsWith('__reactProps$'))];
+        return { id: Number(n.dataset.detalheId), value: value?.textContent, valueEditor: !!value?.querySelector('input'),
+          valueClickable: !!props(value?.querySelector('span'))?.onClick,
+          origin: accept?.getAttribute('data-aceite-origem'), acceptText: accept?.textContent,
+          badge: badge?.textContent?.trim(), destructive: badge?.className.includes('bg-destructive'),
+          badgeClickable: !!props(badge)?.onClick, badgeTabIndex: badge?.getAttribute('tabindex'),
+          acceptButton: !!accept?.querySelector('button'), justification: n.lastElementChild.textContent,
+        };
+      }),
+      inputs: [...document.querySelectorAll('input')].map(n => ({ value: n.value, type: n.type })),
       buttons: [...document.querySelectorAll('button')].map(n => ({ text: n.textContent, disabled: n.disabled })),
     };
   },

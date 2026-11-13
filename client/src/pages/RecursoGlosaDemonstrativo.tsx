@@ -18,6 +18,7 @@ import { AVISO_CONTEXTO_INDETERMINADO, DOSSIE_STALE_TIME } from "@/lib/contratoD
 import { useLocation, useSearch } from "wouter";
 import { lerEntradaDecisaoAnalise, type FiltroDecisaoAnalise } from "@/lib/decisaoAnaliseBridge";
 import { statusDecisaoAgrupada, statusDecisaoIndividual, type StatusDecisaoExibicao } from "@/lib/decisaoStatusExibicao";
+import { aceiteValorRecursoExibicao } from "@/lib/aceiteValorRecursoExibicao";
 import { RecursoGlosaMultiSelect } from "@/components/recurso-glosa/RecursoGlosaMultiSelect";
 import { MAX_RECEBIMENTO_IDS_DEMONSTRATIVO } from "@shared/recursoGlosaDemonstrativoFiltros";
 import {
@@ -559,7 +560,10 @@ export default function RecursoGlosaDemonstrativo() {
         />
       </div>
 
-      <p className="text-xs text-muted-foreground">Status da decisão é apenas exibição: não altera aceite operacional, valores ou andamento do recurso.</p>
+      <div className="text-xs text-muted-foreground space-y-1">
+        <p>Apresentação do valor potencial por item: decisão da análise (Não / aceitar) exibe Aceita e Vlr Recurso R$ 0,00, somente leitura. Sim e sem decisão mantêm o valor atual, salvo aceite operacional já marcado.</p>
+        <p>Esta apresentação não altera aceite operacional, valores ou andamento do recurso no banco. A flag operacional não muda. Totais dos agrupamentos, indicadores/KPIs e Excel permanecem operacionais, com a regra existente do backend; podem divergir do zero exibido no detalhe, inclusive em guias mistas.</p>
+      </div>
 
       {/* Filtros */}
       <Card>
@@ -588,7 +592,7 @@ export default function RecursoGlosaDemonstrativo() {
           {modoConferencia && <div role="status" className="mb-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm space-y-1">
             <p><strong>Conferência somente leitura — decisão registrada.</strong> O recorte atual usa a classificação {filtroDecisao}, inclusive decisões manuais; não identifica o lote exato de uma planilha.</p>
             <p>Hospital, convênio, competências, datas e busca delimitam esta tela. A análise usa outro recorte; as contagens podem diferir. Não representa recurso criado, enviado ou finalizado.</p>
-            <p>Orientação não é justificativa de defesa. Glosa aceita (Não) significa classificação aceitar, não alteração da flag operacional de aceite. Valores e status abaixo mantêm o significado legado.</p>
+            <p>Orientação não é justificativa de defesa. Glosa aceita (Não) significa classificação aceitar, não alteração da flag operacional de aceite. O detalhe exibe valor potencial zero para essa decisão; totais, indicadores, Excel e andamento mantêm o significado operacional legado.</p>
             <p><strong>Exportação desabilitada neste modo:</strong> o exportador existente não aplica o filtro de decisão. Volte a Todos — modo legado para exportar, conferindo o novo escopo. Edição, aceite, ações em lote e IA também estão bloqueados.</p>
           </div>}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
@@ -736,6 +740,7 @@ export default function RecursoGlosaDemonstrativo() {
           <div className="space-y-3">
             {/* KPIs no estilo do modelo - linha única com todos os indicadores */}
             <div className="rounded-lg border bg-card p-4">
+              <p className="text-xs text-muted-foreground mb-3">Indicadores operacionais — não recalculados pelo valor potencial exibido no detalhe.</p>
               <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4">
                 <div className="text-center">
                   <p className="text-xs font-bold text-muted-foreground mb-1">Glosa Inicial</p>
@@ -795,6 +800,7 @@ export default function RecursoGlosaDemonstrativo() {
           <TabsTrigger value="item" className="gap-1"><ListTree className="h-4 w-4" /> Por Item</TabsTrigger>
           <TabsTrigger value="motivo" className="gap-1"><Tag className="h-4 w-4" /> Por Motivo de Glosa</TabsTrigger>
         </TabsList>
+        <p className="text-xs text-muted-foreground mt-2">Totais operacionais dos agrupamentos — preservados, inclusive para guias com decisões mistas.</p>
 
         {/* TAB GUIA */}
         <TabsContent value="guia">
@@ -1106,14 +1112,16 @@ export default function RecursoGlosaDemonstrativo() {
               <th className="p-2 text-left">Cód. Glosa</th>
               <th className="p-2 text-left">Motivo</th>
               <th className="p-2 text-right">Vlr Recurso</th>
-              <th className="p-2 text-center">Aceite operacional</th>
+              <th className="p-2 text-center">Aceite / decisão<span className="block text-[10px] font-normal">Decisão não muda a flag operacional</span></th>
               <th className="p-2 text-left">Status da decisão / orientação da análise</th>
               <th className="p-2 text-left">Justificativa do recurso</th>
             </tr>
           </thead>
           <tbody>
-            {data.map((row: any, index: number) => (
-              <tr key={`${row.id}:${index}`} className="border-b hover:bg-muted/20">
+            {data.map((row: any, index: number) => {
+              const exibicao = aceiteValorRecursoExibicao(row);
+              return (
+              <tr key={`${row.id}:${index}`} className="border-b hover:bg-muted/20" data-detalhe-id={row.id}>
                 {tipo !== 'guia' && <td className="p-2 font-mono">{row.guia}</td>}
                 {tipo !== 'guia' && <td className="p-2">{row.paciente}</td>}
                 {tipo !== 'guia' && <td className="p-2 font-mono">{row.lote || '-'}</td>}
@@ -1128,9 +1136,9 @@ export default function RecursoGlosaDemonstrativo() {
                 <td className="p-2 text-right text-red-600">{formatCurrency(row.valorGlosa)}</td>
                 <td className="p-2 font-mono" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.textoFormatado || ""}>{row.codigoGlosa || '-'}</td>
                 <td className="p-2 max-w-[180px] truncate" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa || ""}>{resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa}</td>
-                <td className="p-2 text-right">
-                  {row.glosaAceita ? (
-                    <span className="text-muted-foreground">R$ 0,00</span>
+                <td className="p-2 text-right" data-valor-recurso-exibicao>
+                  {exibicao.aceita ? (
+                    <span className="text-muted-foreground">{formatCurrency(exibicao.valorRecurso)}</span>
                   ) : !podeAgirNoDetalhe() ? (
                     <span>{formatCurrency(row.valorRecurso)}</span>
                   ) : editingValorRecurso?.id === row.id ? (
@@ -1150,10 +1158,17 @@ export default function RecursoGlosaDemonstrativo() {
                     </span>
                   )}
                 </td>
-                <td className="p-2 text-center">
-                  {!podeAgirNoDetalhe() ? (
-                    <span>{row.glosaAceita ? 'Aceita (operacional)' : 'Não marcado'}</span>
-                  ) : row.glosaAceita ? (
+                <td className="p-2 text-center" data-aceite-origem={exibicao.origem || undefined}>
+                  {exibicao.aceiteDecisao ? (
+                    <>
+                      <Badge variant="destructive" className="text-xs" title="Decisão da análise (Não) — somente exibição; não muda a flag operacional">
+                        <Ban className="h-3 w-3 mr-1" /> Aceita
+                      </Badge>
+                      <p className="text-[10px] text-muted-foreground">{exibicao.origem}</p>
+                    </>
+                  ) : !podeAgirNoDetalhe() ? (
+                    <span>{exibicao.aceiteOperacional ? 'Aceita (operacional)' : 'Não marcado'}</span>
+                  ) : exibicao.aceiteOperacional ? (
                     <Badge variant="destructive" className="text-xs cursor-pointer" onClick={(e) => { e.stopPropagation(); if (!podeAgirNoDetalhe()) return; marcarGlosaAceitaMutation.mutate({ recebimentoId: row.id, aceita: false, fonte: row.fonte, estabelecimentoId, guia: expandedGuia || row.guia }); }}>
                       <Ban className="h-3 w-3 mr-1" /> Aceita
                     </Badge>
@@ -1162,7 +1177,7 @@ export default function RecursoGlosaDemonstrativo() {
                       <Check className="h-3 w-3 mr-1" /> Aceitar
                     </Button>
                   )}
-                  {row.glosaAceitaPor && (
+                  {!exibicao.aceiteDecisao && row.glosaAceitaPor && (
                     <div className="text-[10px] text-muted-foreground flex items-center gap-1">
                       {row.glosaAceitaPor.includes('Aceite Auto') && (
                         <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700 text-[9px] font-semibold border border-purple-200">
@@ -1182,7 +1197,7 @@ export default function RecursoGlosaDemonstrativo() {
                       <p className="whitespace-pre-wrap break-words">Motivo do aceite (decisão): {row.motivoAceite || 'Não informado'}</p>
                       <p>Data da decisão de aceite: {row.dataAceite ? new Date(row.dataAceite).toLocaleDateString('pt-BR') : 'Não informada'}</p>
                     </>}
-                    {((row.classificacaoGlosa === 'recursar' && row.glosaAceita) || (row.classificacaoGlosa === 'aceitar' && (row.justificativa || row.recursoId))) &&
+                    {((row.classificacaoGlosa === 'recursar' && exibicao.aceiteOperacional) || (row.classificacaoGlosa === 'aceitar' && (row.justificativa || row.recursoId))) &&
                       <p className="text-amber-700">Decisão e dados operacionais existentes podem divergir; nenhuma defesa, aceite ou recurso foi alterado por esta conferência.</p>}
                   </>}
                 </td>
@@ -1210,7 +1225,8 @@ export default function RecursoGlosaDemonstrativo() {
                   )}
                 </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       </div>

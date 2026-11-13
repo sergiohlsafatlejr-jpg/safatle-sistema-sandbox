@@ -84,8 +84,11 @@ fs.mkdirSync(OUT, { recursive: true });
     });
     await test('nao_badge_does_not_accept_operational_or_overwrite_defense', async () => {
       await fresh(aceitarURL); await expand('GUIA-NAO'); const s = await snap();
+      const v = s.visual.find(r => r.id === 803);
+      // Adaptação intencional da apresentação Não: o raw continua flag=false / valor=75.
       return [s.decisions.length === 1 && s.decisions[0].badge === 'Glosa aceita (Não)' &&
-        s.text.includes('Não marcado') && s.text.includes('MOTIVO NÃO FICTÍCIO') && s.text.includes('JUSTIFICATIVA FICTÍCIA PRESERVADA') &&
+        v.badge === 'Aceita' && v.origin === 'Decisão da análise (Não)' && v.value === 'R$ 0,00' && !v.badgeClickable &&
+        s.text.includes('MOTIVO NÃO FICTÍCIO') && s.text.includes('JUSTIFICATIVA FICTÍCIA PRESERVADA') &&
         s.text.includes('R$ 75,00') && s.groups.find(g => g.guia === 'GUIA-SIM').decision === 'A recursar (Sim)' && noWrites(s), s];
     });
     await test('mixed_partial_and_null_other_individual_decisions', async () => {
@@ -109,7 +112,7 @@ fs.mkdirSync(OUT, { recursive: true });
       await fresh(recursarURL); await click(tab);
       await page.evaluate(() => document.querySelector('[role=tabpanel][data-state=active] tbody tr').click()); await pause(); const s = await snap();
       return [s.decisions.length === 11 && s.decisions.some(d => d.badge === 'A recursar (Sim)') && s.decisions.some(d => d.badge === 'Glosa aceita (Não)') &&
-        s.decisions.some(d => d.badge === 'Sem decisão Sim/Não registrada') && s.text.includes('Aceite operacional') && noWrites(s), s];
+        s.decisions.some(d => d.badge === 'Sem decisão Sim/Não registrada') && s.text.includes('Aceite / decisão') && s.text.includes('Decisão não muda a flag operacional') && noWrites(s), s];
     });
     await test('hospital_switch_late_details_no_leak', async () => {
       await fresh(); await api('delay'); await expand('GUIA-SIM'); const before = await snap(); await api('observe');
@@ -135,7 +138,69 @@ fs.mkdirSync(OUT, { recursive: true });
         s.kpis.join('|') === 'Glosa Inicial\nR$ 800,00|Recurso\nR$ 250,00|Refaturamento\nR$ 0,00|Aceite\nR$ 120,00|Não trabalhado\nR$ 430,00|Rec. Recebido\nR$ 0,00|Saldo aberto\nR$ 430,00' &&
         s.groups.every(g => g.money.join('|') === 'R$ 240,00|R$ 40,00|R$ 200,00|R$ 75,00|R$ 25,00') && noWrites(detail), { before: baseline, after: detail }];
     });
-    await fresh(); await expand('GUIA-MISTA');
+    const visualExpected = s => {
+      const by = id => s.visual.find(r => r.id === id);
+      const decision = v => v?.value === 'R$ 0,00' && v.badge === 'Aceita' && v.destructive && v.origin === 'Decisão da análise (Não)' &&
+        !v.valueEditor && !v.valueClickable && !v.badgeClickable && v.badgeTabIndex === null && !v.acceptButton && !v.acceptText.includes('OPERADOR');
+      return s.visual.length === 6 && decision(by(901)) && decision(by(906)) &&
+        by(902).value === 'R$ 80,00' && !by(902).badge && by(902).origin === null &&
+        by(903).value === 'R$ 65,00' && !by(903).badge && by(903).origin === null &&
+        by(904).value === 'R$ 0,00' && by(904).origin === 'Aceite operacional' && by(904).acceptText.includes('OPERADOR FICTÍCIO LEGADO') &&
+        by(905).value === 'R$ 43,00' && !by(905).badge && by(905).origin === null &&
+        s.visual.every(v => v.justification.includes('JUSTIFICATIVA FICTÍCIA PRESERVADA'));
+    };
+    for (const [tab,group] of [['Por Guia/Paciente','guia'], ['Por Item','item'], ['Por Motivo de Glosa','motivo']]) {
+      await test(`accepted_zero_already_imported_mixed_${group}_legacy_no_new_import`, async () => {
+        await api('visual'); if (group !== 'guia') await click(tab);
+        if (group === 'guia') await expand('GUIA-MISTA');
+        else { await page.evaluate(() => document.querySelector('[role=tabpanel][data-state=active] tbody tr')?.click()); await pause(); }
+        const before = await snap();
+        await page.evaluate(() => document.querySelectorAll('[data-aceite-origem="Decisão da análise (Não)"]').forEach(n => {
+          n.click(); n.querySelector('[data-slot=badge]').click(); n.querySelector('[data-slot=badge]').focus();
+          n.previousElementSibling.querySelector('span').click();
+        })); await pause(); const after = await snap();
+        const q = after.queries.filter(q => q.name.endsWith('itensGlosadosDemonstrativo')).at(-1);
+        await page.screenshot({ path: path.join(OUT, `aceitas-zero-ficticios-${group}.png`), fullPage: true });
+        return [visualExpected(before) && visualExpected(after) && noWrites(before) && noWrites(after) && after.raw === baseline.raw &&
+          !q.input.decisaoAnalise && after.inputs.every(i => i.type === 'file' || !/125|140/.test(i.value)) &&
+          !after.text.includes('OPERADOR FICTÍCIO NÃO EXIBIR COMO MANUAL') && after.text.includes('Indicadores operacionais') &&
+          after.text.includes('Totais operacionais dos agrupamentos') && after.text.includes('Excel permanecem operacionais') &&
+          JSON.stringify(after.kpis) === JSON.stringify(baseline.kpis) &&
+          (group !== 'guia' || after.groups[0].money.join('|') === 'R$ 240,00|R$ 40,00|R$ 200,00|R$ 75,00|R$ 25,00') &&
+          after.buttons.some(b => b.text.includes('Gerar IA') && !b.disabled) &&
+          after.buttons.some(b => b.text.includes('Aceitar filtradas') && !b.disabled) &&
+          after.visual.find(v => v.id === 904).badgeClickable &&
+          [902,903,905].every(id => after.visual.find(v => v.id === id).valueClickable && after.visual.find(v => v.id === id).acceptButton), { before,after }];
+      });
+    }
+    await test('accepted_zero_not_inferred_from_url_accept_filter', async () => {
+      await api('visual',aceitarURL); await expand('GUIA-MISTA'); const s = await snap();
+      return [visualExpected(s) && s.visual.every(v => !v.valueClickable && !v.badgeClickable && !v.acceptButton) && noWrites(s) && s.raw === baseline.raw,s];
+    });
+    await test('accepted_zero_invalid_hospital_url_never_opens_details', async () => {
+      await api('visual'); await expand('GUIA-MISTA'); const before = await snap(); await api('observe');
+      await api('navigate','/recurso-glosa-demonstrativo?decisaoAnalise=aceitar&hospital=202&convenio=11');
+      await click('Exportar Planilha'); await click('Lançar Glosa Manual');
+      const after = await snap();
+      return [visualExpected(before) && before.instance === after.instance && after.visual.length === 0 &&
+        after.text.includes('Contexto do acesso por decisão inválido') && after.commits.every(c => !c.text.includes('FICTÍCIO NÃO JÁ IMPORTADO')) &&
+        ['Exportar Planilha','Lançar Glosa Manual'].every(t => after.buttons.find(b => b.text.includes(t))?.disabled) && noWrites(after) && after.raw === baseline.raw,{before,after}];
+    });
+    await test('accepted_zero_late_old_hospital_response_not_displayed', async () => {
+      await api('visual'); await api('delay'); await expand('GUIA-MISTA'); const before = await snap(); await api('observe');
+      await api('hospital',202); await api('resolveLate'); const after = await snap(); await expand('GUIA-NOVO-HOSPITAL'); const current = await snap();
+      return [before.pending === 1 && after.commits.every(c => !c.text.includes('FICTÍCIO NÃO JÁ IMPORTADO')) &&
+        !current.visual.some(v => v.id >= 901) && current.visual[0]?.id === 900 && current.visual[0].value === 'R$ 0,00' &&
+        current.visual[0].origin === 'Decisão da análise (Não)' && noWrites(current) && current.raw === baseline.raw,{before,after,current}];
+    });
+    await test('accepted_zero_late_old_url_response_not_displayed', async () => {
+      await api('visual'); await api('delay'); await expand('GUIA-MISTA'); const before = await snap(); await api('observe');
+      await api('navigate','/recurso-glosa-demonstrativo?decisaoAnalise=aceitar&hospital=101&convenio=22');
+      await api('resolveLate'); const after = await snap(); await expand('GUIA-NOVO-HOSPITAL'); const current = await snap();
+      return [before.pending === 1 && before.instance === current.instance && after.commits.every(c => !c.text.includes('FICTÍCIO NÃO JÁ IMPORTADO')) &&
+        current.visual.length === 1 && current.visual[0].id === 900 && current.visual[0].value === 'R$ 0,00' && noWrites(current) && current.raw === baseline.raw,{before,after,current}];
+    });
+    await api('visual'); await expand('GUIA-MISTA');
     await page.screenshot({ path: path.join(OUT, 'previa-status-ficticios.png'), fullPage: true });
     evidence.security = { databaseUrlEmpty: true, guard: 'versioned all-network guard plus explicit outer guard when run in validation',
       chromium: 'local headless private pipe; DNS disabled; renderer requests aborted', attemptedRendererRequests: requests,
