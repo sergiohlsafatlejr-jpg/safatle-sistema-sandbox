@@ -32,7 +32,7 @@ import {
   Filter,
   User
 } from "lucide-react";
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
@@ -44,6 +44,8 @@ import * as XLSX from "xlsx";
 import { GLOSAS_TISS, GlosaInfo } from "../../../shared/glossaryGlosas";
 import { formatDateBR, safeParseDate } from "@/lib/dateUtils";
 import { ImportarDecisoesGlosaDialog } from "@/components/glosas/ImportarDecisoesGlosaDialog";
+import { caminhoRecursoDecisoes, type ConfirmacaoDecisoesAnalise } from "@/lib/decisaoAnaliseBridge";
+import { useLocation } from "wouter";
 import {
   BarChart,
   Bar,
@@ -121,6 +123,14 @@ export default function AnaliseGlosa() {
   const [dialogAceiteLote, setDialogAceiteLote] = useState(false);
   const [aceitandoLote, setAceitandoLote] = useState(false);
   const [dialogImportarDecisoes, setDialogImportarDecisoes] = useState(false);
+  const [confirmacaoDecisoes, setConfirmacaoDecisoes] = useState<ConfirmacaoDecisoesAnalise | null>(null);
+  const [, navigate] = useLocation();
+  const utils = trpc.useUtils();
+  const hospitalVigente = useRef(estabelecimentoAtual?.id);
+  hospitalVigente.current = estabelecimentoAtual?.id;
+  useEffect(() => { setConfirmacaoDecisoes(null); }, [estabelecimentoAtual?.id]);
+  const confirmacaoAtual = confirmacaoDecisoes?.estabelecimentoId === estabelecimentoAtual?.id
+    ? confirmacaoDecisoes : null;
 
   // Buscar dados gerais
   const { data: glosaPorConvenio, isLoading: loadingConvenio, refetch: refetchConvenio } = 
@@ -1958,15 +1968,38 @@ export default function AnaliseGlosa() {
           </DialogContent>
         </Dialog>
       </div>
+      {confirmacaoAtual && (
+        <div role="status" className="mx-6 mb-4 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm space-y-2">
+          <p>{confirmacaoAtual.aplicados} decisão(ões) aplicada(s), {confirmacaoAtual.jaAplicados} já aplicada(s).
+            Sim pode ser conferido no Recurso Demonstrativo; Não permanece em Glosas Aceitas da análise como classificação aceitar.</p>
+          <p>O destino mostra decisões registradas do hospital e convênio confirmados, inclusive manuais — não o lote exato desta planilha.
+            Período, busca e demais filtros desta análise não são herdados; os recortes e contagens podem diferir.
+            Não houve preenchimento de defesa, mudança do aceite operacional ou criação/envio/finalização de recurso.</p>
+          <Button variant="outline" onClick={() => {
+            if (confirmacaoAtual.estabelecimentoId !== hospitalVigente.current) return;
+            const caminho = caminhoRecursoDecisoes(confirmacaoAtual);
+            if (caminho) navigate(caminho);
+          }}>Abrir Recurso Demonstrativo</Button>
+        </div>
+      )}
       <ImportarDecisoesGlosaDialog
         open={dialogImportarDecisoes}
         onOpenChange={setDialogImportarDecisoes}
         estabelecimentoId={estabelecimentoAtual?.id}
         convenios={convenios?.map((c: any) => ({ id: c.id, nome: c.nome }))}
         convenioInicial={convenioItens}
-        onImportado={() => {
+        onImportado={(confirmacao) => {
+          if (confirmacao.estabelecimentoId !== hospitalVigente.current) return;
+          setConfirmacaoDecisoes(confirmacao);
           refetchItens();
           refetchAceitos();
+          void utils.faturamentoUnificado.itensGlosadosDemonstrativo.invalidate();
+          void utils.faturamentoUnificado.itensGlosadosDetalheGuiaDemonstrativo.invalidate();
+          void utils.faturamentoUnificado.itensGlosadosDetalhePorItemDemonstrativo.invalidate();
+          void utils.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.invalidate();
+          void utils.faturamentoUnificado.competenciasDemonstrativo.invalidate();
+          void utils.faturamentoUnificado.conveniosDemonstrativo.invalidate();
+          void utils.faturamentoUnificado.datasPagamentoDemonstrativo.invalidate();
         }}
       />
     </DashboardLayout>

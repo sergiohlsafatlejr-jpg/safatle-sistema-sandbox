@@ -19,6 +19,7 @@ import {
   pageSizeDemonstrativoSchema,
   type RecursoGlosaDemonstrativoRecorteInput,
 } from "../shared/recursoGlosaDemonstrativoFiltros";
+import { montarFiltroDecisaoAnaliseDemonstrativoSql, type DecisaoAnaliseDemonstrativo } from "../shared/recursoGlosaDemonstrativoDecisao";
 
 /**
  * Retorna as variantes únicas de guia na ordem de preferência da conciliação.
@@ -5130,8 +5131,10 @@ export async function itensGlosadosDemonstrativo(params: {
   busca?: string;
   page?: number;
   pageSize?: number;
+  decisaoAnalise?: DecisaoAnaliseDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
+  const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { agrupamento, busca } = params;
@@ -5140,7 +5143,7 @@ export async function itensGlosadosDemonstrativo(params: {
   const offset = (page - 1) * pageSize;
 
   // Build WHERE for demonstrativo table
-  let whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.valor_glosa > 0`;
+  let whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.valor_glosa > 0${filtroDecisao}`;
   if (busca) {
     const b = busca.replace(/'/g, "''");
     whereDemo += ` AND (d.numero_guia LIKE '%${b}%' OR d.nome_beneficiario LIKE '%${b}%' OR d.codigo_item LIKE '%${b}%' OR d.descricao_item LIKE '%${b}%')`;
@@ -5305,14 +5308,16 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  decisaoAnalise?: DecisaoAnaliseDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
+  const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { guia } = params;
 
   // Query from demonstrativo table only
-  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.numero_guia = '${guia.replace(/'/g, "''")}' AND d.valor_glosa > 0`;
+  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.numero_guia = '${guia.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}`;
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
@@ -5333,6 +5338,10 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
         COALESCE(d.codigo_glosa, CASE WHEN d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END) as codigoGlosa,
         COALESCE(mg.descricao, mg2.descricao, CASE WHEN d.erro_tiss IS NOT NULL AND d.erro_tiss != '' THEN SUBSTRING_INDEX(d.erro_tiss, '-', -1) ELSE 'Não informado' END) as motivoGlosa,
         d.justificativa_recurso as justificativa,
+        d.classificacao_glosa as classificacaoGlosa,
+        d.classificacao_motivo as classificacaoMotivo,
+        d.motivo_aceite as motivoAceite,
+        d.data_aceite as dataAceite,
         CASE WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
         COALESCE(d.glosa_aceita, 0) as glosaAceita,
         d.glosa_aceita_por as glosaAceitaPor
@@ -5357,7 +5366,8 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   // Fallback: se a guia só tem itens sem código (glosa total no nível da guia),
   // buscar os itens detalhados do XML de envio (faturamento_tiss) para exibir
   const hasOnlySummaryItems = results.length > 0 && results.every((r: any) => !r.codigo || r.codigo === '' || r.codigo === null);
-  if (hasOnlySummaryItems) {
+  // Uma PK de resumo não representa várias decisões dos itens do envio.
+  if (!filtroDecisao && hasOnlySummaryItems) {
     // Buscar itens do envio para essa guia
     const guiaEscaped = guia.replace(/'/g, "''");
     const [envioRows] = await db.execute(sql.raw(`
@@ -5420,13 +5430,15 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  decisaoAnalise?: DecisaoAnaliseDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
+  const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { item: codigo } = params;
 
-  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.codigo_item = '${codigo.replace(/'/g, "''")}' AND d.valor_glosa > 0`;
+  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.codigo_item = '${codigo.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}`;
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
@@ -5447,6 +5459,10 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
         COALESCE(d.codigo_glosa, CASE WHEN d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END) as codigoGlosa,
         COALESCE(mg.descricao, mg2.descricao, CASE WHEN d.erro_tiss IS NOT NULL AND d.erro_tiss != '' THEN SUBSTRING_INDEX(d.erro_tiss, '-', -1) ELSE 'Não informado' END) as motivoGlosa,
         d.justificativa_recurso as justificativa,
+        d.classificacao_glosa as classificacaoGlosa,
+        d.classificacao_motivo as classificacaoMotivo,
+        d.motivo_aceite as motivoAceite,
+        d.data_aceite as dataAceite,
         CASE WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
         COALESCE(d.glosa_aceita, 0) as glosaAceita,
         d.glosa_aceita_por as glosaAceitaPor
@@ -5478,15 +5494,17 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  decisaoAnalise?: DecisaoAnaliseDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
+  const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { codigoGlosa } = params;
 
   const codigoGlosaExpr = `COALESCE(d.codigo_glosa, CASE WHEN d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END)`;
   const codigoFilterDemo = codigoGlosa === 'SEM_CODIGO' ? `AND ${codigoGlosaExpr} IS NULL` : `AND ${codigoGlosaExpr} = '${codigoGlosa.replace(/'/g, "''")}'`;
-  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} ${codigoFilterDemo} AND d.valor_glosa > 0`;
+  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} ${codigoFilterDemo} AND d.valor_glosa > 0${filtroDecisao}`;
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
@@ -5507,6 +5525,10 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
         COALESCE(d.codigo_glosa, CASE WHEN d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END) as codigoGlosa,
         COALESCE(mg.descricao, mg2.descricao, CASE WHEN d.erro_tiss IS NOT NULL AND d.erro_tiss != '' THEN SUBSTRING_INDEX(d.erro_tiss, '-', -1) ELSE 'Não informado' END) as motivoGlosa,
         d.justificativa_recurso as justificativa,
+        d.classificacao_glosa as classificacaoGlosa,
+        d.classificacao_motivo as classificacaoMotivo,
+        d.motivo_aceite as motivoAceite,
+        d.data_aceite as dataAceite,
         CASE WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
         COALESCE(d.glosa_aceita, 0) as glosaAceita,
         d.glosa_aceita_por as glosaAceitaPor

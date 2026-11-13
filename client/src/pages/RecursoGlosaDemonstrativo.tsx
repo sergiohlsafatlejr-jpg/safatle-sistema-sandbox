@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, Fragment } from "react";
+import { useEffect, useMemo, useState, useRef, Fragment } from "react";
 import { trpc } from "@/lib/trpc";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
 import { useAuth } from "@/_core/hooks/useAuth";
@@ -15,7 +15,8 @@ import { resolverGlosaDicionario } from "@shared/glossaryGlosas";
 import { LancamentoGlosaManualDialog } from "@/components/LancamentoGlosaManualDialog";
 import { ContratoDossieModal } from "@/components/ContratoDossieModal";
 import { AVISO_CONTEXTO_INDETERMINADO, DOSSIE_STALE_TIME } from "@/lib/contratoDossieIssue182";
-import { useLocation } from "wouter";
+import { useLocation, useSearch } from "wouter";
+import { lerEntradaDecisaoAnalise, rotuloDecisaoRegistrada, type FiltroDecisaoAnalise } from "@/lib/decisaoAnaliseBridge";
 import { RecursoGlosaMultiSelect } from "@/components/recurso-glosa/RecursoGlosaMultiSelect";
 import { MAX_RECEBIMENTO_IDS_DEMONSTRATIVO } from "@shared/recursoGlosaDemonstrativoFiltros";
 import {
@@ -32,13 +33,38 @@ export default function RecursoGlosaDemonstrativo() {
   const { estabelecimentoAtual } = useEstabelecimento();
   const { user } = useAuth();
   const estabelecimentoId = estabelecimentoAtual?.id || 0;
+  const search = useSearch();
+  const entrada = lerEntradaDecisaoAnalise(search, estabelecimentoId);
+  const assinaturaEntrada = JSON.stringify([search, estabelecimentoId]);
+  const cicloEntrada = useRef({ assinatura: assinaturaEntrada, geracao: 0 });
+  if (cicloEntrada.current.assinatura !== assinaturaEntrada) {
+    cicloEntrada.current = { assinatura: assinaturaEntrada, geracao: cicloEntrada.current.geracao + 1 };
+  }
+  const tokenEntrada = JSON.stringify([assinaturaEntrada, cicloEntrada.current.geracao]);
+  const [entradaIncorporada, setEntradaIncorporada] = useState(tokenEntrada);
+  const incorporacaoPendente = entradaIncorporada !== tokenEntrada;
+  const [filtroDecisaoSalvo, setFiltroDecisao] = useState<FiltroDecisaoAnalise>(entrada.filtro);
+  const filtroDecisao = incorporacaoPendente ? entrada.filtro : filtroDecisaoSalvo;
+  const modoConferencia = filtroDecisao !== "legado";
+  const decisaoAnalise = modoConferencia ? filtroDecisao as "recursar" | "aceitar" : undefined;
+  // URL inválida não é autorização para abrir silenciosamente o modo operacional.
+  const entradaBloqueada = !!entrada.aviso;
+  const operacaoBloqueada = modoConferencia || entradaBloqueada || !estabelecimentoId;
+  const [menuDecisao, setMenuDecisao] = useState<string | null>(null);
+  const [menuConvenio, setMenuConvenio] = useState<string | null>(null);
 
   // States
   // Array vazio significa "todas" no novo contrato do demonstrativo.
-  const [competenciasSelecionadas, setCompetenciasSelecionadas] = useState<string[]>([]);
-  const [convenioId, setConvenioId] = useState<string>("todos");
-  const [datasPagtoSelecionadas, setDatasPagtoSelecionadas] = useState<string[]>([]);
-  const [busca, setBusca] = useState("");
+  const [competenciasSalvas, setCompetenciasSelecionadas] = useState<string[]>([]);
+  const [convenioSalvo, setConvenioId] = useState<string>(entrada.convenio);
+  const [datasPagtoSalvas, setDatasPagtoSelecionadas] = useState<string[]>([]);
+  const [buscaSalva, setBusca] = useState("");
+  // Nenhuma query/controle vê filtros do hospital ou URI anteriores, nem no
+  // primeiro render antes do effect. A mesma assinatura preserva ajustes manuais.
+  const competenciasSelecionadas = useMemo(() => incorporacaoPendente ? [] : competenciasSalvas, [incorporacaoPendente, competenciasSalvas]);
+  const convenioId = incorporacaoPendente ? entrada.convenio : convenioSalvo;
+  const datasPagtoSelecionadas = useMemo(() => incorporacaoPendente ? [] : datasPagtoSalvas, [incorporacaoPendente, datasPagtoSalvas]);
+  const busca = incorporacaoPendente ? "" : buscaSalva;
   const [agrupamento, setAgrupamento] = useState<"guia" | "item" | "motivo">("guia");
   const [expandedGuia, setExpandedGuia] = useState<string | null>(null);
   const [expandedItem, setExpandedItem] = useState<string | null>(null);
@@ -47,18 +73,33 @@ export default function RecursoGlosaDemonstrativo() {
   const [detailScope, setDetailScope] = useState<string | null>(null);
   const [editingJustificativa, setEditingJustificativa] = useState<{ id: number; value: string; fonte?: string } | null>(null);
   const [editingValorRecurso, setEditingValorRecurso] = useState<{ id: number; value: string; fonte?: string } | null>(null);
-  const [page, setPage] = useState(1);
+  const [pageSalva, setPage] = useState(1);
+  const page = incorporacaoPendente ? 1 : pageSalva;
   const [dialogGlosaManualOpen, setDialogGlosaManualOpen] = useState(false);
   const utils = trpc.useUtils();
   const { data: motivosGlosaDb } = trpc.motivosGlosa.list.useQuery();
 
   const convenioIdNumero = convenioId !== "todos" ? Number(convenioId) : undefined;
-  const scopeKey = useMemo(() => criarEscopoDemonstrativo({
+  const scopeKey = useMemo(() => JSON.stringify([criarEscopoDemonstrativo({
     estabelecimentoId,
     competencias: competenciasSelecionadas,
     datasPagto: datasPagtoSelecionadas,
     convenioId: convenioIdNumero,
-  }), [estabelecimentoId, competenciasSelecionadas, datasPagtoSelecionadas, convenioIdNumero]);
+  }), tokenEntrada, filtroDecisao, agrupamento, busca, page]), [estabelecimentoId, competenciasSelecionadas, datasPagtoSelecionadas, convenioIdNumero, tokenEntrada, filtroDecisao, agrupamento, busca, page]);
+  // Guardar também handlers retidos: uma resposta/ação de render antigo não escreve no escopo novo.
+  const escopoVigente = useRef(scopeKey);
+  escopoVigente.current = scopeKey;
+  const operacaoVigenteBloqueada = useRef(operacaoBloqueada);
+  operacaoVigenteBloqueada.current = operacaoBloqueada;
+  const acoesVigentesPermitidas = useRef(false);
+  const assinaturaAcao = JSON.stringify([scopeKey, detailScope, expandedGuia, expandedItem, expandedMotivo, motivosInternosSelecionados]);
+  const cicloAcao = useRef({ assinatura: assinaturaAcao, geracao: 0 });
+  if (cicloAcao.current.assinatura !== assinaturaAcao) {
+    cicloAcao.current = { assinatura: assinaturaAcao, geracao: cicloAcao.current.geracao + 1 };
+  }
+  const geracaoAcaoRender = cicloAcao.current.geracao;
+  const renderVigente = () => escopoVigente.current === scopeKey &&
+    cicloAcao.current.geracao === geracaoAcaoRender;
 
   const limparEstadoDetalhe = () => {
     setExpandedGuia(null);
@@ -70,15 +111,20 @@ export default function RecursoGlosaDemonstrativo() {
     setEditingValorRecurso(null);
   };
 
-  // Mudanças externas de estabelecimento são tratadas após a renderização,
-  // nunca disparando setState durante render.
+  // Hospital e URI são incorporados juntos. Não há effects concorrentes que
+  // apliquem o link e depois o apaguem ao carregar/trocar o hospital.
   useEffect(() => {
+    if (!incorporacaoPendente || escopoVigente.current !== scopeKey) return;
     limparEstadoDetalhe();
     setCompetenciasSelecionadas([]);
-    setConvenioId('todos');
+    setConvenioId(entrada.convenio);
     setDatasPagtoSelecionadas([]);
+    setBusca("");
+    setFiltroDecisao(entrada.filtro);
+    setDialogGlosaManualOpen(false);
     setPage(1);
-  }, [estabelecimentoId]);
+    setEntradaIncorporada(tokenEntrada);
+  }, [tokenEntrada, incorporacaoPendente, entrada.convenio, entrada.filtro, scopeKey]);
 
   // Queries
   const { data: competencias } = trpc.faturamentoUnificado.competenciasDemonstrativo.useQuery(
@@ -101,21 +147,22 @@ export default function RecursoGlosaDemonstrativo() {
     },
     { enabled: !!estabelecimentoId }
   );
-  const { data: itensGlosados, isLoading, refetch } = trpc.faturamentoUnificado.itensGlosadosDemonstrativo.useQuery(
+  const { data: itensGlosados, isLoading, isFetching: listaAtualizando, isError: listaComErro, refetch } = trpc.faturamentoUnificado.itensGlosadosDemonstrativo.useQuery(
     {
       estabelecimentoId,
       competencias: competenciasSelecionadas,
       convenioId: convenioIdNumero,
       datasPagto: datasPagtoSelecionadas,
+      decisaoAnalise,
       agrupamento,
       busca: busca || undefined,
       page,
       pageSize: 50,
     },
-    { enabled: !!estabelecimentoId }
+    { enabled: !!estabelecimentoId && !entradaBloqueada }
   );
 
-  const isScopeAtual = detailScope === scopeKey;
+  const isScopeAtual = !incorporacaoPendente && !entradaBloqueada && !!estabelecimentoId && detailScope === scopeKey;
   const { data: detalheGuia, refetch: refetchDetalheGuia, isLoading: detalheGuiaCarregando, isFetching: detalheGuiaAtualizando, isError: detalheGuiaComErro } = trpc.faturamentoUnificado.itensGlosadosDetalheGuiaDemonstrativo.useQuery(
     {
       estabelecimentoId,
@@ -123,6 +170,7 @@ export default function RecursoGlosaDemonstrativo() {
       competencias: competenciasSelecionadas,
       convenioId: convenioIdNumero,
       datasPagto: datasPagtoSelecionadas,
+      decisaoAnalise,
     },
     { enabled: !!expandedGuia && agrupamento === 'guia' && isScopeAtual }
   );
@@ -134,6 +182,7 @@ export default function RecursoGlosaDemonstrativo() {
       competencias: competenciasSelecionadas,
       convenioId: convenioIdNumero,
       datasPagto: datasPagtoSelecionadas,
+      decisaoAnalise,
     },
     { enabled: !!expandedItem && agrupamento === 'item' && isScopeAtual }
   );
@@ -145,6 +194,7 @@ export default function RecursoGlosaDemonstrativo() {
       competencias: competenciasSelecionadas,
       convenioId: convenioIdNumero,
       datasPagto: datasPagtoSelecionadas,
+      decisaoAnalise,
     },
     { enabled: !!expandedMotivo && agrupamento === 'motivo' && isScopeAtual }
   );
@@ -183,17 +233,20 @@ export default function RecursoGlosaDemonstrativo() {
   // A API retorna opções dependentes do escopo. A reconciliação é feita em
   // effects para não disparar reset durante a renderização nem reter seleção inválida.
   useEffect(() => {
-    if (!competencias) return;
+    if (incorporacaoPendente || escopoVigente.current !== scopeKey || !competencias) return;
     const reconciliadas = reconciliarSelecao(competenciasSelecionadas, competenciaOptions.map((option) => option.value));
     if (!mesmaSelecao(competenciasSelecionadas, reconciliadas)) {
       limparEstadoDetalhe();
       setCompetenciasSelecionadas(reconciliadas);
       setPage(1);
     }
-  }, [competencias, competenciaOptions, competenciasSelecionadas]);
+  }, [competencias, competenciaOptions, competenciasSelecionadas, incorporacaoPendente, scopeKey]);
 
   useEffect(() => {
-    if (!convenios || convenioId === 'todos') return;
+    if (incorporacaoPendente || escopoVigente.current !== scopeKey || !convenios || convenioId === 'todos') return;
+    // Opções tardias/ausentes não podem ampliar o convênio solicitado pela URI.
+    // A leitura mantém o ID e sua validação no servidor; escolha manual é explícita.
+    if (!entradaBloqueada && convenioId === entrada.convenio) return;
     const aindaDisponivel = convenios.some((convenio: any) => String(convenio.convenioId) === convenioId);
     if (!aindaDisponivel) {
       limparEstadoDetalhe();
@@ -201,17 +254,17 @@ export default function RecursoGlosaDemonstrativo() {
       setDatasPagtoSelecionadas([]);
       setPage(1);
     }
-  }, [convenioId, convenios]);
+  }, [convenioId, convenios, entrada.convenio, entradaBloqueada, incorporacaoPendente, scopeKey]);
 
   useEffect(() => {
-    if (!datasPagamento) return;
+    if (incorporacaoPendente || escopoVigente.current !== scopeKey || !datasPagamento) return;
     const reconciliadas = reconciliarSelecao(datasPagtoSelecionadas, dataPagtoOptions.map((option) => option.value));
     if (!mesmaSelecao(datasPagtoSelecionadas, reconciliadas)) {
       limparEstadoDetalhe();
       setDatasPagtoSelecionadas(reconciliadas);
       setPage(1);
     }
-  }, [dataPagtoOptions, datasPagamento, datasPagtoSelecionadas]);
+  }, [dataPagtoOptions, datasPagamento, datasPagtoSelecionadas, incorporacaoPendente, scopeKey]);
 
   // Mutations
   const salvarJustificativaMutation = trpc.faturamentoUnificado.salvarJustificativaDemonstrativo.useMutation({
@@ -282,7 +335,7 @@ export default function RecursoGlosaDemonstrativo() {
 
   // Handlers
   const handleSalvarJustificativa = () => {
-    if (!editingJustificativa) return;
+    if (!editingJustificativa || !podeAgirNoDetalhe()) return;
     salvarJustificativaMutation.mutate({
       recebimentoId: editingJustificativa.id,
       justificativa: editingJustificativa.value,
@@ -293,7 +346,7 @@ export default function RecursoGlosaDemonstrativo() {
   };
 
   const handleSalvarValorRecurso = () => {
-    if (!editingValorRecurso) return;
+    if (!editingValorRecurso || !podeAgirNoDetalhe()) return;
     salvarValorRecursoMutation.mutate({
       recebimentoId: editingValorRecurso.id,
       valor: parseFloat(editingValorRecurso.value) || 0,
@@ -302,7 +355,7 @@ export default function RecursoGlosaDemonstrativo() {
   };
 
   const handleGerarIA = (ids: number[]) => {
-    if (ids.length === 0) return;
+    if (ids.length === 0 || !podeAgirNoDetalhe()) return;
     gerarIAMutation.mutate({ estabelecimentoId, recebimentoIds: ids });
   };
 
@@ -317,6 +370,7 @@ export default function RecursoGlosaDemonstrativo() {
     codigoGlosa?: string;
     recebimentoIds: number[];
   }) => {
+    if (!podeAgirNoDetalhe()) return;
     if (!justificativa || recebimentoIds.length === 0) {
       toast.error("Preencha uma justificativa antes de replicar");
       return;
@@ -334,7 +388,7 @@ export default function RecursoGlosaDemonstrativo() {
   };
 
   const handleAceitarTodas = (items: Array<{id: number; fonte: string}>) => {
-    if (items.length === 0) return;
+    if (items.length === 0 || !podeAgirNoDetalhe()) return;
     aceitarEmLoteMutation.mutate({ items, aceita: true, estabelecimentoId, guia: expandedGuia || undefined });
   };
 
@@ -344,22 +398,26 @@ export default function RecursoGlosaDemonstrativo() {
   };
 
   const trocarCompetencias = (selecionadas: string[]) => {
+    if (!renderVigente()) return;
     resetarPorFiltro();
     setCompetenciasSelecionadas(normalizarSelecao(selecionadas));
   };
 
   const trocarDatasPagto = (selecionadas: string[]) => {
+    if (!renderVigente()) return;
     resetarPorFiltro();
     setDatasPagtoSelecionadas(normalizarSelecao(selecionadas));
   };
 
   const trocarConvenio = (proximoConvenioId: string) => {
+    if (!renderVigente() || (menuConvenio !== null && menuConvenio !== tokenEntrada)) return;
     resetarPorFiltro();
     setConvenioId(proximoConvenioId);
     setDatasPagtoSelecionadas([]);
   };
 
   const trocarMotivosInternos = (selecionados: string[]) => {
+    if (!renderVigente()) return;
     setEditingJustificativa(null);
     setEditingValorRecurso(null);
     setMotivosInternosSelecionados(normalizarSelecao(selecionados));
@@ -367,6 +425,7 @@ export default function RecursoGlosaDemonstrativo() {
   };
 
   const abrirDetalhe = (tipo: 'guia' | 'item' | 'motivo', valor: string, aberto: boolean) => {
+    if (!renderVigente() || incorporacaoPendente || entradaBloqueada || !estabelecimentoId || listaAtualizando || listaComErro) return;
     setEditingJustificativa(null);
     setEditingValorRecurso(null);
     setMotivosInternosSelecionados([]);
@@ -384,8 +443,9 @@ export default function RecursoGlosaDemonstrativo() {
     return d;
   };
 
-  const items = itensGlosados?.items || [];
-  const totalPages = itensGlosados?.totalPages || 1;
+  const listaVisivel = entradaBloqueada || !estabelecimentoId ? undefined : itensGlosados;
+  const items = listaVisivel?.items || [];
+  const totalPages = listaVisivel?.totalPages || 1;
   const detalheGuiaAtual = isScopeAtual ? (detalheGuia || []) : [];
   const detalheItemAtual = isScopeAtual ? (detalheItem || []) : [];
   const detalheMotivoAtual = isScopeAtual ? (detalheMotivo || []) : [];
@@ -398,9 +458,13 @@ export default function RecursoGlosaDemonstrativo() {
     [detalheItemAtual, motivosInternosSelecionados],
   );
   const excedeLimiteAcoes = (rows: Array<{ id: number }>) => idsRecebimentosVisiveis(rows).length > MAX_RECEBIMENTO_IDS_DEMONSTRATIVO;
-  const acoesGuiaBloqueadas = !isScopeAtual || !detalheGuia || detalheGuiaCarregando || detalheGuiaAtualizando || detalheGuiaComErro || excedeLimiteAcoes(detalheGuiaAtual);
-  const acoesItemBloqueadas = !isScopeAtual || !detalheItem || detalheItemCarregando || detalheItemAtualizando || detalheItemComErro || excedeLimiteAcoes(detalheItemFiltrado);
-  const acoesMotivoBloqueadas = !isScopeAtual || !detalheMotivo || detalheMotivoCarregando || detalheMotivoAtualizando || detalheMotivoComErro || excedeLimiteAcoes(detalheMotivoAtual);
+  const acoesGuiaBloqueadas = operacaoBloqueada || !isScopeAtual || !detalheGuia || detalheGuiaCarregando || detalheGuiaAtualizando || detalheGuiaComErro || excedeLimiteAcoes(detalheGuiaAtual);
+  const acoesItemBloqueadas = operacaoBloqueada || !isScopeAtual || !detalheItem || detalheItemCarregando || detalheItemAtualizando || detalheItemComErro || excedeLimiteAcoes(detalheItemFiltrado);
+  const acoesMotivoBloqueadas = operacaoBloqueada || !isScopeAtual || !detalheMotivo || detalheMotivoCarregando || detalheMotivoAtualizando || detalheMotivoComErro || excedeLimiteAcoes(detalheMotivoAtual);
+  acoesVigentesPermitidas.current = !operacaoBloqueada &&
+    !(agrupamento === 'guia' ? acoesGuiaBloqueadas : agrupamento === 'item' ? acoesItemBloqueadas : acoesMotivoBloqueadas);
+  const podeAgirNoDetalhe = () => renderVigente() && acoesVigentesPermitidas.current;
+  const podeOperar = () => renderVigente() && !operacaoVigenteBloqueada.current;
 
   // Não remover automaticamente um motivo durante refetch: isso ampliaria a
   // seleção para "Todos". Apenas a troca explícita de item/filtro limpa o recorte.
@@ -434,7 +498,7 @@ export default function RecursoGlosaDemonstrativo() {
   });
 
   const handleExportarPlanilha = () => {
-    if (!estabelecimentoId) return;
+    if (!podeOperar()) return;
     exportarPlanilhaMutation.mutate({
       estabelecimentoId,
       competencias: competenciasSelecionadas,
@@ -457,8 +521,8 @@ export default function RecursoGlosaDemonstrativo() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => setDialogGlosaManualOpen(true)}
-            disabled={!estabelecimentoId}
+            onClick={() => { if (podeOperar()) setDialogGlosaManualOpen(true); }}
+            disabled={operacaoBloqueada}
             className="text-xs border-blue-300 text-blue-700 hover:bg-blue-50"
           >
             <FilePlus2 className="h-4 w-4 mr-1.5" />
@@ -468,7 +532,7 @@ export default function RecursoGlosaDemonstrativo() {
             variant="outline"
             size="sm"
             onClick={handleExportarPlanilha}
-            disabled={!estabelecimentoId || exportarPlanilhaMutation.isPending}
+            disabled={operacaoBloqueada || exportarPlanilhaMutation.isPending}
             className="text-xs"
           >
             {exportarPlanilhaMutation.isPending ? (
@@ -481,8 +545,8 @@ export default function RecursoGlosaDemonstrativo() {
           <Badge variant="outline" className="text-xs">Fonte: Demonstrativo XML + Excel + Manual</Badge>
         </div>
         <LancamentoGlosaManualDialog
-          open={dialogGlosaManualOpen}
-          onOpenChange={setDialogGlosaManualOpen}
+          open={dialogGlosaManualOpen && !operacaoBloqueada && !incorporacaoPendente}
+          onOpenChange={open => { if (podeOperar()) setDialogGlosaManualOpen(open); }}
           estabelecimentoId={estabelecimentoId}
           convenioIdInicial={convenioIdNumero}
           onSuccess={() => {
@@ -497,6 +561,33 @@ export default function RecursoGlosaDemonstrativo() {
       {/* Filtros */}
       <Card>
         <CardContent className="pt-4">
+          <div className="mb-3 space-y-1 max-w-sm">
+            <label className="text-xs font-medium text-muted-foreground">Decisão registrada</label>
+            <Select value={filtroDecisao} open={menuDecisao === tokenEntrada}
+              onOpenChange={open => { if (renderVigente()) setMenuDecisao(open ? tokenEntrada : null); }}
+              onValueChange={value => {
+              if (!renderVigente() || (menuDecisao !== null && menuDecisao !== tokenEntrada)) return;
+              if (value !== 'legado' && value !== 'recursar' && value !== 'aceitar') return;
+              resetarPorFiltro();
+              setDialogGlosaManualOpen(false);
+              setFiltroDecisao(value);
+            }}>
+              <SelectTrigger aria-label="Decisão registrada"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="legado">Todos — modo legado</SelectItem>
+                <SelectItem value="recursar">A recursar (Sim)</SelectItem>
+                <SelectItem value="aceitar">Glosa aceita (Não)</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {entrada.aviso && <p role="alert" className="mb-3 text-sm text-amber-700">{entrada.aviso}</p>}
+          {entradaBloqueada && <p role="status" className="mb-3 text-sm text-amber-700">Leitura do recorte, edição, ações e exportação bloqueadas até validar o acesso no hospital corrente. O carregamento do hospital não libera o modo legado.</p>}
+          {modoConferencia && <div role="status" className="mb-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm space-y-1">
+            <p><strong>Conferência somente leitura — decisão registrada.</strong> O recorte atual usa a classificação {filtroDecisao}, inclusive decisões manuais; não identifica o lote exato de uma planilha.</p>
+            <p>Hospital, convênio, competências, datas e busca delimitam esta tela. A análise usa outro recorte; as contagens podem diferir. Não representa recurso criado, enviado ou finalizado.</p>
+            <p>Orientação não é justificativa de defesa. Glosa aceita (Não) significa classificação aceitar, não alteração da flag operacional de aceite. Valores e status abaixo mantêm o significado legado.</p>
+            <p><strong>Exportação desabilitada neste modo:</strong> o exportador existente não aplica o filtro de decisão. Volte a Todos — modo legado para exportar, conferindo o novo escopo. Edição, aceite, ações em lote e IA também estão bloqueados.</p>
+          </div>}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
             <div className="space-y-1">
               <label className="text-xs font-medium text-muted-foreground">Competências</label>
@@ -512,8 +603,9 @@ export default function RecursoGlosaDemonstrativo() {
 
             <div className="space-y-1">
               <label className="text-xs font-medium text-muted-foreground">Convênio</label>
-              <Select value={convenioId} onValueChange={trocarConvenio}>
-                <SelectTrigger><SelectValue placeholder="Convênio" /></SelectTrigger>
+              <Select value={convenioId} onValueChange={trocarConvenio} open={menuConvenio === tokenEntrada}
+                onOpenChange={open => { if (renderVigente()) setMenuConvenio(open ? tokenEntrada : null); }}>
+                <SelectTrigger aria-label="Convênio do demonstrativo"><SelectValue placeholder="Convênio" /></SelectTrigger>
                 <SelectContent>
                 <SelectItem value="todos">Todos</SelectItem>
                 {convenios?.map((c: any) => (
@@ -545,13 +637,13 @@ export default function RecursoGlosaDemonstrativo() {
                   placeholder="Buscar guia, paciente, item..."
                   className="pl-9"
                   value={busca}
-                  onChange={(e) => { resetarPorFiltro(); setBusca(e.target.value); }}
+                  onChange={(e) => { if (!renderVigente()) return; resetarPorFiltro(); setBusca(e.target.value); }}
                 />
               </div>
             </div>
 
             <div className="text-sm text-muted-foreground flex items-center">
-              {itensGlosados ? `${itensGlosados.total} registros` : ''}
+              {listaVisivel ? `${listaVisivel.total} registros` : ''}
             </div>
           </div>
         </CardContent>
@@ -588,7 +680,9 @@ export default function RecursoGlosaDemonstrativo() {
                   size="sm"
                   variant="outline"
                   className="h-7 text-xs border-indigo-300 text-indigo-800 hover:bg-indigo-50"
+                  disabled={operacaoBloqueada}
                   onClick={() => {
+                    if (!podeOperar()) return;
                     setDossieContratoId(contextoContratual.contratos[0].id);
                     setDossieAbaInicial("resumo");
                     setDossieEscopoOrigem(dossieEscopoAtual);
@@ -601,7 +695,9 @@ export default function RecursoGlosaDemonstrativo() {
                 <Button
                   size="sm"
                   className="h-7 text-xs bg-purple-600 hover:bg-purple-700 text-white"
+                  disabled={operacaoBloqueada}
                   onClick={() => {
+                    if (!podeOperar()) return;
                     setDossieContratoId(contextoContratual.contratos[0].id);
                     setDossieAbaInicial("glosas");
                     setDossieEscopoOrigem(dossieEscopoAtual);
@@ -624,8 +720,8 @@ export default function RecursoGlosaDemonstrativo() {
       )}
 
       {/* KPIs */}
-      {itensGlosados?.resumo && (() => {
-        const resumo = itensGlosados.resumo;
+      {listaVisivel?.resumo && (() => {
+        const resumo = listaVisivel.resumo;
         const glosaInicial = resumo.totalValorGlosa;
         const recurso = resumo.totalValorRecurso || 0;
         const refaturamento = 0; // Placeholder - será preenchido quando implementado
@@ -690,7 +786,7 @@ export default function RecursoGlosaDemonstrativo() {
       })()}
 
       {/* Tabs de agrupamento */}
-      <Tabs value={agrupamento} onValueChange={(v) => { setAgrupamento(v as any); resetarPorFiltro(); }}>
+      <Tabs value={agrupamento} onValueChange={(v) => { if (!renderVigente()) return; setAgrupamento(v as any); resetarPorFiltro(); }}>
         <TabsList className="h-auto flex-wrap justify-start">
           <TabsTrigger value="guia" className="gap-1"><Users className="h-4 w-4" /> Por Guia/Paciente</TabsTrigger>
           <TabsTrigger value="item" className="gap-1"><ListTree className="h-4 w-4" /> Por Item</TabsTrigger>
@@ -953,17 +1049,17 @@ export default function RecursoGlosaDemonstrativo() {
       {/* Paginação */}
       {totalPages > 1 && (
         <div className="flex items-center justify-center gap-2">
-          <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => { resetarPorFiltro(); setPage(page - 1); }}>Anterior</Button>
+          <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => { if (!renderVigente()) return; resetarPorFiltro(); setPage(page - 1); }}>Anterior</Button>
           <span className="text-sm text-muted-foreground">Página {page} de {totalPages}</span>
-          <Button size="sm" variant="outline" disabled={page >= totalPages} onClick={() => { resetarPorFiltro(); setPage(page + 1); }}>Próxima</Button>
+          <Button size="sm" variant="outline" disabled={page >= totalPages} onClick={() => { if (!renderVigente()) return; resetarPorFiltro(); setPage(page + 1); }}>Próxima</Button>
         </div>
       )}
 
-      {dossieModalAberto && dossieEscopoOrigem === dossieEscopoAtual && <ContratoDossieModal
+      {!operacaoBloqueada && !incorporacaoPendente && dossieModalAberto && dossieEscopoOrigem === dossieEscopoAtual && <ContratoDossieModal
         key={`${dossieEscopoAtual}:${dossieContratoId}`}
         escopo={dossieEscopoAtual}
         open={dossieModalAberto}
-        onOpenChange={value => { setDossieModalAberto(value); if (!value) { setDossieContratoId(null); setDossieEscopoOrigem(null); } }}
+        onOpenChange={value => { if (!podeOperar()) return; setDossieModalAberto(value); if (!value) { setDossieContratoId(null); setDossieEscopoOrigem(null); } }}
         contratoId={dossieContratoId}
         abaInicial={dossieAbaInicial}
       />}
@@ -996,13 +1092,14 @@ export default function RecursoGlosaDemonstrativo() {
               <th className="p-2 text-left">Cód. Glosa</th>
               <th className="p-2 text-left">Motivo</th>
               <th className="p-2 text-right">Vlr Recurso</th>
-              <th className="p-2 text-center">Aceita</th>
-              <th className="p-2 text-left">Justificativa</th>
+              <th className="p-2 text-center">Aceite operacional</th>
+              <th className="p-2 text-left">Decisão registrada / orientação da análise</th>
+              <th className="p-2 text-left">Justificativa do recurso</th>
             </tr>
           </thead>
           <tbody>
-            {data.map((row: any) => (
-              <tr key={row.id} className="border-b hover:bg-muted/20">
+            {data.map((row: any, index: number) => (
+              <tr key={`${row.id}:${index}`} className="border-b hover:bg-muted/20">
                 {tipo !== 'guia' && <td className="p-2 font-mono">{row.guia}</td>}
                 {tipo !== 'guia' && <td className="p-2">{row.paciente}</td>}
                 {tipo !== 'guia' && <td className="p-2 font-mono">{row.lote || '-'}</td>}
@@ -1020,6 +1117,8 @@ export default function RecursoGlosaDemonstrativo() {
                 <td className="p-2 text-right">
                   {row.glosaAceita ? (
                     <span className="text-muted-foreground">R$ 0,00</span>
+                  ) : !podeAgirNoDetalhe() ? (
+                    <span>{formatCurrency(row.valorRecurso)}</span>
                   ) : editingValorRecurso?.id === row.id ? (
                     <div className="flex items-center gap-1">
                       <Input
@@ -1032,18 +1131,20 @@ export default function RecursoGlosaDemonstrativo() {
                       />
                     </div>
                   ) : (
-                    <span className="cursor-pointer text-blue-600 hover:underline" onClick={(e) => { e.stopPropagation(); setEditingValorRecurso({ id: row.id, value: String(row.valorRecurso), fonte: row.fonte }); }}>
+                    <span className="cursor-pointer text-blue-600 hover:underline" onClick={(e) => { e.stopPropagation(); if (!podeAgirNoDetalhe()) return; setEditingValorRecurso({ id: row.id, value: String(row.valorRecurso), fonte: row.fonte }); }}>
                       {formatCurrency(row.valorRecurso)}
                     </span>
                   )}
                 </td>
                 <td className="p-2 text-center">
-                  {row.glosaAceita ? (
-                    <Badge variant="destructive" className="text-xs cursor-pointer" onClick={(e) => { e.stopPropagation(); marcarGlosaAceitaMutation.mutate({ recebimentoId: row.id, aceita: false, fonte: row.fonte, estabelecimentoId, guia: expandedGuia || row.guia }); }}>
+                  {!podeAgirNoDetalhe() ? (
+                    <span>{row.glosaAceita ? 'Aceita (operacional)' : 'Não marcado'}</span>
+                  ) : row.glosaAceita ? (
+                    <Badge variant="destructive" className="text-xs cursor-pointer" onClick={(e) => { e.stopPropagation(); if (!podeAgirNoDetalhe()) return; marcarGlosaAceitaMutation.mutate({ recebimentoId: row.id, aceita: false, fonte: row.fonte, estabelecimentoId, guia: expandedGuia || row.guia }); }}>
                       <Ban className="h-3 w-3 mr-1" /> Aceita
                     </Badge>
                   ) : (
-                    <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={(e) => { e.stopPropagation(); marcarGlosaAceitaMutation.mutate({ recebimentoId: row.id, aceita: true, fonte: row.fonte, estabelecimentoId, guia: expandedGuia || row.guia }); }}>
+                    <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={(e) => { e.stopPropagation(); if (!podeAgirNoDetalhe()) return; marcarGlosaAceitaMutation.mutate({ recebimentoId: row.id, aceita: true, fonte: row.fonte, estabelecimentoId, guia: expandedGuia || row.guia }); }}>
                       <Check className="h-3 w-3 mr-1" /> Aceitar
                     </Button>
                   )}
@@ -1059,8 +1160,22 @@ export default function RecursoGlosaDemonstrativo() {
                     </div>
                   )}
                 </td>
+                <td className="p-2 min-w-[240px] max-w-sm" data-decisao-registrada>
+                  <p className="font-medium">{rotuloDecisaoRegistrada(row.classificacaoGlosa)}</p>
+                  {(row.classificacaoGlosa === 'recursar' || row.classificacaoGlosa === 'aceitar') && <>
+                    <p className="whitespace-pre-wrap break-words">Orientação da análise: {row.classificacaoMotivo || 'Não informada'}</p>
+                    {row.classificacaoGlosa === 'aceitar' && <>
+                      <p className="whitespace-pre-wrap break-words">Motivo do aceite (decisão): {row.motivoAceite || 'Não informado'}</p>
+                      <p>Data da decisão de aceite: {row.dataAceite ? new Date(row.dataAceite).toLocaleDateString('pt-BR') : 'Não informada'}</p>
+                    </>}
+                    {((row.classificacaoGlosa === 'recursar' && row.glosaAceita) || (row.classificacaoGlosa === 'aceitar' && (row.justificativa || row.recursoId))) &&
+                      <p className="text-amber-700">Decisão e dados operacionais existentes podem divergir; nenhuma defesa, aceite ou recurso foi alterado por esta conferência.</p>}
+                  </>}
+                </td>
                 <td className="p-2">
-                  {editingJustificativa?.id === row.id ? (
+                  {!podeAgirNoDetalhe() ? (
+                    <span className="whitespace-pre-wrap">{row.justificativa || 'Sem justificativa de recurso'}</span>
+                  ) : editingJustificativa?.id === row.id ? (
                     <div className="flex items-center gap-1">
                       <Input
                         className="h-6 text-xs"
@@ -1074,7 +1189,7 @@ export default function RecursoGlosaDemonstrativo() {
                   ) : (
                     <span
                       className={`cursor-pointer hover:underline ${row.justificativa ? 'text-green-700' : 'text-muted-foreground italic'}`}
-                      onClick={(e) => { e.stopPropagation(); setEditingJustificativa({ id: row.id, value: row.justificativa || '', fonte: row.fonte }); }}
+                      onClick={(e) => { e.stopPropagation(); if (!podeAgirNoDetalhe()) return; setEditingJustificativa({ id: row.id, value: row.justificativa || '', fonte: row.fonte }); }}
                     >
                       {row.justificativa || 'Clique para adicionar'} ✏️
                     </span>
