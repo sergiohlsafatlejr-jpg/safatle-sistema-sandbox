@@ -64,7 +64,7 @@ function runtime() {
       if(s==='@/contexts/EstabelecimentoContext')return {useEstabelecimento:()=>({estabelecimentoAtual:{id:r.state.hospital},estabelecimentos:[{id:1},{id:2}],temAcessoModuloNoEstabelecimento:()=>true})};
       if(s==='@/_core/hooks/useAuth')return {useAuth:()=>({user:{id:1,role:'admin'}})};
       if(s==='@/components/ContratoDossieModal')return {ContratoDossieModal:Object.assign(()=>null,{ui:'ContratoDossieModal'})};
-      if(s==='@/lib/contratoDossieIssue182'||s.startsWith('@shared/')||s==='@/components/recurso-glosa/recursoGlosaDemonstrativo'||s==='@/lib/dateUtils') {const p=s.startsWith('@shared/')?path.join(ROOT,'shared',s.slice(8)+'.ts'):path.join(ROOT,'client/src',s.slice(2)+'.ts');return load(p);}
+      if(s==='@/lib/contratoDossieIssue182'||s==='@/lib/contratosOcrIssue188'||s.startsWith('@shared/')||s==='@/components/recurso-glosa/recursoGlosaDemonstrativo'||s==='@/lib/dateUtils') {const p=s.startsWith('@shared/')?path.join(ROOT,'shared',s.slice(8)+'.ts'):path.join(ROOT,'client/src',s.slice(2)+'.ts');return load(p);}
       if(s.startsWith('@/components/')||s.startsWith('@/lib/contratosUpload'))return generic;
       throw new Error('Import não permitido no harness: '+s);
     }
@@ -206,7 +206,13 @@ test('paginas_contexto_sem_hoje_sem_falsa_precisao',()=>{
 test('paginas_modal_troca_hospital_guard_sincrono',()=>{
  for(const page of ['ContratosConvenios','RecursoGlosaConciliacao','RecursoGlosaDemonstrativo']){
  const r=runtime();r.queries['contratosConvenios.obterContextoGlosa']={data:{dataReferencia:'2026-01-07',possuiContratoAtivo:true,contratos:[{id:101,convenioNome:'FICTICIO'}],documentos:[],regrasNegocio:[]}};
- r.queries['contratosConvenios.listar']={data:[{id:101,convenioId:1001,status:'ativo'}]};r.queries['convenios.list']={data:[{id:1001,nome:'FICTICIO'}]};const c=r.load(path.join(ROOT,'client/src/pages/'+page+'.tsx')).default;r.page(c);r.flush();r.page(c);click(r,page==='ContratosConvenios'?'Cobrança XML':'Pontos de Atenção');r.page(c);assert.equal(nodes(r.tree,n=>n.type?.ui==='ContratoDossieModal')[0].props.contratoId,101);
+ // Bases sintéticas no QueryClient real, por unidade/contrato. O hook OCR real
+ // compartilha React/trpc/cache existentes; nenhuma execução OCR é solicitada.
+ r.seed('contratosConvenios.listar',{estabelecimentoId:1},[{id:101,estabelecimentoId:1,convenioId:1001,status:'ativo'}]);
+ r.seed('contratosConvenios.listar',{estabelecimentoId:2},[]);
+ for(const contratoId of [0,101])r.seed('contratosConvenios.listarDocumentos',{contratoId},[]);
+ for(const route of ['contratosConvenios.listar','contratosConvenios.listarDocumentos'])r.queries[route]=input=>({data:r.qc.getQueryData(key(route,input)),isLoading:false,isFetching:false,isError:false,isStale:false});
+ r.queries['convenios.list']={data:[{id:1001,nome:'FICTICIO'}]};const c=r.load(path.join(ROOT,'client/src/pages/'+page+'.tsx')).default;r.page(c);r.flush();r.page(c);click(r,page==='ContratosConvenios'?'Cobrança XML':'Pontos de Atenção');r.page(c);assert.equal(nodes(r.tree,n=>n.type?.ui==='ContratoDossieModal')[0].props.contratoId,101);
  const filter=nodes(r.tree,n=>n.type?.ui==='Input'&&n.props.onChange)[0];assert(filter);filter.props.onChange({target:{value:'filtro-sintetico'}});r.page(c);assert.equal(nodes(r.tree,n=>n.type?.ui==='ContratoDossieModal').length,0,'filtro antes effects');r.flush();r.page(c);filter.props.onChange({target:{value:''}});r.page(c);r.flush();r.page(c);click(r,page==='ContratosConvenios'?'Cobrança XML':'Pontos de Atenção');r.page(c);r.state.hospital=2;r.page(c);assert.equal(nodes(r.tree,n=>n.type?.ui==='ContratoDossieModal').length,0,'antes effects');r.flush();r.page(c);assert.equal(nodes(r.tree,n=>n.type?.ui==='ContratoDossieModal').length,0);r.dispose();
  }
 });
