@@ -59,16 +59,16 @@ function runtime() {
       if(s==='react')return hooks;if(s==='react/jsx-runtime'||s==='zod')return req(s);
       if(s==='@tanstack/react-query')return {useQueryClient:()=>r.qc,hashKey};if(s==='@trpc/react-query')return {getQueryKey:normalizedQueryKey};
       if(s==='xlsx')return {...XLSX,writeFile:(wb,name)=>{r.workbook=wb;r.workbookName=name;}};
-      if(s==='wouter')return {useLocation:()=>['/',v=>r.locations.push(v)]};if(s==='sonner')return {toast};if(s==='@/lib/trpc')return {trpc};
+      if(s==='wouter')return {useLocation:()=>['/',v=>r.locations.push(v)],useSearch:()=>''};if(s==='sonner')return {toast};if(s==='@/lib/trpc')return {trpc};
       if(s==='lucide-react'||s.startsWith('@/components/ui/'))return ui;
       if(s==='@/contexts/EstabelecimentoContext')return {useEstabelecimento:()=>({estabelecimentoAtual:{id:r.state.hospital},estabelecimentos:[{id:1},{id:2}],temAcessoModuloNoEstabelecimento:()=>true})};
       if(s==='@/_core/hooks/useAuth')return {useAuth:()=>({user:{id:1,role:'admin'}})};
       if(s==='@/components/ContratoDossieModal')return {ContratoDossieModal:Object.assign(()=>null,{ui:'ContratoDossieModal'})};
-      if(s==='@/lib/contratoDossieIssue182'||s==='@/lib/contratosOcrIssue188'||s.startsWith('@shared/')||s==='@/components/recurso-glosa/recursoGlosaDemonstrativo'||s==='@/lib/dateUtils') {const p=s.startsWith('@shared/')?path.join(ROOT,'shared',s.slice(8)+'.ts'):path.join(ROOT,'client/src',s.slice(2)+'.ts');return load(p);}
+      if(s==='@/lib/contratoDossieIssue182'||s==='@/lib/contratosOcrIssue188'||s==='@/lib/decisaoAnaliseBridge'||s.startsWith('@shared/')||s==='@/components/recurso-glosa/recursoGlosaDemonstrativo'||s==='@/lib/dateUtils') {const p=s.startsWith('@shared/')?path.join(ROOT,'shared',s.slice(8)+'.ts'):path.join(ROOT,'client/src',s.slice(2)+'.ts');return load(p);}
       if(s.startsWith('@/components/')||s.startsWith('@/lib/contratosUpload'))return generic;
       throw new Error('Import não permitido no harness: '+s);
     }
-    vm.runInNewContext('(function(require,module,exports){'+js.outputText+'\n})',{console,Date,Error,setTimeout,clearTimeout,URL,AbortController,Intl,window:{location:{search:''}},document:{},navigator:{}},{filename:file})(imports,mod,mod.exports);
+    vm.runInNewContext('(function(require,module,exports){'+js.outputText+'\n})',{console,Date,Error,setTimeout,clearTimeout,URL,URLSearchParams,AbortController,Intl,window:{location:{search:''}},document:{},navigator:{}},{filename:file})(imports,mod,mod.exports);
     return mod.exports;
   }
   r.load=load;

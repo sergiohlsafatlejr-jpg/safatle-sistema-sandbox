@@ -251,7 +251,16 @@ describe("ações em lote do demonstrativo", () => {
     });
 
     await expect(gerarJustificativasIADemonstrativo({ estabelecimentoId: 7, recebimentoIds: [11, 12] }))
-      .resolves.toEqual({ justificativas: [{ id: 11, justificativa: "Justificativa válida" }] });
+      .resolves.toEqual({
+        justificativas: [{ id: 11, justificativa: "Justificativa válida" }],
+        contextoContratual: {
+          statusContexto: "indeterminado",
+          dataReferencia: null,
+          possuiContratoAtivo: false,
+          contratos: [],
+          documentos: [],
+        },
+      });
 
     expect(mockInvokeLLM).toHaveBeenCalledTimes(1);
     const updates = mockExecute.mock.calls
