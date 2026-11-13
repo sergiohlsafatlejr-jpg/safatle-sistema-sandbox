@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+// Módulo puro: imports Node e tipos apagados, sem carregar service/storage/LLM.
+import * as ocr188 from "./contratosOcrIssue188";
 import {
   fresh,
   integrity,
@@ -22,7 +24,8 @@ const input = (name: string, hospital = 10, contratoId = 1) =>
       ? { contratoId, itens: [] }
       : { contratoId };
 function harness(realService = false) {
-  const data = fresh();
+  // sem_texto legado: nenhum PDF, portanto nenhuma pendência OCR implícita.
+  const data = fresh({ contratos_convenios_documentos: [] });
   data.contratos_convenios.push({
     ...data.contratos_convenios[0],
     id: 2,
@@ -86,6 +89,13 @@ function harness(realService = false) {
     "../contratosConveniosPdfService": {},
     "../contratosConveniosDossieService": realService ? service(db) : stubs,
     "../contratosDossieIssue182Integridade": integrity,
+    "../contratosOcrIssue188": ocr188,
+    "../contratosOcrIssue188Http": loadSource(
+      "server/contratosOcrIssue188Http.ts",
+      { "./contratosOcrIssue188": ocr188 },
+      undefined,
+      { AbortController }
+    ),
   }).contratosConveniosRouter;
   return {
     r,

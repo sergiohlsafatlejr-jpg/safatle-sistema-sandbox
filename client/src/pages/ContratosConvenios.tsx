@@ -15,6 +15,7 @@ import { formatDateBR } from "@/lib/dateUtils";
 import { Building2, Search, Plus, Pencil, Trash2, FileText, AlertTriangle, Eye, UploadCloud, Mail, Loader2, CheckCircle2, FileSearch, Download, FileWarning, Sparkles, BookOpen, FileCode2, Gavel } from "lucide-react";
 import { adicionarPdfsAoLote, batchIdContratosPdf, chaveArquivoContrato, exigirIdNovoContrato, uploadContratoPdf, validarLoteContratosPdf, type UploadProgress, type UploadResult } from "@/lib/contratosUploadChunks";
 import { ContratoDossieModal } from "@/components/ContratoDossieModal";
+import { chaveOcr, useContratosOcrIssue188, type OrigemOcr } from "@/lib/contratosOcrIssue188";
 
 const STATUS_CONFIG = {
   ativo: { label: "Ativo", color: "bg-green-500" },
@@ -143,20 +144,29 @@ export default function ContratosConvenios() {
     },
   });
 
-  const reanalisarIA = trpc.contratosConvenios.reanalisarDocumentoIA.useMutation({
-    onSuccess: () => {
-      if (documentoDetalheId) {
-        utils.contratosConvenios.obterDocumento.invalidate({ id: documentoDetalheId });
-      }
-      if (documentosContratoId) {
-        utils.contratosConvenios.listarDocumentos.invalidate({ contratoId: documentosContratoId });
-      }
-      toast.success("Cláusulas de glosa, tabelas e prazos extraídas com IA!");
-    },
-    onError: (error) => {
-      toast.error(`Erro na análise IA: ${error.message}`);
-    },
-  });
+  const ocr = useContratosOcrIssue188(JSON.stringify([dossieEscopoAtual,
+    documentosModalAberto, documentosContratoId, documentoDetalheId]), documentosContratoId ?? dossieContratoId);
+  const reanalisarIA = trpc.contratosConvenios.reanalisarDocumentoIA.useMutation();
+  const executarOcrContrato = trpc.contratosConvenios.executarOcrContrato.useMutation();
+  const contratoOrigem = contratos.data?.find(c => c.id === documentosContratoId);
+  const baseContratos = { key: chaveOcr("listar", { estabelecimentoId: estabelecimentoIdFiltro }), data: contratos.data };
+  const baseDocumentos = { key: chaveOcr("listarDocumentos", { contratoId: documentosContratoId ?? 0 }), data: documentos.data };
+  const origemLote: OrigemOcr | null = documentosModalAberto && contratoOrigem && documentos.data &&
+    documentos.data.every(d => d.contratoId === contratoOrigem.id && d.estabelecimentoId === contratoOrigem.estabelecimentoId && d.status !== "processando")
+    ? { contratoId: contratoOrigem.id, estabelecimentoId: contratoOrigem.estabelecimentoId,
+      documentoIds: documentos.data.map(d => d.id), ocr: true, bases: [baseContratos, baseDocumentos] } : null;
+  // Documento retornado precisa pertencer ao contrato/hospital da base originária.
+  // Não enviar um ID de cache anterior sob o contrato atualmente selecionado.
+  const detalhe = documentoDetalhe.data;
+  const origemIndividual: OrigemOcr | null = origemLote && detalhe && detalhe.status !== "processando" && documentoDetalheId === detalhe.id &&
+    detalhe.contratoId === origemLote.contratoId && detalhe.estabelecimentoId === origemLote.estabelecimentoId &&
+    origemLote.documentoIds.includes(detalhe.id)
+    ? { ...origemLote, documentoId: detalhe.id, documentoIds: [detalhe.id],
+      ocr: detalhe.status === "ocr_necessario" || (detalhe.textoExtraido ?? "").trim().length < 80,
+      bases: [...origemLote.bases, { key: chaveOcr("obterDocumento", { id: detalhe.id }), data: detalhe }] } : null;
+  ocr.registrar(origemLote); ocr.registrar(origemIndividual);
+  const executarLoteOcr = () => void ocr.executar(origemLote, input => executarOcrContrato.mutateAsync(input));
+  const executarIndividualOcr = () => void ocr.executar(origemIndividual, input => reanalisarIA.mutateAsync(input));
 
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -205,6 +215,7 @@ export default function ContratosConvenios() {
 
   const abrirDocumentos = (contratoId: number) => {
     if (uploadAbortRef.current) return;
+    ocr.revogar();
     setDocumentosContratoId(contratoId);
     setDocumentoDetalheId(null);
     setResultadoImportacao(null);
@@ -324,7 +335,9 @@ export default function ContratosConvenios() {
           <Button
             variant="outline"
             onClick={() => {
+              ocr.revogar();
               setDocumentosContratoId(null);
+              setDocumentoDetalheId(null);
               setNovoConvenioIdModal("");
               setNovoNumeroContratoModal("");
               setResultadoImportacao(null);
@@ -487,7 +500,7 @@ export default function ContratosConvenios() {
       </Card>
 
       <Dialog open={documentosModalAberto} onOpenChange={(open) => {
-        if (!open) uploadAbortRef.current?.abort();
+        if (!open) { uploadAbortRef.current?.abort(); ocr.revogar(); setDocumentoDetalheId(null); }
         setDocumentosModalAberto(open);
       }}>
         <DialogContent className="max-w-5xl max-h-[90vh] overflow-y-auto">
@@ -508,6 +521,8 @@ export default function ContratosConvenios() {
                   value={documentosContratoId ? documentosContratoId.toString() : "__novo__"}
                   disabled={importandoPdf}
                   onValueChange={(value) => {
+                    ocr.revogar();
+                    setDocumentoDetalheId(null);
                     if (value === "__novo__") {
                       setDocumentosContratoId(null);
                     } else {
@@ -653,6 +668,19 @@ export default function ContratosConvenios() {
                 <h3 className="font-semibold">Documentos já importados</h3>
                 <div className="flex items-center gap-2">
                   {documentos.isFetching && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />}
+                  {documentosContratoId && documentos.data?.some(d => d.status === "ocr_necessario") && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={!ocr.pronta(origemLote)}
+                      className="h-8 text-xs gap-1.5 text-amber-800 border-amber-300 bg-amber-50 hover:bg-amber-100"
+                      onClick={executarLoteOcr}
+                    >
+                      {ocr.processando ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                      {ocr.processando ? "Lendo PDFs digitalizados..." : "Executar OCR nos Digitalizados (IA)"}
+                    </Button>
+                  )}
                   {documentosContratoId && (
                     <Button
                       type="button"
@@ -666,6 +694,8 @@ export default function ContratosConvenios() {
                   )}
                 </div>
               </div>
+              {ocr.processando && <p role="status" className="text-sm text-amber-800">Leitura/reanálise/dossiê em andamento. OCR individual e em lote compartilham o bloqueio deste contrato. <Button type="button" variant="outline" size="sm" onClick={ocr.interromper}>Interromper acompanhamento OCR</Button></p>}
+              {ocr.aviso && <p role="status" className="text-sm text-amber-800">{ocr.aviso}</p>}
               {documentos.isError ? (
                 <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">Não foi possível carregar os documentos deste contrato no momento.</p>
               ) : documentos.data?.length ? (
@@ -680,7 +710,7 @@ export default function ContratosConvenios() {
                         </div>
                         <div className="flex shrink-0 items-center gap-2">
                           <Badge className={`${conf.color} border-none`}>{conf.label}</Badge>
-                          <Button type="button" variant="outline" size="sm" onClick={() => setDocumentoDetalheId(documento.id)}>
+                          <Button type="button" variant="outline" size="sm" onClick={() => { ocr.revogar(); setDocumentoDetalheId(documento.id); }}>
                             <Eye className="mr-1 h-3.5 w-3.5" /> Ver leitura
                           </Button>
                           <Button
@@ -708,7 +738,7 @@ export default function ContratosConvenios() {
           </div>
 
           <DialogFooter>
-            <Button variant="outline" onClick={() => { uploadAbortRef.current?.abort(); setDocumentosModalAberto(false); }}>Fechar</Button>
+            <Button variant="outline" onClick={() => { uploadAbortRef.current?.abort(); ocr.revogar(); setDocumentoDetalheId(null); setDocumentosModalAberto(false); }}>Fechar</Button>
             {importandoPdf && <Button variant="outline" onClick={() => uploadAbortRef.current?.abort()}>Pausar envio</Button>}
             <Button onClick={importarPdfs} disabled={(!documentosContratoId && (!novoConvenioIdModal || criacaoContratoIncerta)) || !arquivosPdf.length || importandoPdf} className="gap-2">
               {importandoPdf ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
@@ -718,7 +748,7 @@ export default function ContratosConvenios() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={documentoDetalheId !== null} onOpenChange={(open) => !open && setDocumentoDetalheId(null)}>
+      <Dialog open={documentoDetalheId !== null} onOpenChange={(open) => { if (!open) { ocr.revogar(); setDocumentoDetalheId(null); } }}>
         <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{documentoDetalhe.data?.nomeArquivo || "Leitura do documento"}</DialogTitle>
@@ -740,16 +770,37 @@ export default function ContratosConvenios() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={reanalisarIA.isPending}
-                  onClick={() => reanalisarIA.mutate({ id: documentoDetalhe.data!.id })}
+                  disabled={!ocr.pronta(origemIndividual)}
+                  onClick={executarIndividualOcr}
                   className="gap-1.5 text-purple-700 border-purple-200 hover:bg-purple-50"
                 >
-                  {reanalisarIA.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                  {reanalisarIA.isPending ? "Extraindo cláusulas..." : "Extrair Cláusulas p/ Recurso de Glosa (IA)"}
+                  {ocr.processando ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                  {ocr.processando
+                    ? documentoDetalhe.data.status === "ocr_necessario"
+                      ? "Executando OCR..."
+                      : "Extraindo cláusulas..."
+                    : documentoDetalhe.data.status === "ocr_necessario"
+                      ? "Ler PDF Digitalizado com OCR (IA)"
+                      : "Extrair Cláusulas p/ Recurso de Glosa (IA)"}
                 </Button>
               </div>
               {documentoDetalhe.data.status === "ocr_necessario" && (
-                <div className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"><FileWarning className="mt-0.5 h-4 w-4 shrink-0" />Este PDF não apresentou texto selecionável suficiente. Os pontos abaixo podem estar incompletos; a próxima etapa é OCR.</div>
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                  <div className="flex gap-2">
+                    <FileWarning className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>Este PDF não apresentou texto selecionável suficiente (imagem escaneada). Clique ao lado para extrair o texto, cláusulas e tabelas via OCR com IA.</span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={!ocr.pronta(origemIndividual)}
+                    onClick={executarIndividualOcr}
+                    className="shrink-0 bg-amber-600 hover:bg-amber-700 text-white gap-1.5"
+                  >
+                    {ocr.processando ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    {ocr.processando ? "Processando OCR..." : "Executar OCR Agora"}
+                  </Button>
+                </div>
               )}
               <div>
                 <h3 className="mb-2 font-semibold">Pontos importantes encontrados</h3>
@@ -879,6 +930,9 @@ export default function ContratosConvenios() {
         contratoId={dossieContratoId}
         abaInicial={dossieAbaInicial}
         onAbrirDocumentoPdf={(docId) => {
+          ocr.revogar();
+          setDocumentosContratoId(dossieContratoId);
+          setDocumentosModalAberto(true);
           setDossieModalAberto(false);
           setDocumentoDetalheId(docId);
         }}

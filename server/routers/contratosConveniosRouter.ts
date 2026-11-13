@@ -7,10 +7,12 @@ import {
   contratosConveniosDocumentos,
   type ContratoConvenioDocumento,
 } from "../../drizzle/schema";
-import { and, count, desc, eq, inArray } from "drizzle-orm";
+import { and, count, desc, eq, inArray, or, sql } from "drizzle-orm";
 import {
   analisarClausulasContratuaisComIA,
   ensureContratosConveniosDocumentosTable,
+  executarOcrDocumentoContrato,
+  executarOcrDocumentosContrato,
   obterContextoContratualParaGlosa,
   obterUrlDownloadPdfContrato,
   type ContratoConvenioPonto,
@@ -25,6 +27,31 @@ import {
 } from "../contratosConveniosDossieService";
 
 import { operacaoDossieSegura } from "../contratosDossieIssue182Integridade";
+import { operacaoOcr188Id } from "../contratosOcrIssue188";
+import { comCancelamentoHttpOcr188 } from "../contratosOcrIssue188Http";
+const operacaoIdOcr188 = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/).optional();
+const mensagemOcrPendente188 = "Há documentos pendentes de OCR neste contrato. Use os botões OCR Agora ou Executar OCR antes de gerar o dossiê.";
+async function operacaoOcrSegura188<T>(operacao: () => Promise<T>): Promise<T> {
+  try {
+    return await operacao();
+  } catch (erro) {
+    const mensagens = {
+      FORBIDDEN: "Sem permissão para acessar este contrato.",
+      NOT_FOUND: "Contrato ou documento não encontrado.",
+      BAD_REQUEST: "Dados contratuais inválidos.",
+      CONFLICT: "Divergência na integridade contratual. Revise os documentos antes de tentar novamente.",
+      PRECONDITION_FAILED: "Banco de dados indisponível.",
+    };
+    if (erro instanceof TRPCError && erro.code in mensagens) {
+      throw new TRPCError({ code: erro.code, message:
+        erro.code === "PRECONDITION_FAILED" && erro.message === mensagemOcrPendente188
+          ? mensagemOcrPendente188 : mensagens[erro.code as keyof typeof mensagens] });
+    }
+    // A falha desta ação não desfaz OCR confirmado por uma ação explícita anterior.
+    throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message:
+      "Não foi possível concluir a operação contratual. Gravações de OCR confirmadas em ações anteriores não são desfeitas." });
+  }
+}
 function dbObrigatorio(db: Awaited<ReturnType<typeof getDb>>) {
   if (!db)
     throw new TRPCError({
@@ -252,33 +279,47 @@ export const contratosConveniosRouter = router({
     }),
 
   reanalisarDocumentoIA: protectedProcedure
-    .input(z.object({ id: z.number().int().positive() }))
-    .mutation(async ({ ctx, input }) => {
+    .input(z.object({ id: z.number().int().positive(), operacaoId: operacaoIdOcr188 }))
+    .mutation(async ({ ctx, input }) => operacaoOcrSegura188(async () => {
       await ensureContratosConveniosDocumentosTable();
       const db = dbObrigatorio(await getDb());
-      const [documento] = await db
-        .select()
-        .from(contratosConveniosDocumentos)
-        .where(eq(contratosConveniosDocumentos.id, input.id))
-        .limit(1);
-      if (!documento)
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Documento não encontrado.",
-        });
-      await contratoAutorizado(db, ctx.user, documento.contratoId, "gerenciar");
-      const novosPontos = await analisarClausulasContratuaisComIA(
-        documento.textoExtraido ?? ""
-      );
-      await db
-        .update(contratosConveniosDocumentos)
-        .set({ pontosImportantes: novosPontos })
+      const [documento] = await db.select().from(contratosConveniosDocumentos)
+        .where(eq(contratosConveniosDocumentos.id, input.id)).limit(1);
+      if (!documento) throw new TRPCError({ code: "NOT_FOUND", message: "Documento não encontrado." });
+      const contrato = await contratoAutorizado(db, ctx.user, documento.contratoId, "gerenciar");
+      if (documento.estabelecimentoId !== contrato.estabelecimentoId) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Documento não pertence à unidade do contrato autorizado." });
+      }
+      const operacaoId = operacaoOcr188Id(input.operacaoId);
+      if (documento.status === "ocr_necessario" || (documento.textoExtraido ?? "").trim().length < 80) {
+        return comCancelamentoHttpOcr188(ctx, signal => executarOcrDocumentoContrato(documento, {
+          database: db, autorizacao: { contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId, gerenciar: true },
+          operacaoId, signal,
+        }));
+      }
+      // Existing clause-only analysis is not an OCR assertion.
+      const novosPontos = await analisarClausulasContratuaisComIA(documento.textoExtraido ?? "");
+      await db.update(contratosConveniosDocumentos).set({ pontosImportantes: novosPontos })
         .where(eq(contratosConveniosDocumentos.id, input.id));
-      return {
-        success: true,
-        pontosImportantes: novosPontos,
-      };
-    }),
+      return { success: true, id: documento.id, contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId,
+        operacaoId, modo: "analise_clausulas" as const, status: documento.status,
+        textoExtraido: documento.textoExtraido ?? "", pontosImportantes: novosPontos,
+        ocrExecutado: false, integral: false, persistido: false, paginas: documento.paginas ?? 0,
+        paginasTotal: documento.paginas ?? 0, paginasLidas: 0, motivo: null,
+        efeitos: { documentosPersistidos: 0, alteracoesParciais: false }, executados: 0, concluidos: 0, falhas: 0, cancelados: 0 };
+    })),
+
+  executarOcrContrato: protectedProcedure
+    .input(z.object({ contratoId: z.number().int().positive(), operacaoId: operacaoIdOcr188 }))
+    .mutation(async ({ ctx, input }) => operacaoOcrSegura188(async () => {
+      await ensureContratosConveniosDocumentosTable();
+      const db = dbObrigatorio(await getDb());
+      const contrato = await contratoAutorizado(db, ctx.user, input.contratoId, "gerenciar");
+      return comCancelamentoHttpOcr188(ctx, signal => executarOcrDocumentosContrato({
+        contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId,
+      }, { database: db, autorizacao: { contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId, gerenciar: true },
+        signal, operacaoId: input.operacaoId }));
+    })),
 
   obterDossie: protectedProcedure
     .input(z.object({ contratoId: z.number().int().positive() }))
@@ -338,14 +379,25 @@ export const contratosConveniosRouter = router({
     ),
 
   gerarDossieIA: protectedProcedure
-    .input(z.object({ contratoId: z.number().int().positive() }))
-    .mutation(async ({ ctx, input }) =>
-      operacaoDossieSegura(async () => {
-        const db = dbObrigatorio(await getDb());
-        await contratoAutorizado(db, ctx.user, input.contratoId, "gerenciar");
-        return gerarDossieContratualComIA(input.contratoId);
-      })
-    ),
+    .input(z.object({ contratoId: z.number().int().positive(), operacaoId: operacaoIdOcr188 }))
+    .mutation(async ({ ctx, input }) => operacaoOcrSegura188(async () => {
+      const db = dbObrigatorio(await getDb());
+      const contrato = await contratoAutorizado(db, ctx.user, input.contratoId, "gerenciar");
+      // Mesma pendência do seletor OCR, sem storage, IA, DDL ou escrita de OCR.
+      // OCR e dossiê são ações explícitas independentes; o Modal legado não lê efeitos OCR.
+      const [pendencia] = await db.select({ total: count() }).from(contratosConveniosDocumentos)
+        .where(and(eq(contratosConveniosDocumentos.contratoId, contrato.id),
+          eq(contratosConveniosDocumentos.estabelecimentoId, contrato.estabelecimentoId),
+          or(eq(contratosConveniosDocumentos.status, "ocr_necessario"),
+            and(eq(contratosConveniosDocumentos.status, "concluido"),
+              sql`CHAR_LENGTH(TRIM(COALESCE(${contratosConveniosDocumentos.textoExtraido}, ''))) < 80`))))
+        .limit(1);
+      const total = Number(pendencia?.total);
+      if (pendencia?.total == null || !Number.isSafeInteger(total) || total < 0) throw new Error("Contagem de pendências inválida.");
+      if (total > 0) throw new TRPCError({ code: "PRECONDITION_FAILED", message: mensagemOcrPendente188 });
+      // Preserva geradoComIA/salvo/motivo na raiz, inclusive os fallbacks sem IA.
+      return gerarDossieContratualComIA(contrato.id);
+    })),
 
   sincronizarTabelaDossie: protectedProcedure
     .input(z.object({ contratoId: z.number().int().positive() }))
