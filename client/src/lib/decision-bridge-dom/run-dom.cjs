@@ -102,7 +102,7 @@ fs.mkdirSync(OUT, { recursive: true });
       await fresh('/recurso-glosa-demonstrativo'); await expand(); await api('capture'); await api('status',true,false); const loading = await snap(); await api('fire','ia'); await api('fire','bulk'); await api('status',false,true); const error = await snap(); await click('Gerar IA'); await api('fire','ia'); return [loading.text.includes('Carregando...') && error.text.includes('Não foi possível carregar') && noWrites(await snap()), { loading,error }];
     });
     await test('fallback_without_individual_decision_never_fabricates', async () => {
-      await fresh(); await api('fallback'); await expand(); const s = await snap(); return [s.text.includes('Decisão individual não disponível') && !s.text.includes('Orientação da análise:') && noWrites(s),s];
+      await fresh(); await api('fallback'); await expand(); const s = await snap(); return [s.text.includes('Sem decisão Sim/Não registrada') && !s.text.includes('Orientação da análise:') && noWrites(s),s];
     });
     const lastList = s => s.queries.filter(q => q.name === 'faturamentoUnificado.itensGlosadosDemonstrativo').at(-1);
     const headersBlocked = s => ['Exportar Planilha', 'Lançar Glosa Manual'].every(t => s.buttons.find(b => b.text.includes(t))?.disabled);

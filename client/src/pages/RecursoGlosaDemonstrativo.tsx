@@ -16,7 +16,8 @@ import { LancamentoGlosaManualDialog } from "@/components/LancamentoGlosaManualD
 import { ContratoDossieModal } from "@/components/ContratoDossieModal";
 import { AVISO_CONTEXTO_INDETERMINADO, DOSSIE_STALE_TIME } from "@/lib/contratoDossieIssue182";
 import { useLocation, useSearch } from "wouter";
-import { lerEntradaDecisaoAnalise, rotuloDecisaoRegistrada, type FiltroDecisaoAnalise } from "@/lib/decisaoAnaliseBridge";
+import { lerEntradaDecisaoAnalise, type FiltroDecisaoAnalise } from "@/lib/decisaoAnaliseBridge";
+import { statusDecisaoAgrupada, statusDecisaoIndividual, type StatusDecisaoExibicao } from "@/lib/decisaoStatusExibicao";
 import { RecursoGlosaMultiSelect } from "@/components/recurso-glosa/RecursoGlosaMultiSelect";
 import { MAX_RECEBIMENTO_IDS_DEMONSTRATIVO } from "@shared/recursoGlosaDemonstrativoFiltros";
 import {
@@ -558,6 +559,8 @@ export default function RecursoGlosaDemonstrativo() {
         />
       </div>
 
+      <p className="text-xs text-muted-foreground">Status da decisão é apenas exibição: não altera aceite operacional, valores ou andamento do recurso.</p>
+
       {/* Filtros */}
       <Card>
         <CardContent className="pt-4">
@@ -814,14 +817,15 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-right">Valor Glosa</th>
                       <th className="p-2 text-right">Vlr Recursado</th>
                       <th className="p-2 text-right">Vlr Aceita</th>
-                      <th className="p-2 text-left">Status</th>
+                      <th className="p-2 text-left">Status da decisão</th>
+                      <th className="p-2 text-left">Andamento operacional</th>
                     </tr>
                   </thead>
                   <tbody>
                     {isLoading ? (
-                      <tr><td colSpan={14} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
+                      <tr><td colSpan={15} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
                     ) : items.length === 0 ? (
-                      <tr><td colSpan={14} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
+                      <tr><td colSpan={15} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
                     ) : items.map((item: any) => (
                       <Fragment key={item.guia}>
                         <tr className="border-b hover:bg-muted/30 cursor-pointer" onClick={() => abrirDetalhe('guia', item.guia, expandedGuia !== item.guia)}>
@@ -838,6 +842,7 @@ export default function RecursoGlosaDemonstrativo() {
                           <td className="p-2 text-right text-red-600 font-medium">{formatCurrency(Number(item.valorGlosa))}</td>
                           <td className="p-2 text-right text-blue-600">{formatCurrency(Number(item.valorRecursado || 0))}</td>
                           <td className="p-2 text-right text-orange-600">{formatCurrency(Number(item.valorGlosaAceita || 0))}</td>
+                          <td className="p-2" data-status-decisao="guia">{renderStatusDecisao(statusDecisaoAgrupada(item))}</td>
                           <td className="p-2">
                             <Badge variant={item.statusRecurso === 'Finalizado' ? 'default' : item.statusRecurso === 'Iniciado' ? 'secondary' : 'outline'} className="text-xs">
                               {item.statusRecurso || 'Pendente'}
@@ -846,7 +851,7 @@ export default function RecursoGlosaDemonstrativo() {
                         </tr>
                         {expandedGuia === item.guia && (
                           <tr key={`${item.guia}-detail`}>
-                            <td colSpan={14} className="p-0">
+                            <td colSpan={15} className="p-0">
                               <div className="bg-muted/20 p-4 border-b">
                                 <div className="flex items-center justify-between mb-3">
                                   <span className="text-sm font-medium">Itens glosados da guia {item.guia} ({detalheGuiaAtual.length} itens)</span>
@@ -1066,6 +1071,15 @@ export default function RecursoGlosaDemonstrativo() {
     </div>
   );
 
+  function renderStatusDecisao(status: StatusDecisaoExibicao) {
+    return <div className="space-y-1">
+      <Badge variant="outline" className={`text-xs ${status.tipo === 'recursar' ? 'border-blue-300 bg-blue-50 text-blue-800' : status.tipo === 'aceitar' ? 'border-orange-300 bg-orange-50 text-orange-800' : status.tipo === 'mistas-parciais' ? 'border-amber-300 bg-amber-50 text-amber-800' : 'text-muted-foreground'}`}>
+        {status.rotulo}
+      </Badge>
+      {status.resumo && <p className="text-[10px] text-muted-foreground">{status.resumo}</p>}
+    </div>;
+  }
+
   // Função auxiliar para renderizar tabela de detalhe
   function renderDetalheTable(data: any[], tipo: 'guia' | 'item' | 'motivo', carregando = false, comErro = false) {
     if (carregando) return <p className="text-sm text-muted-foreground">Carregando detalhes...</p>;
@@ -1093,7 +1107,7 @@ export default function RecursoGlosaDemonstrativo() {
               <th className="p-2 text-left">Motivo</th>
               <th className="p-2 text-right">Vlr Recurso</th>
               <th className="p-2 text-center">Aceite operacional</th>
-              <th className="p-2 text-left">Decisão registrada / orientação da análise</th>
+              <th className="p-2 text-left">Status da decisão / orientação da análise</th>
               <th className="p-2 text-left">Justificativa do recurso</th>
             </tr>
           </thead>
@@ -1161,7 +1175,7 @@ export default function RecursoGlosaDemonstrativo() {
                   )}
                 </td>
                 <td className="p-2 min-w-[240px] max-w-sm" data-decisao-registrada>
-                  <p className="font-medium">{rotuloDecisaoRegistrada(row.classificacaoGlosa)}</p>
+                  {renderStatusDecisao(statusDecisaoIndividual(row.classificacaoGlosa))}
                   {(row.classificacaoGlosa === 'recursar' || row.classificacaoGlosa === 'aceitar') && <>
                     <p className="whitespace-pre-wrap break-words">Orientação da análise: {row.classificacaoMotivo || 'Não informada'}</p>
                     {row.classificacaoGlosa === 'aceitar' && <>
