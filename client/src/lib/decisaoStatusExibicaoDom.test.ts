@@ -18,5 +18,12 @@ it('DOM real offline: decisões gravadas/contagens, operação divergente, zero 
   expect(output).toContain('PASS decision_counts_not_url_or_operational_status');
   expect(output).toContain('PASS hospital_switch_late_details_no_leak');
   expect(output).toContain('PASS totals_and_raw_flags_preserved');
+  for (const tab of ['guia', 'item', 'motivo']) {
+    expect(output).toContain(`PASS accepted_zero_already_imported_mixed_${tab}_legacy_no_new_import`);
+  }
+  expect(output).toContain('PASS accepted_zero_not_inferred_from_url_accept_filter');
+  expect(output).toContain('PASS accepted_zero_invalid_hospital_url_never_opens_details');
+  expect(output).toContain('PASS accepted_zero_late_old_hospital_response_not_displayed');
+  expect(output).toContain('PASS accepted_zero_late_old_url_response_not_displayed');
   expect(output).not.toContain('FAIL ');
 }, 190_000);

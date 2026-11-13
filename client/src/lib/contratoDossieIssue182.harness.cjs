@@ -64,7 +64,7 @@ function runtime() {
       if(s==='@/contexts/EstabelecimentoContext')return {useEstabelecimento:()=>({estabelecimentoAtual:{id:r.state.hospital},estabelecimentos:[{id:1},{id:2}],temAcessoModuloNoEstabelecimento:()=>true})};
       if(s==='@/_core/hooks/useAuth')return {useAuth:()=>({user:{id:1,role:'admin'}})};
       if(s==='@/components/ContratoDossieModal')return {ContratoDossieModal:Object.assign(()=>null,{ui:'ContratoDossieModal'})};
-      if(s==='@/lib/contratoDossieIssue182'||s==='@/lib/contratosOcrIssue188'||s==='@/lib/decisaoAnaliseBridge'||s==='@/lib/decisaoStatusExibicao'||s.startsWith('@shared/')||s==='@/components/recurso-glosa/recursoGlosaDemonstrativo'||s==='@/lib/dateUtils') {const p=s.startsWith('@shared/')?path.join(ROOT,'shared',s.slice(8)+'.ts'):path.join(ROOT,'client/src',s.slice(2)+'.ts');return load(p);}
+      if(s==='@/lib/contratoDossieIssue182'||s==='@/lib/contratosOcrIssue188'||s==='@/lib/decisaoAnaliseBridge'||s==='@/lib/decisaoStatusExibicao'||s==='@/lib/aceiteValorRecursoExibicao'||s.startsWith('@shared/')||s==='@/components/recurso-glosa/recursoGlosaDemonstrativo'||s==='@/lib/dateUtils') {const p=s.startsWith('@shared/')?path.join(ROOT,'shared',s.slice(8)+'.ts'):path.join(ROOT,'client/src',s.slice(2)+'.ts');return load(p);}
       if(s.startsWith('@/components/')||s.startsWith('@/lib/contratosUpload'))return generic;
       throw new Error('Import não permitido no harness: '+s);
     }
