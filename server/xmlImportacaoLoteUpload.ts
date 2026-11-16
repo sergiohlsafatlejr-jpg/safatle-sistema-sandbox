@@ -1,4 +1,4 @@
-import {
+import express, {
   Router,
   type NextFunction,
   type Request,
@@ -325,6 +325,39 @@ router.post(
       });
     } finally {
       await cleanup();
+    }
+  }
+);
+
+router.post(
+  "/api/internal/xml-importacoes/processar",
+  express.json(),
+  async (req: Request, res: Response) => {
+    let internalSecret: string;
+    try {
+      const { resolveInternalProcessingSecret } = await import(
+        "./internalFileDispatch"
+      );
+      internalSecret = resolveInternalProcessingSecret();
+    } catch {
+      res.status(403).json({ error: "Forbidden" });
+      return;
+    }
+    const secret = (req.body as { secret?: unknown } | undefined)?.secret;
+    if (typeof secret !== "string" || secret !== internalSecret) {
+      res.status(403).json({ error: "Forbidden" });
+      return;
+    }
+    try {
+      const { drenarFilaLotesXmlImportacao } = await import(
+        "./xmlImportacaoLoteWorker"
+      );
+      const result = await drenarFilaLotesXmlImportacao({
+        maxDurationMs: 120_000,
+      });
+      res.json({ success: true, ...result });
+    } catch {
+      res.status(500).json({ error: "Processing failed" });
     }
   }
 );

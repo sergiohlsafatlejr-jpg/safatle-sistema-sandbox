@@ -757,7 +757,7 @@ async function processEnvio(
   ignorarRoteamentoContextoMedico = false,
   restringirAoEscopoArquivo = false,
   loteClaim?: { id: number; claimToken: string }
-) {
+): Promise<number> {
   // XMLs de honorários são classificados antes de qualquer DELETE/INSERT
   // financeiro. Honorários puros seguem somente o contexto informativo; XML
   // misto ou ambíguo falha fechado.
@@ -793,7 +793,7 @@ async function processEnvio(
         "info",
         `XML de honorários associado ao contexto informativo: ${roteamento.indexadas} nova(s), ${roteamento.jaIndexadas} já existente(s)`
       );
-      return;
+      return roteamento.indexadas + roteamento.jaIndexadas;
       }
     }
   
@@ -811,7 +811,7 @@ async function processEnvio(
       await db.updateArquivoProgresso(arquivoId, 100, 0, 0);
     }
     await plog(arquivoId, "info", "Arquivo de envio sem itens processáveis");
-    return;
+    return 0;
   }
 
   const estabelecimentoPadrao = Number(arquivo.estabelecimentoId);
@@ -960,6 +960,7 @@ async function processEnvio(
   console.log(
     `[FileProcessor] Concluído: ${totalProcessados} itens extraídos de arquivo enviado.`
   );
+  return totalProcessados;
 }
 
 /**
@@ -972,7 +973,7 @@ export async function processarArquivoHospitalarDeLote(input: {
   arquivoId: number;
   buffer: Buffer;
   loteClaim: { id: number; claimToken: string };
-}) {
+}): Promise<{ totalItens: number }> {
   const arquivo = await db.getArquivoById(input.arquivoId);
   if (
     !arquivo ||
@@ -983,7 +984,7 @@ export async function processarArquivoHospitalarDeLote(input: {
   ) {
     throw new Error("ARQUIVO_HOSPITALAR_DE_LOTE_INVALIDO");
   }
-  await processEnvio(
+  const totalItens = await processEnvio(
     input.arquivoId,
     arquivo,
     input.buffer,
@@ -992,6 +993,7 @@ export async function processarArquivoHospitalarDeLote(input: {
     true,
     input.loteClaim
   );
+  return { totalItens };
 }
 
 /**

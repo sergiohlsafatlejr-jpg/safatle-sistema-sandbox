@@ -8,6 +8,7 @@ import { syncContaConvenioFromFaturamentoTiss } from "./syncContaConvenio";
 import { lerXmlImportacaoProtegido } from "./xmlImportacaoLoteVault";
 import { criarServicoContaContextoMedicoParaUsuario } from "./contaContextoMedicoDrizzle";
 import { executarComparacaoESalvar } from "./services/comparadorPadroes";
+import { resolveInternalProcessingSecret } from "./internalFileDispatch";
 
 type SqlRow = RowDataPacket & Record<string, unknown>;
 
@@ -28,8 +29,11 @@ type LoteClaim = {
   }>;
 };
 
-const LEASE_MS = 30 * 60_000;
+const LEASE_SECONDS = 5 * 60;
+const MAX_HTTP_DRAIN_MS = 120_000;
+const MAX_BATCH_XML_CACHE_BYTES = 24 * 1024 * 1024;
 let processing = false;
+let rerunRequested = false;
 
 function numberId(value: unknown): number {
   const id = Number(value);
@@ -79,7 +83,7 @@ async function claimNext(): Promise<LoteClaim | null> {
     const claimToken = randomUUID().replace(/-/g, "");
     const [claimResult] = await connection.execute(
       `UPDATE xml_importacao_lotes
-       SET estado='processando', claim_token=?, claimed_by=?, lease_expires_at=?, heartbeat_em=NOW(),
+       SET estado='processando', claim_token=?, claimed_by=?, lease_expires_at=DATE_ADD(NOW(), INTERVAL ? SECOND), heartbeat_em=NOW(),
            iniciado_em=COALESCE(iniciado_em,NOW()), tentativas=tentativas+1, updated_at=NOW()
        WHERE id=?
          AND (
@@ -89,7 +93,7 @@ async function claimNext(): Promise<LoteClaim | null> {
       [
         claimToken,
         `portal-${process.pid}`,
-        new Date(Date.now() + LEASE_MS),
+        LEASE_SECONDS,
         loteId,
       ]
     );
@@ -128,19 +132,102 @@ async function claimNext(): Promise<LoteClaim | null> {
   }
 }
 
+async function verificarLeaseAtivo(
+  executor: Pick<PoolConnection, "query">,
+  lote: LoteClaim
+): Promise<void> {
+  const [rows] = await executor.query<SqlRow[]>(
+    `SELECT id FROM xml_importacao_lotes
+     WHERE id=? AND claim_token=? AND estado='processando' AND lease_expires_at > NOW()
+     LIMIT 1`,
+    [lote.loteId, lote.claimToken]
+  );
+  if (!rows[0]) {
+    throw new Error("LOTE_LEASE_PERDIDO");
+  }
+}
+
+async function verificarLeaseItemAtivo(
+  executor: Pick<PoolConnection, "query">,
+  lote: LoteClaim,
+  itemId: number
+): Promise<void> {
+  const [rows] = await executor.query<SqlRow[]>(
+    `SELECT i.id
+     FROM xml_importacao_itens i
+     INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
+     WHERE i.lote_id=? AND i.id=? AND l.claim_token=? AND l.estado='processando' AND l.lease_expires_at > NOW()
+     LIMIT 1`,
+    [lote.loteId, itemId, lote.claimToken]
+  );
+  if (!rows[0]) {
+    throw new Error("LOTE_LEASE_PERDIDO");
+  }
+}
+
+async function verificarLeaseArquivoAtivo(
+  executor: Pick<PoolConnection, "query">,
+  lote: LoteClaim,
+  arquivoId: number
+): Promise<void> {
+  const [rows] = await executor.query<SqlRow[]>(
+    `SELECT a.id
+     FROM arquivos a
+     INNER JOIN xml_importacao_itens i ON i.arquivo_id=a.id AND i.lote_id=?
+     INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
+     WHERE a.id=? AND l.claim_token=? AND l.estado='processando' AND l.lease_expires_at > NOW()
+     LIMIT 1`,
+    [lote.loteId, arquivoId, lote.claimToken]
+  );
+  if (!rows[0]) {
+    throw new Error("LOTE_LEASE_PERDIDO");
+  }
+}
+
 async function touch(
   connection: PoolConnection,
   lote: LoteClaim,
   fase: string
 ) {
   const [result] = await connection.execute(
-    `UPDATE xml_importacao_lotes SET fase=?, heartbeat_em=NOW(), lease_expires_at=?, updated_at=NOW()
+    `UPDATE xml_importacao_lotes SET fase=?, heartbeat_em=NOW(), lease_expires_at=DATE_ADD(NOW(), INTERVAL ? SECOND), updated_at=NOW()
      WHERE id=? AND claim_token=? AND estado='processando' AND lease_expires_at > NOW()`,
-    [fase, new Date(Date.now() + LEASE_MS), lote.loteId, lote.claimToken]
+    [fase, LEASE_SECONDS, lote.loteId, lote.claimToken]
   );
   if (Number((result as { affectedRows?: number }).affectedRows ?? 0) !== 1) {
-    throw new Error("LOTE_LEASE_PERDIDO");
+    await verificarLeaseAtivo(connection, lote);
   }
+}
+
+async function marcarArquivosLoteProcessando(
+  connection: PoolConnection,
+  lote: LoteClaim
+) {
+  await connection.execute(
+    `UPDATE arquivos a
+     INNER JOIN xml_importacao_itens i ON i.arquivo_id=a.id AND i.lote_id=?
+     INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
+     SET a.status='processando', a.progresso=10
+     WHERE l.claim_token=? AND l.estado='processando' AND l.lease_expires_at > NOW()
+       AND i.estado NOT IN ('erro','bloqueado','concluido')`,
+    [lote.loteId, lote.claimToken]
+  );
+}
+
+async function atualizarProgressoArquivosLote(
+  connection: PoolConnection,
+  lote: LoteClaim,
+  progresso: number
+) {
+  await connection.execute(
+    `UPDATE arquivos a
+     INNER JOIN xml_importacao_itens i ON i.arquivo_id=a.id AND i.lote_id=?
+     INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
+     SET a.progresso=?
+     WHERE l.claim_token=? AND l.estado='processando' AND l.lease_expires_at > NOW()
+       AND a.status='processando'`,
+    [lote.loteId, progresso, lote.claimToken]
+  );
 }
 
 async function updateItem(
@@ -203,7 +290,7 @@ async function updateItem(
     params
   );
   if (Number((result as { affectedRows?: number }).affectedRows ?? 0) !== 1) {
-    throw new Error("LOTE_LEASE_PERDIDO");
+    await verificarLeaseItemAtivo(connection, lote, itemId);
   }
 }
 
@@ -224,7 +311,7 @@ async function finalizarHonorario(
     [lote.loteId, itemId, lote.loteId, lote.claimToken]
   );
   if (Number((result as { affectedRows?: number }).affectedRows ?? 0) !== 1) {
-    throw new Error("LOTE_LEASE_PERDIDO");
+    await verificarLeaseItemAtivo(connection, lote, itemId);
   }
 }
 
@@ -260,11 +347,22 @@ async function reagendarLote(
          AND l.claim_token=? AND l.estado='processando' AND l.lease_expires_at > NOW()`,
       [lote.loteId, lote.claimToken]
     );
+  } else {
+    await pool.execute(
+      `UPDATE arquivos a
+       INNER JOIN xml_importacao_itens i ON i.arquivo_id=a.id AND i.lote_id=?
+       INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
+       SET a.status='pendente', a.progresso=0
+       WHERE i.estado NOT IN ('erro','bloqueado','concluido')
+         AND l.claim_token=? AND l.estado='processando' AND l.lease_expires_at > NOW()`,
+      [lote.loteId, lote.claimToken]
+    );
   }
   const [result] = await pool.execute(
     `UPDATE xml_importacao_lotes
      SET estado=?, fase=?, erro_codigo=?, erro_resumo=?,
-         proxima_tentativa_em=?, concluido_em=CASE WHEN ? THEN NOW() ELSE NULL END,
+         proxima_tentativa_em=CASE WHEN ? THEN NULL ELSE DATE_ADD(NOW(), INTERVAL ? MINUTE) END,
+         concluido_em=CASE WHEN ? THEN NOW() ELSE NULL END,
          claim_token=NULL, claimed_by=NULL, lease_expires_at=NULL, updated_at=NOW()
      WHERE id=? AND claim_token=? AND estado='processando' AND lease_expires_at > NOW()`,
     [
@@ -272,16 +370,15 @@ async function reagendarLote(
       terminal ? "finalizar" : "processar_hospitalares",
       errorCode,
       userMessage,
-      terminal
-        ? null
-        : new Date(Date.now() + Math.min(15, lote.tentativas) * 60_000),
-      terminal,
+      terminal ? 1 : 0,
+      Math.min(15, Math.max(1, lote.tentativas)),
+      terminal ? 1 : 0,
       lote.loteId,
       lote.claimToken,
     ]
   );
   if (Number((result as { affectedRows?: number }).affectedRows ?? 0) !== 1) {
-    throw new Error("LOTE_LEASE_PERDIDO");
+    await verificarLeaseAtivo(pool, lote);
   }
 }
 
@@ -321,27 +418,37 @@ async function finalize(lote: LoteClaim) {
     Number((finalizeResult as { affectedRows?: number }).affectedRows ?? 0) !==
     1
   ) {
-    throw new Error("LOTE_LEASE_PERDIDO");
+    await verificarLeaseAtivo(pool, lote);
   }
 }
 
 async function atualizarArquivoStatus(
   lote: LoteClaim,
   arquivoId: number,
-  status: "processado" | "erro"
+  status: "processado" | "erro",
+  totalItens?: number
 ) {
   const pool = await getRawPool();
   if (!pool) throw new Error("XML_IMPORTACAO_DATABASE_UNAVAILABLE");
-  const [result] = await pool.execute(
-    `UPDATE arquivos a
-     INNER JOIN xml_importacao_itens i ON i.arquivo_id=a.id AND i.lote_id=?
-     INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
-     SET a.status=?, a.progresso=100
-     WHERE a.id=? AND l.claim_token=? AND l.estado='processando' AND l.lease_expires_at > NOW()`,
-    [lote.loteId, status, arquivoId, lote.claimToken]
-  );
+  const hasTotalItens =
+    typeof totalItens === "number" && Number.isFinite(totalItens) && totalItens >= 0;
+  const sql = hasTotalItens
+    ? `UPDATE arquivos a
+       INNER JOIN xml_importacao_itens i ON i.arquivo_id=a.id AND i.lote_id=?
+       INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
+       SET a.status=?, a.progresso=100, a.itensProcessados=?, a.totalItens=?
+       WHERE a.id=? AND l.claim_token=? AND l.estado='processando' AND l.lease_expires_at > NOW()`
+    : `UPDATE arquivos a
+       INNER JOIN xml_importacao_itens i ON i.arquivo_id=a.id AND i.lote_id=?
+       INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
+       SET a.status=?, a.progresso=100
+       WHERE a.id=? AND l.claim_token=? AND l.estado='processando' AND l.lease_expires_at > NOW()`;
+  const params = hasTotalItens
+    ? [lote.loteId, status, totalItens, totalItens, arquivoId, lote.claimToken]
+    : [lote.loteId, status, arquivoId, lote.claimToken];
+  const [result] = await pool.execute(sql, params);
   if (Number((result as { affectedRows?: number }).affectedRows ?? 0) !== 1) {
-    throw new Error("LOTE_LEASE_PERDIDO");
+    await verificarLeaseArquivoAtivo(pool, lote, arquivoId);
   }
 }
 
@@ -381,7 +488,11 @@ async function analisarContasMaterializadasDoLote(
     if (!rows.length) return;
 
     const servicoContexto = criarServicoContaContextoMedicoParaUsuario(0);
-    for (const row of rows) {
+    for (let idx = 0; idx < rows.length; idx++) {
+      if (idx > 0 && idx % 15 === 0) {
+        await touch(connection, lote, "finalizar").catch(() => undefined);
+      }
+      const row = rows[idx];
       const numeroConta = text(row.numeroConta).trim();
       const arquivoHospitalId = numberId(row.arquivoHospitalId);
       const convenioId = numberId(row.convenioId) || lote.convenioId;
@@ -417,8 +528,31 @@ async function executar(lote: LoteClaim): Promise<void> {
   const pool = await getRawPool();
   if (!pool) throw new Error("XML_IMPORTACAO_DATABASE_UNAVAILABLE");
   const connection = await pool.getConnection();
+  const xmlCache = new Map<number, Buffer>();
+  let cachedBytes = 0;
+  const lerXmlItem = async (item: LoteClaim["itens"][number]): Promise<Buffer> => {
+    const cached = xmlCache.get(item.id);
+    if (cached) {
+      xmlCache.delete(item.id);
+      cachedBytes -= cached.length;
+      validarManifestoDoItem(item, cached);
+      return cached;
+    }
+    const xml = await lerXmlImportacaoProtegido(
+      {
+        loteId: lote.loteId,
+        estabelecimentoId: lote.estabelecimentoId,
+        convenioId: lote.convenioId,
+        arquivoId: item.arquivoId,
+      },
+      item.storageKey
+    );
+    validarManifestoDoItem(item, xml);
+    return xml;
+  };
   try {
     await touch(connection, lote, "classificar");
+    await marcarArquivosLoteProcessando(connection, lote);
     const classificados: Array<{
       item: LoteClaim["itens"][number];
       tipo: string;
@@ -454,13 +588,23 @@ async function executar(lote: LoteClaim): Promise<void> {
           await atualizarArquivoStatus(lote, item.arquivoId, "erro");
           continue;
         }
+        if (cachedBytes + xml.length <= MAX_BATCH_XML_CACHE_BYTES) {
+          xmlCache.set(item.id, xml);
+          cachedBytes += xml.length;
+        }
         await updateItem(connection, lote, item.id, {
           estado: "classificado",
           fase: "classificar",
           tipo,
         });
         classificados.push({ item, tipo });
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.message === "LOTE_LEASE_PERDIDO") throw err;
+        console.warn("[xml-importacao] falha na classificacao", {
+          loteId: lote.loteId,
+          itemId: item.id,
+          erroCodigo: "CLASSIFICACAO_FALHOU",
+        });
         await updateItem(connection, lote, item.id, {
           estado: "erro",
           fase: "classificar",
@@ -501,29 +645,29 @@ async function executar(lote: LoteClaim): Promise<void> {
     }
 
     await touch(connection, lote, "processar_hospitalares");
+    const totalItensPorItem = new Map<number, number>();
     for (const { item } of hospitalares) {
       try {
         await touch(connection, lote, "processar_hospitalares");
-        const xml = await lerXmlImportacaoProtegido(
-          {
-            loteId: lote.loteId,
-            estabelecimentoId: lote.estabelecimentoId,
-            convenioId: lote.convenioId,
-            arquivoId: item.arquivoId,
-          },
-          item.storageKey
-        );
-        validarManifestoDoItem(item, xml);
-        await processarArquivoHospitalarDeLote({
+        const xml = await lerXmlItem(item);
+        const { totalItens } = await processarArquivoHospitalarDeLote({
           arquivoId: item.arquivoId,
           buffer: xml,
           loteClaim: { id: lote.loteId, claimToken: lote.claimToken },
         });
+        totalItensPorItem.set(item.id, totalItens);
         await updateItem(connection, lote, item.id, {
           estado: "hospitalar_persistido",
           fase: "processar_hospitalares",
+          totalItens,
         });
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.message === "LOTE_LEASE_PERDIDO") throw err;
+        console.warn("[xml-importacao] falha ao publicar hospitalar", {
+          loteId: lote.loteId,
+          itemId: item.id,
+          erroCodigo: "PUBLICACAO_HOSPITALAR_FALHOU",
+        });
         await updateItem(connection, lote, item.id, {
           estado: "erro",
           fase: "processar_hospitalares",
@@ -541,6 +685,7 @@ async function executar(lote: LoteClaim): Promise<void> {
       }
     }
 
+    await atualizarProgressoArquivosLote(connection, lote, 55);
     await touch(connection, lote, "materializar_contas");
     await syncContaConvenioFromFaturamentoTiss({
       estabelecimentoId: lote.estabelecimentoId,
@@ -554,6 +699,7 @@ async function executar(lote: LoteClaim): Promise<void> {
         fase: "materializar_contas",
       });
     }
+    await atualizarProgressoArquivosLote(connection, lote, 85);
 
     await touch(connection, lote, "processar_honorarios");
     const arquivoHospitalIdsPermitidos = hospitalares.map(
@@ -562,16 +708,7 @@ async function executar(lote: LoteClaim): Promise<void> {
     for (const { item } of honorarios) {
       try {
         await touch(connection, lote, "processar_honorarios");
-        const xml = await lerXmlImportacaoProtegido(
-          {
-            loteId: lote.loteId,
-            estabelecimentoId: lote.estabelecimentoId,
-            convenioId: lote.convenioId,
-            arquivoId: item.arquivoId,
-          },
-          item.storageKey
-        );
-        validarManifestoDoItem(item, xml);
+        const xml = await lerXmlItem(item);
         const result = await rotearEnvioXmlParaContextoMedico(
           {
             id: item.arquivoId,
@@ -590,12 +727,25 @@ async function executar(lote: LoteClaim): Promise<void> {
         );
         if (result.destino !== "contexto_informativo")
           throw new Error("NOT_MEDICAL_XML");
+        const totalHonorariosItem = result.indexadas + result.jaIndexadas;
         await updateItem(connection, lote, item.id, {
           estado: "honorario_indexado",
           fase: "processar_honorarios",
+          totalItens: totalHonorariosItem,
         });
-        await atualizarArquivoStatus(lote, item.arquivoId, "processado");
-      } catch {
+        await atualizarArquivoStatus(
+          lote,
+          item.arquivoId,
+          "processado",
+          totalHonorariosItem
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message === "LOTE_LEASE_PERDIDO") throw err;
+        console.warn("[xml-importacao] falha ao associar honorarios", {
+          loteId: lote.loteId,
+          itemId: item.id,
+          erroCodigo: "ASSOCIACAO_MEDICA_NAO_SEGURA",
+        });
         await updateItem(connection, lote, item.id, {
           estado: "bloqueado",
           fase: "processar_honorarios",
@@ -612,50 +762,142 @@ async function executar(lote: LoteClaim): Promise<void> {
         estado: "concluido",
         fase: "finalizar",
       });
-      await atualizarArquivoStatus(lote, item.arquivoId, "processado");
+      await atualizarArquivoStatus(
+        lote,
+        item.arquivoId,
+        "processado",
+        totalItensPorItem.get(item.id)
+      );
     }
     for (const { item } of honorarios) {
       await finalizarHonorario(connection, lote, item.id);
     }
+    await touch(connection, lote, "finalizar");
     await analisarContasMaterializadasDoLote(
       connection,
       lote,
       arquivoHospitalIdsPermitidos
     );
+    await touch(connection, lote, "finalizar");
     await finalize(lote);
   } finally {
+    xmlCache.clear();
     connection.release();
   }
 }
 
-/** Executa um lote por vez; pode ser chamado pela rota após armazenar e por um timer de retomada. */
-export async function processarProximoLoteXmlImportacao(): Promise<void> {
-  if (processing) return;
+async function existeLotePendenteXml(): Promise<boolean> {
+  const pool = await getRawPool();
+  if (!pool) return false;
+  const [rows] = await pool.query<SqlRow[]>(
+    `SELECT id FROM xml_importacao_lotes
+     WHERE (
+       (estado='enfileirado' AND (proxima_tentativa_em IS NULL OR proxima_tentativa_em <= NOW()))
+       OR (estado='processando' AND lease_expires_at < NOW())
+     )
+     LIMIT 1`
+  );
+  return rows.length > 0;
+}
+
+/** Drena os lotes XML prontos na fila, respeitando o limite opcional de janela HTTP. */
+export async function drenarFilaLotesXmlImportacao(options?: {
+  maxDurationMs?: number;
+}): Promise<{ processados: number; pendenteContinuacao: boolean }> {
+  if (processing) {
+    rerunRequested = true;
+    return { processados: 0, pendenteContinuacao: false };
+  }
   processing = true;
-  let lote: LoteClaim | null = null;
+  let processados = 0;
+  let pendenteContinuacao = false;
+  const startedAt = Date.now();
+  const maxDurationMs = options?.maxDurationMs ?? 0;
   try {
-    lote = await claimNext();
-    if (lote) await executar(lote);
-  } catch (error) {
-    // O fencing impede que um claimant vencido agende ou altere o lote do novo
-    // worker. Demais falhas são retomáveis e nunca deixam publicação parcial.
-    if (
-      lote &&
-      !(error instanceof Error && error.message === "LOTE_LEASE_PERDIDO")
-    ) {
-      await reagendarLote(
-        lote,
-        "PROCESSAMENTO_INTERROMPIDO",
-        "O processamento será retomado automaticamente com segurança."
-      ).catch(() => undefined);
+    while (true) {
+      rerunRequested = false;
+      let lote: LoteClaim | null = null;
+      try {
+        lote = await claimNext();
+        if (!lote) {
+          if (rerunRequested) continue;
+          break;
+        }
+        await executar(lote);
+        processados++;
+      } catch (error) {
+        const leasePerdido =
+          error instanceof Error && error.message === "LOTE_LEASE_PERDIDO";
+        console.warn("[xml-importacao] lote interrompido", {
+          loteId: lote?.loteId ?? null,
+          leasePerdido,
+          errorName: error instanceof Error ? error.name : "UnknownError",
+        });
+        // O fencing impede que um claimant vencido agende ou altere o lote do novo
+        // worker. Demais falhas são retomáveis e nunca deixam publicação parcial.
+        if (lote && !leasePerdido) {
+          await reagendarLote(
+            lote,
+            "PROCESSAMENTO_INTERROMPIDO",
+            "O processamento será retomado automaticamente com segurança."
+          ).catch(() => undefined);
+        }
+      }
+      if (maxDurationMs > 0 && Date.now() - startedAt >= maxDurationMs) {
+        pendenteContinuacao = await existeLotePendenteXml().catch(() => false);
+        if (pendenteContinuacao) break;
+      }
     }
   } finally {
     processing = false;
   }
+  if (pendenteContinuacao || rerunRequested) {
+    rerunRequested = false;
+    dispararProcessamentoLoteXml();
+  }
+  return { processados, pendenteContinuacao };
 }
 
+/** Drena a fila de lotes XML disponíveis; mantém assinatura compatível com chamadas diretas. */
+export async function processarProximoLoteXmlImportacao(): Promise<void> {
+  await drenarFilaLotesXmlImportacao();
+}
+
+/**
+ * Dispara a drenagem via rota HTTP interna para manter a instância Cloud Run ativa
+ * durante o processamento do lote, com fallback direto caso a rota local não responda.
+ */
 export function dispararProcessamentoLoteXml(): void {
-  void processarProximoLoteXmlImportacao();
+  if (processing) {
+    rerunRequested = true;
+    return;
+  }
+  let secret: string;
+  try {
+    secret = resolveInternalProcessingSecret();
+  } catch {
+    void drenarFilaLotesXmlImportacao();
+    return;
+  }
+  const port = process.env.PORT || "3000";
+  void fetch(
+    `http://localhost:${port}/api/internal/xml-importacoes/processar`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ secret }),
+      signal: AbortSignal.timeout(MAX_HTTP_DRAIN_MS + 60_000),
+    }
+  )
+    .then(async res => {
+      await res.body?.cancel().catch(() => undefined);
+      if (!res.ok) {
+        await drenarFilaLotesXmlImportacao();
+      }
+    })
+    .catch(() => {
+      void drenarFilaLotesXmlImportacao();
+    });
 }
 
 /**
@@ -664,10 +906,15 @@ export function dispararProcessamentoLoteXml(): void {
  * lote algum quando não há trabalho pendente.
  */
 export function initializeXmlImportacaoLoteWorker(): void {
-  void processarProximoLoteXmlImportacao();
-  const timer = setInterval(
-    () => void processarProximoLoteXmlImportacao(),
-    60_000
-  );
+  const retomarSePendente = () => {
+    void existeLotePendenteXml()
+      .then(pendente => {
+        if (pendente) dispararProcessamentoLoteXml();
+      })
+      .catch(() => undefined);
+  };
+  const startupTimer = setTimeout(retomarSePendente, 2_000);
+  startupTimer.unref();
+  const timer = setInterval(retomarSePendente, 60_000);
   timer.unref();
 }
