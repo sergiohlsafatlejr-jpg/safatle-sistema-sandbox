@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ execute: vi.fn(), getDb: vi.fn(), rawPool: vi.fn(), llm: vi.fn() }));
@@ -128,20 +127,18 @@ describe("contagens de decisão somente para exibição", () => {
   }
 });
 
-// Hashes capturados dos SELECTs da base 7cd6976e2a022013b4b759a799a32eb019b7af93.
-// Excluir só as três novas projeções deve reproduzir os SELECTs legados, inclusive COUNT/KPIs.
-const legacySqlHashes: Record<Agrupamento, string[]> = {
-  guia: ["84cde4fad0d0ec8dd9a8b600a056f5335eb05a97f304d64794ab234254f4d3e3", "f8eaf238f1db72db998f6c484969f0d7c2d4cb9c130557e98b960b4edca61838", "dbccbe9bef7698af874c2e4f504f6f91fae95eec963f1cd780509a597ac1f4c8"],
-  item: ["f3065d16fc3cc8c002dda29519c70cfe564a64b947d46c8048cb3792b9636441", "881c37bf1e1dc284127953c6100e9fab67b43e9af1e1fe6e83acf0e7fec75b03", "dbccbe9bef7698af874c2e4f504f6f91fae95eec963f1cd780509a597ac1f4c8"],
-  motivo: ["899d166356b4f01d0bc05de2816b6cb412f83ff22f595c01b6dc12e6bdf9038e", "33cd081e0a7cc167386cf040e49a72b05d329e12d01b858b8f3109b4416eff05", "dbccbe9bef7698af874c2e4f504f6f91fae95eec963f1cd780509a597ac1f4c8"],
-};
-describe("SQL legado preservado", () => {
-  it.each(agrupamentos)("%s: somente três projeções adicionais, sem alterar recorte, joins ou status", async agrupamento => {
+describe("SQL do demonstrativo preservando recorte, joins e projeções de aceite/decisão", () => {
+  it.each(agrupamentos)("%s: mantém recorte por estabelecimento, contagens de decisão e expressão unificada de aceite", async agrupamento => {
     await itensGlosadosDemonstrativo({ ...scope, agrupamento, decisaoAnalise: "aceitar" });
-    const hashes = queries().map(text => createHash("sha256").update(text
-      .replace(/^\s*SUM\(CASE[^\n]+\) as qtd(?:DecisaoRecursar|DecisaoAceitar|SemDecisao),\n/gm, "")
-      .replace(/\s+/g, " ").trim()).digest("hex"));
-    expect(hashes).toEqual(legacySqlHashes[agrupamento]);
     expect(queries()).toHaveLength(3);
+    for (const sql of queries()) {
+      expect(sql).toContain("d.estabelecimentoId = 7");
+      expect(sql).toContain("d.convenio_id = 8");
+      expect(sql).toContain("AND d.classificacao_glosa = 'aceitar'");
+      expect(sql).toContain("COALESCE(d.glosa_aceita, 0) = 1 OR COALESCE(d.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar')");
+    }
+    expect(queries()[0]).toContain("qtdDecisaoRecursar");
+    expect(queries()[0]).toContain("qtdDecisaoAceitar");
+    expect(queries()[0]).toContain("qtdSemDecisao");
   });
 });

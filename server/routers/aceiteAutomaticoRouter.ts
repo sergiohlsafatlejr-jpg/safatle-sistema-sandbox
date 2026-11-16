@@ -193,10 +193,13 @@ export const aceiteAutomaticoRouter = router({
         const sqlDemo = `
           UPDATE demonstrativo 
           SET glosa_aceita = 1, 
-              glosa_aceita_por = '${usuario.replace(/'/g, "''")} (Auto: ${padrao.codigoGlosa})', 
+              glosa_aceita_por = '${usuario.replace(/'/g, "''")} (Aceite Auto: ${padrao.codigoGlosa.replace(/'/g, "''")})',
               glosa_aceita_em = NOW(),
+              classificacao_glosa = 'aceitar',
+              motivo_aceite = COALESCE(NULLIF(TRIM(motivo_aceite), ''), '${(padrao.motivoAceite || `${usuario} (Aceite Auto: ${padrao.codigoGlosa})`).replace(/'/g, "''")}'),
+              data_aceite = COALESCE(data_aceite, NOW()),
               valor_recurso = 0,
-              recurso_status = 'sem_recurso'
+              recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
           WHERE ${condicoesDemonstrativo}
             AND (glosa_aceita IS NULL OR glosa_aceita = 0)
             AND valor_glosa > 0

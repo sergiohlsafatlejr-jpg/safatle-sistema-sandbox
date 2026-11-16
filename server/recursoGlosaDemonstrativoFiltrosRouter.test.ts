@@ -2,19 +2,28 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrpcContext } from "./_core/context";
 import { MAX_RECEBIMENTO_IDS_DEMONSTRATIVO } from "../shared/recursoGlosaDemonstrativoFiltros";
 
-const { service } = vi.hoisted(() => ({ service: {
-  conveniosDemonstrativo: vi.fn(),
-  datasPagamentoDemonstrativo: vi.fn(),
-  itensGlosadosDemonstrativo: vi.fn(),
-  itensGlosadosDetalheGuiaDemonstrativo: vi.fn(),
-  itensGlosadosDetalhePorItemDemonstrativo: vi.fn(),
-  itensGlosadosDetalhePorMotivoDemonstrativo: vi.fn(),
-  replicarJustificativasDemonstrativo: vi.fn(),
-  marcarGlosaAceitaEmLoteDemonstrativo: vi.fn(),
-  gerarJustificativasIADemonstrativo: vi.fn(),
-} }));
+const { service, permissoes } = vi.hoisted(() => ({
+  service: {
+    conveniosDemonstrativo: vi.fn(),
+    datasPagamentoDemonstrativo: vi.fn(),
+    itensGlosadosDemonstrativo: vi.fn(),
+    itensGlosadosDetalheGuiaDemonstrativo: vi.fn(),
+    itensGlosadosDetalhePorItemDemonstrativo: vi.fn(),
+    itensGlosadosDetalhePorMotivoDemonstrativo: vi.fn(),
+    replicarJustificativasDemonstrativo: vi.fn(),
+    marcarGlosaAceitaDemonstrativo: vi.fn(),
+    marcarGlosaAceitaEmLoteDemonstrativo: vi.fn(),
+    gerarJustificativasIADemonstrativo: vi.fn(),
+    colocarEmAceiteAutomaticoDemonstrativo: vi.fn(),
+    verificarGuiaFinalizadaECriarRecursos: vi.fn(),
+  },
+  permissoes: {
+    exigirAcessoEstabelecimento: vi.fn(),
+  },
+}));
 
 vi.mock("./faturamentoUnificadoService", () => service);
+vi.mock("./recursoGlosaPermissions", () => permissoes);
 
 import { faturamentoUnificadoRouter } from "./routers/faturamentoUnificadoRouter";
 
@@ -158,6 +167,82 @@ describe("contratos de filtros das rotas Recurso Glosa Demonstrativo", () => {
       item: "4030",
       codigoGlosa: "100",
       justificativa: "Justificativa",
+    });
+  });
+
+  it("colocarEmAceiteAutomaticoDemonstrativo exige permissão de edição, encaminha escopo e verifica guia quando informada", async () => {
+    service.colocarEmAceiteAutomaticoDemonstrativo.mockResolvedValueOnce({
+      success: true,
+      itensMarcados: 2,
+      itensAdicionaisMarcados: 0,
+      regrasCriadas: 1,
+      regrasExistentes: 0,
+      itensSemCodigo: 0,
+    });
+
+    const api = caller();
+    const res = await api.colocarEmAceiteAutomaticoDemonstrativo({
+      estabelecimentoId: 7,
+      recebimentoIds: [11, 12],
+      escopoConvenio: "por_convenio",
+      motivoAceite: "Glosa contratual",
+      aplicarNosDemaisPendentes: true,
+      guia: "273757970",
+    });
+
+    expect(permissoes.exigirAcessoEstabelecimento).toHaveBeenCalledWith(1, 7, "editar");
+    expect(service.colocarEmAceiteAutomaticoDemonstrativo).toHaveBeenCalledWith({
+      estabelecimentoId: 7,
+      recebimentoIds: [11, 12],
+      usuario: "Admin Test",
+      userId: 1,
+      escopoConvenio: "por_convenio",
+      motivoAceite: "Glosa contratual",
+      aplicarNosDemaisPendentes: true,
+    });
+    expect(service.verificarGuiaFinalizadaECriarRecursos).toHaveBeenCalledWith({
+      estabelecimentoId: 7,
+      guia: "273757970",
+      userId: 1,
+    });
+    expect(res.itensMarcados).toBe(2);
+  });
+
+  it("colocarEmAceiteAutomaticoDemonstrativo rejeita lista vazia de recebimentoIds", async () => {
+    const api = caller();
+    await expect(
+      api.colocarEmAceiteAutomaticoDemonstrativo({
+        estabelecimentoId: 7,
+        recebimentoIds: [],
+      }),
+    ).rejects.toThrow();
+    expect(service.colocarEmAceiteAutomaticoDemonstrativo).not.toHaveBeenCalled();
+  });
+
+  it("marcarGlosaAceitaDemonstrativo exige permissão e repassa estabelecimentoId e guia para reversão", async () => {
+    service.marcarGlosaAceitaDemonstrativo.mockResolvedValueOnce({ success: true });
+
+    const api = caller();
+    await api.marcarGlosaAceitaDemonstrativo({
+      recebimentoId: 501,
+      aceita: false,
+      fonte: "demo",
+      estabelecimentoId: 7,
+      guia: "273757970",
+    });
+
+    expect(permissoes.exigirAcessoEstabelecimento).toHaveBeenCalledWith(1, 7, "editar");
+    expect(service.marcarGlosaAceitaDemonstrativo).toHaveBeenCalledWith(
+      501,
+      false,
+      "Admin Test",
+      "demo",
+      7,
+    );
+    expect(service.verificarGuiaFinalizadaECriarRecursos).toHaveBeenCalledWith({
+      estabelecimentoId: 7,
+      guia: "273757970",
+      userId: 1,
     });
   });
 });

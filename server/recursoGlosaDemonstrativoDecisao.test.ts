@@ -47,15 +47,32 @@ const outside = [
 function syntheticExecute(q: unknown) {
   const text = sqlText(q);
   const decision = text.match(/AND d\.classificacao_glosa = '(recursar|aceitar)'/)?.[1];
+  const incluiDecisaoAceite = text.includes("COALESCE(d.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar')");
   const rows = [...fixtures, ...outside].filter(r => r.estabelecimentoId === 7 && r.convenioId === 8
     && ["2026-02", "2026-03"].includes(r.pagamento.slice(0, 7))
     && ["2026-02-03", "2026-03-04"].includes(r.pagamento)
-    && Number(r.valorGlosa) > 0 && (!decision || r.classificacaoGlosa === decision));
+    && Number(r.valorGlosa) > 0 && (!decision || r.classificacaoGlosa === decision))
+    .map(r => {
+      const aceitaPorDecisao = incluiDecisaoAceite && (r.classificacaoGlosa === "aceitar" || r.classificacaoGlosa === "auto_aceitar");
+      const glosaAceita = r.glosaAceita === 1 || aceitaPorDecisao ? 1 : 0;
+      return {
+        ...r,
+        glosaAceita,
+        valorRecurso: glosaAceita ? "0" : r.valorRecurso,
+      };
+    });
+  const totalValorAceite = rows.reduce((acc, r) => acc + (r.glosaAceita ? Number(r.valorGlosa) : 0), 0);
+  const totalValorNaoTrabalhado = rows.reduce((acc, r) => acc + (r.glosaAceita ? 0 : Number(r.valorGlosa)), 0);
+  const totalItensAnalisados = rows.filter(r => r.glosaAceita === 1).length;
   if (text.includes("as totalItens,")) return [[{ totalItens: rows.length, totalGuias: rows.length ? 1 : 0,
     totalValorFaturado: rows.length * 20, totalValorPago: rows.length * 10, totalValorGlosa: rows.length * 10,
-    totalValorRecurso: 0, totalValorAceite: 0, totalValorNaoTrabalhado: rows.length * 10, totalItensAnalisados: 0 }]];
+    totalValorRecurso: 0, totalValorAceite, totalValorNaoTrabalhado, totalItensAnalisados }]];
   if (text.startsWith("SELECT COUNT(DISTINCT")) return [[{ total: rows.length ? 1 : 0 }]];
-  if (text.includes("GROUP BY u.guia")) return [[{ guia: "G-1", itensGlosados: rows.length, valorGlosa: rows.length * 10, statusRecurso: "Pendente" }]];
+  if (text.includes("GROUP BY u.guia")) return [[{
+    guia: "G-1", itensGlosados: rows.length, valorGlosa: rows.length * 10,
+    valorRecursado: totalValorNaoTrabalhado, valorGlosaAceita: totalValorAceite,
+    statusRecurso: totalItensAnalisados === 0 ? "Pendente" : totalItensAnalisados === rows.length ? "Finalizado" : "Iniciado",
+  }]];
   return [rows];
 }
 
@@ -98,7 +115,6 @@ describe("predicado coeso em lista/COUNT/KPIs e três detalhes", () => {
         expect(text).toContain("IN ('2026-02', '2026-03')");
         expect(text).toContain("IN ('2026-02-03', '2026-03-04')");
         expect(text).toContain("LIKE '%O''X%'");
-        expect(text).not.toContain("auto_");
         if (decisaoAnalise) expect(text).toContain(`AND d.classificacao_glosa = '${decisaoAnalise}'`);
         else expect(text).not.toContain("AND d.classificacao_glosa");
         // O join operacional legado não é identidade da decisão nem foi deduplicado.
@@ -108,7 +124,7 @@ describe("predicado coeso em lista/COUNT/KPIs e três detalhes", () => {
     });
   }
   for (const read of details) {
-    it.each(decisions)(`${read.name}: mesmo filtro, PK e projeção raw para %s`, async decisaoAnalise => {
+    it.each(decisions)(`${read.name}: mesmo filtro, PK e projeção para %s`, async decisaoAnalise => {
       mocks.execute.mockImplementation(syntheticExecute);
       const rows = await read.run({ decisaoAnalise });
       expect(rows.map((r: any) => r.id)).toEqual(decisaoAnalise === "recursar" ? [11, 16] : decisaoAnalise === "aceitar" ? [12] : [11, 12, 13, 14, 15, 16]);
@@ -117,23 +133,42 @@ describe("predicado coeso em lista/COUNT/KPIs e três detalhes", () => {
       expect(queries()[0]).toContain("d.id, 'demo' as fonte");
       expect(queries()[0]).not.toMatch(/\b(DISTINCT|MAX\(|recursosGlosa|faturamento_tiss|recebimentos_excel)\b/);
       for (const r of rows) {
-        expect(r).toMatchObject({ justificativa: null, glosaAceita: false, valorRecurso: 10, valorGlosa: 10, valorPago: 10, valorFaturado: 20 });
+        const ehAceite = r.classificacaoGlosa === "aceitar" || r.classificacaoGlosa === "auto_aceitar";
+        expect(r).toMatchObject({
+          justificativa: null,
+          glosaAceita: ehAceite,
+          valorRecurso: ehAceite ? 0 : 10,
+          valorGlosa: 10,
+          valorPago: 10,
+          valorFaturado: 20,
+        });
         expect(r.classificacaoMotivo).toBe(fixtures.find(f => f.id === r.id)!.classificacaoMotivo);
       }
-      if (decisaoAnalise === "aceitar") expect(rows[0]).toMatchObject({ motivoAceite: "Motivo registrado", dataAceite: "2026-11-13", glosaAceita: false });
+      if (decisaoAnalise === "aceitar") expect(rows[0]).toMatchObject({ motivoAceite: "Motivo registrado", dataAceite: "2026-11-13", glosaAceita: true, valorRecurso: 0 });
     });
   }
-  it.each(decisions)("KPIs operacionais não convertem decisão %s em recurso ou aceite financeiro", async decisaoAnalise => {
+  it.each(decisions)("cabeçalho e KPIs levam decisão aceitar/auto_aceitar para glosa aceita e valor recurso zero (%s)", async decisaoAnalise => {
     mocks.execute.mockImplementation(syntheticExecute);
     const result = await itensGlosadosDemonstrativo({ ...scope, agrupamento: "guia", decisaoAnalise });
     const count = decisaoAnalise === "recursar" ? 2 : decisaoAnalise === "aceitar" ? 1 : 6;
+    const aceiteQtd = decisaoAnalise === "recursar" ? 0 : decisaoAnalise === "aceitar" ? 1 : 2;
     expect(result.total).toBe(1);
-    expect(result.items[0]).toMatchObject({ itensGlosados: count, statusRecurso: "Pendente", valorGlosa: count * 10 });
-    expect(result.resumo).toMatchObject({ totalItens: count, totalValorGlosa: count * 10, totalValorRecurso: 0, totalValorAceite: 0,
-      totalValorNaoTrabalhado: count * 10, totalItensAnalisados: 0, percentualAnalise: 0 });
+    expect(result.items[0]).toMatchObject({
+      itensGlosados: count,
+      valorGlosa: count * 10,
+      valorGlosaAceita: aceiteQtd * 10,
+      valorRecursado: (count - aceiteQtd) * 10,
+    });
+    expect(result.resumo).toMatchObject({
+      totalItens: count,
+      totalValorGlosa: count * 10,
+      totalValorRecurso: 0,
+      totalValorAceite: aceiteQtd * 10,
+      totalValorNaoTrabalhado: (count - aceiteQtd) * 10,
+      totalItensAnalisados: aceiteQtd,
+    });
     const text = queries().join("\n");
-    expect(text).toContain("WHEN d.glosa_aceita = 1 THEN 'aceita'");
-    expect(text).not.toMatch(/WHEN d\.classificacao_glosa/);
+    expect(text).toContain("COALESCE(d.glosa_aceita, 0) = 1 OR COALESCE(d.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar')");
   });
 });
 

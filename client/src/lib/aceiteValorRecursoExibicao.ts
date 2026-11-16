@@ -7,7 +7,7 @@ export function aceiteValorRecursoExibicao(item: {
   // A flag legada pode chegar como boolean, número ou string do driver.
   // Não usar truthiness: em particular, '0' não é aceite operacional.
   const aceiteOperacional = item.glosaAceita === true || item.glosaAceita === 1 || item.glosaAceita === '1';
-  const aceiteDecisao = item.classificacaoGlosa === 'aceitar';
+  const aceiteDecisao = item.classificacaoGlosa === 'aceitar' || item.classificacaoGlosa === 'auto_aceitar';
   const aceita = aceiteDecisao || aceiteOperacional;
   return {
     aceita,

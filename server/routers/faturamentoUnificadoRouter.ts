@@ -957,7 +957,15 @@ export const faturamentoUnificadoRouter = router({
   salvarJustificativaDemonstrativo: protectedProcedure
     .input(z.object({ recebimentoId: z.number(), justificativa: z.string(), fonte: z.string().optional(), estabelecimentoId: z.number().optional(), guia: z.string().optional() }))
     .mutation(async ({ input, ctx }) => {
-      const result = await faturamentoService.salvarJustificativaDemonstrativo(input.recebimentoId, input.justificativa, input.fonte);
+      if (input.estabelecimentoId) {
+        await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      }
+      const result = await faturamentoService.salvarJustificativaDemonstrativo(
+        input.recebimentoId,
+        input.justificativa,
+        input.fonte,
+        input.estabelecimentoId,
+      );
       if (input.estabelecimentoId && input.guia) {
         await faturamentoService.verificarGuiaFinalizadaECriarRecursos({
           estabelecimentoId: input.estabelecimentoId,
@@ -977,7 +985,16 @@ export const faturamentoUnificadoRouter = router({
   marcarGlosaAceitaDemonstrativo: protectedProcedure
     .input(z.object({ recebimentoId: z.number(), aceita: z.boolean(), fonte: z.string().optional(), estabelecimentoId: z.number().optional(), guia: z.string().optional() }))
     .mutation(async ({ input, ctx }) => {
-      const result = await faturamentoService.marcarGlosaAceitaDemonstrativo(input.recebimentoId, input.aceita, ctx.user?.name || ctx.user?.openId || 'desconhecido', input.fonte);
+      if (input.estabelecimentoId) {
+        await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      }
+      const result = await faturamentoService.marcarGlosaAceitaDemonstrativo(
+        input.recebimentoId,
+        input.aceita,
+        ctx.user?.name || ctx.user?.openId || 'desconhecido',
+        input.fonte,
+        input.estabelecimentoId,
+      );
       if (input.estabelecimentoId && input.guia) {
         await faturamentoService.verificarGuiaFinalizadaECriarRecursos({
           estabelecimentoId: input.estabelecimentoId,
@@ -1003,6 +1020,36 @@ export const faturamentoUnificadoRouter = router({
         ctx.user?.name || ctx.user?.openId || 'desconhecido',
         input.estabelecimentoId,
       );
+      if (input.guia) {
+        await faturamentoService.verificarGuiaFinalizadaECriarRecursos({
+          estabelecimentoId: input.estabelecimentoId,
+          guia: input.guia,
+          userId: ctx.user.id,
+        });
+      }
+      return result;
+    }),
+
+  colocarEmAceiteAutomaticoDemonstrativo: protectedProcedure
+    .input(z.object({
+      estabelecimentoId: idPositivoDemonstrativoSchema,
+      recebimentoIds: recebimentoIdsDemonstrativoSchema.refine(ids => ids.length > 0, "Selecione ao menos um item"),
+      escopoConvenio: z.enum(["por_convenio", "todos_convenios"]).default("por_convenio"),
+      motivoAceite: z.string().max(500).optional(),
+      aplicarNosDemaisPendentes: z.boolean().default(false),
+      guia: z.string().optional(),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      const result = await faturamentoService.colocarEmAceiteAutomaticoDemonstrativo({
+        estabelecimentoId: input.estabelecimentoId,
+        recebimentoIds: input.recebimentoIds,
+        usuario: ctx.user?.name || ctx.user?.openId || 'desconhecido',
+        userId: ctx.user.id,
+        escopoConvenio: input.escopoConvenio,
+        motivoAceite: input.motivoAceite,
+        aplicarNosDemaisPendentes: input.aplicarNosDemaisPendentes,
+      });
       if (input.guia) {
         await faturamentoService.verificarGuiaFinalizadaECriarRecursos({
           estabelecimentoId: input.estabelecimentoId,
