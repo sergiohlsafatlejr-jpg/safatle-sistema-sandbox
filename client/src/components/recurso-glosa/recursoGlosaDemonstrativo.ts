@@ -103,3 +103,85 @@ export function idsRecebimentosVisiveis(rows: Array<Pick<RecursoGlosaDetailRow, 
   }
   return [...ids];
 }
+
+export interface AceiteAutomaticoCodigoResumo {
+  codigoGlosa: string;
+  motivoGlosa: string | null;
+  convenioId: number | null;
+  convenioNome: string | null;
+  quantidade: number;
+}
+
+export function isItemAceitoDemonstrativo(row: {
+  glosaAceita?: unknown;
+  classificacaoGlosa?: unknown;
+}): boolean {
+  const aceiteOperacional = row.glosaAceita === true || row.glosaAceita === 1 || row.glosaAceita === "1";
+  const aceiteDecisao = row.classificacaoGlosa === "aceitar" || row.classificacaoGlosa === "auto_aceitar";
+  return aceiteOperacional || aceiteDecisao;
+}
+
+export function extrairCodigoGlosaNumerico(
+  codigoGlosa?: string | null,
+  motivoGlosa?: string | null,
+): string | null {
+  const cod = codigoGlosa?.trim();
+  if (cod) return cod;
+  const match = motivoGlosa?.trim().match(/^(\d+)/);
+  return match ? match[1] : null;
+}
+
+/** Agrupa códigos de glosa únicos dos itens selecionados para prévia do aceite automático. */
+export function resumirCodigosAceiteAutomatico(
+  rows: Array<{
+    codigoGlosa?: string | null;
+    motivoGlosa?: string | null;
+    convenioId?: number | null;
+    convenioNome?: string | null;
+  }>,
+  escopoConvenio: "por_convenio" | "todos_convenios" = "por_convenio",
+): { grupos: AceiteAutomaticoCodigoResumo[]; itensSemCodigo: number } {
+  const mapa = new Map<string, AceiteAutomaticoCodigoResumo>();
+  let itensSemCodigo = 0;
+
+  for (const row of rows) {
+    const codigo = extrairCodigoGlosaNumerico(row.codigoGlosa, row.motivoGlosa);
+    if (!codigo) {
+      itensSemCodigo++;
+      continue;
+    }
+    const convenioId =
+      escopoConvenio === "por_convenio" && Number.isFinite(Number(row.convenioId)) && Number(row.convenioId) > 0
+        ? Number(row.convenioId)
+        : null;
+    const chave = `${codigo}::${convenioId ?? "TODOS"}`;
+    const existente = mapa.get(chave);
+    if (existente) {
+      existente.quantidade++;
+    } else {
+      mapa.set(chave, {
+        codigoGlosa: codigo,
+        motivoGlosa: normalizarTexto(row.motivoGlosa),
+        convenioId,
+        convenioNome: escopoConvenio === "por_convenio" ? normalizarTexto(row.convenioNome) : null,
+        quantidade: 1,
+      });
+    }
+  }
+
+  return { grupos: [...mapa.values()], itensSemCodigo };
+}
+
+/** Filtra um Set de seleção para manter apenas IDs presentes na lista visível. */
+export function reconciliarIdsSelecionados(
+  selecionados: Set<number>,
+  rows: Array<Pick<RecursoGlosaDetailRow, "id">>,
+): Set<number> {
+  if (selecionados.size === 0) return selecionados;
+  const visiveis = new Set(idsRecebimentosVisiveis(rows));
+  const proximo = new Set<number>();
+  for (const id of selecionados) {
+    if (visiveis.has(id)) proximo.add(id);
+  }
+  return proximo;
+}

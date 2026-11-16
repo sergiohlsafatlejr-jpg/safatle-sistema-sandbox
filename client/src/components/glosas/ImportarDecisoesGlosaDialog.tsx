@@ -13,6 +13,7 @@ import {
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import type { ConfirmacaoDecisoesAnalise } from "@/lib/decisaoAnaliseBridge";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import {
@@ -50,7 +51,7 @@ type Props = {
   estabelecimentoId: number | undefined;
   convenios: Array<{ id: number; nome: string }> | undefined;
   convenioInicial?: string;
-  onImportado?: () => void;
+  onImportado?: (confirmacao: ConfirmacaoDecisoesAnalise) => void;
 };
 
 /** Escolhe a aba que contém a coluna "VAMOS RECURSAR?" (prioriza abas "8." / "Oportunidades"). */
@@ -406,7 +407,12 @@ export function ImportarDecisoesGlosaDialog({
       toast.success(
         `${r.aplicados} decisão(ões) importada(s); ${jaAplicados} já aplicada(s) anteriormente.`
       );
-      onImportado?.();
+      onImportado?.({
+        estabelecimentoId: confirmado.payload.estabelecimentoId,
+        convenioId: confirmado.payload.convenioId,
+        aplicados: r.aplicados,
+        jaAplicados: jaAplicados!,
+      });
       // O callback pode desmontar ou trocar o escopo de forma síncrona.
       if (!vigente(geracao)) return;
       invalidar();
@@ -456,12 +462,13 @@ export function ImportarDecisoesGlosaDialog({
           </DialogTitle>
           <DialogDescription>
             Coluna <b>VAMOS RECURSAR?</b>: <b>Sim</b> = Recursar · <b>Não</b> =
-            Glosa Aceita · Avaliar/vazio = ignorado. Recurso usa{" "}
+            Glosa Aceita (classificação) · Avaliar/vazio = ignorado. A orientação de Sim usa{" "}
             <b>Justificativa / Orientação para Recurso</b>; Glosa Aceita usa{" "}
             <b>Sugestão da consultoria</b>, com fallback para Justificativa ou
             motivo padrão. Sugestão e orientação podem compor o motivo da
             classificação. Somente hospital e convênio abaixo delimitam esta
-            importação; os demais filtros da página não são herdados.
+            importação; os demais filtros da página não são herdados. Isso não preenche
+            a defesa, não muda o aceite operacional e não cria, envia ou finaliza recurso.
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 sm:grid-cols-2">
