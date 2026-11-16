@@ -8,6 +8,10 @@ import {
 } from "../../drizzle/schema";
 import { ESTABELECIMENTO_CENTRAL_SAFATLE } from "../hospitalScope";
 import { sanitizarNumeroLoteTiss } from "./cofreCredenciais";
+import {
+  buscarAliasesOperadoraPorRegistroAns,
+  normalizarTextoConvenio,
+} from "../convenioAnsCatalogo";
 
 export interface ResumoGuiaXmlTiss {
   numeroGuia: string;
@@ -261,27 +265,13 @@ export async function identificarERotearXmlTiss(
       }
     }
 
-    // 3. Mapeamento conhecido de Registro ANS das principais operadoras (Unimed Goiânia, IPASGO, CASSI, SulAmérica, Bradesco, Amil)
+    // 3. Mapeamento conhecido de Registro ANS das principais operadoras
     if (!convenioIdDetectado) {
-      const mapaAnsNomes: Record<string, string[]> = {
-        "382876": ["UNIMED GOIANIA", "UNIMED"],
-        "005711": ["BRADESCO"],
-        "5711": ["BRADESCO"],
-        "006246": ["SULAMERICA", "SUL AMERICA"],
-        "6246": ["SULAMERICA", "SUL AMERICA"],
-        "326305": ["AMIL"],
-        "346659": ["CASSI"],
-        "312924": ["SAUDE CAIXA", "CAIXA"],
-        "000000": ["IPASGO"],
-        "417548": ["IPASGO"],
-      };
-      const nomesAlvo = mapaAnsNomes[ansDigitos] || mapaAnsNomes[String(registroAns || "").trim()];
-      if (nomesAlvo) {
+      const nomesAlvo = buscarAliasesOperadoraPorRegistroAns(registroAns || ansDigitos);
+      if (nomesAlvo.length > 0) {
         const convPorNome = todosConvenios.find((c: any) => {
-          const nomeUp = String(c.nome || "")
-            .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "")
-            .toUpperCase();
+          if (c.ativo === "nao") return false;
+          const nomeUp = normalizarTextoConvenio(c.nome);
           return nomesAlvo.some((alvo) => nomeUp.includes(alvo));
         });
         if (convPorNome) convenioIdDetectado = Number(convPorNome.id);

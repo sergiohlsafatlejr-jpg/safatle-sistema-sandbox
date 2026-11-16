@@ -24,6 +24,7 @@ import {
   fabricaTipoAtendimentoEnum,
   estabelecimentos,
   convenios,
+  credenciaisPortais,
   users,
   arquivos,
   faturamentoTiss,
@@ -41,6 +42,12 @@ import { lerContaFabricaBanco, configuracaoFabricaBanco } from "../fabricaBancoO
 import { prepararColecaoBanco, versaoContaBanco, exigirEstadoBanco, hashBanco } from "../fabricaBancoSnapshot";
 import { cadastrarRecepcaoBanco, sincronizarEsteiraBanco, tentarReplayEsteiraBanco } from "../fabricaBancoEsteira";
 import { parseXML } from "../parsers";
+import {
+  buscarAliasesOperadoraPorRegistroAns,
+  nomeContemExpressaoExata,
+  normalizarTextoConvenio,
+  registrosAnsEquivalentes,
+} from "../convenioAnsCatalogo";
 import { parseContaHonorarios } from "../contaHonorariosParser";
 import { criarServicoContaContextoMedicoParaUsuario } from "../contaContextoMedicoDrizzle";
 import { compararContaComPadroes, executarComparacaoESalvar } from "../services/comparadorPadroes";
@@ -139,13 +146,76 @@ function mapTipoAtendimentoParaSetor(tipoAtendimento?: string | null): string {
 }
 
 function normalizarTextoMatch(valor?: string | null): string {
-  return String(valor || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toUpperCase()
-    .replace(/[^A-Z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return normalizarTextoConvenio(valor);
+}
+
+/**
+ * Busca um único convênio elegível pelo Registro ANS do XML:
+ * 1) Match direto em convenios.registroAns ou convenios.codigo
+ * 2) Match via credenciaisPortais.registroAns do hospital/global
+ * 3) Fallback canônico Registro ANS -> operadora para cadastros sem registro_ans preenchido
+ */
+async function buscarConvenioCandidatoPorAns(
+  db: any,
+  hospitalEstabId: number,
+  candidatosHospital: any[],
+  ansRef: string,
+  escolherUnico: (lista: any[]) => any,
+): Promise<any | null> {
+  const ansLimpo = ansRef.replace(/\D/g, "");
+  const porAns = candidatosHospital.filter((c: any) => {
+    const cCod = String(c.codigo || "").trim();
+    return (
+      registrosAnsEquivalentes(c.registroAns, ansRef) ||
+      (cCod && (cCod === ansRef || (ansLimpo && cCod.replace(/\D/g, "") === ansLimpo)))
+    );
+  });
+  if (porAns.length > 0) return escolherUnico(porAns);
+
+  try {
+    const todasCreds = await db.select().from(credenciaisPortais);
+    const convIdsCred = new Set(
+      (todasCreds || [])
+        .filter((cr: any) => {
+          if (cr.ativo === "nao") return false;
+          const mesmoEstab =
+            cr.estabelecimentoId === null ||
+            cr.estabelecimentoId === undefined ||
+            Number(cr.estabelecimentoId) === Number(hospitalEstabId);
+          return mesmoEstab && registrosAnsEquivalentes(cr.registroAns, ansRef);
+        })
+        .map((cr: any) => Number(cr.convenioId))
+        .filter((id: number) => Number.isSafeInteger(id) && id > 0)
+    );
+    if (convIdsCred.size > 0) {
+      const porCred = candidatosHospital.filter((c: any) => convIdsCred.has(Number(c.id)));
+      if (porCred.length > 0) return escolherUnico(porCred);
+    }
+  } catch {
+    // Ignora falha auxiliar caso credenciaisPortais não esteja disponível em mock de teste
+  }
+
+  const aliasesAns = buscarAliasesOperadoraPorRegistroAns(ansRef);
+  if (aliasesAns.length === 0) return null;
+
+  // Nunca associar um convênio que possua registroAns cadastrado diferente do XML.
+  const elegiveisSemConflitoAns = candidatosHospital.filter((c: any) => {
+    const cAns = String(c.registroAns || "").trim();
+    return !cAns || registrosAnsEquivalentes(cAns, ansRef);
+  });
+  for (const alias of aliasesAns) {
+    const porAliasExato = elegiveisSemConflitoAns.filter(
+      (c: any) => normalizarTextoMatch(c.nome) === alias
+    );
+    if (porAliasExato.length > 0) return escolherUnico(porAliasExato);
+  }
+  for (const alias of aliasesAns) {
+    const porAliasExpressao = elegiveisSemConflitoAns.filter((c: any) =>
+      nomeContemExpressaoExata(normalizarTextoMatch(c.nome), alias)
+    );
+    if (porAliasExpressao.length > 0) return escolherUnico(porAliasExpressao);
+  }
+  return null;
 }
 
 async function resolverConvenioDoHospital(
@@ -199,13 +269,10 @@ async function resolverConvenioDoHospital(
     const todosConvenios = await db.select().from(convenios);
     candidatosHospital = (todosConvenios || []).filter(
       (c: any) =>
-        Number(c.estabelecimentoId) === Number(hospitalEstabId) ||
-        c.estabelecimentoId === null ||
-        c.estabelecimentoId === undefined
-    );
-    if (candidatosHospital.length === 0 && Array.isArray(todosConvenios)) {
-      // sem fallback cruzado de convênios entre hospitais
-    } if (false) (true
+        c.ativo !== "nao" &&
+        (Number(c.estabelecimentoId) === Number(hospitalEstabId) ||
+          c.estabelecimentoId === null ||
+          c.estabelecimentoId === undefined)
     );
   } catch {
     candidatosHospital = [];
@@ -237,18 +304,13 @@ async function resolverConvenioDoHospital(
   let escolhido: any = null;
 
   if (ansRef) {
-    const ansLimpo = ansRef.replace(/\D/g, "");
-    const porAns = ordenarPreferenciaHospital(
-      candidatosHospital.filter((c: any) => {
-        const cAns = String(c.registroAns || "").trim();
-        const cCod = String(c.codigo || "").trim();
-        return (
-          (cAns && (cAns === ansRef || (ansLimpo && cAns.replace(/\D/g, "") === ansLimpo))) ||
-          (cCod && (cCod === ansRef || (ansLimpo && cCod.replace(/\D/g, "") === ansLimpo)))
-        );
-      })
+    escolhido = await buscarConvenioCandidatoPorAns(
+      db,
+      hospitalEstabId,
+      candidatosHospital,
+      ansRef,
+      escolherUnico,
     );
-    if (porAns.length > 0) escolhido = escolherUnico(porAns);
   }
 
   if (!escolhido && nomeRef) {
@@ -293,15 +355,6 @@ async function resolverConvenioDoHospital(
     } catch {
       throw new TRPCError({ code: "FORBIDDEN", message: "Convênio não pertence ao hospital da conta." });
     }
-  } if (false && escolhido) {
-    const convValidado = await exigirConvenioDoEstabelecimento(
-      usuarioId,
-      Number(escolhido.id),
-      hospitalEstabId,
-      "editar",
-      connection,
-    );
-    return { id: convValidado.id, nome: convValidado.nome || escolhido.nome };
   }
 
   if (convenioIdInput) {
@@ -315,9 +368,14 @@ async function resolverConvenioDoHospital(
     return { id: convValidado.id, nome: convValidado.nome };
   }
 
+  const ansSanitizado = ansRef.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 20);
+  const detalheAns = ansSanitizado
+    ? ` Registro ANS ${ansSanitizado} não localizado no cadastro de convênios deste hospital — selecione o convênio manualmente ou preencha o Registro ANS no cadastro.`
+    : "";
+
   throw new TRPCError({
     code: "BAD_REQUEST",
-    message: "Não foi possível identificar um convênio autorizado para esta conta.",
+    message: `Não foi possível identificar um convênio autorizado para esta conta.${detalheAns}`,
   });
 }
 
@@ -3011,13 +3069,30 @@ export const fabricaFaturamentoRouter = router({
         if (input.convenioId) {
           await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, hospitalEstabId, "editar", db);
         }
+        const registrosAnsDistintos: string[] = [];
+        for (const p of todosProcs) {
+          const rAns = String(p.registroANS || "").trim();
+          if (!rAns) continue;
+          if (!registrosAnsDistintos.some((existente) => registrosAnsEquivalentes(existente, rAns))) {
+            registrosAnsDistintos.push(rAns);
+          }
+        }
+        if (!input.convenioId && registrosAnsDistintos.length > 1) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              "O arquivo XML contém guias de operadoras/registros ANS distintos no mesmo lote. Separe os lotes ou selecione o convênio manualmente.",
+          });
+        }
+        const registroAnsXml = registrosAnsDistintos[0] || primeiroProcGeral.registroANS || null;
+
         const convenioResolvido = await resolverConvenioDoHospital(
           db,
           usuario.id,
           hospitalEstabId,
           input.convenioId,
           input.convenioNome,
-          primeiroProcGeral.registroANS,
+          registroAnsXml,
           db,
         );
         const convenioIdFinal = convenioResolvido.id;

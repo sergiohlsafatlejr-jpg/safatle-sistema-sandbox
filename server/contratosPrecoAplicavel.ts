@@ -88,6 +88,96 @@ export function selecionarPrecosAplicaveis(
   });
 }
 
+export type LinhaTabelaPrecoConvenio = {
+  id: number;
+  convenioId: number;
+  estabelecimentoId: number | null;
+  tipo: "diarias" | "mat_med" | "taxas" | "procedimentos";
+  procedimentoFonte: string | null;
+  codigo: string;
+  nome: string;
+  valor: string;
+  vigenciaInicio: Date | string;
+  ativo: "sim" | "nao";
+  porte: string | null;
+};
+
+/**
+ * Reconhece exclusivamente ausência das colunas opcionais de procedimentos/portes (0125/0128)
+ * para manter compatibilidade com bancos que ainda não aplicaram essas migrações, sem mascarar outros erros SQL.
+ */
+export function erroColunaOpcionalTabelaPrecoAusente(err: unknown): boolean {
+  let atual: unknown = err;
+  for (let i = 0; i < 4 && atual && typeof atual === "object"; i++) {
+    const e = atual as { code?: unknown; errno?: unknown; message?: unknown; sqlMessage?: unknown; cause?: unknown };
+    const msg = String(e.sqlMessage || e.message || "");
+    if (
+      (e.code === "ER_BAD_FIELD_ERROR" || e.errno === 1054 || /Unknown column/i.test(msg)) &&
+      /Unknown column ['`](?:[a-zA-Z_]+\.)?(?:procedimentoFonte|porte|numeroAuxiliares|tipoBeneficiario|valorPorteAnestesico)['`]/i.test(msg)
+    ) {
+      return true;
+    }
+    atual = e.cause;
+  }
+  return false;
+}
+
+export async function consultarTabelaPrecosAtivaPorConvenio(
+  db: any,
+  params: { convenioId: number; estabelecimentoId: number },
+): Promise<LinhaTabelaPrecoConvenio[]> {
+  const condicao = and(
+    eq(tabelasPreco.convenioId, params.convenioId),
+    eq(tabelasPreco.ativo, "sim"),
+    or(
+      eq(tabelasPreco.estabelecimentoId, params.estabelecimentoId),
+      isNull(tabelasPreco.estabelecimentoId),
+    ),
+  );
+  try {
+    const rows = await db
+      .select({
+        id: tabelasPreco.id,
+        convenioId: tabelasPreco.convenioId,
+        estabelecimentoId: tabelasPreco.estabelecimentoId,
+        tipo: tabelasPreco.tipo,
+        procedimentoFonte: tabelasPreco.procedimentoFonte,
+        codigo: tabelasPreco.codigo,
+        nome: tabelasPreco.nome,
+        valor: tabelasPreco.valor,
+        vigenciaInicio: tabelasPreco.vigenciaInicio,
+        ativo: tabelasPreco.ativo,
+        porte: tabelasPreco.porte,
+      })
+      .from(tabelasPreco)
+      .where(condicao);
+    if (!Array.isArray(rows)) throw new Error("precos_indisponiveis");
+    return rows;
+  } catch (err) {
+    if (!erroColunaOpcionalTabelaPrecoAusente(err)) throw err;
+    const rows = await db
+      .select({
+        id: tabelasPreco.id,
+        convenioId: tabelasPreco.convenioId,
+        estabelecimentoId: tabelasPreco.estabelecimentoId,
+        tipo: tabelasPreco.tipo,
+        codigo: tabelasPreco.codigo,
+        nome: tabelasPreco.nome,
+        valor: tabelasPreco.valor,
+        vigenciaInicio: tabelasPreco.vigenciaInicio,
+        ativo: tabelasPreco.ativo,
+      })
+      .from(tabelasPreco)
+      .where(condicao);
+    if (!Array.isArray(rows)) throw new Error("precos_indisponiveis");
+    return rows.map((row: any) => ({
+      ...row,
+      procedimentoFonte: row?.procedimentoFonte ?? null,
+      porte: row?.porte ?? null,
+    }));
+  }
+}
+
 export async function buscarPrecosAplicaveis(
   db: BancoContratosPreco,
   params: ConsultaPrecoAplicavel,
@@ -95,18 +185,7 @@ export async function buscarPrecosAplicaveis(
   validarConsulta(params);
   const codigos = [...new Set(params.codigos.map(codigo => codigo.trim()).filter(Boolean))];
   if (!codigos.length) return [];
-  const precos = await db.select({
-    id: tabelasPreco.id,
-    convenioId: tabelasPreco.convenioId,
-    estabelecimentoId: tabelasPreco.estabelecimentoId,
-    codigo: tabelasPreco.codigo,
-    nome: tabelasPreco.nome,
-    valor: tabelasPreco.valor,
-    tipo: tabelasPreco.tipo,
-    porte: tabelasPreco.porte,
-    vigenciaInicio: tabelasPreco.vigenciaInicio,
-    ativo: tabelasPreco.ativo,
-  }).from(tabelasPreco).innerJoin(convenios, eq(convenios.id, tabelasPreco.convenioId)).where(and(
+  const condicao = and(
     eq(tabelasPreco.convenioId, params.convenioId),
     eq(convenios.ativo, "sim"),
     or(eq(convenios.estabelecimentoId, params.estabelecimentoId), isNull(convenios.estabelecimentoId)),
@@ -122,11 +201,41 @@ export async function buscarPrecosAplicaveis(
         AND (${contratosConvenios.dataInicio} IS NULL OR ${contratosConvenios.dataInicio} <= ${params.dataReferencia})
         AND (${contratosConvenios.dataFim} IS NULL OR ${contratosConvenios.dataFim} >= ${params.dataReferencia})
     )`,
-  )).orderBy(
+  );
+  const ordenacao = [
     sql`CASE WHEN ${tabelasPreco.estabelecimentoId} = ${params.estabelecimentoId} THEN 0 ELSE 1 END`,
     desc(tabelasPreco.vigenciaInicio),
     desc(tabelasPreco.id),
-  );
+  ];
+  let precos: PrecoAplicavel[];
+  try {
+    precos = await db.select({
+      id: tabelasPreco.id,
+      convenioId: tabelasPreco.convenioId,
+      estabelecimentoId: tabelasPreco.estabelecimentoId,
+      codigo: tabelasPreco.codigo,
+      nome: tabelasPreco.nome,
+      valor: tabelasPreco.valor,
+      tipo: tabelasPreco.tipo,
+      porte: tabelasPreco.porte,
+      vigenciaInicio: tabelasPreco.vigenciaInicio,
+      ativo: tabelasPreco.ativo,
+    }).from(tabelasPreco).innerJoin(convenios, eq(convenios.id, tabelasPreco.convenioId)).where(condicao).orderBy(...ordenacao);
+  } catch (err) {
+    if (!erroColunaOpcionalTabelaPrecoAusente(err)) throw err;
+    const baseRows = await db.select({
+      id: tabelasPreco.id,
+      convenioId: tabelasPreco.convenioId,
+      estabelecimentoId: tabelasPreco.estabelecimentoId,
+      codigo: tabelasPreco.codigo,
+      nome: tabelasPreco.nome,
+      valor: tabelasPreco.valor,
+      tipo: tabelasPreco.tipo,
+      vigenciaInicio: tabelasPreco.vigenciaInicio,
+      ativo: tabelasPreco.ativo,
+    }).from(tabelasPreco).innerJoin(convenios, eq(convenios.id, tabelasPreco.convenioId)).where(condicao).orderBy(...ordenacao);
+    precos = baseRows.map((row: any) => ({ ...row, porte: row?.porte ?? null }));
+  }
   // Nenhum LIMIT antes da seleção: versões repetidas não podem ocultar códigos.
   return selecionarPrecosAplicaveis(precos, params);
 }

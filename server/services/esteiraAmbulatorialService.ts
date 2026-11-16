@@ -1,10 +1,14 @@
 import { TRPCError } from "@trpc/server";
-import { normalizarDataExecucao, selecionarPrecosAplicaveis, type PrecoAplicavel } from "../contratosPrecoAplicavel";
+import {
+  consultarTabelaPrecosAtivaPorConvenio,
+  normalizarDataExecucao,
+  selecionarPrecosAplicaveis,
+  type PrecoAplicavel,
+} from "../contratosPrecoAplicavel";
 import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import {
   itensRegraNegocio,
   regrasNegocio,
-  tabelasPreco,
 } from "../../drizzle/schema";
 import type { ParsedProcedimento } from "../parsers";
 import {
@@ -117,21 +121,10 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
   }
 
   try {
-    const precosRows = await db
-      .select()
-      .from(tabelasPreco)
-      .where(
-        and(
-          eq(tabelasPreco.convenioId, params.convenioId),
-          eq(tabelasPreco.ativo, "sim"),
-          or(
-            eq(tabelasPreco.estabelecimentoId, params.hospitalEstabId),
-            isNull(tabelasPreco.estabelecimentoId)
-          )
-        )
-      );
-
-    if (!Array.isArray(precosRows)) throw new Error("precos_indisponiveis");
+    const precosRows = await consultarTabelaPrecosAtivaPorConvenio(db, {
+      convenioId: params.convenioId,
+      estabelecimentoId: params.hospitalEstabId,
+    });
     for (const row of precosRows) {
       const codBruto = String(row.codigo || "").trim();
       if (!codBruto || !Number.isFinite(Number(row.valor)) || Number(row.valor) <= 0) continue;
@@ -156,7 +149,14 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
   const regrasAtivas: ContextoRegrasConvenioAmbulatorial["regrasAtivas"] = [];
   try {
     const regrasRows = await db
-      .select()
+      .select({
+        id: regrasNegocio.id,
+        nome: regrasNegocio.nome,
+        codigoProcedimentoPrincipal: regrasNegocio.codigoProcedimentoPrincipal,
+        codigoProcedimento: regrasNegocio.codigoProcedimento,
+        tipoVerificacao: regrasNegocio.tipoVerificacao,
+        acaoInconsistencia: regrasNegocio.acaoInconsistencia,
+      })
       .from(regrasNegocio)
       .where(
         and(
@@ -181,7 +181,16 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
       const itensRows =
         regraIds.length > 0
           ? await db
-              .select()
+              .select({
+                regraId: itensRegraNegocio.regraId,
+                codigoItem: itensRegraNegocio.codigoItem,
+                descricaoItem: itensRegraNegocio.descricaoItem,
+                quantidadeMinima: itensRegraNegocio.quantidadeMinima,
+                quantidadeMaxima: itensRegraNegocio.quantidadeMaxima,
+                valorEsperado: itensRegraNegocio.valorEsperado,
+                toleranciaValor: itensRegraNegocio.toleranciaValor,
+                obrigatorio: itensRegraNegocio.obrigatorio,
+              })
               .from(itensRegraNegocio)
               .where(inArray(itensRegraNegocio.regraId, regraIds))
           : [];

@@ -1,7 +1,7 @@
 import { getDb } from "../db";
 import { TRPCError } from "@trpc/server";
-import { normalizarDataExecucao, dataReferenciaUnica, selecionarPrecosAplicaveis } from "../contratosPrecoAplicavel";
-import { contasConvenioItens, contasConvenioResumo, padraoPrecoConvenio, padraoGlosaConvenio, padraoQuantidadeItem, padroesCobranca, logAnaliseComparacao, convenios, tabelasPreco, convenioMapeamento, vinculacaoCodigos } from "../../drizzle/schema";
+import { consultarTabelaPrecosAtivaPorConvenio, normalizarDataExecucao, dataReferenciaUnica, selecionarPrecosAplicaveis } from "../contratosPrecoAplicavel";
+import { contasConvenioItens, contasConvenioResumo, padraoPrecoConvenio, padraoGlosaConvenio, padraoQuantidadeItem, padroesCobranca, logAnaliseComparacao, convenios, convenioMapeamento, vinculacaoCodigos } from "../../drizzle/schema";
 import { eq, and, sql, or, inArray, isNull } from "drizzle-orm";
 import { logger } from "../_core/logger";
 import { ESTABELECIMENTO_CENTRAL_SAFATLE } from "../hospitalScope";
@@ -131,17 +131,10 @@ async function carregarMapaTabelaPrecos({
   };
   if (!convenioId || convenioId <= 0) return vazio;
 
-  const rows = await db.select({
-    id: tabelasPreco.id, convenioId: tabelasPreco.convenioId,
-    estabelecimentoId: tabelasPreco.estabelecimentoId, tipo: tabelasPreco.tipo,
-    procedimentoFonte: tabelasPreco.procedimentoFonte, codigo: tabelasPreco.codigo,
-    nome: tabelasPreco.nome, valor: tabelasPreco.valor, vigenciaInicio: tabelasPreco.vigenciaInicio,
-    ativo: tabelasPreco.ativo, porte: tabelasPreco.porte,
-  }).from(tabelasPreco).where(and(
-    eq(tabelasPreco.convenioId, convenioId), eq(tabelasPreco.ativo, "sim"),
-    or(eq(tabelasPreco.estabelecimentoId, estabelecimentoId), isNull(tabelasPreco.estabelecimentoId)),
-  ));
-  if (!Array.isArray(rows)) throw new Error("precos_indisponiveis");
+  const rows = await consultarTabelaPrecosAtivaPorConvenio(db, {
+    convenioId,
+    estabelecimentoId,
+  });
 
   const tiposValidos = new Set(["diarias", "mat_med", "taxas", "procedimentos"]);
   const itensValidos: ItemTabelaPrecoIndexado[] = [];

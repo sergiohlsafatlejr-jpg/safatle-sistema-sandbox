@@ -197,6 +197,7 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
         } else {
           // Process regular guias (prestadorParaOperadora) com guiasTISS
           const guiasComSequencial = findGuiasComSequencial(result);
+          const registroAnsHeader = extractRegistroAnsHeader(result);
         
           for (const { guia, sequencialTransacao } of guiasComSequencial) {
             const guiaNumero = extractGuiaNumero(guia);
@@ -216,7 +217,7 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
                 pacienteCarteirinha: proc.pacienteCarteirinha || pacienteCarteirinha,
                 pacienteNome: proc.pacienteNome || pacienteNome,
                 codigoPrestadorExecutante: proc.codigoPrestadorExecutante || codigoPrestadorExecutante,
-                registroANS,
+                registroANS: proc.registroANS || registroANS || registroAnsHeader,
                 senha: proc.senha || senha,
                 numeroGuiaOperadora,
                 numeroLote,
@@ -234,7 +235,7 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
                 pacienteCarteirinha: proc.pacienteCarteirinha || pacienteCarteirinha,
                 pacienteNome: proc.pacienteNome || pacienteNome,
                 codigoPrestadorExecutante: proc.codigoPrestadorExecutante || codigoPrestadorExecutante,
-                registroANS,
+                registroANS: proc.registroANS || registroANS || registroAnsHeader,
                 senha: proc.senha || senha,
                 numeroGuiaOperadora,
                 numeroLote,
@@ -806,7 +807,7 @@ function extractGuiaNumero(guia: unknown): string | undefined {
   const record = guia as Record<string, unknown>;
   
   // Try cabecalhoGuia first
-  const cabecalho = record["cabecalhoGuia"] as Record<string, unknown> | undefined;
+  const cabecalho = (record["cabecalhoGuia"] || record["cabecalhoConsulta"]) as Record<string, unknown> | undefined;
   if (cabecalho) {
     const numero = getTextValue(cabecalho["numeroGuiaPrestador"]) || 
                    getTextValue(cabecalho["guiaPrincipal"]);
@@ -834,8 +835,8 @@ function extractDadosGuia(guia: unknown): { registroANS?: string; senha?: string
   let senha: string | undefined;
   let numeroGuiaOperadora: string | undefined;
   
-  // Extract registroANS from cabecalhoGuia
-  const cabecalho = record["cabecalhoGuia"] as Record<string, unknown> | undefined;
+  // Extract registroANS from cabecalhoGuia or cabecalhoConsulta
+  const cabecalho = (record["cabecalhoGuia"] || record["cabecalhoConsulta"]) as Record<string, unknown> | undefined;
   if (cabecalho) {
     registroANS = getTextValue(cabecalho["registroANS"]);
   }
@@ -848,6 +849,37 @@ function extractDadosGuia(guia: unknown): { registroANS?: string; senha?: string
   }
   
   return { registroANS, senha, numeroGuiaOperadora };
+}
+
+function stripXmlNamespace(chave: string): string {
+  const idx = chave.indexOf(":");
+  return (idx >= 0 ? chave.slice(idx + 1) : chave).toLowerCase();
+}
+
+function findKeyCaseInsensitive(
+  obj: Record<string, unknown>,
+  targetLower: string,
+): unknown {
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "$") continue;
+    if (stripXmlNamespace(k) === targetLower) return v;
+  }
+  return undefined;
+}
+
+function extractRegistroAnsHeader(obj: unknown): string | undefined {
+  if (!obj || typeof obj !== "object") return undefined;
+  const record = obj as Record<string, unknown>;
+  const mensagem = (findKeyCaseInsensitive(record, "mensagemtiss") as Record<string, unknown> | undefined) || record;
+  const cabecalho = findKeyCaseInsensitive(mensagem, "cabecalho") as Record<string, unknown> | undefined;
+  if (!cabecalho || typeof cabecalho !== "object") return undefined;
+
+  const destino = findKeyCaseInsensitive(cabecalho, "destino") as Record<string, unknown> | undefined;
+  if (destino && typeof destino === "object") {
+    const ans = getTextValue(findKeyCaseInsensitive(destino, "registroans"));
+    if (ans) return ans;
+  }
+  return getTextValue(findKeyCaseInsensitive(cabecalho, "registroans"));
 }
 
 /**
