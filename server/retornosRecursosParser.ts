@@ -141,8 +141,8 @@ function criarLinha(campos: Campos, posicao: number): RetornoXmlLinha {
     codigoGlosa: validarIdentificador(textoObrigatorio(campos, "codGlosa")),
     valorRecursado: valorRecursado.canonico,
     valorAcatado: valorAcatado.canonico,
-    justificativaPrestador: textoObrigatorio(campos, "justificativaPrestador"),
-    justificativaOperadora: textoObrigatorio(campos, "justificativaOperadora"),
+    justificativaPrestador: textoOpcional(campos, "justificativaPrestador") ?? "",
+    justificativaOperadora: textoOpcional(campos, "justificativaOperadora") ?? "",
   };
 }
 
@@ -152,7 +152,23 @@ function criarLinha(campos: Campos, posicao: number): RetornoXmlLinha {
  * O contrato atual possui cabeçalho único. Por isso, um XML com mais de um recibo é
  * rejeitado em vez de achatar recibos diferentes e perder a chave de origem.
  */
+const VERSOES_CASSI = new Set(["4.01.00"]);
+const VERSOES_TISS_RECURSO = new Set(["4.01.00", "4.03.00"]);
+
+/** Faz o parser estrito de XML TISS RESPOSTA_RECURSO_GLOSA na versão CASSI 4.01.00. */
 export function parseRetornoCassiXml(buffer: Buffer): RetornoXmlDocumento {
+  return parseRetornoXmlComVersoes(buffer, VERSOES_CASSI);
+}
+
+/** Faz o parser de XML TISS RESPOSTA_RECURSO_GLOSA nas versões 4.01.00 (CASSI) e 4.03.00 (Bradesco). */
+export function parseRetornoRecursoTissXml(buffer: Buffer): RetornoXmlDocumento {
+  return parseRetornoXmlComVersoes(buffer, VERSOES_TISS_RECURSO);
+}
+
+function parseRetornoXmlComVersoes(
+  buffer: Buffer,
+  versoesPermitidas: ReadonlySet<string>
+): RetornoXmlDocumento {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) falhar();
   if (buffer.length > RETORNO_XML_MAX_BYTES) throw new Error(ERRO_XML_MUITO_GRANDE);
 
@@ -161,7 +177,12 @@ export function parseRetornoCassiXml(buffer: Buffer): RetornoXmlDocumento {
 
   let xml: string;
   try {
-    xml = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    const prolog = buffer.subarray(0, 200).toString("latin1").trimStart();
+    const declaraLatin1 =
+      /^<\?xml\b[^>]*\bencoding\s*=\s*["']\s*(?:iso-8859-1|latin1|latin-1|windows-1252)\s*["']/i.test(
+        prolog
+      );
+    xml = new TextDecoder(declaraLatin1 ? "latin1" : "utf-8", { fatal: true }).decode(buffer);
   } catch {
     falhar();
   }
@@ -295,7 +316,8 @@ export function parseRetornoCassiXml(buffer: Buffer): RetornoXmlDocumento {
 
   if (recibos > 1) throw new Error(ERRO_MULTIPLOS_RECIBOS);
   if (falhou || pilha.length !== 0 || !encontrouRaiz || !camposRecibo) falhar();
-  if (textoObrigatorio(camposCabecalho, "Padrao") !== "4.01.00") falhar();
+  const padrao = textoObrigatorio(camposCabecalho, "Padrao");
+  if (!versoesPermitidas.has(padrao)) falhar();
   if (textoObrigatorio(camposCabecalho, "tipoTransacao") !== "RESPOSTA_RECURSO_GLOSA") falhar();
   if (linhas.length === 0 || linhas.length > RETORNO_XML_MAX_ITENS) falhar();
 
@@ -326,7 +348,7 @@ export function parseRetornoCassiXml(buffer: Buffer): RetornoXmlDocumento {
 
   return {
     formato: RETORNO_FORMATO,
-    versaoTiss: "4.01.00",
+    versaoTiss: padrao,
     registroAns,
     codigoPrestador: validarIdentificador(textoObrigatorio(camposRecibo, "codigoPrestador")),
     numeroLote: validarIdentificador(textoObrigatorio(camposRecibo, "numeroLote")),

@@ -544,8 +544,8 @@ export class RoboUnimed extends RoboBase {
 
     const lotesComTransmissaoPossivel = new Set<number>();
     try {
-      const isProducaoNode = process.env.NODE_ENV === "production";
-      await this.iniciarBrowser(isProducaoNode);
+      // Usa resolverModoHeadless (em produção sem UI; em dev local visível)
+      await this.iniciarBrowser(this.resolverModoHeadless());
       if (!this.page) throw new Error("Página não iniciada");
       await this.definirContextoPortal("UNIMED", credenciais);
 
@@ -818,7 +818,7 @@ export class RoboUnimed extends RoboBase {
     try {
       // 1. Iniciar navegador (Headless = false para você ver o robô agir na tela durante o dev)
       const isProducao = process.env.NODE_ENV === "production";
-      await this.iniciarBrowser(!isProducao);
+      await this.iniciarBrowser(this.resolverModoHeadless());
       if (!this.page) throw new Error("Página não iniciada");
       await this.definirContextoPortal("UNIMED", credenciais);
 

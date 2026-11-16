@@ -30,7 +30,7 @@ import {
   lerArquivoRetorno,
   salvarArquivoRetorno,
 } from "./retornosRecursosStorage";
-import { parseRetornoCassiXml } from "./retornosRecursosParser";
+import { parseRetornoRecursoTissXml } from "./retornosRecursosParser";
 import {
   chaveEstavelDemonstrativo,
   sugerirVinculoRetorno,
@@ -490,7 +490,7 @@ async function retornosExigirEscopo(
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toUpperCase();
-  if (!identidade.includes("CASSI"))
+  if (!identidade.includes("CASSI") && !identidade.includes("BRADESCO"))
     erro(
       "BAD_REQUEST",
       "Selecione o convênio CASSI cadastrado para este estabelecimento."
@@ -921,7 +921,7 @@ export async function retornosPrever(
       input.conteudoBase64,
       RETORNO_XML_MAX_BYTES
     );
-    const documento = parseRetornoCassiXml(buffer);
+    const documento = parseRetornoRecursoTissXml(buffer);
     validarDocumento(documento);
     await retornosExigirDocumentoCassi(escopo, documento);
     const arquivoHash = sha256(buffer);
@@ -1013,7 +1013,7 @@ export async function retornosImportar(
       input.conteudoBase64,
       RETORNO_XML_MAX_BYTES
     );
-    const documento = parseRetornoCassiXml(buffer);
+    const documento = parseRetornoRecursoTissXml(buffer);
     validarDocumento(documento);
     await retornosExigirDocumentoCassi(escopo, documento);
     const arquivoHash = sha256(buffer);

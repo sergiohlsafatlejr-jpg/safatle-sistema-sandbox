@@ -57,11 +57,12 @@ function lerXmlLocal(arquivo: File): Promise<{ conteudoBase64: string; texto: st
 }
 
 function ehCassi(convenio: { nome?: string | null; codigo?: string | null }): boolean {
-  return `${convenio.nome ?? ""} ${convenio.codigo ?? ""}`
+  const identidade = `${convenio.nome ?? ""} ${convenio.codigo ?? ""}`
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toUpperCase()
-    .includes("CASSI");
+    .trim();
+  return identidade.includes("CASSI") || identidade.includes("BRADESCO");
 }
 
 function rotuloOrigem(origem: RetornoOrigem): string {
@@ -211,7 +212,7 @@ export default function RetornosRecursos() {
 
   const gerarPrevia = async () => {
     if (!escopo || !arquivoXml || !conteudoBase64) {
-      toast.error("Selecione unidade, convênio CASSI e um XML antes de gerar a prévia.");
+      toast.error("Selecione unidade, convênio e um XML antes de gerar a prévia.");
       return;
     }
     const erro = validarArquivoRetornoXml(arquivoXml);
@@ -378,7 +379,7 @@ export default function RetornosRecursos() {
     return (
       <DashboardLayout>
         <div className="space-y-6">
-          <div><h1 className="text-2xl font-bold">Retornos de Recursos CASSI</h1><p className="text-muted-foreground">Importação e revisão de respostas de recursos.</p></div>
+          <div><h1 className="text-2xl font-bold">Retornos de Recursos (CASSI / Bradesco)</h1><p className="text-muted-foreground">Importação e revisão de respostas de recursos.</p></div>
           <Card><CardContent className="flex gap-3 p-6 text-sm text-muted-foreground"><ShieldAlert className="h-5 w-5 shrink-0 text-amber-600" /><span>Selecione uma unidade específica para consultar ou importar retornos. Esta tela não opera no contexto de todos os estabelecimentos.</span></CardContent></Card>
         </div>
       </DashboardLayout>
@@ -390,23 +391,23 @@ export default function RetornosRecursos() {
       <div className="space-y-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div>
-            <h1 className="text-2xl font-bold">Retornos de Recursos CASSI</h1>
+            <h1 className="text-2xl font-bold">Retornos de Recursos (CASSI / Bradesco)</h1>
             <p className="text-muted-foreground">Importe a resposta XML, revise vínculos e registre recebimentos em ledger separado.</p>
           </div>
           <Badge variant="outline" className="w-fit">Unidade: {estabelecimentoAtual?.nome}</Badge>
         </div>
 
         <Card>
-          <CardHeader><CardTitle className="flex items-center gap-2"><FileUp className="h-5 w-5" />Importar resposta CASSI</CardTitle><CardDescription>A prévia lê o XML no navegador e envia apenas o conteúdo para validação. Ela não registra pagamento, aceite nem altera demonstrativos.</CardDescription></CardHeader>
+          <CardHeader><CardTitle className="flex items-center gap-2"><FileUp className="h-5 w-5" />Importar resposta TISS</CardTitle><CardDescription>A prévia lê o XML no navegador e envia apenas o conteúdo para validação. Ela não registra pagamento, aceite nem altera demonstrativos.</CardDescription></CardHeader>
           <CardContent className="space-y-5">
             <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-              <div className="space-y-2"><Label htmlFor="convenio-cassi">Convênio CASSI</Label><Select value={convenioId} onValueChange={setConvenioId} disabled={carregandoConvenios}><SelectTrigger id="convenio-cassi"><SelectValue placeholder={carregandoConvenios ? "Carregando..." : "Selecione o convênio"} /></SelectTrigger><SelectContent>{conveniosCassi.map((convenio) => <SelectItem key={convenio.id} value={String(convenio.id)}>{convenio.nome}{convenio.codigo ? ` (${convenio.codigo})` : ""}</SelectItem>)}</SelectContent></Select>{!carregandoConvenios && conveniosCassi.length === 0 ? <p className="text-xs text-amber-700">Nenhum convênio CASSI ativo foi encontrado para esta unidade.</p> : null}</div>
+              <div className="space-y-2"><Label htmlFor="convenio-cassi">Convênio (CASSI / Bradesco)</Label><Select value={convenioId} onValueChange={setConvenioId} disabled={carregandoConvenios}><SelectTrigger id="convenio-cassi"><SelectValue placeholder={carregandoConvenios ? "Carregando..." : "Selecione o convênio"} /></SelectTrigger><SelectContent>{conveniosCassi.map((convenio) => <SelectItem key={convenio.id} value={String(convenio.id)}>{convenio.nome}{convenio.codigo ? ` (${convenio.codigo})` : ""}</SelectItem>)}</SelectContent></Select>{!carregandoConvenios && conveniosCassi.length === 0 ? <p className="text-xs text-amber-700">Nenhum convênio CASSI ou Bradesco ativo foi encontrado para esta unidade.</p> : null}</div>
               <div className="space-y-2"><Label htmlFor="origem-recurso">Origem do recurso</Label><Select value={origemRecurso} onValueChange={(valor: RetornoOrigem) => { setOrigemRecurso(valor); setLotePortalId(""); }}><SelectTrigger id="origem-recurso"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="externo">Apresentado externamente</SelectItem><SelectItem value="portal">Lote preparado no Portal</SelectItem></SelectContent></Select></div>
               {origemRecurso === "portal" ? <div className="space-y-2 xl:col-span-2"><Label htmlFor="lote-portal">Lote preparado no Portal</Label><Select value={lotePortalId} onValueChange={setLotePortalId} disabled={!escopo || lotesPortalQuery.isLoading}><SelectTrigger id="lote-portal"><SelectValue placeholder={lotesPortalQuery.isLoading ? "Carregando lotes..." : "Selecione o lote"} /></SelectTrigger><SelectContent>{lotesPortal.map((lote) => <SelectItem key={lote.id} value={String(lote.id)}>Lote {lote.numeroLote} · {lote.status}</SelectItem>)}</SelectContent></Select>{escopo && !lotesPortalQuery.isLoading && lotesPortal.length === 0 ? <p className="text-xs text-muted-foreground">Nenhum lote foi encontrado para este convênio.</p> : null}</div> : null}
             </div>
 
             <div className="grid gap-3 lg:grid-cols-[1fr_auto] lg:items-end">
-              <div className="space-y-2"><Label htmlFor="xml-resposta">XML de resposta</Label><Input ref={inputArquivoRef} id="xml-resposta" type="file" accept="application/xml,text/xml,.xml" onChange={(evento) => void tratarSelecaoArquivo(evento)} disabled={!podeOperar || gerandoPrevia || importando} /><p className="text-xs text-muted-foreground">XML CASSI até 2 MB e até 2.000 linhas. O arquivo original será guardado somente após confirmação.</p></div>
+              <div className="space-y-2"><Label htmlFor="xml-resposta">XML de resposta</Label><Input ref={inputArquivoRef} id="xml-resposta" type="file" accept="application/xml,text/xml,.xml" onChange={(evento) => void tratarSelecaoArquivo(evento)} disabled={!podeOperar || gerandoPrevia || importando} /><p className="text-xs text-muted-foreground">XML TISS (CASSI 4.01.00 ou Bradesco 4.03.00) até 2 MB e até 2.000 linhas. O arquivo original será guardado somente após confirmação.</p></div>
               <Button variant="outline" onClick={() => void gerarPrevia()} disabled={!podeOperar || !arquivoXml || !conteudoBase64 || gerandoPrevia || importando}>{gerandoPrevia ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Search className="mr-2 h-4 w-4" />}Gerar prévia</Button>
             </div>
 

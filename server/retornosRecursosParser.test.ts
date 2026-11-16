@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { RETORNO_XML_MAX_BYTES, RETORNO_XML_MAX_ITENS } from "../shared/retornosRecursos";
-import { parseRetornoCassiXml } from "./retornosRecursosParser";
+import {
+  parseRetornoCassiXml,
+  parseRetornoRecursoTissXml,
+} from "./retornosRecursosParser";
 
 type LinhaOverrides = Partial<{
   numeroGuiaPrestador: string;
@@ -104,6 +107,137 @@ function xmlValido(opcoes: { linhas?: string; cabecalho?: Partial<XmlOverrides>;
 function esperarInvalido(buffer: Buffer): void {
   expect(() => parseRetornoCassiXml(buffer)).toThrow("XML de retorno de recurso inválido.");
 }
+
+function xmlBradesco403Valido(versao = "4.03.00"): Buffer {
+  return Buffer.from(
+    `<?xml version="1.0" encoding="UTF-8"?>
+<ans:mensagemTISS xmlns:ans="http://www.ans.gov.br/padroes/tiss/schemas">
+  <ans:cabecalho>
+    <ans:identificacaoTransacao>
+      <ans:tipoTransacao>RESPOSTA_RECURSO_GLOSA</ans:tipoTransacao>
+      <ans:dataRegistroTransacao>2026-10-20</ans:dataRegistroTransacao>
+    </ans:identificacaoTransacao>
+    <ans:Padrao>${versao}</ans:Padrao>
+  </ans:cabecalho>
+  <ans:operadoraParaPrestador>
+    <ans:respostaRecursoGlosa>
+      <ans:reciboGlosa>
+        <ans:registroANS>005711</ans:registroANS>
+        <ans:codigoPrestador>123456</ans:codigoPrestador>
+        <ans:nomeOperadora>BRADESCO SAUDE</ans:nomeOperadora>
+        <ans:objetoRecurso>2</ans:objetoRecurso>
+        <ans:numeroLote>9876</ans:numeroLote>
+        <ans:numeroProtocolo>555111</ans:numeroProtocolo>
+        <ans:numeroGuiaRecGlosaPrestador>REC-BR-1</ans:numeroGuiaRecGlosaPrestador>
+        <ans:numeroGuiaRecGlosaOperadora>OP-BR-1</ans:numeroGuiaRecGlosaOperadora>
+        <ans:dataRecurso>2026-10-01</ans:dataRecurso>
+        <ans:valorTotalRecursado>120.00</ans:valorTotalRecursado>
+        <ans:valorTotalAcatado>80.00</ans:valorTotalAcatado>
+        <ans:opcaoRecurso>
+          <ans:recursoGuia>
+            <ans:respostaGuiaItens>
+              <ans:numeroGuiaPrestador>900123</ans:numeroGuiaPrestador>
+              <ans:numeroGuiaOperadora>OP9001</ans:numeroGuiaOperadora>
+              <ans:dataRealizacao>2026-09-10</ans:dataRealizacao>
+              <ans:dataFim>2026-09-10</ans:dataFim>
+              <ans:procRecurso>
+                <ans:codigoTabela>22</ans:codigoTabela>
+                <ans:codigoProcedimento>30101012</ans:codigoProcedimento>
+              </ans:procRecurso>
+              <ans:codGlosa>1001</ans:codGlosa>
+              <ans:valorRecursado>120.00</ans:valorRecursado>
+              <ans:valorAcatadado>80.00</ans:valorAcatadado>
+              <ans:justificativaPrestador>Procedimento autorizado</ans:justificativaPrestador>
+              <ans:justificativaOperadora>Deferido parcialmente</ans:justificativaOperadora>
+            </ans:respostaGuiaItens>
+          </ans:recursoGuia>
+        </ans:opcaoRecurso>
+      </ans:reciboGlosa>
+    </ans:respostaRecursoGlosa>
+  </ans:operadoraParaPrestador>
+</ans:mensagemTISS>`,
+    "utf8"
+  );
+}
+
+describe("parseRetornoRecursoTissXml", () => {
+  it("aceita XML TISS 4.03.00 do Bradesco com dataFim e sem sequencialItem", () => {
+    const doc = parseRetornoRecursoTissXml(xmlBradesco403Valido("4.03.00"));
+    expect(doc.versaoTiss).toBe("4.03.00");
+    expect(doc.registroAns).toBe("005711");
+    expect(doc.protocoloRecurso).toBe("555111");
+    expect(doc.linhas).toHaveLength(1);
+    expect(doc.linhas[0]?.sequencialItem).toBeNull();
+    expect(doc.linhas[0]?.valorRecursado).toBe("120.00");
+    expect(doc.linhas[0]?.valorAcatado).toBe("80.00");
+  });
+
+  it("aceita XML Bradesco ISO-8859-1 com acentos Latin-1 e sem justificativaOperadora", () => {
+    const isoBody = `<?xml version="1.0" encoding="ISO-8859-1"?>
+<ans:mensagemTISS xmlns:ans="http://www.ans.gov.br/padroes/tiss/schemas">
+  <ans:cabecalho>
+    <ans:identificacaoTransacao>
+      <ans:tipoTransacao>RESPOSTA_RECURSO_GLOSA</ans:tipoTransacao>
+      <ans:dataRegistroTransacao>2026-10-26</ans:dataRegistroTransacao>
+    </ans:identificacaoTransacao>
+    <ans:Padrao>4.03.00</ans:Padrao>
+  </ans:cabecalho>
+  <ans:operadoraParaPrestador>
+    <ans:respostaRecursoGlosa>
+      <ans:reciboGlosa>
+        <ans:registroANS>005711</ans:registroANS>
+        <ans:codigoPrestador>44172</ans:codigoPrestador>
+        <ans:nomeOperadora>BRADESCO</ans:nomeOperadora>
+        <ans:objetoRecurso>2</ans:objetoRecurso>
+        <ans:numeroLote>6996</ans:numeroLote>
+        <ans:numeroProtocolo>340213</ans:numeroProtocolo>
+        <ans:numeroGuiaRecGlosaPrestador>REC-1</ans:numeroGuiaRecGlosaPrestador>
+        <ans:numeroGuiaRecGlosaOperadora>OP-1</ans:numeroGuiaRecGlosaOperadora>
+        <ans:dataRecurso>2025-01-06</ans:dataRecurso>
+        <ans:valorTotalRecursado>100.00</ans:valorTotalRecursado>
+        <ans:valorTotalAcatado>100.00</ans:valorTotalAcatado>
+        <ans:opcaoRecurso>
+          <ans:recursoGuia>
+            <ans:respostaGuiaItens>
+              <ans:numeroGuiaPrestador>24100012166</ans:numeroGuiaPrestador>
+              <ans:numeroGuiaOperadora>OP2410</ans:numeroGuiaOperadora>
+              <ans:dataRealizacao>2024-09-18</ans:dataRealizacao>
+              <ans:dataFim>2024-09-18</ans:dataFim>
+              <ans:procRecurso>
+                <ans:codigoTabela>98</ans:codigoTabela>
+                <ans:codigoProcedimento>84231483</ans:codigoProcedimento>
+              </ans:procRecurso>
+              <ans:codGlosa>1414</ans:codGlosa>
+              <ans:valorRecursado>100.00</ans:valorRecursado>
+              <ans:justificativaPrestador>Revisão após autorização prévia</ans:justificativaPrestador>
+              <ans:valorAcatadado>100.00</ans:valorAcatadado>
+            </ans:respostaGuiaItens>
+          </ans:recursoGuia>
+        </ans:opcaoRecurso>
+      </ans:reciboGlosa>
+    </ans:respostaRecursoGlosa>
+  </ans:operadoraParaPrestador>
+</ans:mensagemTISS>`;
+    const doc = parseRetornoRecursoTissXml(Buffer.from(isoBody, "latin1"));
+    expect(doc.versaoTiss).toBe("4.03.00");
+    expect(doc.linhas[0]?.justificativaPrestador).toBe("Revisão após autorização prévia");
+    expect(doc.linhas[0]?.justificativaOperadora).toBe("");
+  });
+
+  it("aceita XML 4.01.00 da CASSI e recusa versão 4.00.01", () => {
+    const doc401 = parseRetornoRecursoTissXml(xmlBradesco403Valido("4.01.00"));
+    expect(doc401.versaoTiss).toBe("4.01.00");
+    expect(() => parseRetornoRecursoTissXml(xmlBradesco403Valido("4.00.01"))).toThrow(
+      "XML de retorno de recurso inválido."
+    );
+  });
+
+  it("mantém parseRetornoCassiXml restrito à versão 4.01.00", () => {
+    expect(() => parseRetornoCassiXml(xmlBradesco403Valido("4.03.00"))).toThrow(
+      "XML de retorno de recurso inválido."
+    );
+  });
+});
 
 describe("parseRetornoCassiXml", () => {
   it("parseia a estrutura 4.01.00 sintética e normaliza decimais", () => {

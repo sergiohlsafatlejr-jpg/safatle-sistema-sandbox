@@ -59,6 +59,8 @@ export default function CredenciaisPortais() {
   const [urlLogin, setUrlLogin] = useState("");
   const [urlEnvioXml, setUrlEnvioXml] = useState("");
   const [cpfResponsavel, setCpfResponsavel] = useState("");
+  const [codigosReferenciados, setCodigosReferenciados] = useState("");
+  const [operadoraFiltro, setOperadoraFiltro] = useState("");
 
   const salvarMutation = trpc.rpa.salvarCredencial.useMutation({
     onSuccess: () => {
@@ -94,6 +96,8 @@ export default function CredenciaisPortais() {
     setUrlLogin("");
     setUrlEnvioXml("");
     setCpfResponsavel("");
+    setCodigosReferenciados("");
+    setOperadoraFiltro("");
     setIsModalOpen(true);
   };
 
@@ -108,6 +112,19 @@ export default function CredenciaisPortais() {
     setUrlLogin(cred.urlLogin || "");
     setUrlEnvioXml(cred.parametrosExtras?.urlEnvioXml || "");
     setCpfResponsavel(cred.parametrosExtras?.cpf || "");
+    const listaCodigos = Array.isArray(cred.parametrosExtras?.codigosReferenciados)
+      ? cred.parametrosExtras.codigosReferenciados.join(", ")
+      : cred.parametrosExtras?.codigosReferenciados ||
+        cred.parametrosExtras?.codigoReferenciado ||
+        "";
+    setCodigosReferenciados(String(listaCodigos || ""));
+    setOperadoraFiltro(
+      String(
+        cred.parametrosExtras?.operadoraFiltro ||
+          cred.parametrosExtras?.operadora ||
+          ""
+      )
+    );
     setIsModalOpen(true);
   };
 
@@ -146,6 +163,16 @@ export default function CredenciaisPortais() {
       } else if (nomeUp.includes("AMIL") && !urlLogin) {
         setUrlLogin("https://credenciado.amil.com.br/login");
         if (!registroAns) setRegistroAns("326305");
+      } else if (
+        (nomeUp.includes("CAIXA") || nomeUp.includes("SAUDE CAIXA")) &&
+        !urlLogin
+      ) {
+        setUrlLogin("https://autenticacao.saude.caixa.gov.br/");
+        if (!registroAns) setRegistroAns("312924");
+      } else if (nomeUp.includes("ORIZON") && !urlLogin) {
+        setUrlLogin(
+          "https://portalservicos.orizonbrasil.com.br/Orizon.RRG/Prestador/frmListaRecursoGlosaPrestadorRRG.aspx"
+        );
       }
     }
   };
@@ -164,6 +191,19 @@ export default function CredenciaisPortais() {
     const extras: Record<string, any> = {};
     if (urlEnvioXml.trim()) extras.urlEnvioXml = urlEnvioXml.trim();
     if (cpfResponsavel.trim()) extras.cpf = cpfResponsavel.trim();
+    const codigosLimpos = codigosReferenciados
+      .split(/[,;\s]+/)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (codigosLimpos.length === 1) {
+      extras.codigoReferenciado = codigosLimpos[0];
+      extras.codigosReferenciados = codigosLimpos;
+    } else if (codigosLimpos.length > 1) {
+      extras.codigosReferenciados = codigosLimpos;
+    }
+    if (operadoraFiltro.trim()) {
+      extras.operadoraFiltro = operadoraFiltro.trim();
+    }
 
     salvarMutation.mutate({
       id: currentId,
@@ -372,7 +412,7 @@ export default function CredenciaisPortais() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <label className="text-sm font-medium">
-                  Hospital (Estabelecimento)
+                  Hospital (Estabelecimento) *
                 </label>
                 <select
                   className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
@@ -383,7 +423,7 @@ export default function CredenciaisPortais() {
                     )
                   }
                 >
-                  <option value="">Global (Todos os Hospitais)</option>
+                  <option value="">Selecione o Hospital proprietário...</option>
                   {estabelecimentos?.map((e: any) => (
                     <option key={e.id} value={e.id}>
                       {e.nome} {e.cnpj ? `(${e.cnpj})` : ""}
@@ -488,16 +528,37 @@ export default function CredenciaisPortais() {
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-muted-foreground">
-                CPF do Responsável / Código Auxiliar (Opcional — usado em
-                Bradesco/SulAmérica)
-              </label>
-              <Input
-                placeholder="CPF ou código referenciado auxiliar"
-                value={cpfResponsavel}
-                onChange={(e) => setCpfResponsavel(e.target.value)}
-              />
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-muted-foreground">
+                  CPF do Responsável (Opcional — Bradesco / Referenciado)
+                </label>
+                <Input
+                  placeholder="Somente números ou CPF"
+                  value={cpfResponsavel}
+                  onChange={(e) => setCpfResponsavel(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-muted-foreground">
+                  Códigos Referenciados (Opcional — separar por vírgula)
+                </label>
+                <Input
+                  placeholder="Ex: 0123456, 0789012"
+                  value={codigosReferenciados}
+                  onChange={(e) => setCodigosReferenciados(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-muted-foreground">
+                  Operadora Filtro (Opcional — Orizon)
+                </label>
+                <Input
+                  placeholder="Ex: BRADESCO"
+                  value={operadoraFiltro}
+                  onChange={(e) => setOperadoraFiltro(e.target.value)}
+                />
+              </div>
             </div>
           </div>
 

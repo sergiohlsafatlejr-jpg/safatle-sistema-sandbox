@@ -1,0 +1,438 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { RoboBradesco } from "./robos/RoboBradesco";
+import {
+  executarBuscaRetornoRecursoRpa,
+  identificarPortalRetornoPorConvenio,
+  normalizarProtocolosConsulta,
+  type DependenciasRetornoRecursoRpa,
+} from "./rpaRetornoRecursoService";
+import { processarArquivoRpa } from "./importador";
+import { executarWorkerPythonRpa, limparDiretorioJobPythonRpa } from "./pythonBridge";
+
+vi.mock("./pythonBridge", async () => {
+  const atual = await vi.importActual<typeof import("./pythonBridge")>("./pythonBridge");
+  return {
+    ...atual,
+    executarWorkerPythonRpa: vi.fn(),
+    limparDiretorioJobPythonRpa: vi.fn(atual.limparDiretorioJobPythonRpa),
+  };
+});
+
+vi.mock("./importador", () => ({
+  processarArquivoRpa: vi.fn(),
+}));
+
+describe("RoboBradesco", () => {
+  it("aciona bradesco_demonstrativos.py, importa XMLs e remove downloadPath ao concluir", async () => {
+    vi.mocked(executarWorkerPythonRpa).mockResolvedValueOnce({
+      ok: true,
+      status: "sucesso",
+      mensagem: "ok",
+      arquivos: ["123_demo.xml"],
+      arquivosCaminhos: [],
+      evidencias: [],
+      evidenciasCaminhos: [],
+      itens: [],
+      metricas: {},
+      outputDir: "",
+    });
+    vi.mocked(processarArquivoRpa).mockImplementationOnce(async (caminho) => {
+      expect(fs.existsSync(caminho)).toBe(true);
+      return { success: true, arquivoId: 42, registros: 3 };
+    });
+
+    let pastaCriada = "";
+    const originalWrite = fs.writeFileSync;
+    const exec = new RoboBradesco().executar({
+      estabelecimentoId: 10,
+      convenioId: 20,
+      convenioNome: "Bradesco Saúde",
+      registroAns: "005711",
+      codigoPrestadorOperadora: "998877",
+      url: "https://wwws.bradescosaude.com.br/PCBS-GerenciadorPortal/td/loginReferenciado.do",
+      login: "12345678000199",
+      senha: "segredo-super-confidencial",
+      parametrosExtras: { cpf: "11122233344" },
+    });
+
+    vi.mocked(executarWorkerPythonRpa).mock.calls.forEach((call) => {
+      pastaCriada = String(call[0]?.payload?.outputDir ?? "");
+    });
+    // Cria o XML esperado dentro do diretório gerado pelo RoboBase assim que o mock resolver
+    await vi.waitFor(() => {
+      const lastCall = vi.mocked(executarWorkerPythonRpa).mock.calls.at(-1);
+      pastaCriada = String(lastCall?.[0]?.payload?.outputDir ?? "");
+      expect(pastaCriada).toBeTruthy();
+      const xmlAlvo = path.join(pastaCriada, "123_demo.xml");
+      if (!fs.existsSync(xmlAlvo)) {
+        originalWrite(xmlAlvo, "<xml/>");
+      }
+    });
+
+    const resultado = await exec;
+    expect(resultado.status).toBe("sucesso");
+    expect(resultado.arquivosBaixados).toBe(1);
+    expect(resultado.arquivosImportados).toBe(1);
+    expect(resultado.registrosImportados).toBe(3);
+    expect(vi.mocked(executarWorkerPythonRpa).mock.calls.at(-1)?.[0]?.scriptName).toBe(
+      "bradesco_demonstrativos.py"
+    );
+    expect(vi.mocked(limparDiretorioJobPythonRpa)).toHaveBeenCalledWith(pastaCriada);
+    expect(fs.existsSync(pastaCriada)).toBe(false);
+  });
+
+  it("limpa o diretório temporário quando o worker Python falha", async () => {
+    vi.mocked(executarWorkerPythonRpa).mockResolvedValueOnce({
+      ok: false,
+      status: "login_falhou",
+      mensagem: "Senha incorreta",
+      arquivos: [],
+      arquivosCaminhos: [],
+      evidencias: [],
+      evidenciasCaminhos: [],
+      itens: [],
+      metricas: {},
+      outputDir: "",
+    });
+
+    await expect(
+      new RoboBradesco().executar({
+        estabelecimentoId: 10,
+        convenioId: 20,
+        convenioNome: "Bradesco Saúde",
+        registroAns: "005711",
+        codigoPrestadorOperadora: "998877",
+        url: "https://wwws.bradescosaude.com.br/PCBS-GerenciadorPortal/td/loginReferenciado.do",
+        login: "12345678000199",
+        senha: "segredo",
+        parametrosExtras: { cpf: "11122233344" },
+      })
+    ).rejects.toThrow("Senha incorreta");
+
+    const ultimaPasta = String(
+      vi.mocked(executarWorkerPythonRpa).mock.calls.at(-1)?.[0]?.payload?.outputDir ?? ""
+    );
+    expect(ultimaPasta).toBeTruthy();
+    expect(fs.existsSync(ultimaPasta)).toBe(false);
+  });
+});
+
+function criarDbRetornoMock(opcoes: {
+  convenio?: Record<string, unknown> | null;
+  credencial?: Record<string, unknown> | null;
+  protocolosDemo?: Array<{ protocolo: string | null }>;
+  protocolosLote?: Array<{ protocolo: string | null }>;
+}) {
+  const updates: Array<Record<string, unknown>> = [];
+  const selectQueue: unknown[] = [
+    opcoes.convenio ? [opcoes.convenio] : [],
+    ...(opcoes.credencial !== undefined
+      ? [opcoes.credencial ? [opcoes.credencial] : []]
+      : []),
+    ...(opcoes.protocolosDemo !== undefined ? [opcoes.protocolosDemo] : []),
+    ...(opcoes.protocolosLote !== undefined ? [opcoes.protocolosLote] : []),
+  ];
+
+  const makeBuilder = (): any => {
+    let resolved: unknown;
+    const consume = () => {
+      if (resolved === undefined) {
+        resolved = selectQueue.length > 0 ? selectQueue.shift() : [];
+      }
+      return resolved;
+    };
+    const chain: any = {
+      from: () => chain,
+      where: () => chain,
+      orderBy: () => chain,
+      limit: () => Promise.resolve(consume()),
+      then: (onFulfilled: any, onRejected: any) =>
+        Promise.resolve(consume()).then(onFulfilled, onRejected),
+    };
+    return chain;
+  };
+
+  return {
+    updates,
+    db: {
+      select: () => makeBuilder(),
+      update: () => ({
+        set: (payload: Record<string, unknown>) => ({
+          where: async () => {
+            updates.push(payload);
+            return [{ affectedRows: 1 }];
+          },
+        }),
+      }),
+    },
+  };
+}
+
+describe("rpaRetornoRecursoService", () => {
+  it("normaliza protocolos e identifica portal CASSI / BRADESCO", () => {
+    expect(identificarPortalRetornoPorConvenio({ nome: "Bradesco Saúde S/A" })).toBe("BRADESCO");
+    expect(identificarPortalRetornoPorConvenio({ nome: "CASSI", codigo: "CASSI" })).toBe("CASSI");
+    expect(() => identificarPortalRetornoPorConvenio({ nome: "Unimed Goiânia" })).toThrow();
+
+    expect(
+      normalizarProtocolosConsulta([" 123 45 ", "999", "12345", "../bad", "888"])
+    ).toEqual(["12345", "999", "888"]);
+  });
+
+  it("bloqueia credencial pertencente a outro hospital", async () => {
+    const mock = criarDbRetornoMock({
+      convenio: {
+        id: 2,
+        nome: "CASSI",
+        codigo: "CASSI",
+        registroAns: "346659",
+        estabelecimentoId: null,
+        ativo: "sim",
+      },
+      credencial: null,
+    });
+    const deps: DependenciasRetornoRecursoRpa = {
+      getDb: async () => mock.db as any,
+      executarWorkerPythonRpa: vi.fn(),
+      criarDiretorioTemporarioPythonRpa: () => os.tmpdir(),
+      limparDiretorioJobPythonRpa: vi.fn(),
+      retornosPrever: vi.fn(),
+      retornosImportar: vi.fn(),
+      obterSenhaParaRobo: (s) => s,
+    };
+
+    await expect(
+      executarBuscaRetornoRecursoRpa(
+        { estabelecimentoId: 10, convenioId: 2, credencialId: 999 },
+        7,
+        deps
+      )
+    ).rejects.toThrow("Credencial do portal não encontrada ou não pertence ao hospital selecionado.");
+    expect(deps.executarWorkerPythonRpa).not.toHaveBeenCalled();
+  });
+
+  it("exige CPF para Bradesco antes de acionar worker Python", async () => {
+    const mock = criarDbRetornoMock({
+      convenio: {
+        id: 3,
+        nome: "Bradesco Saúde",
+        codigo: "BRADESCO",
+        registroAns: "005711",
+        estabelecimentoId: 10,
+        ativo: "sim",
+      },
+      credencial: {
+        id: 50,
+        convenioId: 3,
+        estabelecimentoId: 10,
+        codigoPrestadorOperadora: "998877",
+        registroAns: "005711",
+        login: "12345678000199",
+        senha: "enc",
+        urlLogin: null,
+        parametrosExtras: {},
+      },
+    });
+    const deps: DependenciasRetornoRecursoRpa = {
+      getDb: async () => mock.db as any,
+      executarWorkerPythonRpa: vi.fn(),
+      criarDiretorioTemporarioPythonRpa: () => os.tmpdir(),
+      limparDiretorioJobPythonRpa: vi.fn(),
+      retornosPrever: vi.fn(),
+      retornosImportar: vi.fn(),
+      obterSenhaParaRobo: () => "senha-plana",
+    };
+
+    await expect(
+      executarBuscaRetornoRecursoRpa({ estabelecimentoId: 10, convenioId: 3 }, 7, deps)
+    ).rejects.toThrow("CPF");
+    expect(deps.executarWorkerPythonRpa).not.toHaveBeenCalled();
+  });
+
+  it("descobre protocolos CASSI do banco, baixa XMLs, importa em /retornos-recursos e limpa pasta", async () => {
+    const pastaJob = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_test_"));
+    const xmlNovo = path.join(pastaJob, "777__recurso_1.xml");
+    const xmlDup = path.join(pastaJob, "888__recurso_2.xml");
+    fs.writeFileSync(xmlNovo, "<mensagemTISS>novo</mensagemTISS>");
+    fs.writeFileSync(xmlDup, "<mensagemTISS>dup</mensagemTISS>");
+
+    const mock = criarDbRetornoMock({
+      convenio: {
+        id: 2,
+        nome: "CASSI",
+        codigo: "CASSI",
+        registroAns: "346659",
+        estabelecimentoId: null,
+        ativo: "sim",
+      },
+      credencial: {
+        id: 11,
+        convenioId: 2,
+        estabelecimentoId: 10,
+        codigoPrestadorOperadora: null,
+        registroAns: "346659",
+        login: "12345678000199",
+        senha: "enc",
+        urlLogin: "https://servicosonline.cassi.com.br/Autenticacao/Login?perfil=Prestador",
+        parametrosExtras: null,
+      },
+      protocolosDemo: [{ protocolo: "777" }],
+      protocolosLote: [{ protocolo: "888" }],
+    });
+
+    const retornosPrever = vi
+      .fn()
+      .mockResolvedValueOnce({
+        documento: { protocoloRecurso: "REC-777", numeroLote: "L-7" },
+        totalItens: 2,
+        contagens: { sugerido: 2, ambiguo: 0, sem_vinculo: 0, divergente: 0 },
+        tokenPrevia: "token-valido-min-20-chars-12345",
+        jaImportado: false,
+        armazenamentoPronto: true,
+      })
+      .mockResolvedValueOnce({
+        documento: { protocoloRecurso: "REC-888", numeroLote: "L-8" },
+        totalItens: 1,
+        contagens: { sugerido: 1, ambiguo: 0, sem_vinculo: 0, divergente: 0 },
+        tokenPrevia: "token-dup-20-chars",
+        jaImportado: true,
+        importacaoId: 90,
+        armazenamentoPronto: true,
+      });
+
+    const retornosImportar = vi.fn().mockResolvedValueOnce({
+      importacaoId: 101,
+      jaImportado: false,
+      mensagem: "Resposta importada para revisão.",
+    });
+
+    const executarWorkerMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: "sucesso",
+      mensagem: "2 XMLs",
+      arquivos: ["777__recurso_1.xml", "888__recurso_2.xml"],
+      arquivosCaminhos: [xmlNovo, xmlDup],
+      evidencias: [],
+      evidenciasCaminhos: [],
+      itens: [{ protocoloPagamento: "777", statusConsulta: "xml_baixado" }],
+      metricas: { arquivosBaixados: 2 },
+      outputDir: pastaJob,
+    });
+
+    const limparMock = vi.fn((dir?: string | null) => {
+      if (dir && fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    const res = await executarBuscaRetornoRecursoRpa(
+      { estabelecimentoId: 10, convenioId: 2 },
+      7,
+      {
+        getDb: async () => mock.db as any,
+        executarWorkerPythonRpa: executarWorkerMock,
+        criarDiretorioTemporarioPythonRpa: () => pastaJob,
+        limparDiretorioJobPythonRpa: limparMock,
+        retornosPrever: retornosPrever as any,
+        retornosImportar: retornosImportar as any,
+        obterSenhaParaRobo: () => "senha-plana",
+      }
+    );
+
+    expect(executarWorkerMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scriptName: "cassi_recurso.py",
+        payload: expect.objectContaining({
+          parametros: expect.objectContaining({
+            protocolos: expect.arrayContaining(["777", "888"]),
+          }),
+        }),
+      })
+    );
+    expect(retornosImportar).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe("sucesso");
+    expect(res.importados).toBe(1);
+    expect(res.jaImportados).toBe(1);
+    expect(res.arquivosBaixados).toBe(2);
+    expect(res.resultadosArquivo[0]).toMatchObject({
+      arquivo: "777__recurso_1.xml",
+      status: "importado",
+      importacaoId: 101,
+    });
+    expect(res.resultadosArquivo[1]).toMatchObject({
+      arquivo: "888__recurso_2.xml",
+      status: "ja_importado",
+      importacaoId: 90,
+    });
+    expect(mock.updates[0]?.statusAcesso).toBe("sucesso");
+    expect(limparMock).toHaveBeenCalledWith(pastaJob);
+    expect(fs.existsSync(pastaJob)).toBe(false);
+  });
+
+  it("retorna status captcha com evidencia PNG e limpa diretório temporário", async () => {
+    const pastaJob = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_cap_"));
+    const pngPath = path.join(pastaJob, "evidencia_captcha.png");
+    fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    const mock = criarDbRetornoMock({
+      convenio: {
+        id: 3,
+        nome: "Bradesco Saúde",
+        codigo: "BRADESCO",
+        registroAns: "005711",
+        estabelecimentoId: 10,
+        ativo: "sim",
+      },
+      credencial: {
+        id: 50,
+        convenioId: 3,
+        estabelecimentoId: 10,
+        codigoPrestadorOperadora: "998877",
+        registroAns: "005711",
+        login: "12345678000199",
+        senha: "enc",
+        urlLogin: null,
+        parametrosExtras: { cpf: "11122233344" },
+      },
+    });
+
+    const limparMock = vi.fn((dir?: string | null) => {
+      if (dir && fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    const res = await executarBuscaRetornoRecursoRpa(
+      { estabelecimentoId: 10, convenioId: 3, competencia: "10/2026" },
+      7,
+      {
+        getDb: async () => mock.db as any,
+        executarWorkerPythonRpa: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          status: "captcha",
+          mensagem: "Captcha exigido no portal Bradesco.",
+          arquivos: [],
+          arquivosCaminhos: [],
+          evidencias: ["evidencia_captcha.png"],
+          evidenciasCaminhos: [pngPath],
+          itens: [],
+          metricas: {},
+          outputDir: pastaJob,
+        }),
+        criarDiretorioTemporarioPythonRpa: () => pastaJob,
+        limparDiretorioJobPythonRpa: limparMock,
+        retornosPrever: vi.fn(),
+        retornosImportar: vi.fn(),
+        obterSenhaParaRobo: () => "senha-plana",
+      }
+    );
+
+    expect(res.status).toBe("captcha");
+    expect(res.screenshotBase64).toMatch(/^data:image\/png;base64,/);
+    expect(mock.updates[0]?.statusAcesso).toBe("erro");
+    expect(fs.existsSync(pastaJob)).toBe(false);
+  });
+});

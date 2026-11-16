@@ -1,5 +1,11 @@
 .git
 node_modules
+.venv
+venv
+.local_storage
+**/__pycache__
+*.pyc
+backups
 dist
 .env
 .env.*

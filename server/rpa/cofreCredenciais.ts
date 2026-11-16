@@ -17,7 +17,12 @@ const DOMINIOS_PORTAIS_APROVADOS: ReadonlyArray<{
   {
     convenioTermos: ["IPASGO"],
     ansCodigos: ["417548", "000000"],
-    hostsPermitidos: ["ipasgo.go.gov.br", "go.gov.br"],
+    hostsPermitidos: [
+      "ipasgo.go.gov.br",
+      "ipasgosaude.com.br",
+      "facilinformatica.com.br",
+      "go.gov.br",
+    ],
   },
   {
     convenioTermos: ["CASSI"],
@@ -32,12 +37,25 @@ const DOMINIOS_PORTAIS_APROVADOS: ReadonlyArray<{
   {
     convenioTermos: ["BRADESCO"],
     ansCodigos: ["005711", "5711"],
-    hostsPermitidos: ["bradescosaude.com.br"],
+    hostsPermitidos: [
+      "bradescosaude.com.br",
+      "orizon.com.br",
+      "orizonbrasil.com.br",
+    ],
+  },
+  {
+    convenioTermos: ["ORIZON"],
+    ansCodigos: [],
+    hostsPermitidos: ["orizon.com.br", "orizonbrasil.com.br"],
   },
   {
     convenioTermos: ["SULAMERICA", "SUL AMERICA"],
-    ansCodigos: ["006246", "6246"],
-    hostsPermitidos: ["sulamerica.com.br"],
+    ansCodigos: ["006246", "6246", "000043"],
+    hostsPermitidos: [
+      "sulamerica.com.br",
+      "sulamericaseguros.com.br",
+      "rge-saude.appspot.com",
+    ],
   },
   {
     convenioTermos: ["AMIL"],

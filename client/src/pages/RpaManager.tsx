@@ -89,13 +89,14 @@ export default function RpaManager() {
 
   // Estados da Aba 3: Testador de Demonstrativos
   const [convenio, setConvenio] = useState<
-    "UNIMED" | "SAUDE_CAIXA" | "IPASGO" | "CASSI"
+    "UNIMED" | "SAUDE_CAIXA" | "IPASGO" | "CASSI" | "BRADESCO"
   >("UNIMED");
   const [url, setUrl] = useState(
     "https://www.unimedgoiania.coop.br/wps/portal/usuariosunimed"
   );
   const [login, setLogin] = useState("");
   const [senha, setSenha] = useState("");
+  const [competenciaDemonstrativo, setCompetenciaDemonstrativo] = useState("");
   const [resultado, setResultado] = useState<any>(null);
   const [hospitalDemonstrativo, setHospitalDemonstrativo] = useState("");
   const [convenioIdDemonstrativo, setConvenioIdDemonstrativo] = useState("");
@@ -173,6 +174,85 @@ export default function RpaManager() {
       refetchFila();
     },
   });
+
+  // Estados & Mutation (Busca Automática de Retornos de Recursos -> /retornos-recursos)
+  const [hospitalRetorno, setHospitalRetorno] = useState("");
+  const [convenioIdRetorno, setConvenioIdRetorno] = useState("");
+  const [competenciaRetorno, setCompetenciaRetorno] = useState("");
+  const [protocolosRetornoTexto, setProtocolosRetornoTexto] = useState("");
+  const [operadoraFiltroRetorno, setOperadoraFiltroRetorno] = useState("todas");
+  const [limiteRetorno, setLimiteRetorno] = useState("50");
+  const [resultadoRetorno, setResultadoRetorno] = useState<any>(null);
+
+  const retornoRpaMutation = trpc.rpa.executarBuscaRetornoRecurso.useMutation({
+    onSuccess: (data) => {
+      setResultadoRetorno(data);
+      if (data.status === "sucesso" || data.status === "ja_importado") {
+        toast.success(data.mensagem);
+      } else if (data.status === "sem_dados") {
+        toast.info(data.mensagem);
+      } else {
+        toast.warning(data.mensagem);
+      }
+    },
+    onError: (error) => {
+      toast.error(`Erro ao buscar retornos de recursos: ${error.message}`);
+      setResultadoRetorno({ status: "erro", mensagem: error.message });
+    },
+  });
+
+  const conveniosRetornoElegiveis = (conveniosLista || []).filter((c: any) => {
+    const compativelHospital =
+      !hospitalRetorno ||
+      c.estabelecimentoId == null ||
+      String(c.estabelecimentoId) === hospitalRetorno;
+    const texto = `${c.nome ?? ""} ${c.codigo ?? ""}`
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toUpperCase();
+    return compativelHospital && (texto.includes("CASSI") || texto.includes("BRADESCO"));
+  });
+
+  const convenioRetornoAtual = conveniosRetornoElegiveis.find(
+    (c: any) => String(c.id) === convenioIdRetorno
+  );
+  const ehRetornoBradesco = Boolean(
+    convenioRetornoAtual &&
+      `${convenioRetornoAtual.nome ?? ""} ${convenioRetornoAtual.codigo ?? ""}`
+        .toUpperCase()
+        .includes("BRADESCO")
+  );
+
+  const handleExecutarBuscaRetorno = () => {
+    if (!hospitalRetorno || !convenioIdRetorno) {
+      toast.error("Selecione o hospital e o convênio (CASSI ou Bradesco).");
+      return;
+    }
+    const protocolos = protocolosRetornoTexto
+      .split(/[\s,;]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const limiteNum = Math.min(Math.max(Number(limiteRetorno) || 50, 1), 100);
+
+    setResultadoRetorno(null);
+    retornoRpaMutation.mutate({
+      estabelecimentoId: Number(hospitalRetorno),
+      convenioId: Number(convenioIdRetorno),
+      limite: limiteNum,
+      ...(ehRetornoBradesco
+        ? {
+            ...(competenciaRetorno.trim()
+              ? { competencia: competenciaRetorno.trim() }
+              : {}),
+            ...(operadoraFiltroRetorno !== "todas"
+              ? { operadoraFiltro: operadoraFiltroRetorno }
+              : {}),
+          }
+        : {
+            ...(protocolos.length > 0 ? { protocolos } : {}),
+          }),
+    });
+  };
 
   // Mutation Aba 3 (Demonstrativos)
   const rpaMutation = trpc.rpa.executarRoboBuscaDemonstrativo.useMutation({
@@ -277,6 +357,7 @@ export default function RpaManager() {
       estabelecimentoId: estabAlvo,
       convenioId: convenioAlvo,
       codigoPrestadorOperadora: codigoPrestadorDemonstrativo.trim(),
+      competencia: competenciaDemonstrativo.trim() || undefined,
       url,
       login,
       senha,
@@ -284,7 +365,7 @@ export default function RpaManager() {
   };
 
   const handleConvenioChange = (
-    value: "UNIMED" | "SAUDE_CAIXA" | "IPASGO" | "CASSI"
+    value: "UNIMED" | "SAUDE_CAIXA" | "IPASGO" | "CASSI" | "BRADESCO"
   ) => {
     setConvenio(value);
     setConvenioIdDemonstrativo("");
@@ -300,7 +381,7 @@ export default function RpaManager() {
         "https://servicosonline.cassi.com.br/GASC/v2/Usuario/Login/Participante"
       );
     } else {
-      setUrl("https://autenticacao.saude.caixa.gov.br/");
+      setUrl(value === "BRADESCO" ? "https://wwws.bradescosaude.com.br/PCBS-GerenciadorPortal/td/loginReferenciado.do" : "https://autenticacao.saude.caixa.gov.br/");
     }
   };
 
@@ -383,6 +464,10 @@ export default function RpaManager() {
             <TabsTrigger value="cofre" className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4" />
               Cofre de Senhas Multi-Hospital
+            </TabsTrigger>
+            <TabsTrigger value="retornos" className="flex items-center gap-2">
+              <FileCode2 className="w-4 h-4" />
+              Retornos de Recursos (CASSI / Bradesco)
             </TabsTrigger>
             <TabsTrigger value="testador" className="flex items-center gap-2">
               <Play className="w-4 h-4" />
@@ -949,6 +1034,259 @@ export default function RpaManager() {
           {/* ================================================================= */}
           {/* ABA 3: TESTADOR DE BUSCA DE DEMONSTRATIVOS                        */}
           {/* ================================================================= */}
+          <TabsContent value="retornos" className="mt-0">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center gap-2">
+                    <FileCode2 className="w-5 h-5" />
+                    Busca Automática de Retornos de Recursos
+                  </CardTitle>
+                  <CardDescription>
+                    Baixa os XMLs TISS de resposta de recurso (CASSI 4.01.00 ou Bradesco 4.03.00)
+                    usando a credencial do Cofre Multi-Hospital e importa automaticamente para revisão em{" "}
+                    <a href="/retornos-recursos" className="underline font-medium">
+                      /retornos-recursos
+                    </a>
+                    .
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <label className="text-sm font-medium">Hospital / Estabelecimento</label>
+                      <Select
+                        value={hospitalRetorno}
+                        onValueChange={(val) => {
+                          setHospitalRetorno(val);
+                          setConvenioIdRetorno("");
+                        }}
+                      >
+                        <SelectTrigger>
+                          <SelectValue placeholder="Selecione o hospital" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {(estabelecimentos || []).map((est: any) => (
+                            <SelectItem key={est.id} value={String(est.id)}>
+                              {est.nome}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="space-y-2">
+                      <label className="text-sm font-medium">Convênio (CASSI / Bradesco)</label>
+                      <Select
+                        value={convenioIdRetorno}
+                        onValueChange={setConvenioIdRetorno}
+                        disabled={!hospitalRetorno}
+                      >
+                        <SelectTrigger>
+                          <SelectValue
+                            placeholder={
+                              hospitalRetorno ? "Selecione o convênio" : "Escolha o hospital antes"
+                            }
+                          />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {conveniosRetornoElegiveis.map((c: any) => (
+                            <SelectItem key={c.id} value={String(c.id)}>
+                              {c.nome} {c.registroAns ? `(ANS ${c.registroAns})` : ""}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+
+                  {ehRetornoBradesco ? (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="space-y-2">
+                        <label className="text-sm font-medium">Competência (MM/AAAA)</label>
+                        <Input
+                          placeholder="Opcional — padrão mês atual"
+                          value={competenciaRetorno}
+                          onChange={(e) => setCompetenciaRetorno(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <label className="text-sm font-medium">Filtro de Operadora</label>
+                        <Select
+                          value={operadoraFiltroRetorno}
+                          onValueChange={setOperadoraFiltroRetorno}
+                        >
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="todas">Todas disponíveis</SelectItem>
+                            <SelectItem value="Bradesco Seguros">Bradesco Seguros</SelectItem>
+                            <SelectItem value="Bradesco Saúde">Bradesco Saúde</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <label className="text-sm font-medium">
+                        Protocolos de Pagamento CASSI (opcional)
+                      </label>
+                      <Input
+                        placeholder="Ex: 123456, 789012 (vazio = busca automática pelos últimos demonstrativos/lotes)"
+                        value={protocolosRetornoTexto}
+                        onChange={(e) => setProtocolosRetornoTexto(e.target.value)}
+                      />
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium">Limite máximo por execução</label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={limiteRetorno}
+                      onChange={(e) => setLimiteRetorno(e.target.value)}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      As credenciais (login, senha e CPF do Bradesco) são carregadas com segurança do Cofre Multi-Hospital.
+                    </p>
+                  </div>
+
+                  <Button
+                    className="w-full mt-2"
+                    size="lg"
+                    onClick={handleExecutarBuscaRetorno}
+                    disabled={retornoRpaMutation.isPending}
+                  >
+                    {retornoRpaMutation.isPending ? (
+                      <>
+                        <Loader2 className="w-5 h-5 mr-2 animate-spin" />
+                        Consultando Portal e Importando XMLs...
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-5 h-5 mr-2" />
+                        Buscar e Importar Retornos de Recursos
+                      </>
+                    )}
+                  </Button>
+                </CardContent>
+              </Card>
+
+              <Card className="bg-slate-50 dark:bg-slate-900 border-dashed">
+                <CardHeader>
+                  <CardTitle>Resultado da Coleta de Retornos</CardTitle>
+                  <CardDescription>
+                    XMLs validados pelo parser TISS (4.01.00 / 4.03.00) e encaminhados ao módulo{" "}
+                    <a href="/retornos-recursos" className="underline">
+                      /retornos-recursos
+                    </a>
+                    .
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  {retornoRpaMutation.isPending ? (
+                    <div className="flex flex-col items-center justify-center h-48 space-y-4 text-muted-foreground">
+                      <Loader2 className="w-8 h-8 animate-spin text-primary" />
+                      <p className="text-sm">Executando worker Playwright e importando respostas XML...</p>
+                    </div>
+                  ) : resultadoRetorno ? (
+                    <div className="space-y-4">
+                      <div
+                        className={`p-4 rounded-lg border text-sm ${
+                          resultadoRetorno.status === "sucesso" || resultadoRetorno.status === "ja_importado"
+                            ? "bg-green-500/10 border-green-500/30 text-green-700 dark:text-green-400"
+                            : resultadoRetorno.status === "sem_dados"
+                              ? "bg-slate-500/10 border-slate-500/30 text-slate-700 dark:text-slate-300"
+                              : "bg-red-500/10 border-red-500/30 text-red-600"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <span className="font-bold uppercase text-xs">{resultadoRetorno.status}</span>
+                          {resultadoRetorno.portal ? (
+                            <Badge variant="outline">{resultadoRetorno.portal}</Badge>
+                          ) : null}
+                        </div>
+                        <p>{resultadoRetorno.mensagem}</p>
+                      </div>
+
+                      {typeof resultadoRetorno.arquivosBaixados === "number" ? (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                          <div className="p-2.5 rounded border bg-background">
+                            <span className="text-muted-foreground block">XMLs baixados</span>
+                            <span className="font-bold text-base">{resultadoRetorno.arquivosBaixados}</span>
+                          </div>
+                          <div className="p-2.5 rounded border bg-background">
+                            <span className="text-muted-foreground block">Importados</span>
+                            <span className="font-bold text-base">{resultadoRetorno.importados ?? 0}</span>
+                          </div>
+                          <div className="p-2.5 rounded border bg-background">
+                            <span className="text-muted-foreground block">Já existentes</span>
+                            <span className="font-bold text-base">{resultadoRetorno.jaImportados ?? 0}</span>
+                          </div>
+                          <div className="p-2.5 rounded border bg-background">
+                            <span className="text-muted-foreground block">Erros</span>
+                            <span className="font-bold text-base">{resultadoRetorno.errosImportacao ?? 0}</span>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {Array.isArray(resultadoRetorno.resultadosArquivo) &&
+                      resultadoRetorno.resultadosArquivo.length > 0 ? (
+                        <div className="rounded-md border bg-background overflow-hidden">
+                          <Table>
+                            <TableHeader>
+                              <TableRow>
+                                <TableHead>Arquivo</TableHead>
+                                <TableHead>Protocolo</TableHead>
+                                <TableHead>Status</TableHead>
+                              </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                              {resultadoRetorno.resultadosArquivo.map((arq: any, idx: number) => (
+                                <TableRow key={`${arq.arquivo}-${idx}`}>
+                                  <TableCell className="font-mono text-xs">{arq.arquivo}</TableCell>
+                                  <TableCell className="text-xs">
+                                    {arq.protocoloRecurso || arq.numeroLote || "—"}
+                                  </TableCell>
+                                  <TableCell className="text-xs">
+                                    <Badge variant="outline">{arq.status}</Badge>
+                                  </TableCell>
+                                </TableRow>
+                              ))}
+                            </TableBody>
+                          </Table>
+                        </div>
+                      ) : null}
+
+                      {resultadoRetorno.screenshotBase64 ? (
+                        <div className="pt-2 border-t">
+                          <span className="text-xs font-semibold text-muted-foreground block mb-2">
+                            Evidência do Portal:
+                          </span>
+                          <img
+                            src={resultadoRetorno.screenshotBase64}
+                            alt="Evidência Portal Retorno"
+                            className="rounded border max-h-64 w-auto object-contain"
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-center justify-center h-48 text-muted-foreground/50 border-2 border-dashed border-muted rounded-xl bg-muted/10">
+                      <FileCode2 className="w-12 h-12 mb-2 opacity-50" />
+                      <p className="text-sm text-center px-6">
+                        Aguardando execução da coleta de retornos.
+                      </p>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </div>
+          </TabsContent>
+
           <TabsContent value="testador" className="mt-0">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <Card className="border-t-4 border-t-primary shadow-md">
@@ -977,6 +1315,7 @@ export default function RpaManager() {
                         </SelectItem>
                         <SelectItem value="IPASGO">IPASGO (WebPlan)</SelectItem>
                         <SelectItem value="CASSI">CASSI</SelectItem>
+                        <SelectItem value="BRADESCO">Bradesco Saúde (XML)</SelectItem>
                         <SelectItem value="SAUDE_CAIXA">Saúde Caixa</SelectItem>
                       </SelectContent>
                     </Select>
@@ -1037,6 +1376,11 @@ export default function RpaManager() {
                     </div>
                   </div>
 
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium" htmlFor="competencia-demonstrativo">Competência (Opcional — MM/AAAA)</label>
+                    <Input id="competencia-demonstrativo" value={competenciaDemonstrativo} maxLength={25}
+                      onChange={(e) => setCompetenciaDemonstrativo(e.target.value)} placeholder="Ex: 10/2026 ou vazio para mês fechado" />
+                  </div>
                   <div className="bg-amber-500/10 border border-amber-500/30 p-3 rounded-lg flex gap-3 text-sm text-amber-600 mt-4">
                     <ShieldAlert className="w-5 h-5 shrink-0" />
                     <p>

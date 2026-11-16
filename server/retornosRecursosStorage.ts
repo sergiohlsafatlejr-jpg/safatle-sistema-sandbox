@@ -2,6 +2,11 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import type { RetornoEscopo } from "../shared/retornosRecursos";
 import { RETORNO_PDF_MAX_BYTES, RETORNO_XML_MAX_BYTES } from "../shared/retornosRecursos";
+import {
+  lerBufferLocalDev,
+  LOCAL_DEV_STORAGE_SCHEME,
+  storageLocalDevAtivo,
+} from "./_core/localDevStorage";
 import { storageGet, storagePut } from "./storage";
 
 type Tipo = "xml" | "pdf";
@@ -59,6 +64,10 @@ export async function lerArquivoRetorno(key: string, escopo: RetornoEscopo, tipo
   if (!key.startsWith(prefix) || !/^[a-f0-9]{48}\.enc$/.test(key.slice(prefix.length))) throw new TRPCError({ code: "FORBIDDEN", message: "Arquivo fora do escopo autorizado." });
   try {
     const result = await storageGet(key);
+    if (result.key !== key) throw new Error("invalid_storage_response");
+    if (result.url === `${LOCAL_DEV_STORAGE_SCHEME}${key}` && storageLocalDevAtivo()) {
+      return decifrarArquivoRetorno(await lerBufferLocalDev(key), escopo, tipo);
+    }
     const url = new URL(result.url);
     if (result.key !== key || url.protocol !== "https:") throw new Error("invalid_storage_response");
     const response = await fetch(url, { signal: AbortSignal.timeout(30000), redirect: "error" });
