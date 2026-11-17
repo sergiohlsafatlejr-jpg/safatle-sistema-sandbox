@@ -13,6 +13,9 @@ import { enriquecerCobrancaContratualPorItem } from "./faturamentoDossieIssue182
 import { registrarGlosaManualSegura, type RegistrarGlosaManualInput, type RegistrarGlosaManualResult } from "./glosaManualService";
 import {
   dataPagamentoDemonstrativoSchema,
+  decisaoApresentacaoDemonstrativoSql,
+  montarFiltroDecisaoDemonstrativoSql,
+  type DecisaoDemonstrativo,
   idPositivoDemonstrativoSchema,
   montarRecorteRecursoGlosaDemonstrativoSql,
   normalizarRecorteRecursoGlosaDemonstrativo,
@@ -5139,9 +5142,11 @@ export async function itensGlosadosDemonstrativo(params: {
   page?: number;
   pageSize?: number;
   decisaoAnalise?: DecisaoAnaliseDemonstrativo;
+  decisao?: DecisaoDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
   const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
+  const filtroApresentacao = montarFiltroDecisaoDemonstrativoSql(params.decisao);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { agrupamento, busca } = params;
@@ -5159,7 +5164,7 @@ export async function itensGlosadosDemonstrativo(params: {
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
 
   // Subquery unificada - agora usa apenas tabela demonstrativo
-  const unionSubquery = `(
+  const montarSubquery = (whereClause: string) => `(
     SELECT 
       d.id as id, 'demo' as fonte,
       d.numero_guia as guia, d.nome_beneficiario as paciente,
@@ -5173,6 +5178,7 @@ export async function itensGlosadosDemonstrativo(params: {
       COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0) as valorFaturado,
       ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
       d.classificacao_glosa as classificacaoGlosa,
+      ${decisaoApresentacaoDemonstrativoSql("d")} as decisaoStatus,
       CASE 
         WHEN ${aceiteExpr} THEN 'aceita'
         WHEN d.justificativa_recurso IS NOT NULL AND d.justificativa_recurso != '' AND NOT ${aceiteExpr} THEN 'recursado'
@@ -5192,8 +5198,10 @@ export async function itensGlosadosDemonstrativo(params: {
       AND rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item
       AND rg_d.estabelecimentoId = d.estabelecimentoId AND rg_d.convenioId = d.convenio_id
       AND rg_d.status <> 'cancelado'
-    ${whereDemo}
+    ${whereClause}
   )`;
+  const unionSubquery = montarSubquery(whereDemo + filtroApresentacao);
+  const unionSubqueryResumo = montarSubquery(whereDemo);
 
   let query = '';
   let countQuery = '';
@@ -5214,7 +5222,7 @@ export async function itensGlosadosDemonstrativo(params: {
         SUM(u.valorFaturado) as valorFaturado,
         SUM(u.valorPago) as valorPago,
         SUM(u.valorGlosa) as valorGlosa,
-        SUM(COALESCE(u.valorRecurso, 0)) as valorRecursado,
+        SUM(CASE WHEN u.decisaoStatus = 'recursar' THEN COALESCE(u.valorRecurso, 0) ELSE 0 END) as valorRecursado,
         SUM(CASE WHEN u.glosaAceita = 1 THEN COALESCE(u.valorGlosa, 0) ELSE 0 END) as valorGlosaAceita,
         CASE
           WHEN SUM(CASE WHEN u.recursoStatus IN ('recurso_criado', 'recursado', 'aceita', 'recurso_enviado', 'recurso_deferido', 'recurso_indeferido') OR u.glosaAceita = 1 THEN 1 ELSE 0 END) = 0 THEN 'Pendente'
@@ -5280,11 +5288,11 @@ export async function itensGlosadosDemonstrativo(params: {
       SUM(u.valorFaturado) as totalValorFaturado,
       SUM(u.valorPago) as totalValorPago,
       SUM(u.valorGlosa) as totalValorGlosa,
-      SUM(CASE WHEN u.recursoStatus IN ('recurso_criado', 'recursado', 'recurso_enviado', 'recurso_deferido', 'recurso_indeferido') AND (u.glosaAceita IS NULL OR u.glosaAceita = 0) THEN COALESCE(u.valorRecurso, u.valorGlosa, 0) ELSE 0 END) as totalValorRecurso,
+      SUM(CASE WHEN u.decisaoStatus = 'recursar' THEN COALESCE(u.valorRecurso, u.valorGlosa, 0) ELSE 0 END) as totalValorRecurso,
       SUM(CASE WHEN u.glosaAceita = 1 THEN COALESCE(u.valorGlosa, 0) ELSE 0 END) as totalValorAceite,
-      SUM(CASE WHEN (u.recursoStatus IS NULL) AND (u.glosaAceita IS NULL OR u.glosaAceita = 0) THEN COALESCE(u.valorGlosa, 0) ELSE 0 END) as totalValorNaoTrabalhado,
+      SUM(CASE WHEN u.decisaoStatus = 'pendente' THEN COALESCE(u.valorGlosa, 0) ELSE 0 END) as totalValorNaoTrabalhado,
       SUM(CASE WHEN u.recursoStatus IN ('recurso_criado', 'recursado', 'aceita', 'recurso_enviado', 'recurso_deferido', 'recurso_indeferido') OR u.glosaAceita = 1 THEN 1 ELSE 0 END) as totalItensAnalisados
-    FROM ${unionSubquery} u
+    FROM ${unionSubqueryResumo} u
   `;
 
   const [[items], [countResult], [resumoResult]] = await Promise.all([
@@ -5330,9 +5338,11 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
   decisaoAnalise?: DecisaoAnaliseDemonstrativo;
+  decisao?: DecisaoDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
   const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
+  const filtroApresentacao = montarFiltroDecisaoDemonstrativoSql(params.decisao);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { guia } = params;
@@ -5340,7 +5350,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
 
   // Query from demonstrativo table only
-  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.numero_guia = '${guia.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}`;
+  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.numero_guia = '${guia.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}${filtroApresentacao}`;
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
@@ -5396,7 +5406,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   // buscar os itens detalhados do XML de envio (faturamento_tiss) para exibir
   const hasOnlySummaryItems = results.length > 0 && results.every((r: any) => !r.codigo || r.codigo === '' || r.codigo === null);
   // Uma PK de resumo não representa várias decisões dos itens do envio.
-  if (!filtroDecisao && hasOnlySummaryItems) {
+  if (!filtroDecisao && !filtroApresentacao && hasOnlySummaryItems) {
     // Buscar itens do envio para essa guia
     const guiaEscaped = guia.replace(/'/g, "''");
     const [envioRows] = await db.execute(sql.raw(`
@@ -5463,15 +5473,17 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
   decisaoAnalise?: DecisaoAnaliseDemonstrativo;
+  decisao?: DecisaoDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
   const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
+  const filtroApresentacao = montarFiltroDecisaoDemonstrativoSql(params.decisao);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { item: codigo } = params;
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
 
-  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.codigo_item = '${codigo.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}`;
+  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.codigo_item = '${codigo.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}${filtroApresentacao}`;
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
@@ -5534,9 +5546,11 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
   decisaoAnalise?: DecisaoAnaliseDemonstrativo;
+  decisao?: DecisaoDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
   const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
+  const filtroApresentacao = montarFiltroDecisaoDemonstrativoSql(params.decisao);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { codigoGlosa } = params;
@@ -5544,7 +5558,7 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
 
   const codigoGlosaExpr = CODIGO_GLOSA_DEMONSTRATIVO_SQL('d');
   const codigoFilterDemo = codigoGlosa === 'SEM_CODIGO' ? `AND ${codigoGlosaExpr} IS NULL` : `AND ${codigoGlosaExpr} = '${codigoGlosa.replace(/'/g, "''")}'`;
-  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} ${codigoFilterDemo} AND d.valor_glosa > 0${filtroDecisao}`;
+  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} ${codigoFilterDemo} AND d.valor_glosa > 0${filtroDecisao}${filtroApresentacao}`;
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
@@ -5622,21 +5636,21 @@ export async function salvarJustificativaDemonstrativo(
       `UPDATE demonstrativo
        SET justificativa_recurso = '${escaped}',
            classificacao_glosa = 'recursar',
-           classificacao_motivo = CASE WHEN classificacao_motivo IS NULL OR TRIM(classificacao_motivo) = '' THEN '${escaped}' ELSE classificacao_motivo END,
+           classificacao_motivo = '${escaped}',
            glosa_aceita = 0,
            glosa_aceita_por = NULL,
            glosa_aceita_em = NULL,
            motivo_aceite = NULL,
            data_aceite = NULL,
            valor_recurso = CASE WHEN valor_recurso IS NULL OR valor_recurso = 0 THEN valor_glosa ELSE valor_recurso END,
-           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'recurso_criado' END
+           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status ELSE 'recurso_criado' END
        WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
     ));
   } else {
     await db.execute(sql.raw(
       `UPDATE demonstrativo
        SET justificativa_recurso = '',
-           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
+           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status ELSE 'sem_recurso' END
        WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
     ));
   }
@@ -5693,7 +5707,7 @@ export async function marcarGlosaAceitaDemonstrativo(
            motivo_aceite = COALESCE(NULLIF(TRIM(motivo_aceite), ''), '${escapedUser}'),
            data_aceite = COALESCE(data_aceite, NOW()),
            valor_recurso = 0,
-           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
+           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status ELSE 'sem_recurso' END
        WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
     ));
   } else {
@@ -5712,6 +5726,7 @@ export async function marcarGlosaAceitaDemonstrativo(
            valor_recurso = CASE WHEN valor_glosa > 0 THEN valor_glosa ELSE COALESCE(valor_recurso, 0) END,
            recurso_status = CASE
              WHEN recurso_id IS NOT NULL THEN recurso_status
+             WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status
              WHEN justificativa_recurso IS NOT NULL AND TRIM(justificativa_recurso) != '' THEN 'recurso_criado'
              ELSE 'sem_recurso'
            END
@@ -5754,7 +5769,7 @@ export async function marcarGlosaAceitaEmLoteDemonstrativo(
            motivo_aceite = COALESCE(NULLIF(TRIM(motivo_aceite), ''), '${escapedUser}'),
            data_aceite = COALESCE(data_aceite, NOW()),
            valor_recurso = 0,
-           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
+           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status ELSE 'sem_recurso' END
        WHERE estabelecimentoId = ${recorte.estabelecimentoId} AND id IN (${allIds.join(',')})`
     ));
   } else {
@@ -5773,6 +5788,7 @@ export async function marcarGlosaAceitaEmLoteDemonstrativo(
            valor_recurso = CASE WHEN valor_glosa > 0 THEN valor_glosa ELSE COALESCE(valor_recurso, 0) END,
            recurso_status = CASE
              WHEN recurso_id IS NOT NULL THEN recurso_status
+             WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status
              WHEN justificativa_recurso IS NOT NULL AND TRIM(justificativa_recurso) != '' THEN 'recurso_criado'
              ELSE 'sem_recurso'
            END
@@ -6502,8 +6518,10 @@ export async function exportarPlanilhaRecursoDemonstrativo(params: {
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput["datasPagto"];
   busca?: string;
   apenasRecursados?: boolean;
+  decisao?: DecisaoDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
+  const filtroApresentacao = montarFiltroDecisaoDemonstrativoSql(params.decisao);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
 
@@ -6522,6 +6540,8 @@ export async function exportarPlanilhaRecursoDemonstrativo(params: {
   if (params.apenasRecursados) {
     condicoes.push(sql.raw(`NOT ${ACEITE_DEMONSTRATIVO_SQL('d')} AND d.justificativa_recurso IS NOT NULL AND d.justificativa_recurso != ''`));
   }
+
+  if (filtroApresentacao) condicoes.push(sql.raw(filtroApresentacao.replace(/^ AND /, "")));
 
   const [motivosRows] = await db.execute(sql`SELECT codigo, descricao, descricaoSimplificada, grupo FROM motivosGlosa WHERE ativo = 'sim'`);
   const motivosDb = (motivosRows as unknown as any[]) || [];
@@ -6548,6 +6568,9 @@ export async function exportarPlanilhaRecursoDemonstrativo(params: {
       d.codigo_glosa AS codigoGlosa,
       d.erro_tiss AS erroTiss,
       d.justificativa_recurso AS justificativa,
+      d.classificacao_motivo AS orientacaoAnalise,
+      d.motivo_aceite AS motivoAceite,
+      ${sql.raw(decisaoApresentacaoDemonstrativoSql("d"))} AS decisaoStatus,
       d.recurso_status AS recursoStatus,
       CASE WHEN ${sql.raw(ACEITE_DEMONSTRATIVO_SQL('d'))} THEN 1 ELSE 0 END AS glosaAceita,
       c.nome AS convenioNome
@@ -6595,6 +6618,9 @@ export async function exportarPlanilhaRecursoDemonstrativo(params: {
       "Erro TISS": erroTissPadronizado,
       "Motivo da Glosa": erroTissPadronizado,
       "Descrição Dicionário de Glosa": descricaoDicionario,
+      "Decisão": r.decisaoStatus === "aceita" || Number(r.glosaAceita) === 1 ? "Glosa Aceita" : r.decisaoStatus === "recursar" ? "A Recursar" : "Pendente",
+      "Motivo do Aceite": r.motivoAceite || "",
+      "Orientação da análise (não é defesa)": r.orientacaoAnalise || "",
       "Justificativa para o pagamento": r.justificativa || "",
       "Convênio": r.convenioNome || "",
       "Lote Prestador": r.lote || "",

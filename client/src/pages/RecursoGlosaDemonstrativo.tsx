@@ -23,7 +23,7 @@ import { lerEntradaDecisaoAnalise, type FiltroDecisaoAnalise } from "@/lib/decis
 import { statusDecisaoAgrupada, statusDecisaoIndividual, type StatusDecisaoExibicao } from "@/lib/decisaoStatusExibicao";
 import { aceiteValorRecursoExibicao } from "@/lib/aceiteValorRecursoExibicao";
 import { RecursoGlosaMultiSelect } from "@/components/recurso-glosa/RecursoGlosaMultiSelect";
-import { MAX_RECEBIMENTO_IDS_DEMONSTRATIVO } from "@shared/recursoGlosaDemonstrativoFiltros";
+import { MAX_RECEBIMENTO_IDS_DEMONSTRATIVO, type DecisaoDemonstrativo } from "@shared/recursoGlosaDemonstrativoFiltros";
 import {
   criarEscopoDemonstrativo,
   derivarOpcoesMotivoGlosa,
@@ -35,6 +35,8 @@ import {
   reconciliarSelecao,
   resumirCodigosAceiteAutomatico,
 } from "@/components/recurso-glosa/recursoGlosaDemonstrativo";
+
+import { ImportarDecisoesGlosaDialog } from "@/components/glosas/ImportarDecisoesGlosaDialog";
 
 export default function RecursoGlosaDemonstrativo() {
   const { estabelecimentoAtual } = useEstabelecimento();
@@ -57,6 +59,9 @@ export default function RecursoGlosaDemonstrativo() {
   // URL inválida não é autorização para abrir silenciosamente o modo operacional.
   const entradaBloqueada = !!entrada.aviso;
   const operacaoBloqueada = modoConferencia || entradaBloqueada || !estabelecimentoId;
+  const [decisaoSalva, setDecisaoApresentacao] = useState<DecisaoDemonstrativo>("todos");
+  const decisao = incorporacaoPendente ? "todos" : decisaoSalva;
+  const [importacaoAberta, setImportacaoAberta] = useState<string | null>(null);
   const [menuDecisao, setMenuDecisao] = useState<string | null>(null);
   const [menuConvenio, setMenuConvenio] = useState<string | null>(null);
 
@@ -97,7 +102,16 @@ export default function RecursoGlosaDemonstrativo() {
     competencias: competenciasSelecionadas,
     datasPagto: datasPagtoSelecionadas,
     convenioId: convenioIdNumero,
-  }), tokenEntrada, filtroDecisao, agrupamento, busca, page]), [estabelecimentoId, competenciasSelecionadas, datasPagtoSelecionadas, convenioIdNumero, tokenEntrada, filtroDecisao, agrupamento, busca, page]);
+    decisao,
+  }), tokenEntrada, filtroDecisao, agrupamento, busca, page]), [estabelecimentoId, competenciasSelecionadas, datasPagtoSelecionadas, convenioIdNumero, tokenEntrada, filtroDecisao, decisao, agrupamento, busca, page]);
+  // Remontar o diálogo por geração também ao mudar usuário/contexto; token nunca revive.
+  const assinaturaImportacao = JSON.stringify([scopeKey, user?.id]);
+  const cicloImportacao = useRef({ assinatura: assinaturaImportacao, geracao: 0 });
+  if (cicloImportacao.current.assinatura !== assinaturaImportacao) {
+    cicloImportacao.current = { assinatura: assinaturaImportacao, geracao: cicloImportacao.current.geracao + 1 };
+  }
+  const geracaoImportacaoRender = cicloImportacao.current.geracao;
+  const tokenImportacao = JSON.stringify([assinaturaImportacao, geracaoImportacaoRender]);
   // Guardar também handlers retidos: uma resposta/ação de render antigo não escreve no escopo novo.
   const escopoVigente = useRef(scopeKey);
   escopoVigente.current = scopeKey;
@@ -135,6 +149,8 @@ export default function RecursoGlosaDemonstrativo() {
     setDatasPagtoSelecionadas([]);
     setBusca("");
     setFiltroDecisao(entrada.filtro);
+    setDecisaoApresentacao("todos");
+    setImportacaoAberta(null);
     setDialogGlosaManualOpen(false);
     setPage(1);
     setEntradaIncorporada(tokenEntrada);
@@ -168,6 +184,7 @@ export default function RecursoGlosaDemonstrativo() {
       convenioId: convenioIdNumero,
       datasPagto: datasPagtoSelecionadas,
       decisaoAnalise,
+      decisao: modoConferencia ? undefined : decisao,
       agrupamento,
       busca: busca || undefined,
       page,
@@ -185,6 +202,7 @@ export default function RecursoGlosaDemonstrativo() {
       convenioId: convenioIdNumero,
       datasPagto: datasPagtoSelecionadas,
       decisaoAnalise,
+      decisao: modoConferencia ? undefined : decisao,
     },
     { enabled: !!expandedGuia && agrupamento === 'guia' && isScopeAtual }
   );
@@ -197,6 +215,7 @@ export default function RecursoGlosaDemonstrativo() {
       convenioId: convenioIdNumero,
       datasPagto: datasPagtoSelecionadas,
       decisaoAnalise,
+      decisao: modoConferencia ? undefined : decisao,
     },
     { enabled: !!expandedItem && agrupamento === 'item' && isScopeAtual }
   );
@@ -209,6 +228,7 @@ export default function RecursoGlosaDemonstrativo() {
       convenioId: convenioIdNumero,
       datasPagto: datasPagtoSelecionadas,
       decisaoAnalise,
+      decisao: modoConferencia ? undefined : decisao,
     },
     { enabled: !!expandedMotivo && agrupamento === 'motivo' && isScopeAtual }
   );
@@ -487,8 +507,15 @@ export default function RecursoGlosaDemonstrativo() {
   };
 
   const resetarPorFiltro = () => {
+    setImportacaoAberta(null);
     limparEstadoDetalhe();
     setPage(1);
+  };
+
+  const trocarDecisaoApresentacao = (valor: DecisaoDemonstrativo) => {
+    if (!renderVigente() || modoConferencia || entradaBloqueada) return;
+    resetarPorFiltro();
+    setDecisaoApresentacao(valor);
   };
 
   const trocarCompetencias = (selecionadas: string[]) => {
@@ -628,6 +655,7 @@ export default function RecursoGlosaDemonstrativo() {
       convenioId: convenioIdNumero,
       datasPagto: datasPagtoSelecionadas,
       busca: busca || undefined,
+      decisao,
     });
   };
 
@@ -641,6 +669,10 @@ export default function RecursoGlosaDemonstrativo() {
           <h1 className="text-xl font-bold sm:text-2xl">Recurso Glosa Demonstrativo</h1>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" disabled={operacaoBloqueada || !user?.id}
+            onClick={() => { if (podeOperar() && user?.id) setImportacaoAberta(tokenImportacao); }}>
+            Importar decisões (Excel)
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -667,6 +699,26 @@ export default function RecursoGlosaDemonstrativo() {
           </Button>
           <Badge variant="outline" className="text-xs">Fonte: Demonstrativo XML + Excel + Manual</Badge>
         </div>
+        <ImportarDecisoesGlosaDialog
+          key={tokenImportacao}
+          open={importacaoAberta === tokenImportacao && !operacaoBloqueada && !incorporacaoPendente}
+          onOpenChange={open => { if (renderVigente()) setImportacaoAberta(open ? tokenImportacao : null); }}
+          estabelecimentoId={estabelecimentoId || undefined}
+          convenios={convenios?.map((c: any) => ({ id: Number(c.convenioId), nome: c.convenio || `Convênio ${c.convenioId}` }))}
+          convenioInicial={convenioId}
+          onImportado={(confirmacao) => {
+            if (!podeOperar() || cicloImportacao.current.assinatura !== assinaturaImportacao ||
+                cicloImportacao.current.geracao !== geracaoImportacaoRender ||
+                confirmacao.estabelecimentoId !== estabelecimentoId || confirmacao.aplicados <= 0) return;
+            limparEstadoDetalhe();
+            setImportacaoAberta(null);
+            setPage(1);
+            void utils.glosa.invalidate();
+            void utils.faturamentoUnificado.invalidate();
+            void utils.recursos.invalidate();
+            void utils.contratosConvenios.invalidate();
+          }}
+        />
         <LancamentoGlosaManualDialog
           open={dialogGlosaManualOpen && !operacaoBloqueada && !incorporacaoPendente}
           onOpenChange={open => { if (podeOperar()) setDialogGlosaManualOpen(open); }}
@@ -706,6 +758,20 @@ export default function RecursoGlosaDemonstrativo() {
                 <SelectItem value="aceitar">Glosa aceita (Não)</SelectItem>
               </SelectContent>
             </Select>
+          </div>
+          <div className="mb-3 max-w-sm space-y-1">
+            <label className="text-xs font-medium text-muted-foreground">Decisão — apresentação operacional</label>
+            <Select value={decisao} disabled={modoConferencia || entradaBloqueada}
+              onValueChange={value => { if (["todos", "recursar", "aceita", "pendente"].includes(value)) trocarDecisaoApresentacao(value as DecisaoDemonstrativo); }}>
+              <SelectTrigger aria-label="Decisão operacional"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="todos">Todas</SelectItem>
+                <SelectItem value="recursar">A Recursar</SelectItem>
+                <SelectItem value="aceita">Glosas Aceitas</SelectItem>
+                <SelectItem value="pendente">Pendentes</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">Filtra a tabela; KPIs conservam o escopo. A recursar é potencial, não recurso criado ou enviado.</p>
           </div>
           {entrada.aviso && <p role="alert" className="mb-3 text-sm text-amber-700">{entrada.aviso}</p>}
           {entradaBloqueada && <p role="status" className="mb-3 text-sm text-amber-700">Leitura do recorte, edição, ações e exportação bloqueadas até validar o acesso no hospital corrente. O carregamento do hospital não libera o modo legado.</p>}
@@ -877,22 +943,22 @@ export default function RecursoGlosaDemonstrativo() {
                   <p className="text-xs font-bold text-muted-foreground mb-1">Glosa Inicial</p>
                   <p className="text-sm font-bold text-red-600">{formatCurrency(glosaInicial)}</p>
                 </div>
-                <div className="text-center">
+                <button type="button" aria-label="Filtrar Recurso" aria-pressed={decisao === "recursar"} disabled={modoConferencia || entradaBloqueada} onClick={() => trocarDecisaoApresentacao(decisao === "recursar" ? "todos" : "recursar")} className="text-center rounded-md hover:bg-muted/60">
                   <p className="text-xs font-bold text-muted-foreground mb-1">Recurso</p>
                   <p className="text-sm font-bold text-green-600">{formatCurrency(recurso)}</p>
-                </div>
+                </button>
                 <div className="text-center">
                   <p className="text-xs font-bold text-muted-foreground mb-1">Refaturamento</p>
                   <p className="text-sm font-bold text-green-600">{formatCurrency(refaturamento)}</p>
                 </div>
-                <div className="text-center">
+                <button type="button" aria-label="Filtrar Aceite" aria-pressed={decisao === "aceita"} disabled={modoConferencia || entradaBloqueada} onClick={() => trocarDecisaoApresentacao(decisao === "aceita" ? "todos" : "aceita")} className="text-center rounded-md hover:bg-muted/60">
                   <p className="text-xs font-bold text-muted-foreground mb-1">Aceite</p>
                   <p className="text-sm font-bold text-green-600">{formatCurrency(aceite)}</p>
-                </div>
-                <div className="text-center">
+                </button>
+                <button type="button" aria-label="Filtrar Não trabalhado" aria-pressed={decisao === "pendente"} disabled={modoConferencia || entradaBloqueada} onClick={() => trocarDecisaoApresentacao(decisao === "pendente" ? "todos" : "pendente")} className="text-center rounded-md hover:bg-muted/60">
                   <p className="text-xs font-bold text-muted-foreground mb-1">Não trabalhado</p>
                   <p className="text-sm font-bold text-red-600">{formatCurrency(naoTrabalhado)}</p>
-                </div>
+                </button>
                 <div className="text-center">
                   <p className="text-xs font-bold text-muted-foreground mb-1">Rec. Recebido</p>
                   <p className="text-sm font-bold text-green-600">{formatCurrency(recRecebido)}</p>

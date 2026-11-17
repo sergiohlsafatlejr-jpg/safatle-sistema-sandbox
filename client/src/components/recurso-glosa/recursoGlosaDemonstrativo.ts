@@ -16,6 +16,7 @@ export interface DemonstrativoScopeInput {
   competencias: string[];
   datasPagto: string[];
   convenioId?: number;
+  decisao?: "todos" | "recursar" | "aceita" | "pendente";
 }
 
 const normalizarTexto = (valor: string | null | undefined) => {
@@ -33,12 +34,14 @@ export function criarEscopoDemonstrativo({
   competencias,
   datasPagto,
   convenioId,
+  decisao,
 }: DemonstrativoScopeInput): string {
   return JSON.stringify({
     estabelecimentoId,
     competencias: normalizarSelecao(competencias).sort(),
     datasPagto: normalizarSelecao(datasPagto).sort(),
     convenioId: convenioId ?? null,
+    ...(decisao && decisao !== "todos" ? { decisao } : {}),
   });
 }
 

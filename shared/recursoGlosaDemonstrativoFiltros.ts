@@ -52,6 +52,23 @@ export const recebimentoIdsDemonstrativoSchema = z
 export const pageDemonstrativoSchema = z.number().int().min(1).max(MAX_PAGE_DEMONSTRATIVO);
 export const pageSizeDemonstrativoSchema = z.number().int().min(1).max(MAX_PAGE_SIZE_DEMONSTRATIVO);
 
+/** Filtro de apresentação operacional; não substitui decisão Sim/Não estrita. */
+export const decisaoDemonstrativoSchema = z.enum(["todos", "recursar", "aceita", "pendente"]);
+export type DecisaoDemonstrativo = z.infer<typeof decisaoDemonstrativoSchema>;
+
+/** Aceite conservador: divergência entre flag e classificação nunca libera recurso. */
+export function decisaoApresentacaoDemonstrativoSql(alias = "d"): string {
+  assertSqlAlias(alias);
+  const aceita = `(COALESCE(${alias}.glosa_aceita, 0) = 1 OR COALESCE(${alias}.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar'))`;
+  const recursar = `(COALESCE(${alias}.classificacao_glosa, 'pendente') IN ('recursar', 'auto_recursar') OR NULLIF(TRIM(${alias}.justificativa_recurso), '') IS NOT NULL OR COALESCE(${alias}.recurso_status, 'sem_recurso') IN ('recurso_criado', 'recurso_enviado', 'recurso_deferido', 'recurso_indeferido'))`;
+  return `CASE WHEN ${aceita} THEN 'aceita' WHEN ${recursar} THEN 'recursar' ELSE 'pendente' END`;
+}
+
+export function montarFiltroDecisaoDemonstrativoSql(decisao: unknown, alias = "d"): string {
+  const parsed = decisaoDemonstrativoSchema.optional().parse(decisao);
+  return parsed === undefined || parsed === "todos" ? "" : ` AND (${decisaoApresentacaoDemonstrativoSql(alias)}) = '${parsed}'`;
+}
+
 /**
  * Filtros comuns da seção Recurso Glosa Demonstrativo.
  *

@@ -9390,7 +9390,7 @@ export async function getDetalhesLoteRecurso(loteId: number, dbOverride?: any) {
       d.protocolo AS protocolo,
       d.erro_tiss AS erroTiss,
       COALESCE(NULLIF(TRIM(d.erro_tiss), ''), d.codigo_glosa) AS motivoGlosa,
-      d.justificativa_recurso AS justificativa
+      COALESCE(NULLIF(TRIM(d.justificativa_recurso), ''), NULLIF(TRIM(d.classificacao_motivo), '')) AS justificativa
     FROM demonstrativo d
     WHERE d.recurso_id = ${loteId}
       AND d.estabelecimentoId = ${lote.estabelecimentoId}
@@ -10390,7 +10390,7 @@ export async function getRecursosAgrupadosPorConvenio(params: {
       d.descricao_item as descricaoProcedimento,
       d.valor_glosa as valorGlosado,
       COALESCE(d.valor_recurso, d.valor_glosa) as valorCobrado,
-      d.justificativa_recurso as justificativa,
+      COALESCE(NULLIF(TRIM(d.justificativa_recurso), ''), NULLIF(TRIM(d.classificacao_motivo), '')) as justificativa,
       d.recurso_status as status,
       d.classificacao_glosa as classificacaoGlosa,
       'demonstrativo' as fonte,
@@ -10399,6 +10399,8 @@ export async function getRecursosAgrupadosPorConvenio(params: {
     WHERE d.estabelecimentoId = ${params.estabelecimentoId}
       AND d.recurso_status = 'recurso_criado'
       AND d.recurso_id IS NULL
+      AND COALESCE(d.glosa_aceita, 0) = 0
+      AND COALESCE(d.classificacao_glosa, 'pendente') NOT IN ('aceitar', 'auto_aceitar')
       AND d.valor_glosa > 0
       ${dataPagamentoFilter}
     ORDER BY d.convenio_id, d.numero_guia
@@ -10540,6 +10542,8 @@ export async function criarLoteRecurso(params: {
           AND convenio_id = ${params.convenioId}
           AND recurso_status = 'recurso_criado'
           AND recurso_id IS NULL
+          AND COALESCE(glosa_aceita, 0) = 0
+          AND COALESCE(classificacao_glosa, 'pendente') NOT IN ('aceitar', 'auto_aceitar')
         FOR UPDATE
       `);
       const demoArray = demoRows2 as unknown as any[];
@@ -10612,6 +10616,8 @@ export async function criarLoteRecurso(params: {
           AND convenio_id = ${params.convenioId}
           AND recurso_status = 'recurso_criado'
           AND recurso_id IS NULL
+          AND COALESCE(glosa_aceita, 0) = 0
+          AND COALESCE(classificacao_glosa, 'pendente') NOT IN ('aceitar', 'auto_aceitar')
       `);
       if (Number((demoUpdate as any)?.affectedRows) !== demoIds.length) {
         throw new Error("Um ou mais itens do demonstrativo estão indisponíveis para o lote (escopo, status ou reserva)");
@@ -10710,7 +10716,7 @@ export async function getRecursosDoConvenio(params: {
       d.descricao_item as descricaoProcedimento,
       d.valor_glosa as valorGlosado,
       COALESCE(d.valor_recurso, d.valor_glosa) as valorCobrado,
-      d.justificativa_recurso as justificativa,
+      COALESCE(NULLIF(TRIM(d.justificativa_recurso), ''), NULLIF(TRIM(d.classificacao_motivo), '')) as justificativa,
       d.recurso_status as status,
       d.classificacao_glosa as classificacaoGlosa,
       COALESCE(d.data_execucao, d.data_referencia, d.data_pagamento) as dataGlosa,
@@ -10719,6 +10725,8 @@ export async function getRecursosDoConvenio(params: {
     WHERE d.convenio_id = ${params.convenioId}
       AND d.recurso_status = 'recurso_criado'
       AND d.recurso_id IS NULL
+      AND COALESCE(d.glosa_aceita, 0) = 0
+      AND COALESCE(d.classificacao_glosa, 'pendente') NOT IN ('aceitar', 'auto_aceitar')
       AND d.valor_glosa > 0
       ${whereExtraDemo}
     ORDER BY d.numero_guia, d.codigo_item
@@ -10767,6 +10775,15 @@ export async function getRecursosDoConvenio(params: {
  * Pagamento do demonstrativo/conciliação é preservado como fato original e
  * nunca é reinterpretado como recebimento do recurso.
  */
+/** Uma fonte canônica aceita não pode desaparecer e reaparecer via XML/legado. */
+function exigirLoteDemonstrativoSemAceites194(rows: unknown): void {
+  if (!Array.isArray(rows)) throw new Error("Não foi possível validar o lote para exportação");
+  if (rows.some(item => item.glosaAceita === true || Number(item.glosaAceita) === 1 ||
+      item.classificacaoGlosa === "aceitar" || item.classificacaoGlosa === "auto_aceitar")) {
+    throw new Error("Lote contém glosas aceitas; revise os itens antes de exportar ou gerar XML");
+  }
+}
+
 export async function getRecursosLoteParaExportacao(loteId: number, dbOverride?: any) {
   const db = dbOverride ?? await getDb();
   if (!db) return null;
@@ -10793,10 +10810,12 @@ export async function getRecursosLoteParaExportacao(loteId: number, dbOverride?:
       d.sequencial_item AS sequencialItem,
       d.erro_tiss AS erroTiss,
       d.codigo_glosa AS motivoGlosaConvenio,
-      d.justificativa_recurso AS justificativaRecurso,
+      COALESCE(NULLIF(TRIM(d.justificativa_recurso), ''), NULLIF(TRIM(d.classificacao_motivo), '')) AS justificativaRecurso,
       d.codigo_item AS codigoProcedimento,
       d.descricao_item AS descricaoProcedimento,
       d.recurso_status AS status,
+      d.glosa_aceita AS glosaAceita,
+      d.classificacao_glosa AS classificacaoGlosa,
       d.quantidade AS quantidade,
       d.valor_pago AS valorPagoOriginal,
       d.data_pagamento AS dataPagamentoOriginal,
@@ -10808,6 +10827,7 @@ export async function getRecursosLoteParaExportacao(loteId: number, dbOverride?:
     ORDER BY d.nome_beneficiario, d.numero_guia
   `);
 
+  exigirLoteDemonstrativoSemAceites194(demoItems);
   const [concItems] = await db.execute(sql`
     SELECT
       ca.id,
@@ -11175,16 +11195,20 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
   // Buscar recursos do lote - SISTEMA NOVO: demonstrativo + conciliados_automatico
   // Primeiro tentar buscar do demonstrativo (recurso_id = loteId)
   const [demoRows] = await db.execute(sql.raw(`
-    SELECT id, numero_guia as guiaNumero, codigo_item as codigoProcedimento, 
+    SELECT id, glosa_aceita as glosaAceita, classificacao_glosa as classificacaoGlosa, numero_guia as guiaNumero, codigo_item as codigoProcedimento,
            descricao_item as descricaoProcedimento, COALESCE(valor_glosa, 0) as valorGlosado,
            COALESCE(valor_recurso, valor_glosa, 0) as valorRecursado,
-           codigo_glosa as motivoGlosaConvenio, justificativa_recurso as justificativaRecurso,
+           codigo_glosa as motivoGlosaConvenio, COALESCE(NULLIF(TRIM(justificativa_recurso), ''), NULLIF(TRIM(classificacao_motivo), '')) as justificativaRecurso,
            data_execucao as dataGlosa, codigo_glosa as codigoGlosa
     FROM demonstrativo
     WHERE recurso_id = ${loteId}
+      AND estabelecimentoId = ${lote.estabelecimentoId}
+      AND convenio_id = ${lote.convenioId}
     ORDER BY numero_guia, codigo_item
   `));
   
+  exigirLoteDemonstrativoSemAceites194(demoRows);
+
   // Também buscar da conciliados_automatico (xmlRecursoLoteId = loteId)
   const [concRows] = await db.execute(sql.raw(`
     SELECT ca.id, ca.numeroGuia as guiaNumero, ca.codigoItem as codigoProcedimento,
@@ -11195,6 +11219,8 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
            ca.dataExecucao as dataGlosa, ca.codigoGlosa as codigoGlosa
     FROM conciliados_automatico ca
     WHERE ca.xmlRecursoLoteId = ${loteId}
+      AND ca.estabelecimentoId = ${lote.estabelecimentoId}
+      AND ca.convenioId = ${lote.convenioId}
     ORDER BY ca.numeroGuia, ca.codigoItem
   `));
 
@@ -11212,7 +11238,7 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
     const recursosAntigos = await db
       .select()
       .from(recursosGlosa)
-      .where(eq(recursosGlosa.loteId, loteId))
+      .where(and(eq(recursosGlosa.loteId, loteId), eq(recursosGlosa.estabelecimentoId, lote.estabelecimentoId), eq(recursosGlosa.convenioId, lote.convenioId), sql`${recursosGlosa.status} <> 'cancelado'`))
       .orderBy(recursosGlosa.guiaNumero, recursosGlosa.codigoProcedimento);
     recursosDoLote = recursosAntigos;
   }
