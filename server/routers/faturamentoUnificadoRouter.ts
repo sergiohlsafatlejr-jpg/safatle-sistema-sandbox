@@ -15,11 +15,13 @@ import { getDb } from "../db";
 import { exportarConciliacaoExcel } from "../exportacaoConciliacaoService";
 import * as marcarGlosadoService from "../marcarGlosadoService";
 import { exigirPermissaoGlosaManual } from "../glosaManualPermissions";
-import { exigirAcessoEstabelecimento } from "../recursoGlosaPermissions";
+import { exigirAcessoEstabelecimento, exigirConvenioDoEstabelecimento } from "../recursoGlosaPermissions";
 import { glosaManualReconciliationSchema, glosaManualSubmissionSchema } from "../../shared/glosaManualSubmission";
 import { consultarStatusGlosaManual } from "../glosaManualReconciliation";
 import {
   dataPagamentoDemonstrativoSchema,
+  decisaoDemonstrativoSchema,
+  type DecisaoDemonstrativo,
   idPositivoDemonstrativoSchema,
   MAX_RECEBIMENTO_IDS_DEMONSTRATIVO,
   pageDemonstrativoSchema,
@@ -44,13 +46,29 @@ const filtrosDemonstrativoSchema = recursoGlosaDemonstrativoRecorteSchema.pick({
 const leituraDecisaoDemonstrativoProcedure = publicProcedure.use(async (opts) => {
   const raw = await opts.getRawInput();
   const decisao = raw && typeof raw === "object" ? (raw as Record<string, unknown>).decisaoAnalise : undefined;
-  const filtroAtivo = decisaoAnaliseDemonstrativoSchema.safeParse(decisao).success;
+  const apresentacao = raw && typeof raw === "object" ? (raw as Record<string, unknown>).decisao : undefined;
+  const filtroAtivo = decisaoAnaliseDemonstrativoSchema.safeParse(decisao).success || apresentacao !== undefined;
   const result = await opts.next();
   if (filtroAtivo && !result.ok && result.error.code === "INTERNAL_SERVER_ERROR") {
     throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível consultar as decisões registradas" });
   }
   return result;
 }).concat(protectedProcedure);
+
+/** Nova apresentação/exportação: escopo autorizado antes de dados, falha sanitizada. */
+async function lerApresentacaoDecisao194<T>(userId: number, input: { estabelecimentoId: number; convenioId?: number; decisao?: DecisaoDemonstrativo }, leitura: () => Promise<T>): Promise<T> {
+  if (input.decisao === undefined) return leitura();
+  try {
+    if (input.convenioId !== undefined) await exigirConvenioDoEstabelecimento(userId, input.convenioId, input.estabelecimentoId, "visualizar");
+    else await exigirAcessoEstabelecimento(userId, input.estabelecimentoId, "visualizar");
+    return await leitura();
+  } catch (error) {
+    if (error instanceof TRPCError && (error.code === "FORBIDDEN" || error.code === "NOT_FOUND")) {
+      throw new TRPCError({ code: error.code, message: "Sem acesso ao escopo de decisão informado" });
+    }
+    throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível consultar as decisões registradas" });
+  }
+}
 
 export const faturamentoUnificadoRouter = router({
   /**
@@ -919,39 +937,43 @@ export const faturamentoUnificadoRouter = router({
     .input(filtrosDemonstrativoSchema.extend({
       agrupamento: z.enum(['guia', 'item', 'motivo']),
       decisaoAnalise: decisaoAnaliseDemonstrativoSchema.optional(),
+      decisao: decisaoDemonstrativoSchema.optional(),
       busca: z.string().optional(),
       page: pageDemonstrativoSchema.optional(),
       pageSize: pageSizeDemonstrativoSchema.optional(),
     }))
     .query(async ({ input, ctx }) => {
-      return lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDemonstrativo(input));
+      return lerApresentacaoDecisao194(ctx.user.id, input, () => lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDemonstrativo(input)));
     }),
 
   itensGlosadosDetalheGuiaDemonstrativo: leituraDecisaoDemonstrativoProcedure
     .input(filtrosDemonstrativoSchema.extend({
       guia: z.string(),
       decisaoAnalise: decisaoAnaliseDemonstrativoSchema.optional(),
+      decisao: decisaoDemonstrativoSchema.optional(),
     }))
     .query(async ({ input, ctx }) => {
-      return lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDetalheGuiaDemonstrativo(input));
+      return lerApresentacaoDecisao194(ctx.user.id, input, () => lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDetalheGuiaDemonstrativo(input)));
     }),
 
   itensGlosadosDetalhePorItemDemonstrativo: leituraDecisaoDemonstrativoProcedure
     .input(filtrosDemonstrativoSchema.extend({
       item: z.string(),
       decisaoAnalise: decisaoAnaliseDemonstrativoSchema.optional(),
+      decisao: decisaoDemonstrativoSchema.optional(),
     }))
     .query(async ({ input, ctx }) => {
-      return lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDetalhePorItemDemonstrativo(input));
+      return lerApresentacaoDecisao194(ctx.user.id, input, () => lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDetalhePorItemDemonstrativo(input)));
     }),
 
   itensGlosadosDetalhePorMotivoDemonstrativo: leituraDecisaoDemonstrativoProcedure
     .input(filtrosDemonstrativoSchema.extend({
       codigoGlosa: z.string(),
       decisaoAnalise: decisaoAnaliseDemonstrativoSchema.optional(),
+      decisao: decisaoDemonstrativoSchema.optional(),
     }))
     .query(async ({ input, ctx }) => {
-      return lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDetalhePorMotivoDemonstrativo(input));
+      return lerApresentacaoDecisao194(ctx.user.id, input, () => lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDetalhePorMotivoDemonstrativo(input)));
     }),
 
   salvarJustificativaDemonstrativo: protectedProcedure
@@ -1141,13 +1163,14 @@ export const faturamentoUnificadoRouter = router({
       });
     }),
 
-  exportarPlanilhaRecursoDemonstrativo: protectedProcedure
+  exportarPlanilhaRecursoDemonstrativo: leituraDecisaoDemonstrativoProcedure
     .input(filtrosDemonstrativoSchema.extend({
       busca: z.string().optional(),
       apenasRecursados: z.boolean().optional(),
+      decisao: decisaoDemonstrativoSchema.optional(),
     }))
     .mutation(async ({ input, ctx }) => {
-      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "visualizar");
-      return await faturamentoService.exportarPlanilhaRecursoDemonstrativo(input);
+      if (input.decisao === undefined) await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "visualizar");
+      return lerApresentacaoDecisao194(ctx.user.id, input, () => faturamentoService.exportarPlanilhaRecursoDemonstrativo(input));
     }),
 });

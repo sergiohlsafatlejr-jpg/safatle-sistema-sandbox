@@ -53,7 +53,8 @@ const globals = { ...schema, ...orm, ...helper, DecimalRecurso: Decimal.clone({ 
 // Helpers reais existentes de lote: nenhuma reimplementação financeira e nenhum import de db.ts.
 for (const name of ['decimalRecurso', 'textoMoedaRecurso', 'textoMoedaRecursoOuNulo',
   'numeroMoedaRecurso', 'somarMoedasRecurso', 'statusComAcatamento', 'itemPertenceAoLote',
-  'normalizarItemFinanceiroRecurso', 'fromConciliadosDemonstrativoLote', 'escapeXml']) {
+  'normalizarItemFinanceiroRecurso', 'fromConciliadosDemonstrativoLote', 'escapeXml',
+  'exigirLoteDemonstrativoSemAceites194']) {
   globals[name] = isolated('export ' + functionNode(name).getText(ast), dbFile, globals)[name];
 }
 
@@ -257,6 +258,7 @@ async function everyConsumer(data, assertion, options = {}) {
     ] });
     const demo = { id: 77, estabelecimentoId: 10, convenioId: 20, fonte: 'demonstrativo',
       justificativa: 'Texto demonstrativo próprio', justificativaRecurso: 'Texto demonstrativo próprio',
+      classificacao_motivo: null, glosaAceita: null, classificacaoGlosa: null,
       valorGlosado: '10.00', valorCobrado: '10.00', valorRecursado: '10.00' };
     const c = consumers(consumerDb(data, { demoRows: [demo] }));
     const items = await c.getRecursosDoConvenio(params);
@@ -270,8 +272,9 @@ async function everyConsumer(data, assertion, options = {}) {
     const exported = await c.getRecursosLoteParaExportacao(8);
     assert.equal(exported.recursos.length, 2);
     assert.equal(exported.recursos.find(i => i.fonte === 'conciliacao').descricaoRecurso, 'Conciliação correta');
-    // Consumidor XML legado não filtra ownership externo: a projeção falha
-    // fechada para um lote inconsistente em vez de selecionar texto alheio.
+    // PR194 agora filtra ownership externo antes da projeção XML. Dado nulo
+    // do item NO escopo mantém a prova de falha fechada, sem relaxar rejeições.
+    data.recursos_glosa_justificativas.find(r => r.conciliadoId === 77).justificativa = null;
     await assert.rejects(() => c.gerarXmlsRecursoGlosaPorProtocolo(8), /Fundamentação persistida/);
     data.recursos_glosa_justificativas = data.recursos_glosa_justificativas.filter(r => r.conciliadoId !== 77);
     await assert.rejects(() => c.getRecursosLoteParaExportacao(8), /Fundamentação persistida/);
