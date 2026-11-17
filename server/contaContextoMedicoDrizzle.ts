@@ -1,3 +1,4 @@
+import { assertConsumidorXmlAtivo, erroControleConsumidorXml } from "./xmlImportacaoLoteControle";
 import {
   composicaoHonorariosValida,
   versaoComposicaoHonorarios,
@@ -1165,7 +1166,9 @@ export function criarContaContextoMedicoRepositorioDrizzle(
     },
 
     async inserirFonteSeAusente(fonte) {
+      assertConsumidorXmlAtivo(fonte);
       const db = await dbOuErro();
+      assertConsumidorXmlAtivo(fonte);
       if (
         fonte.composicao &&
         (!composicaoHonorariosValida(fonte.composicao, fonte.procedimentos) ||
@@ -1177,7 +1180,8 @@ export function criarContaContextoMedicoRepositorioDrizzle(
           "A composição da fonte médica é inválida."
         );
       }
-      const executar = async (banco: BancoDrizzle) => {
+      const executar = async (banco: BancoDrizzle, validar = async () => { assertConsumidorXmlAtivo(fonte); }) => {
+        assertConsumidorXmlAtivo(fonte);
         const valores = {
           estabelecimentoId: fonte.scope.estabelecimentoId,
           convenioId: fonte.scope.convenioId,
@@ -1203,6 +1207,7 @@ export function criarContaContextoMedicoRepositorioDrizzle(
           const result = await banco
             .insert(contaContextoMedicoFontes)
             .values(valores);
+          await validar();
           const insertId = Number(result[0]?.insertId ?? 0);
           if (Number.isSafeInteger(insertId) && insertId > 0) {
             const [row] = await banco
@@ -1210,9 +1215,12 @@ export function criarContaContextoMedicoRepositorioDrizzle(
               .from(contaContextoMedicoFontes)
               .where(eq(contaContextoMedicoFontes.id, insertId))
               .limit(1);
+            await validar();
             if (row) return { fonte: fonteDbParaDominio(row), criada: true };
           }
         } catch (error) {
+          assertConsumidorXmlAtivo(fonte);
+          if (erroControleConsumidorXml(error)) throw error;
           if (!eConflitoUnico(error)) bancoIndisponivel();
         }
         const [existente] = await banco
@@ -1236,6 +1244,7 @@ export function criarContaContextoMedicoRepositorioDrizzle(
             )
           )
           .limit(1);
+        await validar();
         if (!existente) bancoIndisponivel();
         // Evidência é imutável: lote/snapshot entram na revisão semântica nova.
         // Nunca transformar fonte histórica em publicação corrente alterando metadados.
@@ -1267,6 +1276,7 @@ export function criarContaContextoMedicoRepositorioDrizzle(
               desc(contaContextoMedicoFontes.id)
             )
             .limit(1);
+          await validar();
           if (
             !ultima ||
             fonteDbParaDominio(ultima).composicao?.revisaoArquivo !==
@@ -1281,24 +1291,44 @@ export function criarContaContextoMedicoRepositorioDrizzle(
         return { fonte: fonteDbParaDominio(existente), criada: false };
       };
 
+      if (fonte.loteClaim && fonte.loteImportacaoId !== fonte.loteClaim.id) throw new Error("LOTE_LEASE_PERDIDO");
       if (!fonte.loteClaim) return executar(db);
-      return db.transaction(async tx => {
-        const lease = await tx.execute(sql`
-          SELECT id FROM xml_importacao_lotes
-          WHERE id = ${fonte.loteClaim!.id}
-            AND claim_token = ${fonte.loteClaim!.claimToken}
-            AND estado = 'processando'
-            AND lease_expires_at > NOW()
-          FOR UPDATE
-        `);
-        if (!Array.isArray(lease[0]) || lease[0].length === 0) {
-          throw new ContaContextoMedicoErro(
-            "CONCORRENCIA",
-            "O processamento coordenado perdeu a reserva do lote."
-          );
-        }
-        return executar(tx as unknown as BancoDrizzle);
-      });
+      let preparadoParaCommit = false;
+      let resultado: { fonte: FonteMedicaPersistida; criada: boolean };
+      try {
+        resultado = await db.transaction(async tx => {
+        const validar = async () => {
+          assertConsumidorXmlAtivo(fonte);
+          const lease = await tx.execute(sql`
+            SELECT l.id FROM xml_importacao_lotes l
+            JOIN xml_importacao_itens m ON m.lote_id = l.id AND m.arquivo_id = ${fonte.arquivoMedicoId}
+            JOIN xml_importacao_itens h ON h.lote_id = l.id AND h.arquivo_id = ${fonte.scope.arquivoHospitalId}
+            JOIN arquivos am ON am.id = m.arquivo_id
+              AND am.estabelecimentoId = l.estabelecimento_id AND am.convenioId = l.convenio_id
+            JOIN arquivos ah ON ah.id = h.arquivo_id
+              AND ah.estabelecimentoId = l.estabelecimento_id AND ah.convenioId = l.convenio_id
+            WHERE l.id = ${fonte.loteClaim!.id} AND l.claim_token = ${fonte.loteClaim!.claimToken}
+              AND l.estabelecimento_id = ${fonte.scope.estabelecimentoId}
+              AND l.convenio_id = ${fonte.scope.convenioId}
+              AND l.estado = 'processando' AND l.lease_expires_at > NOW()
+            FOR UPDATE
+          `);
+          assertConsumidorXmlAtivo(fonte);
+          if (!Array.isArray(lease[0]) || lease[0].length === 0) throw new Error("LOTE_LEASE_PERDIDO");
+        };
+        await validar();
+        const resultado = await executar(tx as unknown as BancoDrizzle, validar);
+        await validar();
+        assertConsumidorXmlAtivo(fonte);
+        preparadoParaCommit = true;
+        return resultado;
+        });
+      } catch (error) {
+        if (preparadoParaCommit) throw new Error("LOTE_PUBLICACAO_ACK_INCERTO");
+        throw error;
+      }
+      assertConsumidorXmlAtivo(fonte);
+      return resultado;
     },
 
     async listarGabaritosManuais(scope) {

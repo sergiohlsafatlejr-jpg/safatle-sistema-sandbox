@@ -10,8 +10,8 @@ export class RoboCassi extends RoboBase {
 
   async executar(credenciais: CredenciaisConvenio, parametros?: { competencia: string }) { 
     try { 
-      const isProducao = process.env.NODE_ENV === 'production'; 
-      await this.iniciarBrowser(!isProducao); 
+      // Headless controlado centralmente em RoboBase.resolverModoHeadless()
+      await this.iniciarBrowser(this.resolverModoHeadless());
       if (!this.page) throw new Error('Página não iniciada'); 
       await this.definirContextoPortal('CASSI', credenciais);
 

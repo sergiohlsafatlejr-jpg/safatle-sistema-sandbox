@@ -167,6 +167,10 @@ analyze_db_results.py
 backups/
 uploads/
 scratch/
+.venv/
+.local_storage/
+__pycache__/
+*.pyc
 backup_*.sql
 *.zip
 *.7z

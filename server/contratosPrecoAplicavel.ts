@@ -6,7 +6,27 @@ export type BancoContratosPreco = NonNullable<Awaited<ReturnType<typeof getDb>>>
 export type PrecoAplicavel = Pick<TabelaPreco,
   "id" | "convenioId" | "estabelecimentoId" | "codigo" | "nome" | "valor" |
   "tipo" | "porte" | "vigenciaInicio" | "ativo"
->;
+> & {
+  procedimentoFonte?: string | null;
+};
+
+const FONTES_TABELA_PORTES = new Set(["preco_portes", "porte_anestesico"]);
+
+export function ehLinhaTabelaPrecoPorte(preco: {
+  procedimentoFonte?: unknown;
+  tipo?: unknown;
+}): boolean {
+  const fonte = String(preco.procedimentoFonte ?? "").trim().toLowerCase();
+  return FONTES_TABELA_PORTES.has(fonte);
+}
+
+export function parseValorTabelaPreco(valor: unknown): number | null {
+  if (valor === null || valor === undefined) return null;
+  if (typeof valor === "string" && valor.trim() === "") return null;
+  const num = typeof valor === "number" ? valor : Number(String(valor).trim());
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
 export type ConsultaPrecoAplicavel = {
   estabelecimentoId: number;
   convenioId: number;
@@ -73,12 +93,16 @@ export function selecionarPrecosAplicaveis(
   const elegiveis = precos.filter(preco => {
     const inicio = normalizarDataExecucao(preco.vigenciaInicio);
     return preco.ativo === "sim" && preco.convenioId === params.convenioId &&
+      !ehLinhaTabelaPrecoPorte(preco) &&
+      parseValorTabelaPreco(preco.valor) !== null &&
       (preco.estabelecimentoId === params.estabelecimentoId || preco.estabelecimentoId === null) &&
       codigos.has(preco.codigo.trim()) && inicio !== undefined && inicio <= params.dataReferencia;
-  }).sort((a, b) =>
-    Number(b.estabelecimentoId === params.estabelecimentoId) - Number(a.estabelecimentoId === params.estabelecimentoId) ||
-    b.vigenciaInicio.getTime() - a.vigenciaInicio.getTime() || b.id - a.id,
-  );
+  }).sort((a, b) => {
+    const da = normalizarDataExecucao(a.vigenciaInicio) || "";
+    const db = normalizarDataExecucao(b.vigenciaInicio) || "";
+    return Number(b.estabelecimentoId === params.estabelecimentoId) - Number(a.estabelecimentoId === params.estabelecimentoId) ||
+      db.localeCompare(da) || b.id - a.id;
+  });
   const vistos = new Set<string>();
   return elegiveis.filter(preco => {
     const codigo = preco.codigo.trim();
@@ -88,6 +112,93 @@ export function selecionarPrecosAplicaveis(
   });
 }
 
+export type LinhaTabelaPrecoConvenio = {
+  id: number;
+  convenioId: number;
+  estabelecimentoId: number | null;
+  tipo: "diarias" | "mat_med" | "taxas" | "procedimentos";
+  procedimentoFonte: string | null;
+  codigo: string;
+  nome: string;
+  valor: string;
+  vigenciaInicio: Date | string;
+  ativo: "sim" | "nao";
+  porte: string | null;
+};
+
+/**
+ * Reconhece exclusivamente ausência das colunas opcionais de procedimentos/portes (0125/0128)
+ * para manter compatibilidade com bancos que ainda não aplicaram essas migrações, sem mascarar outros erros SQL.
+ */
+export function erroColunaOpcionalTabelaPrecoAusente(err: unknown): boolean {
+  let atual: unknown = err;
+  for (let i = 0; i < 4 && atual && typeof atual === "object"; i++) {
+    const e = atual as { code?: unknown; errno?: unknown; message?: unknown; sqlMessage?: unknown; cause?: unknown };
+    const msg = String(e.sqlMessage || e.message || "");
+    if (
+      (e.code === "ER_BAD_FIELD_ERROR" || e.errno === 1054 || /Unknown column/i.test(msg)) &&
+      /Unknown column ['`](?:[a-zA-Z_]+\.)?(?:procedimentoFonte|porte|numeroAuxiliares|tipoBeneficiario|valorPorteAnestesico)['`]/i.test(msg)
+    ) {
+      return true;
+    }
+    atual = e.cause;
+  }
+  return false;
+}
+
+/** Retira somente a coluna opcional comprovadamente ausente, preservando os demais metadados. */
+async function consultarComMetadadosDisponiveis(
+  consultar: (campos: Record<string, any>) => Promise<any[]>,
+): Promise<LinhaTabelaPrecoConvenio[]> {
+  const campos: Record<string, any> = {
+    id: tabelasPreco.id, convenioId: tabelasPreco.convenioId,
+    estabelecimentoId: tabelasPreco.estabelecimentoId, tipo: tabelasPreco.tipo,
+    procedimentoFonte: tabelasPreco.procedimentoFonte, porte: tabelasPreco.porte,
+    codigo: tabelasPreco.codigo, nome: tabelasPreco.nome, valor: tabelasPreco.valor,
+    vigenciaInicio: tabelasPreco.vigenciaInicio, ativo: tabelasPreco.ativo,
+  };
+  for (;;) {
+    let rows: any[];
+    try {
+      rows = await consultar(campos);
+    } catch (err) {
+      let atual: unknown = err;
+      let ausente: string | undefined;
+      for (let i = 0; i < 4 && atual && typeof atual === "object"; i++) {
+        const e = atual as { message?: unknown; sqlMessage?: unknown; cause?: unknown };
+        const match = String(e.sqlMessage || e.message || "").match(/Unknown column ['`](?:[a-zA-Z_]+\.)?(procedimentoFonte|porte)['`]/i);
+        if (match && erroColunaOpcionalTabelaPrecoAusente(atual)) {
+          ausente = match[1].toLowerCase() === "porte" ? "porte" : "procedimentoFonte";
+          break;
+        }
+        atual = e.cause;
+      }
+      // Repetição da mesma ausência, coluna obrigatória e conexão nunca viram compatibilidade.
+      if (!ausente || !(ausente in campos)) throw err;
+      delete campos[ausente];
+      continue;
+    }
+    if (!Array.isArray(rows)) throw new Error("precos_indisponiveis");
+    if (!("procedimentoFonte" in campos) && rows.some(row => row.tipo === "procedimentos")) {
+      // Sem fonte não é possível distinguir preço unitário de porte: requer schema/integração próprios.
+      throw new Error("fonte_preco_procedimento_indisponivel");
+    }
+    return rows.map(row => ({ ...row, procedimentoFonte: row.procedimentoFonte ?? null, porte: row.porte ?? null }));
+  }
+}
+
+export async function consultarTabelaPrecosAtivaPorConvenio(
+  db: any,
+  params: { convenioId: number; estabelecimentoId: number },
+): Promise<LinhaTabelaPrecoConvenio[]> {
+  const condicao = and(
+    eq(tabelasPreco.convenioId, params.convenioId),
+    eq(tabelasPreco.ativo, "sim"),
+    or(eq(tabelasPreco.estabelecimentoId, params.estabelecimentoId), isNull(tabelasPreco.estabelecimentoId)),
+  );
+  return consultarComMetadadosDisponiveis(campos => db.select(campos).from(tabelasPreco).where(condicao));
+}
+
 export async function buscarPrecosAplicaveis(
   db: BancoContratosPreco,
   params: ConsultaPrecoAplicavel,
@@ -95,18 +206,7 @@ export async function buscarPrecosAplicaveis(
   validarConsulta(params);
   const codigos = [...new Set(params.codigos.map(codigo => codigo.trim()).filter(Boolean))];
   if (!codigos.length) return [];
-  const precos = await db.select({
-    id: tabelasPreco.id,
-    convenioId: tabelasPreco.convenioId,
-    estabelecimentoId: tabelasPreco.estabelecimentoId,
-    codigo: tabelasPreco.codigo,
-    nome: tabelasPreco.nome,
-    valor: tabelasPreco.valor,
-    tipo: tabelasPreco.tipo,
-    porte: tabelasPreco.porte,
-    vigenciaInicio: tabelasPreco.vigenciaInicio,
-    ativo: tabelasPreco.ativo,
-  }).from(tabelasPreco).innerJoin(convenios, eq(convenios.id, tabelasPreco.convenioId)).where(and(
+  const condicao = and(
     eq(tabelasPreco.convenioId, params.convenioId),
     eq(convenios.ativo, "sim"),
     or(eq(convenios.estabelecimentoId, params.estabelecimentoId), isNull(convenios.estabelecimentoId)),
@@ -122,13 +222,20 @@ export async function buscarPrecosAplicaveis(
         AND (${contratosConvenios.dataInicio} IS NULL OR ${contratosConvenios.dataInicio} <= ${params.dataReferencia})
         AND (${contratosConvenios.dataFim} IS NULL OR ${contratosConvenios.dataFim} >= ${params.dataReferencia})
     )`,
-  )).orderBy(
+  );
+  const ordenacao = [
     sql`CASE WHEN ${tabelasPreco.estabelecimentoId} = ${params.estabelecimentoId} THEN 0 ELSE 1 END`,
     desc(tabelasPreco.vigenciaInicio),
     desc(tabelasPreco.id),
+  ];
+  const precos = await consultarComMetadadosDisponiveis(campos =>
+    db.select(campos).from(tabelasPreco).innerJoin(convenios, eq(convenios.id, tabelasPreco.convenioId)).where(condicao).orderBy(...ordenacao)
   );
   // Nenhum LIMIT antes da seleção: versões repetidas não podem ocultar códigos.
-  return selecionarPrecosAplicaveis(precos, params);
+  return selecionarPrecosAplicaveis(precos.map(preco => {
+    const inicioIso = normalizarDataExecucao(preco.vigenciaInicio);
+    return { ...preco, vigenciaInicio: inicioIso ? new Date(`${inicioIso}T00:00:00.000Z`) : new Date(NaN) };
+  }), params);
 }
 
 export type ItemParaPreco = {

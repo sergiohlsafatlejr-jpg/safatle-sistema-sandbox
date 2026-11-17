@@ -16,6 +16,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("./db", () => ({
+  getDb: vi.fn(async () => null),
+  getRawPool: vi.fn(async () => null),
   verificarPermissaoEstabelecimento: mocks.permissao,
 }));
 

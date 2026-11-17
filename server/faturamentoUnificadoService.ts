@@ -6,7 +6,8 @@
  */
 
 import { getDb, getRawPool } from "./db";
-import { sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { glosasAceiteAutomatico } from "../drizzle/schema";
 import { buscarPrecosPorItens, dataReferenciaUnica } from "./contratosPrecoAplicavel";
 import { enriquecerCobrancaContratualPorItem } from "./faturamentoDossieIssue182";
 import { registrarGlosaManualSegura, type RegistrarGlosaManualInput, type RegistrarGlosaManualResult } from "./glosaManualService";
@@ -19,6 +20,7 @@ import {
   pageSizeDemonstrativoSchema,
   type RecursoGlosaDemonstrativoRecorteInput,
 } from "../shared/recursoGlosaDemonstrativoFiltros";
+import { montarFiltroDecisaoAnaliseDemonstrativoSql, type DecisaoAnaliseDemonstrativo } from "../shared/recursoGlosaDemonstrativoDecisao";
 
 /**
  * Retorna as variantes únicas de guia na ordem de preferência da conciliação.
@@ -5115,6 +5117,12 @@ export async function datasPagamentoDemonstrativo(params: {
   }));
 }
 
+const ACEITE_DEMONSTRATIVO_SQL = (alias = "d") =>
+  `(COALESCE(${alias}.glosa_aceita, 0) = 1 OR COALESCE(${alias}.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar'))`;
+
+const CODIGO_GLOSA_DEMONSTRATIVO_SQL = (alias = "d") =>
+  `COALESCE(NULLIF(TRIM(${alias}.codigo_glosa), ''), CASE WHEN ${alias}.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(${alias}.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END)`;
+
 /**
  * Itens glosados do demonstrativo (UNION demonstrativo + recebimentos_excel) para recurso
  * Suporta agrupamento por guia, item e motivo
@@ -5130,8 +5138,10 @@ export async function itensGlosadosDemonstrativo(params: {
   busca?: string;
   page?: number;
   pageSize?: number;
+  decisaoAnalise?: DecisaoAnaliseDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
+  const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { agrupamento, busca } = params;
@@ -5140,11 +5150,13 @@ export async function itensGlosadosDemonstrativo(params: {
   const offset = (page - 1) * pageSize;
 
   // Build WHERE for demonstrativo table
-  let whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.valor_glosa > 0`;
+  let whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.valor_glosa > 0${filtroDecisao}`;
   if (busca) {
     const b = busca.replace(/'/g, "''");
     whereDemo += ` AND (d.numero_guia LIKE '%${b}%' OR d.nome_beneficiario LIKE '%${b}%' OR d.codigo_item LIKE '%${b}%' OR d.descricao_item LIKE '%${b}%')`;
   }
+
+  const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
 
   // Subquery unificada - agora usa apenas tabela demonstrativo
   const unionSubquery = `(
@@ -5159,24 +5171,27 @@ export async function itensGlosadosDemonstrativo(params: {
       COALESCE(d.valor_pago, 0) as valorPago,
       COALESCE(d.valor_glosa, 0) as valorGlosa,
       COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0) as valorFaturado,
-      COALESCE(d.codigo_glosa, CASE WHEN d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END) as codigoGlosa,
+      ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
       d.classificacao_glosa as classificacaoGlosa,
       CASE 
-        WHEN d.glosa_aceita = 1 THEN 'aceita'
-        WHEN d.justificativa_recurso IS NOT NULL AND d.justificativa_recurso != '' AND (d.glosa_aceita IS NULL OR d.glosa_aceita = 0) THEN 'recursado'
+        WHEN ${aceiteExpr} THEN 'aceita'
+        WHEN d.justificativa_recurso IS NOT NULL AND d.justificativa_recurso != '' AND NOT ${aceiteExpr} THEN 'recursado'
         WHEN rg_d.id IS NOT NULL THEN 'recurso_criado'
         WHEN d.recurso_status IS NOT NULL AND d.recurso_status != 'sem_recurso' THEN d.recurso_status
         ELSE NULL
       END as recursoStatus,
       d.justificativa_recurso as justificativa,
-      CASE WHEN d.glosa_aceita = 1 THEN 0 WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
-      COALESCE(d.glosa_aceita, 0) as glosaAceita,
-      d.glosa_aceita_por as glosaAceitaPor,
+      CASE WHEN ${aceiteExpr} THEN 0 WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
+      CASE WHEN ${aceiteExpr} THEN 1 ELSE 0 END as glosaAceita,
+      COALESCE(NULLIF(TRIM(d.glosa_aceita_por), ''), NULLIF(TRIM(d.motivo_aceite), ''), CASE WHEN COALESCE(d.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar') THEN 'Decisão da análise (Não)' ELSE NULL END) as glosaAceitaPor,
       d.erro_tiss as erroTiss,
       d.tipo_lancamento as tipo
     FROM demonstrativo d
     LEFT JOIN convenios c ON c.id = d.convenio_id
-    LEFT JOIN recursosGlosa rg_d ON rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item AND rg_d.estabelecimentoId = d.estabelecimentoId
+    LEFT JOIN recursosGlosa rg_d ON rg_d.id = d.recurso_id
+      AND rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item
+      AND rg_d.estabelecimentoId = d.estabelecimentoId AND rg_d.convenioId = d.convenio_id
+      AND rg_d.status <> 'cancelado'
     ${whereDemo}
   )`;
 
@@ -5193,6 +5208,9 @@ export async function itensGlosadosDemonstrativo(params: {
         MAX(u.carteirinha) as carteirinha,
         MAX(u.convenio) as convenio,
         COUNT(*) as itensGlosados,
+        SUM(CASE u.classificacaoGlosa WHEN 'recursar' THEN 1 ELSE 0 END) as qtdDecisaoRecursar,
+        SUM(CASE u.classificacaoGlosa WHEN 'aceitar' THEN 1 ELSE 0 END) as qtdDecisaoAceitar,
+        SUM(CASE WHEN u.classificacaoGlosa IS NULL OR u.classificacaoGlosa NOT IN ('recursar', 'aceitar') THEN 1 ELSE 0 END) as qtdSemDecisao,
         SUM(u.valorFaturado) as valorFaturado,
         SUM(u.valorPago) as valorPago,
         SUM(u.valorGlosa) as valorGlosa,
@@ -5217,6 +5235,9 @@ export async function itensGlosadosDemonstrativo(params: {
         MAX(u.tipo) as tipo,
         MAX(u.convenio) as convenio,
         COUNT(*) as itensGlosados,
+        SUM(CASE u.classificacaoGlosa WHEN 'recursar' THEN 1 ELSE 0 END) as qtdDecisaoRecursar,
+        SUM(CASE u.classificacaoGlosa WHEN 'aceitar' THEN 1 ELSE 0 END) as qtdDecisaoAceitar,
+        SUM(CASE WHEN u.classificacaoGlosa IS NULL OR u.classificacaoGlosa NOT IN ('recursar', 'aceitar') THEN 1 ELSE 0 END) as qtdSemDecisao,
         SUM(u.valorFaturado) as valorFaturado,
         SUM(u.valorPago) as valorPago,
         SUM(u.valorGlosa) as valorGlosa,
@@ -5235,6 +5256,9 @@ export async function itensGlosadosDemonstrativo(params: {
         MAX(mg.descricao) as motivoGlosa,
         MAX(u.convenio) as convenio,
         COUNT(*) as itensGlosados,
+        SUM(CASE u.classificacaoGlosa WHEN 'recursar' THEN 1 ELSE 0 END) as qtdDecisaoRecursar,
+        SUM(CASE u.classificacaoGlosa WHEN 'aceitar' THEN 1 ELSE 0 END) as qtdDecisaoAceitar,
+        SUM(CASE WHEN u.classificacaoGlosa IS NULL OR u.classificacaoGlosa NOT IN ('recursar', 'aceitar') THEN 1 ELSE 0 END) as qtdSemDecisao,
         SUM(u.valorFaturado) as valorFaturado,
         SUM(u.valorPago) as valorPago,
         SUM(u.valorGlosa) as valorGlosa,
@@ -5305,20 +5329,26 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  decisaoAnalise?: DecisaoAnaliseDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
+  const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { guia } = params;
 
+  const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
+
   // Query from demonstrativo table only
-  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.numero_guia = '${guia.replace(/'/g, "''")}' AND d.valor_glosa > 0`;
+  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.numero_guia = '${guia.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}`;
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
       SELECT 
         d.id, 'demo' as fonte,
         d.numero_guia as guia,
+        d.convenio_id as convenioId,
+        c.nome as convenioNome,
         d.protocolo as protocolo,
         d.lote_prestador as lote,
         d.codigo_item as codigo,
@@ -5330,13 +5360,20 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
         COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0) as valorFaturado,
         COALESCE(d.valor_pago, 0) as valorPago,
         COALESCE(d.valor_glosa, 0) as valorGlosa,
-        COALESCE(d.codigo_glosa, CASE WHEN d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END) as codigoGlosa,
+        ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
         COALESCE(mg.descricao, mg2.descricao, CASE WHEN d.erro_tiss IS NOT NULL AND d.erro_tiss != '' THEN SUBSTRING_INDEX(d.erro_tiss, '-', -1) ELSE 'Não informado' END) as motivoGlosa,
         d.justificativa_recurso as justificativa,
-        CASE WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
-        COALESCE(d.glosa_aceita, 0) as glosaAceita,
-        d.glosa_aceita_por as glosaAceitaPor
+        d.classificacao_glosa as classificacaoGlosa,
+        d.classificacao_motivo as classificacaoMotivo,
+        d.motivo_aceite as motivoAceite,
+        d.data_aceite as dataAceite,
+        CASE WHEN ${aceiteExpr} THEN 0 WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
+        CASE WHEN ${aceiteExpr} THEN 1 ELSE 0 END as glosaAceita,
+        CASE WHEN COALESCE(d.glosa_aceita, 0) = 1 THEN d.glosa_aceita_por ELSE NULL END as glosaAceitaPor,
+        d.recurso_status as recursoStatus,
+        d.recurso_id as recursoId
       FROM demonstrativo d
+      LEFT JOIN convenios c ON c.id = d.convenio_id
       LEFT JOIN motivosGlosa mg ON mg.codigo = d.codigo_glosa
       LEFT JOIN motivosGlosa mg2 ON mg2.codigo = CASE WHEN d.codigo_glosa IS NULL AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
       ${whereDemo}
@@ -5346,6 +5383,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
 
   const results = (rows as any[]).map((r: any) => ({
     ...r,
+    convenioId: r.convenioId != null ? Number(r.convenioId) : null,
     valorFaturado: Number(r.valorFaturado),
     valorPago: Number(r.valorPago),
     valorGlosa: Number(r.valorGlosa),
@@ -5357,13 +5395,16 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   // Fallback: se a guia só tem itens sem código (glosa total no nível da guia),
   // buscar os itens detalhados do XML de envio (faturamento_tiss) para exibir
   const hasOnlySummaryItems = results.length > 0 && results.every((r: any) => !r.codigo || r.codigo === '' || r.codigo === null);
-  if (hasOnlySummaryItems) {
+  // Uma PK de resumo não representa várias decisões dos itens do envio.
+  if (!filtroDecisao && hasOnlySummaryItems) {
     // Buscar itens do envio para essa guia
     const guiaEscaped = guia.replace(/'/g, "''");
     const [envioRows] = await db.execute(sql.raw(`
       SELECT 
         ${results[0]?.id || 'ft.id'} as id, 'demo' as fonte,
         ft.numero_guia_prestador as guia,
+        ${results[0]?.convenioId ?? 'NULL'} as convenioId,
+        ${results[0]?.convenioNome ? `'${String(results[0].convenioNome).replace(/'/g, "''")}'` : 'NULL'} as convenioNome,
         ft.codigo_item as codigo,
         ft.descricao_item as descricao,
         CASE ft.tipo_item
@@ -5383,7 +5424,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
         '${results[0]?.codigoGlosa || ''}' as codigoGlosa,
         '${(results[0]?.motivoGlosa || 'Glosa total da guia').replace(/'/g, "''")}' as motivoGlosa,
         '${(results[0]?.justificativa || '').replace(/'/g, "''")}' as justificativa,
-        COALESCE(ft.valor_faturado, ft.valor_unitario * ft.quantidade, 0) as valorRecurso,
+        ${results[0]?.glosaAceita ? '0' : 'COALESCE(ft.valor_faturado, ft.valor_unitario * ft.quantidade, 0)'} as valorRecurso,
         ${results[0]?.glosaAceita ? 1 : 0} as glosaAceita,
         ${results[0]?.glosaAceitaPor ? `'${String(results[0].glosaAceitaPor).replace(/'/g, "''")}'` : 'NULL'} as glosaAceitaPor
       FROM faturamento_tiss ft
@@ -5397,6 +5438,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
       return (envioRows as any[]).map((r: any) => ({
         ...r,
         id: Number(r.id),
+        convenioId: r.convenioId != null ? Number(r.convenioId) : null,
         valorFaturado: Number(r.valorFaturado),
         valorPago: Number(r.valorPago),
         valorGlosa: Number(r.valorGlosa),
@@ -5420,19 +5462,24 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  decisaoAnalise?: DecisaoAnaliseDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
+  const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { item: codigo } = params;
+  const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
 
-  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.codigo_item = '${codigo.replace(/'/g, "''")}' AND d.valor_glosa > 0`;
+  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.codigo_item = '${codigo.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}`;
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
       SELECT 
         d.id, 'demo' as fonte,
         d.numero_guia as guia,
+        d.convenio_id as convenioId,
+        c.nome as convenioNome,
         d.protocolo as protocolo,
         d.lote_prestador as lote,
         d.codigo_item as codigo,
@@ -5444,13 +5491,20 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
         COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0) as valorFaturado,
         COALESCE(d.valor_pago, 0) as valorPago,
         COALESCE(d.valor_glosa, 0) as valorGlosa,
-        COALESCE(d.codigo_glosa, CASE WHEN d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END) as codigoGlosa,
+        ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
         COALESCE(mg.descricao, mg2.descricao, CASE WHEN d.erro_tiss IS NOT NULL AND d.erro_tiss != '' THEN SUBSTRING_INDEX(d.erro_tiss, '-', -1) ELSE 'Não informado' END) as motivoGlosa,
         d.justificativa_recurso as justificativa,
-        CASE WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
-        COALESCE(d.glosa_aceita, 0) as glosaAceita,
-        d.glosa_aceita_por as glosaAceitaPor
+        d.classificacao_glosa as classificacaoGlosa,
+        d.classificacao_motivo as classificacaoMotivo,
+        d.motivo_aceite as motivoAceite,
+        d.data_aceite as dataAceite,
+        CASE WHEN ${aceiteExpr} THEN 0 WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
+        CASE WHEN ${aceiteExpr} THEN 1 ELSE 0 END as glosaAceita,
+        CASE WHEN COALESCE(d.glosa_aceita, 0) = 1 THEN d.glosa_aceita_por ELSE NULL END as glosaAceitaPor,
+        d.recurso_status as recursoStatus,
+        d.recurso_id as recursoId
       FROM demonstrativo d
+      LEFT JOIN convenios c ON c.id = d.convenio_id
       LEFT JOIN motivosGlosa mg ON mg.codigo = d.codigo_glosa
       LEFT JOIN motivosGlosa mg2 ON mg2.codigo = CASE WHEN d.codigo_glosa IS NULL AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
       ${whereDemo}
@@ -5459,6 +5513,7 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
   `));
   return (rows as any[]).map((r: any) => ({
     ...r,
+    convenioId: r.convenioId != null ? Number(r.convenioId) : null,
     valorFaturado: Number(r.valorFaturado),
     valorPago: Number(r.valorPago),
     valorGlosa: Number(r.valorGlosa),
@@ -5478,21 +5533,26 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  decisaoAnalise?: DecisaoAnaliseDemonstrativo;
 }) {
   const recorte = normalizarRecorteRecursoGlosaDemonstrativo(params);
+  const filtroDecisao = montarFiltroDecisaoAnaliseDemonstrativoSql(params.decisaoAnalise);
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const { codigoGlosa } = params;
+  const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
 
-  const codigoGlosaExpr = `COALESCE(d.codigo_glosa, CASE WHEN d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END)`;
+  const codigoGlosaExpr = CODIGO_GLOSA_DEMONSTRATIVO_SQL('d');
   const codigoFilterDemo = codigoGlosa === 'SEM_CODIGO' ? `AND ${codigoGlosaExpr} IS NULL` : `AND ${codigoGlosaExpr} = '${codigoGlosa.replace(/'/g, "''")}'`;
-  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} ${codigoFilterDemo} AND d.valor_glosa > 0`;
+  const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} ${codigoFilterDemo} AND d.valor_glosa > 0${filtroDecisao}`;
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
       SELECT 
         d.id, 'demo' as fonte,
         d.numero_guia as guia,
+        d.convenio_id as convenioId,
+        c.nome as convenioNome,
         d.protocolo as protocolo,
         d.lote_prestador as lote,
         d.codigo_item as codigo,
@@ -5504,13 +5564,20 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
         COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0) as valorFaturado,
         COALESCE(d.valor_pago, 0) as valorPago,
         COALESCE(d.valor_glosa, 0) as valorGlosa,
-        COALESCE(d.codigo_glosa, CASE WHEN d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END) as codigoGlosa,
+        ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
         COALESCE(mg.descricao, mg2.descricao, CASE WHEN d.erro_tiss IS NOT NULL AND d.erro_tiss != '' THEN SUBSTRING_INDEX(d.erro_tiss, '-', -1) ELSE 'Não informado' END) as motivoGlosa,
         d.justificativa_recurso as justificativa,
-        CASE WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
-        COALESCE(d.glosa_aceita, 0) as glosaAceita,
-        d.glosa_aceita_por as glosaAceitaPor
+        d.classificacao_glosa as classificacaoGlosa,
+        d.classificacao_motivo as classificacaoMotivo,
+        d.motivo_aceite as motivoAceite,
+        d.data_aceite as dataAceite,
+        CASE WHEN ${aceiteExpr} THEN 0 WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
+        CASE WHEN ${aceiteExpr} THEN 1 ELSE 0 END as glosaAceita,
+        CASE WHEN COALESCE(d.glosa_aceita, 0) = 1 THEN d.glosa_aceita_por ELSE NULL END as glosaAceitaPor,
+        d.recurso_status as recursoStatus,
+        d.recurso_id as recursoId
       FROM demonstrativo d
+      LEFT JOIN convenios c ON c.id = d.convenio_id
       LEFT JOIN motivosGlosa mg ON mg.codigo = d.codigo_glosa
       LEFT JOIN motivosGlosa mg2 ON mg2.codigo = CASE WHEN d.codigo_glosa IS NULL AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
       ${whereDemo}
@@ -5519,6 +5586,7 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
   `));
   return (rows as any[]).map((r: any) => ({
     ...r,
+    convenioId: r.convenioId != null ? Number(r.convenioId) : null,
     valorFaturado: Number(r.valorFaturado),
     valorPago: Number(r.valorPago),
     valorGlosa: Number(r.valorGlosa),
@@ -5530,50 +5598,131 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
 /**
  * Salvar justificativa de recurso no demonstrativo
  */
-export async function salvarJustificativaDemonstrativo(recebimentoId: number, justificativa: string, fonte?: string) {
-  const db = await getDb();
-  if (!db) throw new Error("Database não disponível");
-  // Unificado: sempre usa tabela demonstrativo
-  await db.execute(sql.raw(
-    `UPDATE demonstrativo SET justificativa_recurso = '${justificativa.replace(/'/g, "''")}', recurso_status = 'recurso_criado' WHERE id = ${recebimentoId}`
-  ));
-  return { success: true };
+function exigirIdPositivoDemonstrativo(valor: number | undefined, campo: string): number {
+  if (typeof valor !== "number" || !Number.isSafeInteger(valor) || valor <= 0) {
+    throw new Error(`${campo} inválido no demonstrativo`);
+  }
+  return valor;
 }
 
-/**
- * Salvar valor recurso no demonstrativo
- */
-export async function salvarValorRecursoDemonstrativo(recebimentoId: number, valor: number, fonte?: string) {
+export async function salvarJustificativaDemonstrativo(
+  recebimentoId: number,
+  justificativa: string,
+  fonte?: string,
+  estabelecimentoId?: number,
+) {
+  const recId = exigirIdPositivoDemonstrativo(recebimentoId, "recebimentoId");
+  const estabId = exigirIdPositivoDemonstrativo(estabelecimentoId, "estabelecimentoId");
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  // Unificado: sempre usa tabela demonstrativo
-  await db.execute(sql.raw(
-    `UPDATE demonstrativo SET valor_recurso = ${valor} WHERE id = ${recebimentoId}`
-  ));
-  return { success: true };
-}
+  const escaped = justificativa.replace(/\\/g, "\\\\").replace(/'/g, "''");
 
-/**
- * Marcar glosa aceita no demonstrativo
- */
-export async function marcarGlosaAceitaDemonstrativo(recebimentoId: number, aceita: boolean, usuario: string, fonte?: string) {
-  const db = await getDb();
-  if (!db) throw new Error("Database não disponível");
-  // Unificado: sempre usa tabela demonstrativo
-  if (aceita) {
+  if (justificativa.trim() !== "") {
     await db.execute(sql.raw(
-      `UPDATE demonstrativo SET glosa_aceita = 1, glosa_aceita_por = '${usuario.replace(/'/g, "''")}', glosa_aceita_em = NOW(), valor_recurso = 0, recurso_status = 'sem_recurso' WHERE id = ${recebimentoId}`
+      `UPDATE demonstrativo
+       SET justificativa_recurso = '${escaped}',
+           classificacao_glosa = 'recursar',
+           classificacao_motivo = CASE WHEN classificacao_motivo IS NULL OR TRIM(classificacao_motivo) = '' THEN '${escaped}' ELSE classificacao_motivo END,
+           glosa_aceita = 0,
+           glosa_aceita_por = NULL,
+           glosa_aceita_em = NULL,
+           motivo_aceite = NULL,
+           data_aceite = NULL,
+           valor_recurso = CASE WHEN valor_recurso IS NULL OR valor_recurso = 0 THEN valor_glosa ELSE valor_recurso END,
+           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'recurso_criado' END
+       WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
     ));
   } else {
     await db.execute(sql.raw(
-      `UPDATE demonstrativo SET glosa_aceita = 0, glosa_aceita_por = NULL, glosa_aceita_em = NULL, valor_recurso = valor_glosa, recurso_status = 'sem_recurso' WHERE id = ${recebimentoId}`
+      `UPDATE demonstrativo
+       SET justificativa_recurso = '',
+           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
+       WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
     ));
   }
   return { success: true };
 }
 
 /**
- * Marcar glosa aceita em lote no demonstrativo
+ * Salvar valor recurso no demonstrativo
+ */
+export async function salvarValorRecursoDemonstrativo(
+  recebimentoId: number,
+  valor: number,
+  fonte?: string,
+  estabelecimentoId?: number,
+) {
+  const recId = exigirIdPositivoDemonstrativo(recebimentoId, "recebimentoId");
+  const estabId = exigirIdPositivoDemonstrativo(estabelecimentoId, "estabelecimentoId");
+  if (typeof valor !== "number" || !Number.isFinite(valor) || valor < 0) {
+    throw new Error("Valor de recurso inválido");
+  }
+  const valorNormalizado = Number(valor.toFixed(2));
+  const db = await getDb();
+  if (!db) throw new Error("Database não disponível");
+  // Unificado: sempre usa tabela demonstrativo
+  await db.execute(sql.raw(
+    `UPDATE demonstrativo SET valor_recurso = ${valorNormalizado} WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
+  ));
+  return { success: true };
+}
+
+/**
+ * Marcar glosa aceita no demonstrativo (ou reverter aceite de volta para recurso)
+ */
+export async function marcarGlosaAceitaDemonstrativo(
+  recebimentoId: number,
+  aceita: boolean,
+  usuario: string,
+  fonte?: string,
+  estabelecimentoId?: number,
+) {
+  const recId = exigirIdPositivoDemonstrativo(recebimentoId, "recebimentoId");
+  const estabId = exigirIdPositivoDemonstrativo(estabelecimentoId, "estabelecimentoId");
+  const db = await getDb();
+  if (!db) throw new Error("Database não disponível");
+  const escapedUser = usuario.replace(/\\/g, "\\\\").replace(/'/g, "''");
+
+  if (aceita) {
+    await db.execute(sql.raw(
+      `UPDATE demonstrativo
+       SET glosa_aceita = 1,
+           glosa_aceita_por = '${escapedUser}',
+           glosa_aceita_em = NOW(),
+           classificacao_glosa = 'aceitar',
+           motivo_aceite = COALESCE(NULLIF(TRIM(motivo_aceite), ''), '${escapedUser}'),
+           data_aceite = COALESCE(data_aceite, NOW()),
+           valor_recurso = 0,
+           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
+       WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
+    ));
+  } else {
+    await db.execute(sql.raw(
+      `UPDATE demonstrativo
+       SET glosa_aceita = 0,
+           glosa_aceita_por = NULL,
+           glosa_aceita_em = NULL,
+           classificacao_glosa = CASE
+             WHEN COALESCE(classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar') THEN 'recursar'
+             WHEN justificativa_recurso IS NOT NULL AND TRIM(justificativa_recurso) != '' THEN 'recursar'
+             ELSE COALESCE(NULLIF(classificacao_glosa, ''), 'pendente')
+           END,
+           motivo_aceite = NULL,
+           data_aceite = NULL,
+           valor_recurso = CASE WHEN valor_glosa > 0 THEN valor_glosa ELSE COALESCE(valor_recurso, 0) END,
+           recurso_status = CASE
+             WHEN recurso_id IS NOT NULL THEN recurso_status
+             WHEN justificativa_recurso IS NOT NULL AND TRIM(justificativa_recurso) != '' THEN 'recurso_criado'
+             ELSE 'sem_recurso'
+           END
+       WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
+    ));
+  }
+  return { success: true };
+}
+
+/**
+ * Marcar glosa aceita em lote no demonstrativo (ou reverter aceite em lote de volta para recurso)
  */
 export async function marcarGlosaAceitaEmLoteDemonstrativo(
   items: Array<{ id: number; fonte: string }>,
@@ -5592,18 +5741,255 @@ export async function marcarGlosaAceitaEmLoteDemonstrativo(
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const allIds = recorte.recebimentoIds!;
+  const escapedUser = usuario.replace(/'/g, "''");
   let result: unknown;
   
   if (aceita) {
     [result] = await db.execute(sql.raw(
-      `UPDATE demonstrativo SET glosa_aceita = 1, glosa_aceita_por = '${usuario.replace(/'/g, "''")}', glosa_aceita_em = NOW(), valor_recurso = 0, recurso_status = 'sem_recurso' WHERE estabelecimentoId = ${recorte.estabelecimentoId} AND id IN (${allIds.join(',')})`
+      `UPDATE demonstrativo
+       SET glosa_aceita = 1,
+           glosa_aceita_por = '${escapedUser}',
+           glosa_aceita_em = NOW(),
+           classificacao_glosa = 'aceitar',
+           motivo_aceite = COALESCE(NULLIF(TRIM(motivo_aceite), ''), '${escapedUser}'),
+           data_aceite = COALESCE(data_aceite, NOW()),
+           valor_recurso = 0,
+           recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
+       WHERE estabelecimentoId = ${recorte.estabelecimentoId} AND id IN (${allIds.join(',')})`
     ));
   } else {
     [result] = await db.execute(sql.raw(
-      `UPDATE demonstrativo SET glosa_aceita = 0, glosa_aceita_por = NULL, glosa_aceita_em = NULL, valor_recurso = valor_glosa, recurso_status = 'sem_recurso' WHERE estabelecimentoId = ${recorte.estabelecimentoId} AND id IN (${allIds.join(',')})`
+      `UPDATE demonstrativo
+       SET glosa_aceita = 0,
+           glosa_aceita_por = NULL,
+           glosa_aceita_em = NULL,
+           classificacao_glosa = CASE
+             WHEN COALESCE(classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar') THEN 'recursar'
+             WHEN justificativa_recurso IS NOT NULL AND TRIM(justificativa_recurso) != '' THEN 'recursar'
+             ELSE COALESCE(NULLIF(classificacao_glosa, ''), 'pendente')
+           END,
+           motivo_aceite = NULL,
+           data_aceite = NULL,
+           valor_recurso = CASE WHEN valor_glosa > 0 THEN valor_glosa ELSE COALESCE(valor_recurso, 0) END,
+           recurso_status = CASE
+             WHEN recurso_id IS NOT NULL THEN recurso_status
+             WHEN justificativa_recurso IS NOT NULL AND TRIM(justificativa_recurso) != '' THEN 'recurso_criado'
+             ELSE 'sem_recurso'
+           END
+       WHERE estabelecimentoId = ${recorte.estabelecimentoId} AND id IN (${allIds.join(',')})`
     ));
   }
   return { success: true, affected: Number((result as { affectedRows?: unknown })?.affectedRows || 0) };
+}
+
+/**
+ * Cadastra regra(s) de Aceite Automático (glosas_aceite_automatico) a partir dos itens
+ * marcados no Demonstrativo e marca os itens selecionados como Aceite Automático.
+ */
+export async function colocarEmAceiteAutomaticoDemonstrativo(params: {
+  estabelecimentoId: RecursoGlosaDemonstrativoRecorteInput['estabelecimentoId'];
+  recebimentoIds: RecursoGlosaDemonstrativoRecorteInput['recebimentoIds'];
+  usuario: string;
+  userId: number;
+  escopoConvenio?: 'por_convenio' | 'todos_convenios';
+  motivoAceite?: string;
+  aplicarNosDemaisPendentes?: boolean;
+}) {
+  const recorte = normalizarRecorteRecursoGlosaDemonstrativo({
+    estabelecimentoId: params.estabelecimentoId,
+    recebimentoIds: params.recebimentoIds,
+  });
+  if (!recorte.recebimentoIds?.length) {
+    return {
+      success: true,
+      itensMarcados: 0,
+      itensAdicionaisMarcados: 0,
+      regrasCriadas: 0,
+      regrasExistentes: 0,
+      itensSemCodigo: 0,
+    };
+  }
+
+  const db = await getDb();
+  if (!db) throw new Error("Database não disponível");
+
+  const escopoConvenio = params.escopoConvenio ?? 'por_convenio';
+  const ids = recorte.recebimentoIds;
+  const [selectedRowsRaw] = await db.execute(sql.raw(`
+    SELECT
+      d.id,
+      d.convenio_id as convenioId,
+      ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
+      COALESCE(mg.descricao, mg2.descricao, NULLIF(TRIM(d.erro_tiss), '')) as descricaoGlosa
+    FROM demonstrativo d
+    LEFT JOIN motivosGlosa mg ON mg.codigo = d.codigo_glosa
+    LEFT JOIN motivosGlosa mg2 ON mg2.codigo = CASE WHEN (d.codigo_glosa IS NULL OR TRIM(d.codigo_glosa) = '') AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
+    WHERE d.estabelecimentoId = ${recorte.estabelecimentoId}
+      AND d.id IN (${ids.join(',')})
+      AND d.valor_glosa > 0
+  `));
+
+  const selectedRows = (selectedRowsRaw as unknown as any[]) || [];
+  if (selectedRows.length === 0) {
+    return {
+      success: true,
+      itensMarcados: 0,
+      itensAdicionaisMarcados: 0,
+      regrasCriadas: 0,
+      regrasExistentes: 0,
+      itensSemCodigo: 0,
+    };
+  }
+
+  const regrasAtivas = await db
+    .select()
+    .from(glosasAceiteAutomatico)
+    .where(and(
+      eq(glosasAceiteAutomatico.ativo, 'sim'),
+      or(
+        eq(glosasAceiteAutomatico.estabelecimentoId, recorte.estabelecimentoId),
+        isNull(glosasAceiteAutomatico.estabelecimentoId),
+      ),
+    ));
+
+  const gruposPorRegra = new Map<string, {
+    codigoGlosa: string;
+    descricaoGlosa: string | null;
+    convenioId: number | null;
+    ids: number[];
+  }>();
+  const idsSemCodigo: number[] = [];
+
+  for (const row of selectedRows) {
+    const rowId = Number(row.id);
+    const cod = row.codigoGlosa ? String(row.codigoGlosa).trim() : '';
+    if (!cod) {
+      idsSemCodigo.push(rowId);
+      continue;
+    }
+    const convenioIdTarget = escopoConvenio === 'por_convenio' && row.convenioId != null && Number(row.convenioId) > 0
+      ? Number(row.convenioId)
+      : null;
+    const key = `${cod}::${convenioIdTarget ?? 'NULL'}`;
+    const existing = gruposPorRegra.get(key);
+    if (existing) {
+      existing.ids.push(rowId);
+    } else {
+      gruposPorRegra.set(key, {
+        codigoGlosa: cod,
+        descricaoGlosa: row.descricaoGlosa ? String(row.descricaoGlosa).trim().slice(0, 500) : null,
+        convenioId: convenioIdTarget,
+        ids: [rowId],
+      });
+    }
+  }
+
+  const motivoLimpo = params.motivoAceite?.trim() || '';
+  const escapedUser = params.usuario.replace(/'/g, "''");
+  const escapedMotivo = motivoLimpo.replace(/'/g, "''");
+  let regrasCriadas = 0;
+  let regrasExistentes = 0;
+  let itensMarcados = 0;
+  let itensAdicionaisMarcados = 0;
+
+  for (const grupo of gruposPorRegra.values()) {
+    const jaExiste = regrasAtivas.some((regra) =>
+      String(regra.codigoGlosa).trim() === grupo.codigoGlosa &&
+      (regra.convenioId ?? null) === grupo.convenioId &&
+      (regra.estabelecimentoId === recorte.estabelecimentoId || regra.estabelecimentoId === null)
+    );
+
+    if (!jaExiste) {
+      await db.insert(glosasAceiteAutomatico).values({
+        codigoGlosa: grupo.codigoGlosa.slice(0, 20),
+        descricaoGlosa: grupo.descricaoGlosa,
+        convenioId: grupo.convenioId,
+        estabelecimentoId: recorte.estabelecimentoId,
+        motivoAceite: motivoLimpo || null,
+        criadoPor: params.userId,
+        criadoPorNome: params.usuario || 'Usuário',
+        ativo: 'sim',
+      });
+      regrasCriadas++;
+    } else {
+      regrasExistentes++;
+    }
+
+    const codEsc = grupo.codigoGlosa.replace(/'/g, "''");
+    const porTexto = `${escapedUser} (Aceite Auto: ${codEsc})`;
+    const motivoSql = motivoLimpo
+      ? `'${escapedMotivo}'`
+      : `COALESCE(NULLIF(TRIM(motivo_aceite), ''), '${porTexto}')`;
+
+    const [resGrupo] = await db.execute(sql.raw(`
+      UPDATE demonstrativo
+      SET glosa_aceita = 1,
+          glosa_aceita_por = '${porTexto}',
+          glosa_aceita_em = NOW(),
+          classificacao_glosa = 'aceitar',
+          motivo_aceite = ${motivoSql},
+          data_aceite = COALESCE(data_aceite, NOW()),
+          valor_recurso = 0,
+          recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
+      WHERE estabelecimentoId = ${recorte.estabelecimentoId}
+        AND id IN (${grupo.ids.join(',')})
+    `));
+    itensMarcados += Number((resGrupo as { affectedRows?: unknown })?.affectedRows || 0);
+
+    if (params.aplicarNosDemaisPendentes) {
+      const convenioCond = grupo.convenioId !== null ? ` AND convenio_id = ${grupo.convenioId}` : '';
+      const [resExtra] = await db.execute(sql.raw(`
+        UPDATE demonstrativo
+        SET glosa_aceita = 1,
+            glosa_aceita_por = '${porTexto}',
+            glosa_aceita_em = NOW(),
+            classificacao_glosa = 'aceitar',
+            motivo_aceite = ${motivoSql},
+            data_aceite = COALESCE(data_aceite, NOW()),
+            valor_recurso = 0,
+            recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
+        WHERE estabelecimentoId = ${recorte.estabelecimentoId}${convenioCond}
+          AND id NOT IN (${ids.join(',')})
+          AND valor_glosa > 0
+          AND (glosa_aceita IS NULL OR glosa_aceita = 0)
+          AND COALESCE(classificacao_glosa, 'pendente') NOT IN ('aceitar', 'auto_aceitar')
+          AND (
+            codigo_glosa = '${codEsc}'
+            OR ((codigo_glosa IS NULL OR TRIM(codigo_glosa) = '') AND erro_tiss REGEXP '^[0-9]+' AND CAST(REGEXP_SUBSTR(erro_tiss, '^[0-9]+') AS CHAR) = '${codEsc}')
+          )
+      `));
+      itensAdicionaisMarcados += Number((resExtra as { affectedRows?: unknown })?.affectedRows || 0);
+    }
+  }
+
+  if (idsSemCodigo.length > 0) {
+    const motivoFallbackSql = motivoLimpo
+      ? `'${escapedMotivo}'`
+      : `COALESCE(NULLIF(TRIM(motivo_aceite), ''), '${escapedUser}')`;
+    const [resSemCod] = await db.execute(sql.raw(`
+      UPDATE demonstrativo
+      SET glosa_aceita = 1,
+          glosa_aceita_por = '${escapedUser}',
+          glosa_aceita_em = NOW(),
+          classificacao_glosa = 'aceitar',
+          motivo_aceite = ${motivoFallbackSql},
+          data_aceite = COALESCE(data_aceite, NOW()),
+          valor_recurso = 0,
+          recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
+      WHERE estabelecimentoId = ${recorte.estabelecimentoId}
+        AND id IN (${idsSemCodigo.join(',')})
+    `));
+    itensMarcados += Number((resSemCod as { affectedRows?: unknown })?.affectedRows || 0);
+  }
+
+  return {
+    success: true,
+    itensMarcados,
+    itensAdicionaisMarcados,
+    regrasCriadas,
+    regrasExistentes,
+    itensSemCodigo: idsSemCodigo.length,
+  };
 }
 
 /**
@@ -5637,13 +6023,29 @@ export async function replicarJustificativasDemonstrativo(params: {
 
   // Update demonstrativo
   let whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.valor_glosa > 0`;
+  if (!recorte.recebimentoIdsFoiInformado) {
+    whereDemo += ` AND NOT ${ACEITE_DEMONSTRATIVO_SQL('d')}`;
+  }
   if (item) whereDemo += ` AND codigo_item = '${item.replace(/'/g, "''")}'`;
   if (codigoGlosa) {
     if (codigoGlosa === 'SEM_CODIGO') whereDemo += ` AND codigo_glosa IS NULL`;
     else whereDemo += ` AND codigo_glosa = '${codigoGlosa.replace(/'/g, "''")}'`;
   }
   const [resultDemo] = await db.execute(sql.raw(
-    `UPDATE demonstrativo d SET justificativa_recurso = '${escapedJust}', recurso_status = 'recurso_criado' ${whereDemo}`
+    justificativa.trim() !== ''
+      ? `UPDATE demonstrativo d
+         SET justificativa_recurso = '${escapedJust}',
+             classificacao_glosa = 'recursar',
+             classificacao_motivo = CASE WHEN d.classificacao_motivo IS NULL OR TRIM(d.classificacao_motivo) = '' THEN '${escapedJust}' ELSE d.classificacao_motivo END,
+             glosa_aceita = 0,
+             glosa_aceita_por = NULL,
+             glosa_aceita_em = NULL,
+             motivo_aceite = NULL,
+             data_aceite = NULL,
+             valor_recurso = CASE WHEN d.valor_recurso IS NULL OR d.valor_recurso = 0 THEN d.valor_glosa ELSE d.valor_recurso END,
+             recurso_status = CASE WHEN d.recurso_id IS NOT NULL THEN d.recurso_status ELSE 'recurso_criado' END
+         ${whereDemo}`
+      : `UPDATE demonstrativo d SET justificativa_recurso = '${escapedJust}', recurso_status = 'recurso_criado' ${whereDemo}`
   ));
   totalAffected += (resultDemo as any).affectedRows || 0;
 
@@ -5756,8 +6158,23 @@ export async function gerarJustificativasIADemonstrativo(params: {
     Number.isInteger(j.id) && idsSelecionados.has(j.id) && idsEncontrados.has(j.id),
   );
   for (const j of justificativas) {
+    const justTexto = String(j.justificativa || "");
+    const escapedIA = justTexto.replace(/'/g, "''");
     await db.execute(sql.raw(
-      `UPDATE demonstrativo SET justificativa_recurso = '${String(j.justificativa).replace(/'/g, "''")}', recurso_status = 'recurso_criado' WHERE estabelecimentoId = ${recorte.estabelecimentoId} AND id = ${j.id}`
+      justTexto.trim() !== ""
+        ? `UPDATE demonstrativo
+           SET justificativa_recurso = '${escapedIA}',
+               classificacao_glosa = 'recursar',
+               classificacao_motivo = CASE WHEN classificacao_motivo IS NULL OR TRIM(classificacao_motivo) = '' THEN '${escapedIA}' ELSE classificacao_motivo END,
+               glosa_aceita = 0,
+               glosa_aceita_por = NULL,
+               glosa_aceita_em = NULL,
+               motivo_aceite = NULL,
+               data_aceite = NULL,
+               valor_recurso = CASE WHEN valor_recurso IS NULL OR valor_recurso = 0 THEN valor_glosa ELSE valor_recurso END,
+               recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'recurso_criado' END
+           WHERE estabelecimentoId = ${recorte.estabelecimentoId} AND id = ${j.id}`
+        : `UPDATE demonstrativo SET justificativa_recurso = '${escapedIA}', recurso_status = 'recurso_criado' WHERE estabelecimentoId = ${recorte.estabelecimentoId} AND id = ${j.id}`
     ));
   }
   
@@ -5789,136 +6206,163 @@ export async function verificarGuiaFinalizadaECriarRecursos(params: {
   guia: string;
   userId: number;
   convenioId?: number;
+  recebimentoIds?: number[];
 }) {
+  const naoFinalizada = { finalizada: false, recursosCriados: 0 };
+  const estabelecimentoId = exigirIdPositivoDemonstrativo(params.estabelecimentoId, "estabelecimentoId");
+  const userId = exigirIdPositivoDemonstrativo(params.userId, "userId");
+  // Guia informada pelo cliente não é uma origem. A finalização exige pelo
+  // menos um ID efetivamente selecionado no hospital e na guia consultados.
+  if (!params.guia?.trim() || !params.recebimentoIds?.length) return naoFinalizada;
+  const origemIds = [...new Set(params.recebimentoIds.map(id => exigirIdPositivoDemonstrativo(id, "recebimentoId")))];
+  if (params.convenioId !== undefined) exigirIdPositivoDemonstrativo(params.convenioId, "convenioId");
   const db = await getDb();
-  if (!db) return { finalizada: false, recursosCriados: 0 };
+  if (!db) return naoFinalizada;
 
-  const { estabelecimentoId, guia, userId, convenioId } = params;
-  const guiaEsc = guia.replace(/'/g, "''");
-
-  // 1. Buscar todos os itens glosados da guia (demonstrativo + recebimentos_excel)
-  const [rows] = await db.execute(sql.raw(`
-    SELECT * FROM (
-      SELECT 
-        d.id, 'demo' as fonte,
-        d.numero_guia as guia,
-        d.codigo_item as codigoItem,
-        d.descricao_item as descricaoItem,
-        d.nome_beneficiario as paciente,
-        d.convenio_id as convenioId,
-        COALESCE(d.valor_glosa, 0) as valorGlosa,
-        COALESCE(d.valor_recurso, 0) as valorRecurso,
-        d.justificativa_recurso as justificativa,
-        COALESCE(d.glosa_aceita, 0) as glosaAceita,
-        d.codigo_glosa as codigoGlosa,
-        d.erro_tiss as erroTiss
+  // Serialização local por origens e atomicidade de INSERT + vínculo. Não é
+  // uma constraint de unicidade distribuída nem reconciliação de dados legados.
+  return db.transaction(async tx => {
+    const [rows] = await tx.execute(sql`
+      SELECT d.id, 'demo' as fonte, d.numero_guia as guia,
+             d.codigo_item as codigoItem, d.descricao_item as descricaoItem,
+             d.nome_beneficiario as paciente, d.convenio_id as convenioId,
+             c.id as convenioCanonicoId, c.estabelecimentoId as convenioEstabelecimentoId,
+             COALESCE(d.valor_glosa, 0) as valorGlosa, d.valor_recurso as valorRecurso,
+             d.justificativa_recurso as justificativa,
+             CASE WHEN (COALESCE(d.glosa_aceita, 0) = 1 OR COALESCE(d.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar')) THEN 1 ELSE 0 END as glosaAceita,
+             d.codigo_glosa as codigoGlosa, d.erro_tiss as erroTiss, d.recurso_id as recursoId
       FROM demonstrativo d
-      WHERE d.estabelecimentoId = ${estabelecimentoId} 
-        AND d.numero_guia = '${guiaEsc}' 
-        AND d.valor_glosa > 0
-    ) unified
-  `));
+      LEFT JOIN convenios c ON c.id = d.convenio_id
+      WHERE d.estabelecimentoId = ${estabelecimentoId}
+        AND d.numero_guia = ${params.guia} AND d.valor_glosa > 0
+      ORDER BY d.id
+      FOR UPDATE
+    `);
+    const itens = rows as any[];
+    if (!itens.length || !origemIds.every(id => itens.some(item => Number(item.id) === id))) return naoFinalizada;
 
-  const itens = rows as any[];
-  if (itens.length === 0) return { finalizada: false, recursosCriados: 0 };
-
-  // 2. Verificar se TODOS os itens estão decididos (aceitos ou com justificativa)
-  const itensPendentes = itens.filter(
-    (item: any) => !item.glosaAceita && (!item.justificativa || item.justificativa.trim() === '')
-  );
-
-  if (itensPendentes.length > 0) {
-    return { finalizada: false, recursosCriados: 0 };
-  }
-
-  // 3. A guia está finalizada! Criar registros na tabela recursosGlosa para itens recursados
-  const itensRecursados = itens.filter(
-    (item: any) => !item.glosaAceita && item.justificativa && item.justificativa.trim() !== ''
-  );
-
-  if (itensRecursados.length === 0) {
-    return { finalizada: true, recursosCriados: 0 };
-  }
-
-  // 4. Verificar quais itens já têm recurso criado (evitar duplicatas)
-  const [guiaRecursos] = await db.execute(sql.raw(`
-    SELECT codigoProcedimento FROM recursosGlosa 
-    WHERE guiaNumero = '${guiaEsc}' 
-      AND estabelecimentoId = ${estabelecimentoId}
-      AND status NOT IN ('cancelado')
-  `));
-  const recursosExistentes = new Set((guiaRecursos as any[]).map((r: any) => r.codigoProcedimento));
-
-  let recursosCriados = 0;
-  const convId = convenioId || (itensRecursados[0]?.convenioId ? Number(itensRecursados[0].convenioId) : null);
-
-  for (const item of itensRecursados) {
-    // Pular se já existe recurso para este item nesta guia
-    if (recursosExistentes.has(item.codigoItem)) continue;
-
-    const motivoGlosa = item.erroTiss || item.codigoGlosa || '';
-    const valorGlosado = Number(item.valorGlosa) || 0;
-    const valorRecurso = Number(item.valorRecurso) || valorGlosado;
-
-    await db.execute(sql.raw(`
-      INSERT INTO recursosGlosa (
-        convenioId, estabelecimentoId, userId,
-        codigoProcedimento, descricaoProcedimento, guiaNumero, pacienteNome,
-        valorCobrado, valorGlosado,
-        motivoGlosaConvenio, justificativaRecurso,
-        status, prioridade, createdAt, updatedAt
-      ) VALUES (
-        ${convId || 'NULL'}, ${estabelecimentoId}, ${userId},
-        '${(item.codigoItem || '').replace(/'/g, "''")}',
-        '${(item.descricaoItem || '').replace(/'/g, "''")}',
-        '${guiaEsc}',
-        '${(item.paciente || '').replace(/'/g, "''")}',
-        ${valorRecurso}, ${valorGlosado},
-        '${motivoGlosa.replace(/'/g, "''")}',
-        '${item.justificativa.replace(/'/g, "''")}',
-        'pendente_envio', 'media', NOW(), NOW()
-      )
-    `));
-  recursosCriados++;
-    recursosExistentes.add(item.codigoItem);
-  }
-
-  // 5. Atualizar recurso_status no demonstrativo para itens recursados
-  if (recursosCriados > 0) {
-    const idsRecursados = itensRecursados
-      .filter((item: any) => item.fonte === 'demo')
-      .map((item: any) => item.id);
-    
-    if (idsRecursados.length > 0) {
-      await db.execute(sql.raw(`
-        UPDATE demonstrativo 
-        SET recurso_status = 'recurso_criado',
-            classificacao_glosa = 'recursar'
-        WHERE id IN (${idsRecursados.join(',')})
-          AND estabelecimentoId = ${estabelecimentoId}
-      `));
+    const aceito = (item: any) => item.glosaAceita === true || Number(item.glosaAceita) === 1;
+    const identidade = (convenioId: number, codigo: string) => JSON.stringify([convenioId, codigo]);
+    const grupos = new Map<string, any[]>();
+    const idsVistos = new Set<number>();
+    // Preflight de TODAS as origens antes de qualquer INSERT/UPDATE.
+    for (const item of itens) {
+      const id = Number(item.id);
+      const convId = Number(item.convenioId);
+      const dono = item.convenioEstabelecimentoId;
+      if (!Number.isSafeInteger(id) || id <= 0 || idsVistos.has(id) ||
+          !Number.isSafeInteger(convId) || convId <= 0 || Number(item.convenioCanonicoId) !== convId ||
+          (dono != null && Number(dono) !== estabelecimentoId) ||
+          (params.convenioId !== undefined && convId !== params.convenioId) ||
+          typeof item.codigoItem !== 'string' || !item.codigoItem.trim()) return naoFinalizada;
+      idsVistos.add(id);
+      item.convenioId = convId;
+      const key = identidade(convId, item.codigoItem);
+      grupos.set(key, [...(grupos.get(key) || []), item]);
+      if (!aceito(item) && (typeof item.justificativa !== 'string' || !item.justificativa.trim())) return naoFinalizada;
     }
-  }
+    const itensRecursados = itens.filter(item => !aceito(item));
 
-  // 6. Atualizar itens aceitos com recurso_status = 'sem_recurso' e classificacao = 'aceitar'
-  const itensAceitos = itens.filter((item: any) => item.glosaAceita);
-  if (itensAceitos.length > 0) {
-    const idsAceitos = itensAceitos
-      .filter((item: any) => item.fonte === 'demo')
-      .map((item: any) => item.id);
-    
-    if (idsAceitos.length > 0) {
-      await db.execute(sql.raw(`
-        UPDATE demonstrativo 
-        SET classificacao_glosa = 'aceitar'
-        WHERE id IN (${idsAceitos.join(',')})
-          AND estabelecimentoId = ${estabelecimentoId}
-          AND classificacao_glosa = 'pendente'
-      `));
+    const convIds = [...new Set(itens.map(item => item.convenioId))];
+    const [existentes] = await tx.execute(sql`
+      SELECT id, convenioId, codigoProcedimento, status,
+             (SELECT COUNT(*) FROM demonstrativo origem
+              WHERE origem.recurso_id = recursosGlosa.id) as quantidadeOrigens,
+             (SELECT MIN(origem.id) FROM demonstrativo origem
+              WHERE origem.recurso_id = recursosGlosa.id) as origemId
+      FROM recursosGlosa
+      WHERE guiaNumero = ${params.guia} AND estabelecimentoId = ${estabelecimentoId}
+        AND convenioId IN (${sql.join(convIds.map(id => sql`${id}`), sql`, `)}) AND status <> 'cancelado'
+      ORDER BY id FOR UPDATE
+    `);
+    // Os agregados internos contam TODOS os proprietários por FK imutável,
+    // sem retornar identidade/dados de outro hospital ao chamador.
+    const recursos = existentes as any[];
+    const porId = new Map(recursos.map(recurso => [Number(recurso.id), recurso]));
+    const usados = new Set<number>();
+    // Um vínculo existente tem prioridade, mas nunca sobrevive a conflito de
+    // hospital/guia (SQL), convênio/código ou compartilhamento entre origens.
+    for (const item of itens) {
+      if (item.recursoId == null) continue;
+      const recursoId = Number(item.recursoId);
+      const recurso = porId.get(recursoId);
+      if (!Number.isSafeInteger(recursoId) || recursoId <= 0 || !recurso || usados.has(recursoId) ||
+          Number(recurso.convenioId) !== item.convenioId || recurso.codigoProcedimento !== item.codigoItem) return naoFinalizada;
+      if (Number(recurso.quantidadeOrigens) !== 1 || Number(recurso.origemId) !== Number(item.id)) return naoFinalizada;
+      usados.add(recursoId);
     }
-  }
 
-  return { finalizada: true, recursosCriados };
+    if (!itensRecursados.length) return { finalizada: true, recursosCriados: 0 };
+
+    const plano: Array<{ item: any; recursoId?: number }> = [];
+    for (const [key, origens] of grupos) {
+      const semVinculo = origens.filter(item => !aceito(item) && item.recursoId == null);
+      if (!semVinculo.length) continue;
+      const candidatos = recursos.filter(recurso => !usados.has(Number(recurso.id)) &&
+        identidade(Number(recurso.convenioId), recurso.codigoProcedimento) === key);
+      // Legado sem origem explícita: somente 1:1 é associável. Não adivinhar
+      // qual repetição legítima gerou um recurso nem suprimir multiplicidade.
+      if (candidatos.some(recurso => Number(recurso.quantidadeOrigens) !== 0)) return naoFinalizada;
+      if (candidatos.length && (origens.length !== 1 || candidatos.length !== 1)) return naoFinalizada;
+      if (candidatos.length) {
+        const recursoId = Number(candidatos[0].id);
+        if (!Number.isSafeInteger(recursoId) || recursoId <= 0) return naoFinalizada;
+        usados.add(recursoId);
+        plano.push({ item: semVinculo[0], recursoId });
+      } else {
+        for (const item of semVinculo) plano.push({ item });
+      }
+    }
+    // Validar valores de todo o plano antes das escritas. Manter o fallback
+    // operacional legado para recurso não aceito; aceite continua excluído.
+    for (const { item } of plano) {
+      const valorGlosado = Number(item.valorGlosa) || 0;
+      const valorRecurso = Number(item.valorRecurso) || valorGlosado;
+      if (!Number.isFinite(valorGlosado) || valorGlosado <= 0 || !Number.isFinite(valorRecurso) || valorRecurso < 0) return naoFinalizada;
+    }
+
+    let recursosCriados = 0;
+    for (const entrada of plano) {
+      const { item } = entrada;
+      let recursoId = entrada.recursoId;
+      if (recursoId === undefined) {
+        const valorGlosado = Number(item.valorGlosa) || 0;
+        const valorRecurso = Number(item.valorRecurso) || valorGlosado;
+        const [result] = await tx.execute(sql`
+          INSERT INTO recursosGlosa (
+            convenioId, estabelecimentoId, userId,
+            codigoProcedimento, descricaoProcedimento, guiaNumero, pacienteNome,
+            valorCobrado, valorGlosado, motivoGlosaConvenio, justificativaRecurso,
+            status, prioridade, createdAt, updatedAt
+          ) VALUES (
+            ${item.convenioId}, ${estabelecimentoId}, ${userId},
+            ${item.codigoItem}, ${String(item.descricaoItem ?? '')}, ${params.guia}, ${String(item.paciente ?? '')},
+            ${valorRecurso}, ${valorGlosado}, ${String(item.erroTiss || item.codigoGlosa || '')}, ${item.justificativa},
+            'pendente_envio', 'media', NOW(), NOW()
+          )
+        `);
+        recursoId = Number((result as { insertId?: unknown }).insertId);
+        if (!Number.isSafeInteger(recursoId) || recursoId <= 0) throw new Error("Identidade de recurso não confirmada; finalização revertida");
+        recursosCriados++;
+      }
+      const [vinculo] = await tx.execute(sql`
+        UPDATE demonstrativo
+        SET recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status
+              WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status
+              ELSE 'recurso_criado' END,
+            classificacao_glosa = 'recursar', recurso_id = ${recursoId}
+        WHERE id = ${Number(item.id)} AND estabelecimentoId = ${estabelecimentoId}
+          AND numero_guia = ${params.guia} AND convenio_id = ${item.convenioId}
+          AND recurso_id IS NULL
+      `);
+      if ((vinculo as { affectedRows?: unknown }).affectedRows !== 1) {
+        throw new Error("Vínculo de origem não confirmado; finalização revertida");
+      }
+    }
+    // Não sobrescrever flags, zero, justificativas ou andamento de origens já
+    // vinculadas/aceitas. As mutações de decisão continuam responsáveis por elas.
+    return { finalizada: true, recursosCriados };
+  });
 }
 
 
@@ -6076,7 +6520,7 @@ export async function exportarPlanilhaRecursoDemonstrativo(params: {
     condicoes.push(sql`(d.numero_guia LIKE ${busca} OR d.nome_beneficiario LIKE ${busca} OR d.codigo_item LIKE ${busca} OR d.descricao_item LIKE ${busca} OR d.protocolo LIKE ${busca})`);
   }
   if (params.apenasRecursados) {
-    condicoes.push(sql`(d.glosa_aceita IS NULL OR d.glosa_aceita = 0) AND d.justificativa_recurso IS NOT NULL AND d.justificativa_recurso != ''`);
+    condicoes.push(sql.raw(`NOT ${ACEITE_DEMONSTRATIVO_SQL('d')} AND d.justificativa_recurso IS NOT NULL AND d.justificativa_recurso != ''`));
   }
 
   const [motivosRows] = await db.execute(sql`SELECT codigo, descricao, descricaoSimplificada, grupo FROM motivosGlosa WHERE ativo = 'sim'`);
@@ -6105,7 +6549,7 @@ export async function exportarPlanilhaRecursoDemonstrativo(params: {
       d.erro_tiss AS erroTiss,
       d.justificativa_recurso AS justificativa,
       d.recurso_status AS recursoStatus,
-      COALESCE(d.glosa_aceita, 0) AS glosaAceita,
+      CASE WHEN ${sql.raw(ACEITE_DEMONSTRATIVO_SQL('d'))} THEN 1 ELSE 0 END AS glosaAceita,
       c.nome AS convenioNome
     FROM demonstrativo d
     LEFT JOIN convenios c ON c.id = d.convenio_id

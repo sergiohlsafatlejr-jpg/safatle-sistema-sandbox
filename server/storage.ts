@@ -1,6 +1,12 @@
 // Preconfigured storage helpers for Manus WebDev templates.
 // Uses the storage proxy; never include upstream bodies or signed URLs in errors.
 import { ENV } from "./_core/env";
+import {
+  forgeStorageConfigurado,
+  obterReferenciaLocalDev,
+  salvarObjetoLocalDev,
+  storageLocalDevAtivo,
+} from "./_core/localDevStorage";
 
 const STORAGE_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
@@ -78,6 +84,10 @@ export async function storagePut(
   contentType = "application/octet-stream",
   signal?: AbortSignal,
 ): Promise<{ key: string; url: string }> {
+  if (!forgeStorageConfigurado() && storageLocalDevAtivo()) {
+    signal?.throwIfAborted();
+    return await salvarObjetoLocalDev(normalizeKey(relKey), data);
+  }
   const { baseUrl, apiKey } = getStorageConfig();
   const key = normalizeKey(relKey);
   const blob = typeof data === "string" ? new Blob([data], { type: contentType }) : new Blob([data as any], { type: contentType });
@@ -87,6 +97,10 @@ export async function storagePut(
   return { key, url };
 }
 export async function storageGet(relKey: string, signal?: AbortSignal): Promise<{ key: string; url: string }> {
+  if (!forgeStorageConfigurado() && storageLocalDevAtivo()) {
+    signal?.throwIfAborted();
+    return await obterReferenciaLocalDev(normalizeKey(relKey));
+  }
   const { baseUrl, apiKey } = getStorageConfig();
   const key = normalizeKey(relKey);
   const url = await requestUrl(endpoint(baseUrl, "downloadUrl", key), { method: "GET", headers: { Authorization: `Bearer ${apiKey}` } }, signal);

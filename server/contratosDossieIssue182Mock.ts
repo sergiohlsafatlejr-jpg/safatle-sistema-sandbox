@@ -226,7 +226,13 @@ export function makeDb(
       );
     }
     let i = 0;
-    let expr = text.replace(/DATE\(`[^`]+`\.`([^`]+)`\)/g, (_, col) =>
+    // Funções da precondição real OCR: COALESCE null→'', TRIM de espaços SQL
+    // e CHAR_LENGTH em caracteres, não bytes. Outros SQL continuam falhando.
+    let expr = text.replace(
+      /CHAR_LENGTH\(TRIM\(COALESCE\(`[^`]+`\.`([^`]+)`, ''\)\)\)/g,
+      (_, col) => String(Array.from(String(row[col] ?? "").replace(/^ +| +$/g, "")).length)
+    );
+    expr = expr.replace(/DATE\(`[^`]+`\.`([^`]+)`\)/g, (_, col) =>
       JSON.stringify(row[col]?.toISOString?.().slice(0, 10) ?? null)
     );
     expr = expr.replace(/`[^`]+`\.`([^`]+)`/g, (_, col) =>
@@ -299,6 +305,18 @@ export function makeDb(
             let rows = data[table].filter(
               r => !where || filter(r, query(where), table)
             );
+            // Agregação escalar real de COUNT(*): uma linha mesmo sem matches.
+            // Executada APÓS o predicado e ANTES de LIMIT, nunca count fixo zero.
+            const countSelection = selection && Object.entries(selection).filter(
+              ([, col]) => orm.is(col, orm.SQL) && query(col).sql === "count(*)"
+            );
+            if (countSelection?.length) {
+              if (countSelection.length !== Object.keys(selection!).length)
+                throw new Error("SELECT agregado misto não mockado");
+              return Promise.resolve([
+                Object.fromEntries(countSelection.map(([name]) => [name, rows.length])),
+              ]).then(resolve, reject);
+            }
             if (ordering.length)
               rows = [...rows].sort((a, b) => {
                 for (const o of ordering.map(query)) {

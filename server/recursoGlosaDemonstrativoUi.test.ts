@@ -4,9 +4,13 @@ import {
   criarEscopoDemonstrativo,
   derivarOpcoesMotivoGlosa,
   escopoMudou,
+  extrairCodigoGlosaNumerico,
   filtrarDetalhePorMotivos,
   idsRecebimentosVisiveis,
+  isItemAceitoDemonstrativo,
+  reconciliarIdsSelecionados,
   reconciliarSelecao,
+  resumirCodigosAceiteAutomatico,
 } from "../client/src/components/recurso-glosa/recursoGlosaDemonstrativo";
 
 describe("helpers da UI do demonstrativo de recurso de glosa", () => {
@@ -66,5 +70,52 @@ describe("helpers da UI do demonstrativo de recurso de glosa", () => {
       { id: 2 },
       { id: Number.NaN },
     ])).toEqual([0, 2]);
+  });
+
+  it("identifica aceite operacional e de decisão (aceitar/auto_aceitar)", () => {
+    expect(isItemAceitoDemonstrativo({ glosaAceita: true, classificacaoGlosa: "pendente" })).toBe(true);
+    expect(isItemAceitoDemonstrativo({ glosaAceita: 1 })).toBe(true);
+    expect(isItemAceitoDemonstrativo({ glosaAceita: "1" })).toBe(true);
+    expect(isItemAceitoDemonstrativo({ glosaAceita: false, classificacaoGlosa: "aceitar" })).toBe(true);
+    expect(isItemAceitoDemonstrativo({ glosaAceita: 0, classificacaoGlosa: "auto_aceitar" })).toBe(true);
+    expect(isItemAceitoDemonstrativo({ glosaAceita: false, classificacaoGlosa: "recursar" })).toBe(false);
+    expect(isItemAceitoDemonstrativo({ glosaAceita: 0, classificacaoGlosa: null })).toBe(false);
+  });
+
+  it("extrai código de glosa explícito ou prefixado no motivo", () => {
+    expect(extrairCodigoGlosaNumerico(" 1708 ", "Outro motivo")).toBe("1708");
+    expect(extrairCodigoGlosaNumerico(null, "1708 - Cobrança em duplicidade")).toBe("1708");
+    expect(extrairCodigoGlosaNumerico("", "Sem prefixo numérico")).toBeNull();
+    expect(extrairCodigoGlosaNumerico(null, null)).toBeNull();
+  });
+
+  it("resume códigos para aceite automático respeitando escopo de convênio e itens sem código", () => {
+    const linhas = [
+      { codigoGlosa: "1708", motivoGlosa: "Duplicidade", convenioId: 10, convenioNome: "Amil" },
+      { codigoGlosa: null, motivoGlosa: "1708 - Duplicidade", convenioId: 10, convenioNome: "Amil" },
+      { codigoGlosa: "1708", motivoGlosa: "Duplicidade", convenioId: 20, convenioNome: "Unimed" },
+      { codigoGlosa: "", motivoGlosa: "Justificativa textual sem código", convenioId: 10, convenioNome: "Amil" },
+    ];
+
+    const porConvenio = resumirCodigosAceiteAutomatico(linhas, "por_convenio");
+    expect(porConvenio.itensSemCodigo).toBe(1);
+    expect(porConvenio.grupos).toEqual([
+      { codigoGlosa: "1708", motivoGlosa: "Duplicidade", convenioId: 10, convenioNome: "Amil", quantidade: 2 },
+      { codigoGlosa: "1708", motivoGlosa: "Duplicidade", convenioId: 20, convenioNome: "Unimed", quantidade: 1 },
+    ]);
+
+    const todos = resumirCodigosAceiteAutomatico(linhas, "todos_convenios");
+    expect(todos.itensSemCodigo).toBe(1);
+    expect(todos.grupos).toEqual([
+      { codigoGlosa: "1708", motivoGlosa: "Duplicidade", convenioId: null, convenioNome: null, quantidade: 3 },
+    ]);
+  });
+
+  it("reconcilia IDs selecionados mantendo apenas os visíveis (incluindo ID zero)", () => {
+    const vazio = new Set<number>();
+    expect(reconciliarIdsSelecionados(vazio, [{ id: 1 }])).toBe(vazio);
+
+    const selecao = new Set([0, 2, 99]);
+    expect(Array.from(reconciliarIdsSelecionados(selecao, [{ id: 0 }, { id: 1 }, { id: 2 }]))).toEqual([0, 2]);
   });
 });

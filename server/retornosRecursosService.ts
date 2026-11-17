@@ -1,3 +1,4 @@
+import { fronteiraRpa, verificarCancelamentoRpa, propagarCancelamentoRpa, type ContextoCancelamentoRpa } from "./rpa/rpaCancelamento";
 import { TRPCError } from "@trpc/server";
 import { and, asc, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import Decimal from "decimal.js";
@@ -30,7 +31,7 @@ import {
   lerArquivoRetorno,
   salvarArquivoRetorno,
 } from "./retornosRecursosStorage";
-import { parseRetornoCassiXml } from "./retornosRecursosParser";
+import { parseRetornoRecursoTissXml } from "./retornosRecursosParser";
 import {
   chaveEstavelDemonstrativo,
   sugerirVinculoRetorno,
@@ -46,6 +47,9 @@ const TOKEN_TTL_SEGUNDOS = 15 * 60;
 const LIMITE_CONSULTA_CANDIDATOS = 20_001;
 
 type Db = any;
+// retornosDb devolve exatamente getDb após recusar null. As novas fronteiras
+// cooperativas precisam desse contrato concreto para inferir queries/transação.
+type DbRpa = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 type Importacao = typeof recursosRetornosImportacoes.$inferSelect;
 type Linha = typeof recursosRetornosLinhas.$inferSelect;
 type Revisao = typeof recursosRetornosRevisoes.$inferSelect;
@@ -490,7 +494,7 @@ async function retornosExigirEscopo(
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toUpperCase();
-  if (!identidade.includes("CASSI"))
+  if (!identidade.includes("CASSI") && !identidade.includes("BRADESCO"))
     erro(
       "BAD_REQUEST",
       "Selecione o convênio CASSI cadastrado para este estabelecimento."
@@ -853,19 +857,21 @@ function colisaoConcorrenteConhecida(error: unknown): boolean {
 }
 
 async function recuperarImportacaoConcorrente(
-  db: Db,
+  db: DbRpa,
   escopo: RetornoEscopo,
   arquivoHash: string,
   respostaHash: string,
   semanticoHash: string,
-  error: unknown
+  error: unknown,
+  contexto?: ContextoCancelamentoRpa
 ) {
+  propagarCancelamentoRpa(error, contexto);
   if (!colisaoConcorrenteConhecida(error)) throw error;
   // Somente leituras após rollback da transação perdedora; nunca reenvia o anexo.
   for (let tentativa = 0; tentativa < 4; tentativa++) {
     if (tentativa)
-      await new Promise(resolve => setTimeout(resolve, tentativa * 75));
-    const [file] = await db
+      await fronteiraRpa(contexto, () => new Promise(resolve => setTimeout(resolve, tentativa * 75)));
+    const [file] = await fronteiraRpa(contexto, () => db
       .select()
       .from(recursosRetornosImportacoes)
       .where(
@@ -878,9 +884,9 @@ async function recuperarImportacaoConcorrente(
           eq(recursosRetornosImportacoes.arquivoHash, arquivoHash)
         )
       )
-      .limit(1);
+      .limit(1));
     if (file) return { kind: "idempotente" as const, id: Number(file.id) };
-    const [logical] = await db
+    const [logical] = await fronteiraRpa(contexto, () => db
       .select()
       .from(recursosRetornosImportacoes)
       .where(
@@ -893,7 +899,7 @@ async function recuperarImportacaoConcorrente(
           eq(recursosRetornosImportacoes.respostaHash, respostaHash)
         )
       )
-      .limit(1);
+      .limit(1));
     if (logical) {
       if (logical.conteudoSemanticoHash === semanticoHash)
         return { kind: "idempotente" as const, id: Number(logical.id) };
@@ -909,25 +915,27 @@ export async function retornosPrever(
     convenioId: number;
     conteudoBase64: string;
   },
-  userId: number
+  userId: number,
+  contexto?: ContextoCancelamentoRpa
 ): Promise<RetornoPrevia> {
   const escopo = {
     estabelecimentoId: input.estabelecimentoId,
     convenioId: input.convenioId,
   };
   try {
-    await retornosExigirEscopo(userId, escopo, "visualizar");
+    verificarCancelamentoRpa(contexto);
+    await fronteiraRpa(contexto, () => retornosExigirEscopo(userId, escopo, "visualizar"));
     const buffer = decodificarBase64(
       input.conteudoBase64,
       RETORNO_XML_MAX_BYTES
     );
-    const documento = parseRetornoCassiXml(buffer);
+    const documento = parseRetornoRecursoTissXml(buffer);
     validarDocumento(documento);
-    await retornosExigirDocumentoCassi(escopo, documento);
+    await fronteiraRpa(contexto, () => retornosExigirDocumentoCassi(escopo, documento));
     const arquivoHash = sha256(buffer);
     const respostaHash = identidadeDocumento(documento);
-    const db = await retornosDb();
-    const [sameFile] = await db
+    const db = await fronteiraRpa(contexto, (): Promise<DbRpa> => retornosDb());
+    const [sameFile] = await fronteiraRpa(contexto, () => db
       .select({ id: recursosRetornosImportacoes.id })
       .from(recursosRetornosImportacoes)
       .where(
@@ -940,10 +948,10 @@ export async function retornosPrever(
           eq(recursosRetornosImportacoes.arquivoHash, arquivoHash)
         )
       )
-      .limit(1);
+      .limit(1));
     const [sameDocument] = sameFile
       ? [sameFile]
-      : await db
+      : await fronteiraRpa(contexto, () => db
           .select({ id: recursosRetornosImportacoes.id })
           .from(recursosRetornosImportacoes)
           .where(
@@ -956,8 +964,8 @@ export async function retornosPrever(
               eq(recursosRetornosImportacoes.respostaHash, respostaHash)
             )
           )
-          .limit(1);
-    const candidates = await buscarCandidatos(db, escopo, documento.linhas);
+          .limit(1));
+    const candidates = await fronteiraRpa(contexto, () => buscarCandidatos(db, escopo, documento.linhas));
     const contagens: RetornoPrevia["contagens"] = {
       sugerido: 0,
       ambiguo: 0,
@@ -981,6 +989,7 @@ export async function retornosPrever(
       armazenamentoPronto: armazenamentoRetornosPronto(),
     };
   } catch (error) {
+    propagarCancelamentoRpa(error, contexto);
     return tratarBanco(error);
   }
 }
@@ -996,14 +1005,16 @@ export async function retornosImportar(
     tokenPrevia: string;
     confirmar: true;
   },
-  userId: number
+  userId: number,
+  contexto?: ContextoCancelamentoRpa
 ) {
   const escopo = {
     estabelecimentoId: input.estabelecimentoId,
     convenioId: input.convenioId,
   };
   try {
-    await retornosExigirEscopo(userId, escopo, "editar");
+    verificarCancelamentoRpa(contexto);
+    await fronteiraRpa(contexto, () => retornosExigirEscopo(userId, escopo, "editar"));
     if (!armazenamentoRetornosPronto())
       erro(
         "PRECONDITION_FAILED",
@@ -1013,9 +1024,9 @@ export async function retornosImportar(
       input.conteudoBase64,
       RETORNO_XML_MAX_BYTES
     );
-    const documento = parseRetornoCassiXml(buffer);
+    const documento = parseRetornoRecursoTissXml(buffer);
     validarDocumento(documento);
-    await retornosExigirDocumentoCassi(escopo, documento);
+    await fronteiraRpa(contexto, () => retornosExigirDocumentoCassi(escopo, documento));
     const arquivoHash = sha256(buffer);
     const respostaHash = identidadeDocumento(documento);
     const semanticoHash = conteudoSemantico(documento);
@@ -1025,9 +1036,9 @@ export async function retornosImportar(
       arquivoHash,
       respostaHash
     );
-    const db = await retornosDb();
-    const candidates = await buscarCandidatos(db, escopo, documento.linhas);
-    const existingByFile = await db
+    const db = await fronteiraRpa(contexto, (): Promise<DbRpa> => retornosDb());
+    const candidates = await fronteiraRpa(contexto, () => buscarCandidatos(db, escopo, documento.linhas));
+    const existingByFile = await fronteiraRpa(contexto, () => db
       .select({ id: recursosRetornosImportacoes.id })
       .from(recursosRetornosImportacoes)
       .where(
@@ -1040,7 +1051,7 @@ export async function retornosImportar(
           eq(recursosRetornosImportacoes.arquivoHash, arquivoHash)
         )
       )
-      .limit(1);
+      .limit(1));
     if (existingByFile[0])
       return {
         importacaoId: Number(existingByFile[0].id),
@@ -1049,13 +1060,14 @@ export async function retornosImportar(
       };
 
     // A gravação de arquivo ocorre antes da transação. O registro só é confirmado se a transação completar.
-    const arquivo = await salvarArquivoRetorno(buffer, escopo, "xml");
-    const outcome = await db
-      .transaction(async (tx: Db) => {
-        await retornosExigirDocumentoCassi(escopo, documento, tx);
+    const arquivo = await fronteiraRpa(contexto, () => salvarArquivoRetorno(buffer, escopo, "xml"));
+    const outcome = await fronteiraRpa(contexto, () => db
+      .transaction(async tx => {
+        verificarCancelamentoRpa(contexto);
+        await fronteiraRpa(contexto, () => retornosExigirDocumentoCassi(escopo, documento, tx));
         if (input.origemRecurso === "portal")
-          await validarLotePortal(tx, escopo, input.lotePortalId, documento);
-        const [fileLocked] = await tx
+          await fronteiraRpa(contexto, () => validarLotePortal(tx, escopo, input.lotePortalId, documento));
+        const [fileLocked] = await fronteiraRpa(contexto, () => tx
           .select()
           .from(recursosRetornosImportacoes)
           .where(
@@ -1069,10 +1081,11 @@ export async function retornosImportar(
             )
           )
           .limit(1)
-          .for("update");
+          .for("update"));
+        verificarCancelamentoRpa(contexto);
         if (fileLocked)
           return { kind: "idempotente" as const, id: Number(fileLocked.id) };
-        const [logical] = await tx
+        const [logical] = await fronteiraRpa(contexto, () => tx
           .select()
           .from(recursosRetornosImportacoes)
           .where(
@@ -1086,14 +1099,14 @@ export async function retornosImportar(
             )
           )
           .limit(1)
-          .for("update");
+          .for("update"));
         if (logical) {
           if (logical.conteudoSemanticoHash === semanticoHash)
             return { kind: "idempotente" as const, id: Number(logical.id) };
           const conflictHash = sha256(
             `${String(logical.conteudoSemanticoHash)}:${semanticoHash}`
           );
-          const [prior] = await tx
+          const [prior] = await fronteiraRpa(contexto, () => tx
             .select({ id: recursosRetornosRevisoes.id })
             .from(recursosRetornosRevisoes)
             .where(
@@ -1103,9 +1116,10 @@ export async function retornosImportar(
                 eq(recursosRetornosRevisoes.conflitoHash, conflictHash)
               )
             )
-            .limit(1);
+            .limit(1));
+          verificarCancelamentoRpa(contexto);
           if (!prior)
-            await tx.insert(recursosRetornosRevisoes).values({
+            await fronteiraRpa(contexto, () => tx.insert(recursosRetornosRevisoes).values({
               importacaoId: logical.id,
               tipo: "conflito",
               aprovado: null,
@@ -1118,11 +1132,12 @@ export async function retornosImportar(
                 "Foi recebida uma resposta divergente para a mesma identidade documental.",
               conflitoHash: conflictHash,
               revisadoPor: userId,
-            });
+            }));
+          verificarCancelamentoRpa(contexto);
           return { kind: "conflito" as const };
         }
         const headerDivergente = cabecalhoDivergente(documento);
-        const [inserted] = await tx.insert(recursosRetornosImportacoes).values({
+        const [inserted] = await fronteiraRpa(contexto, () => tx.insert(recursosRetornosImportacoes).values({
           estabelecimentoId: escopo.estabelecimentoId,
           convenioId: escopo.convenioId,
           criadoPor: userId,
@@ -1160,7 +1175,7 @@ export async function retornosImportar(
           ),
           cabecalhoDivergente: headerDivergente ? "sim" : "nao",
           alertas: documento.alertas,
-        });
+        }));
         const importacaoId = Number(inserted.insertId);
         const linhas = documento.linhas.map(line => {
           const match = snapshotMatch(line, candidates, escopo);
@@ -1185,7 +1200,8 @@ export async function retornosImportar(
             demonstrativoAtualId: null,
           };
         });
-        await tx.insert(recursosRetornosLinhas).values(linhas);
+        await fronteiraRpa(contexto, () => tx.insert(recursosRetornosLinhas).values(linhas));
+        verificarCancelamentoRpa(contexto); // Antes de concluir callback/COMMIT.
         return { kind: "novo" as const, id: importacaoId };
       })
       .catch((error: unknown) =>
@@ -1195,9 +1211,10 @@ export async function retornosImportar(
           arquivoHash,
           respostaHash,
           semanticoHash,
-          error
+          error,
+          contexto
         )
-      );
+      ));
     if (outcome.kind === "conflito") erro("CONFLICT", ERRO_CONFLITO);
     return {
       importacaoId: outcome.id,
@@ -1208,6 +1225,7 @@ export async function retornosImportar(
           : "Esta resposta já foi importada.",
     };
   } catch (error) {
+    propagarCancelamentoRpa(error, contexto);
     return tratarBanco(error);
   }
 }

@@ -3,7 +3,8 @@
  * Expõe procedures para popular, consultar e conciliar dados de faturamento
  */
 
-import { protectedProcedure, router } from "../_core/trpc";
+import { protectedProcedure, publicProcedure, router } from "../_core/trpc";
+import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import * as faturamentoService from "../faturamentoUnificadoService";
 import * as xmlRecursoService from "../xmlRecursoService";
@@ -26,6 +27,8 @@ import {
   recebimentoIdsDemonstrativoSchema,
   recursoGlosaDemonstrativoRecorteSchema,
 } from "../../shared/recursoGlosaDemonstrativoFiltros";
+import { decisaoAnaliseDemonstrativoSchema } from "../../shared/recursoGlosaDemonstrativoDecisao";
+import { lerDemonstrativoComDecisao } from "../recursoGlosaDemonstrativoDecisaoLeitura";
 
 const filtrosDemonstrativoSchema = recursoGlosaDemonstrativoRecorteSchema.pick({
   estabelecimentoId: true,
@@ -35,6 +38,19 @@ const filtrosDemonstrativoSchema = recursoGlosaDemonstrativoRecorteSchema.pick({
   dataPagto: true,
   datasPagto: true,
 });
+
+// Mantém sessão/anti-cron/hospital do protectedProcedure. O envoltório externo
+// sanitiza também falhas de driver na permissão automática de não-admin.
+const leituraDecisaoDemonstrativoProcedure = publicProcedure.use(async (opts) => {
+  const raw = await opts.getRawInput();
+  const decisao = raw && typeof raw === "object" ? (raw as Record<string, unknown>).decisaoAnalise : undefined;
+  const filtroAtivo = decisaoAnaliseDemonstrativoSchema.safeParse(decisao).success;
+  const result = await opts.next();
+  if (filtroAtivo && !result.ok && result.error.code === "INTERNAL_SERVER_ERROR") {
+    throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível consultar as decisões registradas" });
+  }
+  return result;
+}).concat(protectedProcedure);
 
 export const faturamentoUnificadoRouter = router({
   /**
@@ -899,70 +915,90 @@ export const faturamentoUnificadoRouter = router({
       return await faturamentoService.datasPagamentoDemonstrativo(input);
     }),
 
-  itensGlosadosDemonstrativo: protectedProcedure
+  itensGlosadosDemonstrativo: leituraDecisaoDemonstrativoProcedure
     .input(filtrosDemonstrativoSchema.extend({
       agrupamento: z.enum(['guia', 'item', 'motivo']),
+      decisaoAnalise: decisaoAnaliseDemonstrativoSchema.optional(),
       busca: z.string().optional(),
       page: pageDemonstrativoSchema.optional(),
       pageSize: pageSizeDemonstrativoSchema.optional(),
     }))
-    .query(async ({ input }) => {
-      return await faturamentoService.itensGlosadosDemonstrativo(input);
+    .query(async ({ input, ctx }) => {
+      return lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDemonstrativo(input));
     }),
 
-  itensGlosadosDetalheGuiaDemonstrativo: protectedProcedure
+  itensGlosadosDetalheGuiaDemonstrativo: leituraDecisaoDemonstrativoProcedure
     .input(filtrosDemonstrativoSchema.extend({
       guia: z.string(),
+      decisaoAnalise: decisaoAnaliseDemonstrativoSchema.optional(),
     }))
-    .query(async ({ input }) => {
-      return await faturamentoService.itensGlosadosDetalheGuiaDemonstrativo(input);
+    .query(async ({ input, ctx }) => {
+      return lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDetalheGuiaDemonstrativo(input));
     }),
 
-  itensGlosadosDetalhePorItemDemonstrativo: protectedProcedure
+  itensGlosadosDetalhePorItemDemonstrativo: leituraDecisaoDemonstrativoProcedure
     .input(filtrosDemonstrativoSchema.extend({
       item: z.string(),
+      decisaoAnalise: decisaoAnaliseDemonstrativoSchema.optional(),
     }))
-    .query(async ({ input }) => {
-      return await faturamentoService.itensGlosadosDetalhePorItemDemonstrativo(input);
+    .query(async ({ input, ctx }) => {
+      return lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDetalhePorItemDemonstrativo(input));
     }),
 
-  itensGlosadosDetalhePorMotivoDemonstrativo: protectedProcedure
+  itensGlosadosDetalhePorMotivoDemonstrativo: leituraDecisaoDemonstrativoProcedure
     .input(filtrosDemonstrativoSchema.extend({
       codigoGlosa: z.string(),
+      decisaoAnalise: decisaoAnaliseDemonstrativoSchema.optional(),
     }))
-    .query(async ({ input }) => {
-      return await faturamentoService.itensGlosadosDetalhePorMotivoDemonstrativo(input);
+    .query(async ({ input, ctx }) => {
+      return lerDemonstrativoComDecisao(ctx.user.id, input, () => faturamentoService.itensGlosadosDetalhePorMotivoDemonstrativo(input));
     }),
 
   salvarJustificativaDemonstrativo: protectedProcedure
-    .input(z.object({ recebimentoId: z.number(), justificativa: z.string(), fonte: z.string().optional(), estabelecimentoId: z.number().optional(), guia: z.string().optional() }))
+    .input(z.object({ recebimentoId: idPositivoDemonstrativoSchema, justificativa: z.string(), fonte: z.string().optional(), estabelecimentoId: idPositivoDemonstrativoSchema, guia: z.string().optional() }))
     .mutation(async ({ input, ctx }) => {
-      const result = await faturamentoService.salvarJustificativaDemonstrativo(input.recebimentoId, input.justificativa, input.fonte);
-      if (input.estabelecimentoId && input.guia) {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      const result = await faturamentoService.salvarJustificativaDemonstrativo(
+        input.recebimentoId,
+        input.justificativa,
+        input.fonte,
+        input.estabelecimentoId,
+      );
+      if (input.guia) {
         await faturamentoService.verificarGuiaFinalizadaECriarRecursos({
           estabelecimentoId: input.estabelecimentoId,
           guia: input.guia,
           userId: ctx.user.id,
+          recebimentoIds: [input.recebimentoId],
         });
       }
       return result;
     }),
 
   salvarValorRecursoDemonstrativo: protectedProcedure
-    .input(z.object({ recebimentoId: z.number(), valor: z.number(), fonte: z.string().optional() }))
-    .mutation(async ({ input }) => {
-      return await faturamentoService.salvarValorRecursoDemonstrativo(input.recebimentoId, input.valor, input.fonte);
+    .input(z.object({ recebimentoId: idPositivoDemonstrativoSchema, valor: z.number().finite().min(0), fonte: z.string().optional(), estabelecimentoId: idPositivoDemonstrativoSchema }))
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      return await faturamentoService.salvarValorRecursoDemonstrativo(input.recebimentoId, input.valor, input.fonte, input.estabelecimentoId);
     }),
 
   marcarGlosaAceitaDemonstrativo: protectedProcedure
-    .input(z.object({ recebimentoId: z.number(), aceita: z.boolean(), fonte: z.string().optional(), estabelecimentoId: z.number().optional(), guia: z.string().optional() }))
+    .input(z.object({ recebimentoId: idPositivoDemonstrativoSchema, aceita: z.boolean(), fonte: z.string().optional(), estabelecimentoId: idPositivoDemonstrativoSchema, guia: z.string().optional() }))
     .mutation(async ({ input, ctx }) => {
-      const result = await faturamentoService.marcarGlosaAceitaDemonstrativo(input.recebimentoId, input.aceita, ctx.user?.name || ctx.user?.openId || 'desconhecido', input.fonte);
-      if (input.estabelecimentoId && input.guia) {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      const result = await faturamentoService.marcarGlosaAceitaDemonstrativo(
+        input.recebimentoId,
+        input.aceita,
+        ctx.user?.name || ctx.user?.openId || 'desconhecido',
+        input.fonte,
+        input.estabelecimentoId,
+      );
+      if (input.guia) {
         await faturamentoService.verificarGuiaFinalizadaECriarRecursos({
           estabelecimentoId: input.estabelecimentoId,
           guia: input.guia,
           userId: ctx.user.id,
+          recebimentoIds: [input.recebimentoId],
         });
       }
       return result;
@@ -977,6 +1013,7 @@ export const faturamentoUnificadoRouter = router({
       guia: z.string().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       const result = await faturamentoService.marcarGlosaAceitaEmLoteDemonstrativo(
         input.items,
         input.aceita,
@@ -988,6 +1025,38 @@ export const faturamentoUnificadoRouter = router({
           estabelecimentoId: input.estabelecimentoId,
           guia: input.guia,
           userId: ctx.user.id,
+          recebimentoIds: input.items.map(item => item.id),
+        });
+      }
+      return result;
+    }),
+
+  colocarEmAceiteAutomaticoDemonstrativo: protectedProcedure
+    .input(z.object({
+      estabelecimentoId: idPositivoDemonstrativoSchema,
+      recebimentoIds: recebimentoIdsDemonstrativoSchema.refine(ids => ids.length > 0, "Selecione ao menos um item"),
+      escopoConvenio: z.enum(["por_convenio", "todos_convenios"]).default("por_convenio"),
+      motivoAceite: z.string().max(500).optional(),
+      aplicarNosDemaisPendentes: z.boolean().default(false),
+      guia: z.string().optional(),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      const result = await faturamentoService.colocarEmAceiteAutomaticoDemonstrativo({
+        estabelecimentoId: input.estabelecimentoId,
+        recebimentoIds: input.recebimentoIds,
+        usuario: ctx.user?.name || ctx.user?.openId || 'desconhecido',
+        userId: ctx.user.id,
+        escopoConvenio: input.escopoConvenio,
+        motivoAceite: input.motivoAceite,
+        aplicarNosDemaisPendentes: input.aplicarNosDemaisPendentes,
+      });
+      if (input.guia) {
+        await faturamentoService.verificarGuiaFinalizadaECriarRecursos({
+          estabelecimentoId: input.estabelecimentoId,
+          guia: input.guia,
+          userId: ctx.user.id,
+          recebimentoIds: input.recebimentoIds,
         });
       }
       return result;
@@ -1000,7 +1069,8 @@ export const faturamentoUnificadoRouter = router({
       codigoGlosa: z.string().optional(),
       justificativa: z.string(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await faturamentoService.replicarJustificativasDemonstrativo(input);
     }),
 
@@ -1009,7 +1079,8 @@ export const faturamentoUnificadoRouter = router({
       estabelecimentoId: idPositivoDemonstrativoSchema,
       recebimentoIds: recebimentoIdsDemonstrativoSchema,
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await faturamentoService.gerarJustificativasIADemonstrativo(input);
     }),
 
@@ -1075,7 +1146,8 @@ export const faturamentoUnificadoRouter = router({
       busca: z.string().optional(),
       apenasRecursados: z.boolean().optional(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "visualizar");
       return await faturamentoService.exportarPlanilhaRecursoDemonstrativo(input);
     }),
 });

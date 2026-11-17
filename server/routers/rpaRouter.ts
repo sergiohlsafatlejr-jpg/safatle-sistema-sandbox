@@ -6,6 +6,7 @@ import { RoboSaudeCaixa } from "../rpa/robos/RoboSaudeCaixa";
 import { RoboUnimed } from "../rpa/robos/RoboUnimed";
 import { RoboIpasgo } from "../rpa/robos/RoboIpasgo";
 import { RoboCassi } from "../rpa/robos/RoboCassi";
+import { RoboBradesco } from "../rpa/robos/RoboBradesco";
 import { logger } from "../_core/logger";
 import { getDb, verificarPermissaoEstabelecimento } from "../db";
 import {
@@ -31,6 +32,40 @@ import { executarCicloEnvioXmlRpa } from "../rpa/rpaEnvioService";
 import { ESTABELECIMENTO_CENTRAL_SAFATLE } from "../hospitalScope";
 import { inserirFilaXmlAtomica } from "../rpa/rpaFilaAtomica";
 import { validarCodigoPrestadorRpa, validarConvenioRpa } from "../rpa/rpaImportadorScope";
+import { executarBuscaRetornoRecursoRpa } from "../rpa/rpaRetornoRecursoService";
+
+async function comAbortSignalHttp<T>(
+  resObj: unknown,
+  fn: (signal?: AbortSignal) => Promise<T>
+): Promise<T> {
+  const res = resObj as
+    | {
+        writableEnded?: boolean;
+        on?: (ev: string, listener: () => void) => void;
+        off?: (ev: string, listener: () => void) => void;
+        removeListener?: (ev: string, listener: () => void) => void;
+      }
+    | undefined;
+  if (typeof res?.on !== "function") {
+    return await fn(undefined);
+  }
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  res.on("close", onClose);
+  try {
+    return await fn(controller.signal);
+  } finally {
+    if (typeof res.off === "function") {
+      res.off("close", onClose);
+    } else if (typeof res.removeListener === "function") {
+      res.removeListener("close", onClose);
+    }
+  }
+}
 
 const ESTADOS_ELEGIVEIS_LIBERACAO = [
   "IMPORTADO",
@@ -123,7 +158,7 @@ export const rpaRouter = router({
   executarRoboBuscaDemonstrativo: protectedProcedure
     .input(
       z.object({
-        convenioNome: z.enum(["UNIMED", "SAUDE_CAIXA", "IPASGO", "CASSI"]),
+        convenioNome: z.enum(["UNIMED", "SAUDE_CAIXA", "IPASGO", "CASSI", "BRADESCO"]),
         estabelecimentoId: z.number().int().positive(),
         convenioId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
         codigoPrestadorOperadora: z.string().trim().min(1).max(80),
@@ -132,6 +167,7 @@ export const rpaRouter = router({
         login: z.string().optional(),
         senha: z.string().optional(),
         competencia: z.string().optional(),
+        parametrosExtras: z.record(z.string(), z.any()).optional().nullable(),
       })
     )
     .mutation(async ({ input, ctx }) => {
@@ -164,6 +200,7 @@ export const rpaRouter = router({
           SAUDE_CAIXA: /\bSAUDE[\s_-]+CAIXA\b/,
           IPASGO: /\bIPASGO\b/,
           CASSI: /\bCASSI\b/,
+          BRADESCO: /\bBRADESCO\b/,
         };
         if (!operadoras[input.convenioNome].test(nomeCanonico)) {
           throw new Error("Operadora incompatível com o convênio cadastrado");
@@ -179,6 +216,7 @@ export const rpaRouter = router({
         const operadoraPorAns: Record<string, string> = {
           "382876": "UNIMED", "417548": "IPASGO", "000000": "IPASGO",
           "346659": "CASSI", "312924": "SAUDE_CAIXA",
+          "005711": "BRADESCO", "5711": "BRADESCO",
         };
         if (registroAns && operadoraPorAns[registroAns] && operadoraPorAns[registroAns] !== input.convenioNome) {
           throw new Error("Registro ANS canônico incompatível com a operadora");
@@ -188,6 +226,10 @@ export const rpaRouter = router({
         let finalLogin = input.login?.trim();
         let finalSenha = input.senha?.trim();
         let credencialUtilizadaId: number | undefined;
+        let parametrosExtrasCofre: Record<string, unknown> | undefined =
+          input.parametrosExtras && Object.keys(input.parametrosExtras).length > 0
+            ? { ...input.parametrosExtras }
+            : undefined;
 
         // Se não forneceu login/senha manualmente, busca exclusivamente da credencial proprietária deste hospital
         if (!finalLogin || !finalSenha) {
@@ -211,6 +253,12 @@ export const rpaRouter = router({
           if (cred.urlLogin) finalUrl = validarUrlPortalConvenio(cred.urlLogin, input.convenioNome, registroAns);
           if (!finalLogin) finalLogin = cred.login;
           if (!finalSenha) finalSenha = obterSenhaParaRobo(cred.senha);
+          if (cred.parametrosExtras && typeof cred.parametrosExtras === "object") {
+            parametrosExtrasCofre = {
+              ...(cred.parametrosExtras as Record<string, unknown>),
+              ...(parametrosExtrasCofre ?? {}),
+            };
+          }
           credencialUtilizadaId = cred.id;
         }
 
@@ -223,26 +271,30 @@ export const rpaRouter = router({
         // Construir apenas depois de todas as verificações, inclusive com login manual.
         const construtores = {
           UNIMED: RoboUnimed, SAUDE_CAIXA: RoboSaudeCaixa,
-          IPASGO: RoboIpasgo, CASSI: RoboCassi,
+          IPASGO: RoboIpasgo, CASSI: RoboCassi, BRADESCO: RoboBradesco,
         };
         const robo = new construtores[input.convenioNome]();
         logger.info({
           message: `Iniciando execução manual do robô ${input.convenioNome} (Estab #${estabId})`,
         });
 
-        const resultado = await robo.executar(
-          {
-            url: finalUrl,
-            login: finalLogin,
-            senha: finalSenha,
-            estabelecimentoId: estabId,
-            convenioId: input.convenioId,
-            codigoPrestadorOperadora: input.codigoPrestadorOperadora,
-            registroAns,
-          },
-          {
-            competencia: input.competencia || "",
-          }
+        const resultado: any = await comAbortSignalHttp<any>(ctx.res, (signal) =>
+          robo.executar(
+            {
+              url: finalUrl,
+              login: finalLogin,
+              senha: finalSenha,
+              estabelecimentoId: estabId,
+              convenioId: input.convenioId,
+              codigoPrestadorOperadora: input.codigoPrestadorOperadora,
+              registroAns,
+              ...(parametrosExtrasCofre ? { parametrosExtras: parametrosExtrasCofre } : {}),
+            },
+            {
+              competencia: input.competencia || "",
+              ...(signal ? { signal } : {}),
+            }
+          )
         );
 
         try {
@@ -279,6 +331,58 @@ export const rpaRouter = router({
           message: `Falha na execução do robô RPA ${input.convenioNome}`,
         });
         throw new TRPCError({ code: "BAD_REQUEST", message: "Execução RPA recusada; verifique o escopo e as credenciais autorizadas." });
+      }
+    }),
+
+  /**
+   * Busca automática de retornos de recursos de glosa (CASSI / Bradesco) via worker Python
+   * e importação direta para a trilha auditável de `/retornos-recursos`.
+   */
+  executarBuscaRetornoRecurso: protectedProcedure
+    .input(
+      z.object({
+        estabelecimentoId: z.number().int().positive(),
+        convenioId: z.number().int().positive(),
+        credencialId: z.number().int().positive().optional(),
+        url: z.string().optional(),
+        login: z.string().optional(),
+        senha: z.string().optional(),
+        cpf: z.string().optional(),
+        competencia: z.string().optional(),
+        dataInicial: z.string().optional(),
+        dataFinal: z.string().optional(),
+        protocolos: z.array(z.string()).max(100).optional(),
+        operadoraFiltro: z.string().optional(),
+        limite: z.number().int().min(1).max(100).optional(),
+        origemRecurso: z.enum(["externo", "portal"]).optional(),
+        lotePortalId: z.number().int().positive().optional(),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const estabId = await exigirAcessoHospitalRpa(
+        ctx.user.id,
+        input.estabelecimentoId,
+        "editar"
+      );
+      try {
+        return await comAbortSignalHttp(ctx.res, (signal) =>
+          executarBuscaRetornoRecursoRpa(
+            { ...input, estabelecimentoId: estabId },
+            ctx.user.id,
+            undefined,
+            signal
+          )
+        );
+      } catch (error: unknown) {
+        if (error instanceof TRPCError) throw error;
+        logger.error({
+          message: `Falha na busca automática de retorno de recurso (hospital=${estabId}, convenio=${input.convenioId})`,
+        });
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            "Não foi possível executar a busca de retornos de recursos; verifique as credenciais e o escopo.",
+        });
       }
     }),
 

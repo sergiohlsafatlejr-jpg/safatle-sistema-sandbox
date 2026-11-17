@@ -1,3 +1,4 @@
+import { assertConsumidorXmlAtivo, erroControleConsumidorXml } from "./xmlImportacaoLoteControle";
 import { classificarXmlHonorarios } from "./contaHonorariosClassificador";
 import {
   type ArquivoMedicoAutomatico,
@@ -37,6 +38,8 @@ export type OpcoesRoteamentoEnvioXml = {
   loteImportacaoId?: number;
   /** Fencing interno do worker; nunca vem de payload/DTO. */
   loteClaim?: { id: number; claimToken: string };
+  signal?: AbortSignal;
+  deadlineAtMs?: number;
 };
 
 /**
@@ -53,7 +56,9 @@ export async function rotearEnvioXmlParaContextoMedico(
   deps: DependenciasRoteamentoEnvioXml = {},
   opcoes: OpcoesRoteamentoEnvioXml = {}
 ): Promise<ResultadoRoteamentoEnvioXml> {
+  assertConsumidorXmlAtivo(opcoes);
   const classificacao = classificarXmlHonorarios(xml);
+  assertConsumidorXmlAtivo(opcoes);
   if (classificacao.tipo === "nao_honorarios") return { destino: "financeiro" };
   if (classificacao.tipo === "misto_ou_ambiguo")
     throw new ErroImportacaoXmlMedico();
@@ -67,7 +72,10 @@ export async function rotearEnvioXmlParaContextoMedico(
       arquivoHospitalIdsPermitidos: opcoes.arquivoHospitalIdsPermitidos,
       loteImportacaoId: opcoes.loteImportacaoId,
       loteClaim: opcoes.loteClaim,
+      signal: opcoes.signal,
+      deadlineAtMs: opcoes.deadlineAtMs,
     });
+    assertConsumidorXmlAtivo(opcoes);
     return {
       destino: "contexto_informativo",
       indexadas: resultado.indexadas,
@@ -76,6 +84,8 @@ export async function rotearEnvioXmlParaContextoMedico(
       ambiguas: resultado.ambiguas,
     };
   } catch (error) {
+    if (erroControleConsumidorXml(error)) throw error;
+    assertConsumidorXmlAtivo(opcoes);
     // A operação automática não deve abrir fallback financeiro quando o contexto
     // não estiver configurado ou quando a correlação canônica não for forte.
     throw new ErroImportacaoXmlMedico();

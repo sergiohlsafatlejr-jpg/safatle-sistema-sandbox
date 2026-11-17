@@ -1,7 +1,8 @@
+import { assertConsumidorXmlAtivo } from "../xmlImportacaoLoteControle";
 import { getDb } from "../db";
 import { TRPCError } from "@trpc/server";
-import { normalizarDataExecucao, dataReferenciaUnica, selecionarPrecosAplicaveis } from "../contratosPrecoAplicavel";
-import { contasConvenioItens, contasConvenioResumo, padraoPrecoConvenio, padraoGlosaConvenio, padraoQuantidadeItem, padroesCobranca, logAnaliseComparacao, convenios, tabelasPreco, convenioMapeamento, vinculacaoCodigos } from "../../drizzle/schema";
+import { consultarTabelaPrecosAtivaPorConvenio, ehLinhaTabelaPrecoPorte, normalizarDataExecucao, parseValorTabelaPreco, dataReferenciaUnica, selecionarPrecosAplicaveis } from "../contratosPrecoAplicavel";
+import { contasConvenioItens, contasConvenioResumo, padraoPrecoConvenio, padraoGlosaConvenio, padraoQuantidadeItem, padroesCobranca, logAnaliseComparacao, convenios, convenioMapeamento, vinculacaoCodigos } from "../../drizzle/schema";
 import { eq, and, sql, or, inArray, isNull } from "drizzle-orm";
 import { logger } from "../_core/logger";
 import { ESTABELECIMENTO_CENTRAL_SAFATLE } from "../hospitalScope";
@@ -131,30 +132,21 @@ async function carregarMapaTabelaPrecos({
   };
   if (!convenioId || convenioId <= 0) return vazio;
 
-  const rows = await db.select({
-    id: tabelasPreco.id, convenioId: tabelasPreco.convenioId,
-    estabelecimentoId: tabelasPreco.estabelecimentoId, tipo: tabelasPreco.tipo,
-    procedimentoFonte: tabelasPreco.procedimentoFonte, codigo: tabelasPreco.codigo,
-    nome: tabelasPreco.nome, valor: tabelasPreco.valor, vigenciaInicio: tabelasPreco.vigenciaInicio,
-    ativo: tabelasPreco.ativo, porte: tabelasPreco.porte,
-  }).from(tabelasPreco).where(and(
-    eq(tabelasPreco.convenioId, convenioId), eq(tabelasPreco.ativo, "sim"),
-    or(eq(tabelasPreco.estabelecimentoId, estabelecimentoId), isNull(tabelasPreco.estabelecimentoId)),
-  ));
-  if (!Array.isArray(rows)) throw new Error("precos_indisponiveis");
+  const rows = await consultarTabelaPrecosAtivaPorConvenio(db, {
+    convenioId,
+    estabelecimentoId,
+  });
 
   const tiposValidos = new Set(["diarias", "mat_med", "taxas", "procedimentos"]);
   const itensValidos: ItemTabelaPrecoIndexado[] = [];
 
   for (const r of rows) {
-    if (!r || typeof r.codigo !== "string" || r.valor == null || !tiposValidos.has(r.tipo)) {
+    if (!r || typeof r.codigo !== "string" || !tiposValidos.has(r.tipo) || ehLinhaTabelaPrecoPorte(r)) {
       continue;
     }
-    if (r.procedimentoFonte === "preco_portes" || r.procedimentoFonte === "porte_anestesico") {
-      continue;
-    }
-    const valorNum = parseFloat(String(r.valor));
-    if (!Number.isFinite(valorNum) || valorNum <= 0) continue;
+    const valorNum = parseValorTabelaPreco(r.valor);
+    if (valorNum === null) continue;
+    const inicioIso = normalizarDataExecucao(r.vigenciaInicio);
 
     itensValidos.push({
       id: Number(r.id || 0),
@@ -165,9 +157,7 @@ async function carregarMapaTabelaPrecos({
       codigo: r.codigo.trim(),
       nome: typeof r.nome === "string" ? r.nome : "",
       valor: valorNum,
-      vigenciaInicio: normalizarDataExecucao(r.vigenciaInicio)
-        ? r.vigenciaInicio instanceof Date ? r.vigenciaInicio : new Date(String(r.vigenciaInicio))
-        : new Date(NaN),
+      vigenciaInicio: inicioIso ? new Date(`${inicioIso}T00:00:00.000Z`) : new Date(NaN),
       ativo: r.ativo,
       porte: r.porte ?? null,
     });
@@ -726,11 +716,11 @@ async function compararItensComPadroesInterno({
       const { itemTabela, origemCodigo } = matchTabela;
       const valorTabela = Number(itemTabela.valor);
 
-      if (valorTabela > 0 && valorUnitario > 0) {
+      if (Number.isFinite(valorTabela) && valorTabela >= 0 && valorUnitario > 0) {
         const diffUnitario = Number((valorUnitario - valorTabela).toFixed(4));
         const absDiffUnitario = Math.abs(diffUnitario);
 
-        if (absDiffUnitario > TOLERANCIA_PRECO_TABELA + 1e-6) {
+        if (valorTabela === 0 || absDiffUnitario > TOLERANCIA_PRECO_TABELA + 1e-6) {
           const valorTotalCobrado = valorTotal > 0 ? valorTotal : valorUnitario * qtdEfetiva;
           const valorTotalEsperado = valorTabela * qtdEfetiva;
           const diffTotal = Number((valorTotalCobrado - valorTotalEsperado).toFixed(2));
@@ -741,17 +731,20 @@ async function compararItensComPadroesInterno({
                 ? `De-Para ${itemTabela.codigo}`
                 : `Cód. ${itemTabela.codigo}`;
 
-          if (diffUnitario > 0) {
-            const percentAcima = ((diffUnitario / valorTabela) * 100).toFixed(1);
+          if (diffUnitario > 0 || valorTabela === 0) {
+            // Zero vigente é preço válido; cobrança positiva diverge sem divisão por zero.
+            const comparacaoAcima = valorTabela === 0
+              ? "é uma cobrança positiva diante de preço contratado zero"
+              : `está ${((diffUnitario / valorTabela) * 100).toFixed(1)}% acima da Tabela de Preços`;
             const severidade =
-              diffUnitario / valorTabela > 0.2 || Math.abs(diffTotal) >= 100
+              valorTabela === 0 || diffUnitario / valorTabela > 0.2 || Math.abs(diffTotal) >= 100
                 ? "critico"
                 : "alerta";
 
             divergencias.push({
               tipo: "PRECO",
               severidade,
-              mensagem: `Valor unitário cobrado (R$ ${valorUnitario.toFixed(2)}) está ${percentAcima}% acima da Tabela de Preços (R$ ${valorTabela.toFixed(2)} | Dif. unit.: +R$ ${diffUnitario.toFixed(2)} | Dif. total: +R$ ${diffTotal.toFixed(2)}) [${origemLabel}]${setorItem ? ` [Setor: ${setorItem}]` : ""}`,
+              mensagem: `Valor unitário cobrado (R$ ${valorUnitario.toFixed(2)}) ${comparacaoAcima} (R$ ${valorTabela.toFixed(2)} | Dif. unit.: +R$ ${diffUnitario.toFixed(2)} | Dif. total: +R$ ${diffTotal.toFixed(2)}) [${origemLabel}]${setorItem ? ` [Setor: ${setorItem}]` : ""}`,
               campo: "valorUnitario",
               valorCobrado: valorUnitario.toFixed(2),
               valorEsperado: valorTabela.toFixed(2),
@@ -1483,150 +1476,222 @@ export async function executarComparacaoESalvar(
   opcoes?: {
     escopoContextoMedico?: EscopoContextoMedicoParaComparacao;
     contextoMedico?: ContaContextoMedicoResultado;
+    loteClaim?: { id: number; claimToken: string };
+    signal?: AbortSignal;
+    deadlineAtMs?: number;
     banco?: NonNullable<Awaited<ReturnType<typeof getDb>>>;
   },
 ): Promise<ResultadoComparacao> {
+  const assertSignal = () => {
+    assertConsumidorXmlAtivo(opcoes);
+  };
+  assertSignal();
   const db = opcoes?.banco ?? await getDb();
+  assertSignal();
   if (!db) throw new Error("Database não disponível");
-
-  const resultado = await compararContaComPadroes(numeroConta, estabelecimentoId, { ...opcoes, banco: db });
+  if (opcoes?.loteClaim && (!opcoes.escopoContextoMedico ||
+      !Number.isSafeInteger(opcoes.loteClaim.id) || opcoes.loteClaim.id <= 0 || !opcoes.loteClaim.claimToken)) {
+    throw new Error("LOTE_CLAIM_INVALIDO");
+  }
+  // A comparação é somente leitura. Sua espera pode terminar no deadline;
+  // nenhum writer é iniciado até ela resolver com signal válido.
+  const leitura = compararContaComPadroes(numeroConta, estabelecimentoId, { ...opcoes, banco: db });
+  const resultado = await (opcoes?.signal ? new Promise<ResultadoComparacao>((resolve, reject) => {
+    const signal = opcoes.signal!;
+    const abort = () => reject(new Error("LOTE_PROCESSAMENTO_CANCELADO"));
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    leitura.then(value => { if (signal.aborted) abort(); else resolve(value); }, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  }) : leitura);
+  assertSignal();
   if (resultado.totalItensAnalisados === 0 || resultado.statusGeral === "incompleta") return resultado;
 
-  // Condições de escopo para atualizar apenas a versão hospitalar analisada quando aplicável
-  const itemScopeConditions = [
-    eq(contasConvenioItens.numeroConta, numeroConta),
-    eq(contasConvenioItens.estabelecimentoId, estabelecimentoId),
-  ];
-  const resumoScopeConditions = [
-    eq(contasConvenioResumo.numeroConta, numeroConta),
-    eq(contasConvenioResumo.estabelecimentoId, estabelecimentoId),
-  ];
-  if (opcoes?.escopoContextoMedico) {
-    itemScopeConditions.push(...filtrosItensSnapshot(opcoes.escopoContextoMedico));
-    resumoScopeConditions.push(...filtrosResumoSnapshot(opcoes.escopoContextoMedico));
-  }
-
-  // Separar divergências: as que têm item correspondente na conta vs as órfãs (ITEM_FALTANTE)
-  const divPorItem = new Map<string, Divergencia[]>();
-  const divergenciasGerais: Divergencia[] = []; // Divergências sem item na conta (ITEM_FALTANTE, etc.)
-  
-  // Buscar todos os códigos de itens que existem na conta
-  const itensExistentes = await db
-    .select({ codigoItem: contasConvenioItens.codigoItem })
-    .from(contasConvenioItens)
-    .where(and(...itemScopeConditions));
-  const codigosExistentes = new Set(itensExistentes.map(i => i.codigoItem).filter(Boolean));
-  
-  for (const div of resultado.divergencias) {
-    if (div.tipo === "ITEM_FALTANTE" || (div.codigoItem && !codigosExistentes.has(div.codigoItem))) {
-      // Item faltante: não existe na conta, salvar como divergência geral
-      divergenciasGerais.push(div);
-    } else if (div.codigoItem) {
-      if (!divPorItem.has(div.codigoItem)) divPorItem.set(div.codigoItem, []);
-      divPorItem.get(div.codigoItem)!.push(div);
-    } else {
-      // Divergência sem código de item - também salvar como geral
-      divergenciasGerais.push(div);
+  const persistir = async (writerDb: typeof db) => {
+    const validarOwnership = async () => {
+      assertSignal();
+      if (opcoes?.loteClaim) {
+        const lease = await writerDb.execute(sql`
+          SELECT id FROM xml_importacao_lotes
+          WHERE id = ${opcoes.loteClaim.id} AND claim_token = ${opcoes.loteClaim.claimToken}
+            AND estabelecimento_id = ${estabelecimentoId}
+            AND convenio_id = ${opcoes.escopoContextoMedico!.convenioId}
+            AND estado = 'processando' AND lease_expires_at > NOW()
+          FOR UPDATE
+        `);
+        assertSignal();
+        if (!Array.isArray(lease[0]) || lease[0].length === 0) throw new Error("LOTE_LEASE_PERDIDO");
+      }
+    };
+    await validarOwnership();
+    // Condições de escopo para atualizar apenas a versão hospitalar analisada quando aplicável
+    const itemScopeConditions = [
+      eq(contasConvenioItens.numeroConta, numeroConta),
+      eq(contasConvenioItens.estabelecimentoId, estabelecimentoId),
+    ];
+    const resumoScopeConditions = [
+      eq(contasConvenioResumo.numeroConta, numeroConta),
+      eq(contasConvenioResumo.estabelecimentoId, estabelecimentoId),
+    ];
+    if (opcoes?.escopoContextoMedico) {
+      itemScopeConditions.push(...filtrosItensSnapshot(opcoes.escopoContextoMedico));
+      resumoScopeConditions.push(...filtrosResumoSnapshot(opcoes.escopoContextoMedico));
     }
-  }
 
-  // Atualizar cada item com suas divergências
-  const itens = await db
-    .select({ id: contasConvenioItens.id, codigoItem: contasConvenioItens.codigoItem })
-    .from(contasConvenioItens)
-    .where(and(...itemScopeConditions));
+    // Separar divergências: as que têm item correspondente na conta vs as órfãs (ITEM_FALTANTE)
+    const divPorItem = new Map<string, Divergencia[]>();
+    const divergenciasGerais: Divergencia[] = []; // Divergências sem item na conta (ITEM_FALTANTE, etc.)
 
-  for (const item of itens) {
-    const divs = item.codigoItem ? divPorItem.get(item.codigoItem) : undefined;
-    // Classificar status: qualquer divergência (incluindo aviso) marca como divergente
-    // Apenas "info" puro é considerado conforme
-    const status = divs && divs.some(d => d.severidade === "critico" || d.severidade === "alerta" || d.severidade === "aviso")
-      ? "divergente" as const
-      : divs && divs.length > 0
-        ? "conforme" as const
-        : "conforme" as const;
+    // Buscar todos os códigos de itens que existem na conta
+    const itensExistentes = await writerDb
+      .select({ codigoItem: contasConvenioItens.codigoItem })
+      .from(contasConvenioItens)
+      .where(and(...itemScopeConditions));
+    assertSignal();
+    const codigosExistentes = new Set(itensExistentes.map(i => i.codigoItem).filter(Boolean));
 
-    await db.update(contasConvenioItens)
+    for (const div of resultado.divergencias) {
+      if (div.tipo === "ITEM_FALTANTE" || (div.codigoItem && !codigosExistentes.has(div.codigoItem))) {
+        // Item faltante: não existe na conta, salvar como divergência geral
+        divergenciasGerais.push(div);
+      } else if (div.codigoItem) {
+        if (!divPorItem.has(div.codigoItem)) divPorItem.set(div.codigoItem, []);
+        divPorItem.get(div.codigoItem)!.push(div);
+      } else {
+        // Divergência sem código de item - também salvar como geral
+        divergenciasGerais.push(div);
+      }
+    }
+
+    // Atualizar cada item com suas divergências
+    const itens = await writerDb
+      .select({ id: contasConvenioItens.id, codigoItem: contasConvenioItens.codigoItem })
+      .from(contasConvenioItens)
+      .where(and(...itemScopeConditions));
+
+    assertSignal();
+    for (const item of itens) {
+      const divs = item.codigoItem ? divPorItem.get(item.codigoItem) : undefined;
+      // Classificar status: qualquer divergência (incluindo aviso) marca como divergente
+      // Apenas "info" puro é considerado conforme
+      const status = divs && divs.some(d => d.severidade === "critico" || d.severidade === "alerta" || d.severidade === "aviso")
+        ? "divergente" as const
+        : divs && divs.length > 0
+          ? "conforme" as const
+          : "conforme" as const;
+
+      await validarOwnership();
+      await writerDb.update(contasConvenioItens)
+        .set({
+          statusAnalise: status,
+          divergencias: divs || null,
+        })
+        .where(and(eq(contasConvenioItens.id, item.id), ...itemScopeConditions));
+      assertSignal();
+    }
+
+    const statusResumo =
+      resultado.statusGeral === "divergente" ||
+      resultado.divergencias.some(d => d.severidade === "critico" || d.severidade === "alerta" || d.severidade === "aviso")
+        ? ("divergente" as const)
+        : ("conforme" as const);
+
+    // Atualizar resumo da conta (com score de risco e divergências gerais)
+    await validarOwnership();
+    await writerDb.update(contasConvenioResumo)
       .set({
-        statusAnalise: status,
-        divergencias: divs || null,
+        statusAnalise: statusResumo,
+        totalDivergencias: resultado.totalDivergencias,
+        totalAlertas: resultado.totalAlertas + resultado.totalCriticos,
+        scoreRisco: resultado.scoreRisco.score,
+        detalhesRisco: resultado.scoreRisco,
+        divergenciasGerais: divergenciasGerais.length > 0 ? divergenciasGerais : null,
       })
-      .where(and(eq(contasConvenioItens.id, item.id), ...itemScopeConditions));
-  }
+      .where(and(...resumoScopeConditions));
+    assertSignal();
 
-  const statusResumo =
-    resultado.statusGeral === "divergente" ||
-    resultado.divergencias.some(d => d.severidade === "critico" || d.severidade === "alerta" || d.severidade === "aviso")
-      ? ("divergente" as const)
-      : ("conforme" as const);
+    // Salvar log de análise para rastreabilidade
+    const divCritico = resultado.divergencias.filter(d => d.severidade === "critico").length;
+    const divAlerta = resultado.divergencias.filter(d => d.severidade === "alerta").length;
+    const divAviso = resultado.divergencias.filter(d => d.severidade === "aviso").length;
+    const divInfo = resultado.divergencias.filter(d => d.severidade === "info").length;
 
-  // Atualizar resumo da conta (com score de risco e divergências gerais)
-  await db.update(contasConvenioResumo)
-    .set({
-      statusAnalise: statusResumo,
-      totalDivergencias: resultado.totalDivergencias,
-      totalAlertas: resultado.totalAlertas + resultado.totalCriticos,
-      scoreRisco: resultado.scoreRisco.score,
-      detalhesRisco: resultado.scoreRisco,
-      divergenciasGerais: divergenciasGerais.length > 0 ? divergenciasGerais : null,
-    })
-    .where(and(...resumoScopeConditions));
-
-  // Salvar log de análise para rastreabilidade
-  const divCritico = resultado.divergencias.filter(d => d.severidade === "critico").length;
-  const divAlerta = resultado.divergencias.filter(d => d.severidade === "alerta").length;
-  const divAviso = resultado.divergencias.filter(d => d.severidade === "aviso").length;
-  const divInfo = resultado.divergencias.filter(d => d.severidade === "info").length;
-
-  // Registrar um log para cada padrão/gabarito usado
-  if (resultado.padroesDetalhados.length > 0) {
-    for (const pd of resultado.padroesDetalhados) {
+    // Registrar um log para cada padrão/gabarito usado
+    if (resultado.padroesDetalhados.length > 0) {
+      for (const pd of resultado.padroesDetalhados) {
+        try {
+          await validarOwnership();
+          await writerDb.insert(logAnaliseComparacao).values({
+            numeroConta,
+            estabelecimentoId,
+            padraoId: pd.padraoId,
+            padraoNome: pd.padraoNome,
+            padraoTipo: pd.isGabarito ? 'gabarito_manual' : 'padrao_aprendido',
+            isGabarito: pd.isGabarito ? 1 : 0,
+            convenioNome: pd.convenioNome || null,
+            setorPadrao: pd.setor || null,
+            procedimentosConta: resultado.setoresAnalisados.join(', '),
+            totalItensAnalisados: resultado.totalItensAnalisados,
+            totalDivergencias: resultado.totalDivergencias,
+            divergenciasCritico: divCritico,
+            divergenciasAlerta: divAlerta,
+            divergenciasAviso: divAviso,
+            divergenciasInfo: divInfo,
+            scoreMatch: pd.scoreMatch,
+            motivoSelecao: pd.motivoSelecao,
+            statusGeral: statusResumo,
+          });
+        } catch (e) {
+          assertSignal();
+          if (e instanceof Error && e.message === "LOTE_LEASE_PERDIDO") throw e;
+          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível registrar a comparação da conta." });
+        }
+      }
+    } else {
+      // Nenhum padrão usado - registrar mesmo assim para rastreabilidade
       try {
-        await db.insert(logAnaliseComparacao).values({
+        await validarOwnership();
+        await writerDb.insert(logAnaliseComparacao).values({
           numeroConta,
           estabelecimentoId,
-          padraoId: pd.padraoId,
-          padraoNome: pd.padraoNome,
-          padraoTipo: pd.isGabarito ? 'gabarito_manual' : 'padrao_aprendido',
-          isGabarito: pd.isGabarito ? 1 : 0,
-          convenioNome: pd.convenioNome || null,
-          setorPadrao: pd.setor || null,
-          procedimentosConta: resultado.setoresAnalisados.join(', '),
+          padraoNome: 'Nenhum padrão encontrado',
+          padraoTipo: 'nenhum',
+          isGabarito: 0,
           totalItensAnalisados: resultado.totalItensAnalisados,
           totalDivergencias: resultado.totalDivergencias,
           divergenciasCritico: divCritico,
           divergenciasAlerta: divAlerta,
           divergenciasAviso: divAviso,
           divergenciasInfo: divInfo,
-          scoreMatch: pd.scoreMatch,
-          motivoSelecao: pd.motivoSelecao,
           statusGeral: statusResumo,
         });
       } catch (e) {
+        assertSignal();
+        if (e instanceof Error && e.message === "LOTE_LEASE_PERDIDO") throw e;
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível registrar a comparação da conta." });
       }
     }
-  } else {
-    // Nenhum padrão usado - registrar mesmo assim para rastreabilidade
+
+    // Revalidação antes do commit: abort/expiração revoga TODAS as escritas e logs.
+    await validarOwnership();
+  };
+  if (opcoes?.loteClaim) {
+    let callbackProntoParaCommit = false;
     try {
-      await db.insert(logAnaliseComparacao).values({
-        numeroConta,
-        estabelecimentoId,
-        padraoNome: 'Nenhum padrão encontrado',
-        padraoTipo: 'nenhum',
-        isGabarito: 0,
-        totalItensAnalisados: resultado.totalItensAnalisados,
-        totalDivergencias: resultado.totalDivergencias,
-        divergenciasCritico: divCritico,
-        divergenciasAlerta: divAlerta,
-        divergenciasAviso: divAviso,
-        divergenciasInfo: divInfo,
-        statusGeral: statusResumo,
+      await db.transaction(async tx => {
+        await persistir(tx as unknown as typeof db);
+        callbackProntoParaCommit = true;
       });
-    } catch (e) {
-      throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível registrar a comparação da conta." });
+    } catch (error) {
+      // Após o callback validado, o driver pode ter enviado COMMIT sem ACK.
+      // Não presumir rollback nem permitir que o worker trate como falha auxiliar.
+      if (callbackProntoParaCommit) throw new Error("LOTE_PUBLICACAO_ACK_INCERTO");
+      throw error;
     }
+  } else {
+    await persistir(db);
   }
+  assertSignal();
 
   logger.info({
     message: "Comparação com padrões concluída",

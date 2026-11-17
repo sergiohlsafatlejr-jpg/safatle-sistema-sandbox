@@ -1,10 +1,16 @@
 import { TRPCError } from "@trpc/server";
-import { normalizarDataExecucao, selecionarPrecosAplicaveis, type PrecoAplicavel } from "../contratosPrecoAplicavel";
+import {
+  consultarTabelaPrecosAtivaPorConvenio,
+  ehLinhaTabelaPrecoPorte,
+  normalizarDataExecucao,
+  parseValorTabelaPreco,
+  selecionarPrecosAplicaveis,
+  type PrecoAplicavel,
+} from "../contratosPrecoAplicavel";
 import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import {
   itensRegraNegocio,
   regrasNegocio,
-  tabelasPreco,
 } from "../../drizzle/schema";
 import type { ParsedProcedimento } from "../parsers";
 import {
@@ -117,31 +123,19 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
   }
 
   try {
-    const precosRows = await db
-      .select()
-      .from(tabelasPreco)
-      .where(
-        and(
-          eq(tabelasPreco.convenioId, params.convenioId),
-          eq(tabelasPreco.ativo, "sim"),
-          or(
-            eq(tabelasPreco.estabelecimentoId, params.hospitalEstabId),
-            isNull(tabelasPreco.estabelecimentoId)
-          )
-        )
-      );
-
-    if (!Array.isArray(precosRows)) throw new Error("precos_indisponiveis");
+    const precosRows = await consultarTabelaPrecosAtivaPorConvenio(db, {
+      convenioId: params.convenioId,
+      estabelecimentoId: params.hospitalEstabId,
+    });
     for (const row of precosRows) {
       const codBruto = String(row.codigo || "").trim();
-      if (!codBruto || !Number.isFinite(Number(row.valor)) || Number(row.valor) <= 0) continue;
-      // Portes não são valores unitários faturáveis.
-      if (row.procedimentoFonte === "preco_portes" || row.procedimentoFonte === "porte_anestesico") continue;
+      if (!codBruto || ehLinhaTabelaPrecoPorte(row)) continue;
+      const valorNum = parseValorTabelaPreco(row.valor);
+      if (valorNum === null) continue;
+      const inicioIso = normalizarDataExecucao(row.vigenciaInicio);
       const preco: PrecoAplicavel = {
         ...row, codigo: codBruto,
-        vigenciaInicio: normalizarDataExecucao(row.vigenciaInicio)
-          ? row.vigenciaInicio instanceof Date ? row.vigenciaInicio : new Date(String(row.vigenciaInicio))
-          : new Date(NaN),
+        vigenciaInicio: inicioIso ? new Date(`${inicioIso}T00:00:00.000Z`) : new Date(NaN),
       };
       for (const chave of new Set([codBruto, normalizarCodigoProcedimento(codBruto)].filter(Boolean))) {
         const versoes = mapaPrecosPorCodigo.get(chave) ?? [];
@@ -156,7 +150,14 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
   const regrasAtivas: ContextoRegrasConvenioAmbulatorial["regrasAtivas"] = [];
   try {
     const regrasRows = await db
-      .select()
+      .select({
+        id: regrasNegocio.id,
+        nome: regrasNegocio.nome,
+        codigoProcedimentoPrincipal: regrasNegocio.codigoProcedimentoPrincipal,
+        codigoProcedimento: regrasNegocio.codigoProcedimento,
+        tipoVerificacao: regrasNegocio.tipoVerificacao,
+        acaoInconsistencia: regrasNegocio.acaoInconsistencia,
+      })
       .from(regrasNegocio)
       .where(
         and(
@@ -181,7 +182,16 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
       const itensRows =
         regraIds.length > 0
           ? await db
-              .select()
+              .select({
+                regraId: itensRegraNegocio.regraId,
+                codigoItem: itensRegraNegocio.codigoItem,
+                descricaoItem: itensRegraNegocio.descricaoItem,
+                quantidadeMinima: itensRegraNegocio.quantidadeMinima,
+                quantidadeMaxima: itensRegraNegocio.quantidadeMaxima,
+                valorEsperado: itensRegraNegocio.valorEsperado,
+                toleranciaValor: itensRegraNegocio.toleranciaValor,
+                obrigatorio: itensRegraNegocio.obrigatorio,
+              })
               .from(itensRegraNegocio)
               .where(inArray(itensRegraNegocio.regraId, regraIds))
           : [];
@@ -385,14 +395,14 @@ export async function validarGuiaAmbulatorial(
     })[0] : undefined;
     const precoContratado = precoSelecionado ? { ...precoSelecionado, valor: Number(precoSelecionado.valor) } : undefined;
 
-    if (precoContratado) {
+    if (precoContratado && Number.isFinite(precoContratado.valor) && precoContratado.valor >= 0) {
       const qtd = Number(proc.quantidade) || 1;
       const vuXml =
         Number(proc.valorUnitario) ||
         (Number(proc.valorTotal) ? Number(proc.valorTotal) / qtd : 0);
       const diffUnitario = Math.abs(vuXml - precoContratado.valor);
 
-      if (vuXml > 0 && diffUnitario > 0.05) {
+      if (vuXml > 0 && (precoContratado.valor === 0 || diffUnitario > 0.05)) {
         const impacto = Math.abs((vuXml - precoContratado.valor) * qtd);
         codigosComErroPrecoTabela.add(codBruto);
         codigosComErroPrecoTabela.add(codNorm);

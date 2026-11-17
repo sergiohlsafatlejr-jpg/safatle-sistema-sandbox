@@ -14,8 +14,8 @@ export class RoboIpasgo extends RoboBase {
     let arquivosBaixados = 0;
 
     try {
-      const isProducao = process.env.NODE_ENV === 'production';
-      await this.iniciarBrowser(!isProducao);
+      // Headless controlado centralmente em RoboBase.resolverModoHeadless()
+      await this.iniciarBrowser(this.resolverModoHeadless());
       if (!this.page) throw new Error('Pagina nao iniciada');
       await this.definirContextoPortal('IPASGO', credenciais);
 

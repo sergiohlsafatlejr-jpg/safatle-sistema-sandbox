@@ -8,6 +8,12 @@ import {
 } from "../../drizzle/schema";
 import { ESTABELECIMENTO_CENTRAL_SAFATLE } from "../hospitalScope";
 import { sanitizarNumeroLoteTiss } from "./cofreCredenciais";
+import {
+  buscarAliasesOperadoraPorRegistroAns,
+  nomeContemExpressaoExata,
+  normalizarTextoConvenio,
+  registrosAnsEquivalentes,
+} from "../convenioAnsCatalogo";
 
 export interface ResumoGuiaXmlTiss {
   numeroGuia: string;
@@ -238,61 +244,105 @@ export async function identificarERotearXmlTiss(
   const cnpjDigitos =
     somenteDigitos(cnpjPrestadorXml) ||
     (codPrestDigitos.length === 14 ? codPrestDigitos : "");
+  const contextoEstabValido =
+    opcoes?.estabelecimentoIdContexto &&
+    Number(opcoes.estabelecimentoIdContexto) !== ESTABELECIMENTO_CENTRAL_SAFATLE
+      ? Number(opcoes.estabelecimentoIdContexto)
+      : null;
+  const credsAtivas = todasCredenciais.filter((c: any) => c.ativo !== "nao");
+  const conveniosAtivos = todosConvenios.filter((c: any) => c.ativo !== "nao");
+  let conflitoAnsMensagem: string | null = null;
 
-  // A) Descobrir o Convênio pelo Registro ANS (se ainda não forçado)
+  if (convenioIdDetectado && ansDigitos) {
+    const convForcado = convPorId.get(convenioIdDetectado);
+    if (
+      convForcado?.registroAns &&
+      !registrosAnsEquivalentes(convForcado.registroAns, ansDigitos)
+    ) {
+      conflitoAnsMensagem = `Conflito ANS: O XML declara Registro ANS ${registroAns || ansDigitos}, incompatível com o convênio selecionado ("${convForcado.nome || convenioIdDetectado}").` ;
+    }
+  }
+
+  // A) Descobrir o Convênio pelo Registro ANS (sem mascarar ambiguidade)
+  let ambiguidadeAns = false;
   if (!convenioIdDetectado && ansDigitos) {
-    // 1. Tenta nas credenciais cadastradas que tenham registroAns
-    const credPorAns = todasCredenciais.find(
-      (c: any) => somenteDigitos(c.registroAns) === ansDigitos
+    // 1. Tenta nas credenciais ativas cadastradas com registroAns equivalente
+    const credsPorAns = credsAtivas.filter((c: any) =>
+      registrosAnsEquivalentes(c.registroAns, ansDigitos)
     );
-    if (credPorAns) {
-      convenioIdDetectado = Number(credPorAns.convenioId);
+    const credsAnsEscopo = contextoEstabValido
+      ? credsPorAns.filter((c: any) => Number(c.estabelecimentoId) === contextoEstabValido)
+      : credsPorAns;
+    const credsCand = credsAnsEscopo.length > 0 ? credsAnsEscopo : credsPorAns;
+    const convIdsCred = new Set<number>(credsCand.map((c: any) => Number(c.convenioId)).filter((id: number) => id > 0));
+    if (convIdsCred.size === 1) {
+      convenioIdDetectado = Array.from(convIdsCred)[0];
+    } else if (convIdsCred.size > 1) {
+      ambiguidadeAns = true;
     }
 
-    // 2. Tenta na tabela convenios (registroAns ou codigo)
-    if (!convenioIdDetectado) {
-      const convMatch = todosConvenios.find(
-        (c: any) =>
-          somenteDigitos(c.registroAns) === ansDigitos ||
+    // 2. Tenta na tabela convenios ativa (registroAns ou codigo), priorizando escopo quando aplicável
+    if (!convenioIdDetectado && !ambiguidadeAns) {
+      const convMatches = conveniosAtivos.filter((c: any) => {
+        if (contextoEstabValido && c.estabelecimentoId != null && Number(c.estabelecimentoId) !== contextoEstabValido) {
+          return false;
+        }
+        return (
+          registrosAnsEquivalentes(c.registroAns, ansDigitos) ||
           somenteDigitos(c.codigo) === ansDigitos
-      );
-      if (convMatch) {
-        convenioIdDetectado = Number(convMatch.id);
+        );
+      });
+      if (convMatches.length === 1) {
+        convenioIdDetectado = Number(convMatches[0].id);
+      } else if (convMatches.length > 1) {
+        ambiguidadeAns = true;
       }
     }
 
-    // 3. Mapeamento conhecido de Registro ANS das principais operadoras (Unimed Goiânia, IPASGO, CASSI, SulAmérica, Bradesco, Amil)
-    if (!convenioIdDetectado) {
-      const mapaAnsNomes: Record<string, string[]> = {
-        "382876": ["UNIMED GOIANIA", "UNIMED"],
-        "005711": ["BRADESCO"],
-        "5711": ["BRADESCO"],
-        "006246": ["SULAMERICA", "SUL AMERICA"],
-        "6246": ["SULAMERICA", "SUL AMERICA"],
-        "326305": ["AMIL"],
-        "346659": ["CASSI"],
-        "312924": ["SAUDE CAIXA", "CAIXA"],
-        "000000": ["IPASGO"],
-        "417548": ["IPASGO"],
-      };
-      const nomesAlvo = mapaAnsNomes[ansDigitos] || mapaAnsNomes[String(registroAns || "").trim()];
-      if (nomesAlvo) {
-        const convPorNome = todosConvenios.find((c: any) => {
-          const nomeUp = String(c.nome || "")
-            .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "")
-            .toUpperCase();
-          return nomesAlvo.some((alvo) => nomeUp.includes(alvo));
+    // 3. Fallback canônico apenas quando não há conflito de registroAns nem ambiguidade de expresão
+    if (!convenioIdDetectado && !ambiguidadeAns) {
+      const nomesAlvo = buscarAliasesOperadoraPorRegistroAns(registroAns || ansDigitos);
+      if (nomesAlvo.length > 0) {
+        const elegiveisSemConflito = conveniosAtivos.filter((c: any) => {
+          if (contextoEstabValido && c.estabelecimentoId != null && Number(c.estabelecimentoId) !== contextoEstabValido) {
+            return false;
+          }
+          const cAns = String(c.registroAns || "").trim();
+          return !cAns || registrosAnsEquivalentes(cAns, ansDigitos);
         });
-        if (convPorNome) convenioIdDetectado = Number(convPorNome.id);
+        for (const alvo of nomesAlvo) {
+          const matchesAlias = elegiveisSemConflito.filter((c: any) =>
+            nomeContemExpressaoExata(normalizarTextoConvenio(c.nome), alvo)
+          );
+          if (matchesAlias.length === 1) {
+            convenioIdDetectado = Number(matchesAlias[0].id);
+            break;
+          }
+          if (matchesAlias.length > 1) {
+            ambiguidadeAns = true;
+            break;
+          }
+        }
       }
     }
   }
 
-  // B) Descobrir o Estabelecimento (Hospital)
-  // Prioridade 1: Match pelo codigoPrestadorOperadora no Cofre de Credenciais (diferencia inclusive filiais com mesmo CNPJ)
+  // B) Descobrir o Estabelecimento (Hospital) somente quando unívoco
+  const escolherEstabelecimentoUnico = (lista: any[], metodo: string, inferirConvenio = true) => {
+    const estabIds = new Set(lista.map((x: any) => Number(x.estabelecimentoId)).filter((id: number) => id > 0));
+    if (estabIds.size !== 1) return false;
+    estabelecimentoIdDetectado = Array.from(estabIds)[0];
+    if (inferirConvenio && !convenioIdDetectado && !ambiguidadeAns) {
+      const convIds = new Set(lista.map((x: any) => Number(x.convenioId)).filter((id: number) => id > 0));
+      if (convIds.size === 1) convenioIdDetectado = Array.from(convIds)[0];
+    }
+    metodoIdentificacao = metodo;
+    return true;
+  };
+
+  // Prioridade 1: Match pelo codigoPrestadorOperadora no Cofre de Credenciais ativas
   if (codPrestNorm) {
-    const credMatch = todasCredenciais.find((c: any) => {
+    const credsMatch = credsAtivas.filter((c: any) => {
       if (!c.estabelecimentoId || !c.codigoPrestadorOperadora) return false;
       const cNorm = normalizarCodigoPrestador(c.codigoPrestadorOperadora);
       const cDig = somenteDigitos(c.codigoPrestadorOperadora);
@@ -305,17 +355,12 @@ export async function identificarERotearXmlTiss(
       }
       return true;
     });
-
-    if (credMatch) {
-      estabelecimentoIdDetectado = Number(credMatch.estabelecimentoId);
-      if (!convenioIdDetectado) convenioIdDetectado = Number(credMatch.convenioId);
-      metodoIdentificacao = "cofre_codigo_prestador";
-    }
+    escolherEstabelecimentoUnico(credsMatch, "cofre_codigo_prestador");
   }
 
   // Prioridade 2: Match na tabela convenioEstabelecimentoPrestador
   if (!estabelecimentoIdDetectado && codPrestNorm) {
-    const vincMatch = todosVinculosPrestador.find((v: any) => {
+    const vincsMatch = todosVinculosPrestador.filter((v: any) => {
       if (v.ativo === "nao") return false;
       const vNorm = normalizarCodigoPrestador(v.codigoPrestador);
       const vDig = somenteDigitos(v.codigoPrestador);
@@ -328,31 +373,27 @@ export async function identificarERotearXmlTiss(
       }
       return true;
     });
-
-    if (vincMatch) {
-      estabelecimentoIdDetectado = Number(vincMatch.estabelecimentoId);
-      if (!convenioIdDetectado) convenioIdDetectado = Number(vincMatch.convenioId);
-      metodoIdentificacao = "vinculo_prestador_operadora";
-    }
+    escolherEstabelecimentoUnico(vincsMatch, "vinculo_prestador_operadora");
   }
 
   // Prioridade 3: Match pelo CNPJ do hospital na tabela estabelecimentos
   if (!estabelecimentoIdDetectado && cnpjDigitos.length === 14) {
-    const estabMatch = todosEstabelecimentos.find(
+    const estabsMatch = todosEstabelecimentos.filter(
       (e: any) =>
         Number(e.id) !== ESTABELECIMENTO_CENTRAL_SAFATLE &&
         somenteDigitos(e.cnpj) === cnpjDigitos
     );
-    if (estabMatch) {
-      estabelecimentoIdDetectado = Number(estabMatch.id);
+    if (estabsMatch.length === 1) {
+      estabelecimentoIdDetectado = Number(estabsMatch[0].id);
       metodoIdentificacao = "cnpj_estabelecimento";
     }
   }
 
-  // Prioridade 4: Verificar se o login da credencial é o próprio código/CNPJ do prestador (muito comum em Unimed/CASSI/IPASGO)
+  // Prioridade 4: Login da credencial ativa compatível com código/CNPJ do prestador
   if (!estabelecimentoIdDetectado && (codPrestNorm || cnpjDigitos)) {
-    const credPorLogin = todasCredenciais.find((c: any) => {
+    const credsLoginMatch = credsAtivas.filter((c: any) => {
       if (!c.estabelecimentoId) return false;
+      if (convenioIdDetectado && Number(c.convenioId) !== convenioIdDetectado) return false;
       const loginNorm = normalizarCodigoPrestador(c.login);
       const loginDig = somenteDigitos(c.login);
       return (
@@ -361,18 +402,17 @@ export async function identificarERotearXmlTiss(
         (cnpjDigitos.length === 14 && loginDig === cnpjDigitos)
       );
     });
-    if (credPorLogin) {
-      estabelecimentoIdDetectado = Number(credPorLogin.estabelecimentoId);
-      if (!convenioIdDetectado) convenioIdDetectado = Number(credPorLogin.convenioId);
-      metodoIdentificacao = "login_credencial_portal";
-    }
+    escolherEstabelecimentoUnico(credsLoginMatch, "login_credencial_portal");
+  }
+  if (ambiguidadeAns && !convenioIdDetectado && metodoIdentificacao === "nao_identificado") {
+    metodoIdentificacao = "ans_ambiguo";
   }
 
   // =========================================================================
   // 3. TRAVA DE SEGURANÇA MULTI-HOSPITAL (ANTI-ERRO HUMANO NO UPLOAD)
   // =========================================================================
-  let conflitoHospital = false;
-  let mensagemConflito: string | null = null;
+  let conflitoHospital = Boolean(conflitoAnsMensagem);
+  let mensagemConflito: string | null = conflitoAnsMensagem;
   const contextoId = opcoes?.estabelecimentoIdContexto
     ? Number(opcoes.estabelecimentoIdContexto)
     : null;

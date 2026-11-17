@@ -17,7 +17,7 @@ import { atendimentosHopProdutorRouter } from "../atendimentosHopProdutor";
 import { registrarDownloadProntuarioPdf } from "../prontuarioPdfDownload";
 import { registrarUploadProntuarioPdf } from "../prontuarioPdfUpload";
 import { xmlImportacaoLoteUploadRouter } from "../xmlImportacaoLoteUpload";
-import { initializeXmlImportacaoLoteWorker } from "../xmlImportacaoLoteWorker";
+import { initializeXmlImportacaoLoteWorker, shutdownXmlImportacaoLoteWorker } from "../xmlImportacaoLoteWorker";
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise(resolve => {
     const server = net.createServer();
@@ -102,6 +102,9 @@ async function startServer() {
   }
   initializeWarleineImportWorker();
   initializeXmlImportacaoLoteWorker();
+  server.once("close", shutdownXmlImportacaoLoteWorker);
+  process.once("SIGTERM", shutdownXmlImportacaoLoteWorker);
+  process.once("SIGINT", shutdownXmlImportacaoLoteWorker);
 }
 
 startServer().catch(console.error);

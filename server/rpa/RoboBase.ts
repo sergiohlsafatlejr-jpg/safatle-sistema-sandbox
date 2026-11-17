@@ -74,6 +74,68 @@ export interface ResultadoCicloGrupoRpa {
   resultadosLotes: ResultadoEnvioLoteRpa[];
 }
 
+/**
+ * Descobre o executável Chromium/Chrome/Edge local quando o binário gerenciado do Puppeteer não está baixado.
+ */
+export async function resolverExecutavelPuppeteerRpa(opts?: {
+  explicitPath?: string;
+  platform?: NodeJS.Platform;
+  defaultExecutablePath?: string | null;
+  env?: NodeJS.ProcessEnv;
+}): Promise<string | undefined> {
+  const env = opts?.env ?? process.env;
+  const explicit = opts?.explicitPath?.trim() || env.PUPPETEER_EXECUTABLE_PATH?.trim();
+  if (explicit) {
+    const resolved = path.resolve(explicit);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      throw new Error(`Executável configurado em PUPPETEER_EXECUTABLE_PATH não encontrado: ${resolved}`);
+    }
+    return resolved;
+  }
+
+  let defaultExe: string | null | undefined = opts?.defaultExecutablePath;
+  if (defaultExe === undefined && typeof puppeteer.executablePath === "function") {
+    try {
+      defaultExe = await puppeteer.executablePath();
+    } catch {
+      defaultExe = undefined;
+    }
+  }
+  if (defaultExe && fs.existsSync(defaultExe) && fs.statSync(defaultExe).isFile()) {
+    return undefined;
+  }
+
+  const platform = opts?.platform ?? process.platform;
+  const candidatos =
+    platform === "win32"
+      ? [
+          "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+          "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+          ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "Google", "Chrome", "Application", "chrome.exe")] : []),
+          "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+          "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        ]
+      : platform === "darwin"
+        ? [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+          ]
+        : [
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+          ];
+
+  for (const candidato of candidatos) {
+    if (fs.existsSync(candidato) && fs.statSync(candidato).isFile()) {
+      return candidato;
+    }
+  }
+
+  return undefined;
+}
+
 export abstract class RoboBase {
   protected browser: Browser | null = null;
   protected page: Page | null = null;
@@ -149,9 +211,23 @@ export abstract class RoboBase {
     await assegurarPoliticaPortalSemBloqueios(alvo);
   }
 
+  /**
+   * Headless ativo em produção (ou com RPA_HEADLESS=true); em dev local exibe o navegador
+   * salvo override explícito.
+   */
+  protected resolverModoHeadless(headlessExplicit?: boolean): boolean {
+    if (typeof headlessExplicit === "boolean") return headlessExplicit;
+    const envFlag = process.env.RPA_HEADLESS?.trim().toLowerCase();
+    if (envFlag === "true") return true;
+    if (envFlag === "false") return false;
+    return process.env.NODE_ENV === "production";
+  }
+
   protected async iniciarBrowser(headless: boolean = true) {
     logger.info({ message: `Iniciando robô RPA: ${this.nome}` });
+    const executablePath = await resolverExecutavelPuppeteerRpa();
     this.browser = await puppeteer.launch({
+      ...(executablePath ? { executablePath } : {}),
       headless,
       args: [
         "--no-sandbox",

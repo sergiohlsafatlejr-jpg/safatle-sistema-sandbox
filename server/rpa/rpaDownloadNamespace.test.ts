@@ -30,7 +30,9 @@ describe("download namespace RPA", () => {
     for (const nome of nomes) {
       expect(path.dirname(nome)).toBe(path.resolve(os.tmpdir()));
       expect(path.basename(nome)).toMatch(/^rpa_estab_90000[13]_conv_90000[24]_[a-f0-9-]{36}$/);
-      expect(fs.statSync(nome).mode & 0o777).toBe(0o700);
+      if (process.platform !== "win32") {
+        expect(fs.statSync(nome).mode & 0o777).toBe(0o700);
+      }
       expect(nome).not.toContain("uploads");
     }
   });

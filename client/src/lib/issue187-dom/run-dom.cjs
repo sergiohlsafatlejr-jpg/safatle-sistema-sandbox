@@ -26,7 +26,7 @@ const source = p =>
       })
     : fs.readFileSync(path.join(ROOT, p), "utf8");
 (async () => {
-  const puppeteer = await import(req.resolve("puppeteer"));
+  const { default: puppeteer } = await import(require("node:url").pathToFileURL(req.resolve("puppeteer")).href);
   const bundle = await esbuild.build({
     entryPoints: [path.join(__dirname, "harness.fixture.tsx")],
     write: false,

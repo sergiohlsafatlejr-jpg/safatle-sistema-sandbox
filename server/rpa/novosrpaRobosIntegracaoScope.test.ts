@@ -110,7 +110,7 @@ for (const tipo of ["unimed", "ipasgo"] as const) {
       expect(mocks.importar).toHaveBeenCalledTimes(1);
       const args = mocks.importar.mock.calls[0];
       expect(args).toHaveLength(4);
-      expect(args[0]).toMatch(/\/rpa_estab_900001_conv_900002_[a-f0-9-]{36}\/retorno_sintetico\.xlsx$/);
+      expect(args[0]).toMatch(/[\\/]rpa_estab_900001_conv_900002_[a-f0-9-]{36}[\\/]retorno_sintetico\.xlsx$/);
       expect(args[0]).not.toContain("uploads/demonstrativos");
       expect(args[1]).toBe("retorno_sintetico.xlsx");
       expect(args[2]).toEqual(scopeEsperado);

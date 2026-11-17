@@ -103,6 +103,25 @@ describe("Issue161 — convênio canônico e unívoco", () => {
 });
 
 describe("Issue161 — data do item e precedência contratual", () => {
+  it.each([20, 0.01])("preço zero vigente gera divergência nos dois consumidores reais (%s)", async cobrado => {
+    const { db } = criarBanco(new Map([[tabelasPreco, [preco(1, "2025-01-01", 30), preco(2, "2026-06-01", 0)]]]));
+    const comparacao = await comparar(db, [item("2026-06-15", cobrado)]);
+    expect(comparacao.statusGeral).toBe("divergente");
+    expect(comparacao.divergencias.find(d => d.tipo === "PRECO")).toMatchObject({
+      padraoId: 2, valorEsperado: "0.00", severidade: "critico",
+    });
+    expect(JSON.stringify(comparacao.divergencias)).not.toMatch(/Infinity|NaN/);
+    const contexto = await carregarContextoRegrasConvenioAmbulatorial(db, {
+      hospitalEstabId: hospital, convenioId, convenioNome: convenio.nome,
+    });
+    const validacao = await validarGuiaAmbulatorial(db, contexto, guia("2026-06-15", cobrado));
+    expect(validacao.statusAuditoriaRegras).toBe("divergente");
+    expect(validacao.erros.find(e => e.camada === "TABELA_PRECO")).toMatchObject({
+      valorEsperado: "R$ 0.00", impactoFinanceiro: cobrado, severidade: "critico",
+    });
+    expect(mocks.getDb).not.toHaveBeenCalled();
+  });
+
   it("analisa versões anterior, vigente e futura por cada item, sem usar a primeira data da conta", async () => {
     const { db } = criarBanco(new Map([[tabelasPreco, [preco(1, "2025-01-01", 100), preco(2, "2026-07-01", 200), preco(3, "2027-01-01", 300)]]]));
     const resultado = await comparar(db, [item("2026-06-30"), item("2026-07-01"), item("2026-12-31")]);

@@ -179,7 +179,33 @@ function isPrivateAddress(address: string): boolean {
   );
 }
 
-async function assertPublicStorageUrl(value: string): Promise<URL> {
+async function aguardarLeitura<T>(
+  work: Promise<T>,
+  signal: AbortSignal
+): Promise<T> {
+  if (signal.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new Error("LOTE_PROCESSAMENTO_CANCELADO"));
+    signal.addEventListener("abort", abort, { once: true });
+    work
+      .then(
+        value => {
+          if (signal.aborted) abort();
+          else resolve(value);
+        },
+        error => {
+          if (signal.aborted) abort();
+          else reject(error);
+        }
+      )
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+async function assertPublicStorageUrl(
+  value: string,
+  signal: AbortSignal
+): Promise<URL> {
   const url = new URL(value);
   if (
     !url.hostname ||
@@ -192,7 +218,13 @@ async function assertPublicStorageUrl(value: string): Promise<URL> {
   if (url.hostname === "localhost" || url.hostname.endsWith(".localhost")) {
     throw new Error("XML_IMPORTACAO_STORAGE_READ_FAILED");
   }
-  const addresses = await lookup(url.hostname, { all: true, verbatim: true });
+  if (signal.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
+  // lookup nativo não suporta signal: a espera se encerra sem aguardar DNS.
+  // A resolução tardia é consumida, não dispara transporte subsequente.
+  const addresses = await aguardarLeitura(
+    lookup(url.hostname, { all: true, verbatim: true }),
+    signal
+  );
   if (
     !addresses.length ||
     addresses.some(entry => isPrivateAddress(entry.address))
@@ -266,19 +298,34 @@ export async function salvarXmlImportacaoProtegido(
   }
 }
 
+const STORAGE_READ_TIMEOUT_MS = 30_000;
+
 export async function lerXmlImportacaoProtegido(
   scope: XmlImportacaoVaultScope,
-  storageKey: string
+  storageKey: string,
+  opcoes?: { signal?: AbortSignal }
 ): Promise<Buffer> {
   assertStorageKey(storageKey, scope);
-  const result = await storageGet(storageKey);
+  const timeoutSignal = AbortSignal.timeout(STORAGE_READ_TIMEOUT_MS);
+  const readSignal = opcoes?.signal
+    ? AbortSignal.any([timeoutSignal, opcoes.signal])
+    : timeoutSignal;
+  if (readSignal.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
+  const result = await aguardarLeitura(
+    storageGet(storageKey, readSignal),
+    readSignal
+  );
   if (result.key !== storageKey)
     throw new Error("XML_IMPORTACAO_STORAGE_READ_FAILED");
-  const url = await assertPublicStorageUrl(result.url);
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(30_000),
-    redirect: "error",
-  });
+  const url = await assertPublicStorageUrl(result.url, readSignal);
+  if (readSignal.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
+  const response = await aguardarLeitura(
+    fetch(url, {
+      signal: readSignal,
+      redirect: "error",
+    }),
+    readSignal
+  );
   if (!response.ok || !response.body)
     throw new Error("XML_IMPORTACAO_STORAGE_READ_FAILED");
   const chunks: Buffer[] = [];
@@ -286,7 +333,7 @@ export async function lerXmlImportacaoProtegido(
   const reader = response.body.getReader();
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await aguardarLeitura(reader.read(), readSignal);
       if (done) break;
       total += value.byteLength;
       if (total > MAX_FILE_BYTES + OVERHEAD)
@@ -294,8 +341,9 @@ export async function lerXmlImportacaoProtegido(
       chunks.push(Buffer.from(value));
     }
   } finally {
-    await reader.cancel().catch(() => undefined);
+    void reader.cancel().catch(() => undefined);
   }
+  if (readSignal.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
   return decrypt(Buffer.concat(chunks), scope);
 }
 

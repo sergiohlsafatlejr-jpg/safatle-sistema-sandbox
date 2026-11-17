@@ -56,7 +56,21 @@ function filterRows(query: QueryLog): Row[] {
   return rows.filter(row => conditions.every(([field, value]) => row[field] === value));
 }
 function mockDb() {
-  return {
+  const dbInstance: any = {
+    transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback(dbInstance),
+    insert: (table: Parameters<typeof getTableName>[0]) => ({
+      values: async (payload: any) => {
+        if (table === arquivos) {
+          const created = await mocks.createArquivo(payload);
+          return [{ insertId: created.id, affectedRows: 1 }];
+        }
+        if (table === recebimentosExcel) {
+          const count = await mocks.insertBatch(payload);
+          return [{ affectedRows: count }];
+        }
+        throw new Error(`Tabela inesperada em mockDb.insert: ${getTableName(table)}`);
+      },
+    }),
     select: () => ({
       from: (table: Parameters<typeof getTableName>[0]) => {
         const name = getTableName(table);
@@ -87,6 +101,7 @@ function mockDb() {
       }),
     }),
   };
+  return dbInstance;
 }
 const caminhoSintetico = path.join(os.tmpdir(), "rpa_estab_71_conv_81_00000000-0000-4000-8000-000000000001", "synthetic.xlsx");
 function run() {
@@ -181,7 +196,7 @@ describe("importador RPA: ownership hospital + convênio sem identificação glo
     expect(mocks.insertBatch).toHaveBeenCalledWith([expect.objectContaining({
       arquivoId: 101, estabelecimentoId: 71, convenioId: 81, valorPagamento: "10.00", valorGlosa: "2.00",
     })]);
-    expect(mocks.sync).toHaveBeenCalledWith(101, "excel");
+    expect(mocks.sync).toHaveBeenCalledWith(101, "excel", expect.objectContaining({ database: expect.any(Object) }));
     expect(writes.at(-1)?.payload).toEqual({ status: "processado" });
     expect(writes.every(write => !Object.hasOwn(write.payload, "estabelecimentoId"))).toBe(true);
     const providerQueries = reads.filter(query => query.table === getTableName(convenioEstabelecimentoPrestador));
