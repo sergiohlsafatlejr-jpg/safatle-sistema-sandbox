@@ -1,3 +1,4 @@
+import { assertConsumidorXmlAtivo } from "./xmlImportacaoLoteControle";
 import { sql } from "drizzle-orm";
 import { getDb } from "./db";
 import { estrutura0142Completa } from "./schema0142Capabilities";
@@ -11,6 +12,8 @@ export type SyncContaConvenioParams = {
   loteImportacaoId?: number | null;
   /** Fencing token interno; jamais vem do navegador. */
   loteClaim?: { id: number; claimToken: string };
+  signal?: AbortSignal;
+  deadlineAtMs?: number;
 };
 
 /**
@@ -171,7 +174,9 @@ async function syncContaConvenioLegado(
 async function syncContaConvenioDoLote(
   params: SyncContaConvenioParams
 ): Promise<{ success: boolean; totalItens: number; totalContas: number }> {
+  assertConsumidorXmlAtivo(params);
   const db = await getDb();
+  assertConsumidorXmlAtivo(params);
   if (!db) throw new Error("Banco de dados indisponível");
 
   const {
@@ -192,20 +197,31 @@ async function syncContaConvenioDoLote(
   const itemArquivoFiltro = sql`AND arquivoId IN (${arquivosSql})`;
   const resumoArquivoFiltro = sql`AND arquivoHospitalId IN (${arquivosSql})`;
 
-  return db.transaction(async tx => {
-    if (loteClaim) {
+  let preparadoParaCommit = false;
+  let resultado: { success: boolean; totalItens: number; totalContas: number };
+  try {
+    resultado = await db.transaction(async tx => {
+    const validar = async () => {
+      assertConsumidorXmlAtivo(params);
+      if (!loteClaim) return;
       const lease = await tx.execute(sql`
-        SELECT id FROM xml_importacao_lotes
-        WHERE id = ${loteClaim.id}
-          AND claim_token = ${loteClaim.claimToken}
-          AND estado = 'processando'
-          AND lease_expires_at > NOW()
+        SELECT i.arquivo_id FROM xml_importacao_lotes l
+        JOIN xml_importacao_itens i ON i.lote_id = l.id
+        JOIN arquivos a ON a.id = i.arquivo_id
+          AND a.estabelecimentoId = l.estabelecimento_id AND a.convenioId = l.convenio_id
+        WHERE l.id = ${loteClaim.id} AND l.claim_token = ${loteClaim.claimToken}
+          AND l.estabelecimento_id = ${estabelecimentoId}
+          AND l.estado = 'processando' AND l.lease_expires_at > NOW()
+          AND i.arquivo_id IN (${arquivosSql})
         FOR UPDATE
       `);
-      if (!Array.isArray(lease[0]) || lease[0].length === 0) {
-        throw new Error("LOTE_LEASE_PERDIDO");
-      }
-    }
+      assertConsumidorXmlAtivo(params);
+      const autorizados = new Set(Array.isArray(lease[0])
+        ? (lease[0] as unknown as Array<{ arquivo_id: number }>).map(row => Number(row.arquivo_id))
+        : []);
+      if (arquivoIds.some(id => !autorizados.has(id))) throw new Error("LOTE_LEASE_PERDIDO");
+    };
+    await validar();
     // Nunca remove Banco Cliente, nem outro arquivo hospitalar.
     await tx.execute(sql`
       DELETE FROM contas_convenio_itens
@@ -213,6 +229,7 @@ async function syncContaConvenioDoLote(
         AND origem = 'XML'
         ${itemArquivoFiltro}
     `);
+    await validar();
 
     await tx.execute(sql`
       INSERT INTO contas_convenio_itens (
@@ -255,6 +272,7 @@ async function syncContaConvenioDoLote(
       WHERE ft.estabelecimentoId = ${estabelecimentoId}
         ${arquivoFiltro}
     `);
+    await validar();
 
     await tx.execute(sql`
       DELETE FROM contas_convenio_resumo
@@ -262,6 +280,7 @@ async function syncContaConvenioDoLote(
         AND origem = 'XML'
         ${resumoArquivoFiltro}
     `);
+    await validar();
 
     await tx.execute(sql`
       INSERT INTO contas_convenio_resumo (
@@ -298,6 +317,7 @@ async function syncContaConvenioDoLote(
         ${itemArquivoFiltro}
       GROUP BY arquivoId, numeroConta, numeroLote, competencia, estabelecimentoId
     `);
+    await validar();
 
     const result = await tx.execute(sql`
       SELECT
@@ -308,17 +328,27 @@ async function syncContaConvenioDoLote(
         AND origem = 'XML'
         ${itemArquivoFiltro}
     `);
+    await validar();
     const totals = Array.isArray(result[0])
       ? (result[0][0] as
           | { totalItens: number | string; totalContas: number | string }
           | undefined)
       : undefined;
+    await validar();
+    assertConsumidorXmlAtivo(params);
+    preparadoParaCommit = true;
     return {
       success: true,
       totalItens: Number(totals?.totalItens || 0),
       totalContas: Number(totals?.totalContas || 0),
     };
-  });
+    });
+  } catch (error) {
+    if (preparadoParaCommit) throw new Error("LOTE_PUBLICACAO_ACK_INCERTO");
+    throw error;
+  }
+  assertConsumidorXmlAtivo(params);
+  return resultado;
 }
 
 /**
@@ -328,6 +358,10 @@ async function syncContaConvenioDoLote(
 export async function syncContaConvenioFromFaturamentoTiss(
   params: SyncContaConvenioParams
 ): Promise<{ success: boolean; totalItens: number; totalContas: number }> {
+  assertConsumidorXmlAtivo(params);
+  if (params.loteClaim && params.loteImportacaoId !== params.loteClaim.id) {
+    throw new Error("LOTE_SNAPSHOT_INVALIDO");
+  }
   if (params.loteImportacaoId && params.loteClaim) {
     return syncContaConvenioDoLote(params);
   }

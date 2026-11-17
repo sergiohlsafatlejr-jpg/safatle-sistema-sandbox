@@ -1,6 +1,6 @@
-# XML Lote 1 — contrato da corretiva local
+# XML Lote 1 — contrato da corretiva local e continuação
 
-Base: `e3c964d6d5bb3d85e9170b6d7ccf8bd3beaaf3d5`. Esta mudança não autoriza ativação, importação, migração ou publicação.
+Base histórica: `e3c964d6d5bb3d85e9170b6d7ccf8bd3beaaf3d5`. Continuação local sobre `002fc341019f32a72d780fa4f3c952f50f6de1ed`, autorizada no recorte de publicação hospitalar, materialização e indexação médica. A autorização de código/commit não autoriza ativação, importação, migração, merge ou publicação.
 
 ## API de integração do comparador
 
@@ -10,7 +10,7 @@ A integração local Esteira compôs os hunks de preço sem sobrescrever esse wr
 
 O comparador recusa signal já abortado antes de adquirir banco e confere novamente após a aquisição. A análise somente leitura ocorre antes do lock. Seu cancelamento encerra a espera sem iniciar o writer; a consulta nativa pode continuar internamente até devolver resultado, que não será persistido. A transação de escrita nunca é abandonada por um `Promise.race`: aguardamos sua conclusão/rollback antes de liberar a drenagem.
 
-## Fronteira de confirmação e ACK incerto
+## Fronteira de confirmação e ACK incerto do comparador
 
 A última verificação de ownership dentro do callback é a fronteira controlada anterior ao COMMIT automático, não uma garantia de que o driver cancelará um COMMIT já enviado. Se a transação do comparador rejeitar **depois de o callback validado estar pronto**, retorna `LOTE_PUBLICACAO_ACK_INCERTO`. A classificação é conservadora: não comprova commit nem rollback físico. Erros anteriores mantêm a falha original e o contrato de rollback da transação.
 
@@ -18,20 +18,38 @@ O worker propaga ACK incerto por ambos os catches da análise de contas, não o 
 
 Se COMMIT retorna normalmente e o signal está abortado, a guarda posterior retorna cancelamento sem log de sucesso, embora as escritas dessa fase possam estar confirmadas. Nenhum caminho promete zero commit tardio físico.
 
-## Execução e retomada
+## Continuação: controle dos consumidores reais
 
-Drenagem direta continua disponível com budget padrão/teto de 120 segundos. Falhas na aquisição têm três tentativas por drenagem, com esperas canceláveis de 250 e 500 ms. Cancelamento não consome tentativa terminal do documento: reagendamento reduz a tentativa adquirida e mantém o documento reenfileirável. Renovação usa relógio do banco e não revive lease vencido.
+`ControleConsumidorXml`, em `server/xmlImportacaoLoteControle.ts`, transporta `signal?: AbortSignal` e `deadlineAtMs?: number`. É controle interno, não payload público nem campo persistido. O prazo absoluto é verificado também sem evento de abort, permitindo detectar parser/event loop que devolveu depois do budget. Não preempta execução síncrona ou query nativa.
 
-Cada conta tem janela cooperativa de até 60 segundos, com renovação antes da consulta, antes e após o writer. A janela inteira permanece limitada pelo signal da drenagem. Isso substitui o heartbeat por quantidade; não existe timer de heartbeat, polling ou cron novo. Conta mais lenta é interrompida/reagendada, não se presume sucesso sem lease. Operações de banco nativas não oferecem cancelamento de queries no contrato atual.
+O worker propaga esse controle para `processarArquivoHospitalarDeLote`, `replaceFaturamentoTissByArquivo`, materialização de Conta Convênio e roteamento→service→repositório da fonte médica. Cada publicação recebe janela cooperativa de até 60 segundos, limitada pelo prazo da drenagem; há renovação de lease nas fronteiras. Guardas antes/depois dos awaits impedem iniciar a próxima etapa após cancelamento detectado.
 
-O boot instala apenas controller de lifecycle, sem timers ou consulta/claim/despacho. Shutdown aborta os sinais das drenagens ativas e despachos; o entrypoint associa shutdown ao fechamento do servidor e SIGTERM/SIGINT, sem iniciar outros serviços. Despacho HTTP exige `XML_IMPORTACAO_HTTP_DISPATCH_ENABLED` exatamente `true` e segredo interno válido. O código não define a variável, nem ativa jobs. Ausência de configuração, fetch falho ou HTTP não OK nunca inicia fallback direto. Continuação depende de nova chamada autorizada, não de polling local.
+Os três writers revalidam dentro de suas transações existentes, antes dos efeitos, após mutações/leituras pertinentes e na última fronteira do callback. As consultas com `FOR UPDATE` exigem token, estado `processando`, lease vigente pelo relógio do banco e associação do arquivo ao item/lote e ao estabelecimento/convênio. A materialização verifica todos os arquivos solicitados; a fonte médica verifica os arquivos médico e hospitalar, o escopo e a coerência do ID de lote. Perda de claim/ownership não abre fallback desprotegido. Erros de controle atravessam o roteamento médico sem virar XML inválido.
 
-## Pendências obrigatórias antes de ativação
+Nos caminhos de lote, logs/progresso legados sem fence da publicação hospitalar não são emitidos; o worker continua responsável pelos registros coordenados. Chamadas sem claim mantêm compatibilidade legada e não adquirem por isso as garantias do caminho coordenado.
 
-Na árvore agregada, o worker verifica cancelamento nas fronteiras e após awaits, mas publicação hospitalar, materialização de Conta Convênio e indexação médica ainda não recebem o signal/deadline da drenagem nas suas transações. Seus fences preexistentes de ownership não substituem cancelamento transacional. A continuação XML entregue em 17/11 anunciou alterações locais desses consumidores, mas **não entregou commit adicional**: seu HEAD informado `002fc341019f32a72d780fa4f3c952f50f6de1ed` já estava integrado. Alterações não commitadas de outra worktree não foram recuperadas; os 110/110 testes externos dessa continuação não certificam esta árvore.
+## COMMIT enviado, linearização e ACK incerto dos consumidores
 
-Para completar XML-03/XML-04/XML-05, entregar/revisar o commit local adicional de consumidores, documentação e provas finais, então integrar por objetos Git e repetir as provas sobre o agregado. O ajuste de ACK do comparador aqui documentado não substitui essa entrega. Não ativar despacho automático antes da avaliação e autorização próprias.
+A última guarda de cancelamento/fence fica **antes de devolver o callback transacional ao driver**, que depois envia COMMIT. Essa é a fronteira cooperativa de preparação, não prova do instante físico de persistência. Para uma fase cujo COMMIT já foi enviado, o cancelamento posterior não o revoga: a efetivação é decidida pelo banco. Não alegar rollback dos efeitos confirmados apenas porque o signal foi abortado.
 
-`mysql2` não interrompe aquisição/query/COMMIT/rollback pendentes apenas por receber AbortSignal no worker. Parser síncrono e event loop atrasado também limitam a entrega de timers. Não declarar deadline rígido de 120 segundos nem zero efeito tardio universal. Uma interrupção conserva fases já confirmadas; o lote não tem atomicidade global. Locks/isolamento/SQL/driver/COMMIT físicos exigem homologação em banco isolado compatível e autorização específica, sem criar infraestrutura/DDL automaticamente.
+Depois de a transação resolver, os writers verificam novamente o controle. Abort durante o envio/ACK ou depois da confirmação não devolve falso sucesso da chamada, não autoriza a próxima fase nem conclusão do lote, mas pode conservar os efeitos da fase já confirmada. Fases anteriores também permanecem confirmadas. A publicação possui transações separadas, **não atomicidade global do lote**.
 
-No vault, a espera de DNS é cancelável e não depende da resolução terminar para devolver a interrupção. O lookup nativo já iniciado pode continuar internamente; sua resolução/rejeição tardia é consumida e nunca inicia fetch posterior. Isso não equivale a cancelar a operação DNS do sistema operacional.
+Se a transação rejeitar depois de a última guarda preparar o callback para COMMIT, o consumidor classifica conservadoramente `LOTE_PUBLICACAO_ACK_INCERTO`. Isso significa resultado de publicação incerto, não comprovação de commit nem de rollback. O erro é propagado ao worker; não é tratado como XML inválido ou sucesso. A fixture cobre COMMIT enviado, abort no ACK e ACK incerto com fase possivelmente efetivada e próxima fase não iniciada. Não se promete exactly-once nem reconciliação física automática da incerteza. Nos catches hospitalar e médico, a classificação de ACK incerto é preservada também se o signal estiver abortado, antes de avaliar o cancelamento para falhas comuns.
+
+## Execução, cancelamento e retomada
+
+Drenagem direta possui budget padrão/teto de 120 segundos. Falhas na aquisição têm três tentativas por drenagem e esperas canceláveis de 250 e 500 ms. Cancelamento não consome tentativa terminal do documento: o reagendamento restitui a tentativa adquirida. Renovação usa relógio do banco e não revive lease vencido. Retomar não desfaz fases confirmadas nem resolve, por si só, ACK incerto.
+
+Cada comparação por conta possui janela cooperativa de até 60 segundos, com renovação antes da consulta, antes e após o writer. Não há heartbeat por quantidade, timer de heartbeat, polling ou cron novo. Etapa que devolve depois da janela não deve presumir sucesso ou iniciar a seguinte.
+
+O boot instala somente controller de lifecycle, sem consulta/claim/despacho. Shutdown aborta drenagens e despachos; close/SIGTERM/SIGINT não iniciam outros serviços. Despacho HTTP exige `XML_IMPORTACAO_HTTP_DISPATCH_ENABLED` exatamente `true` e segredo interno válido. Nada foi ativado. Configuração ausente, fetch falho ou HTTP não OK não iniciam fallback direto. Continuação depende de nova chamada autorizada, não de polling local.
+
+No vault, a espera de DNS é cancelável; resolução/rejeição tardia é consumida e não inicia fetch posterior. Isso não cancela o lookup nativo do sistema operacional.
+
+## Evidência e limites antes de ativação
+
+Evidência offline da origem da continuação: **110/110 cenários de consumidores**, **36/36 cenários históricos da continuação** e **47/47 testes Vitest em 6 arquivos** (13 suites internas), todos com exit 0. Exec5 foi confirmado pelo JSON e log preservado, e as mesmas fixtures existentes foram reexecutadas na origem. Vitest recebeu `env -i`, `DATABASE_URL` vazio, chaves fictícias, guarda de rede e `--no-cache`. Não somar essas contagens à bateria geral de integração nem atribuí-las automaticamente ao agregado; as provas da integração são registradas no relatório externo correspondente.
+
+A lacuna anterior de signal ausente nos três consumidores foi tratada neste recorte. Permanecem limites de aquisição/query/COMMIT/rollback nativos de `mysql2`, parser síncrono, lease durante etapas arbitrariamente lentas e confirmação física de ownership/locks/isolation no banco compatível. **Não declarar deadline universal de 120 s, zero efeito tardio universal ou atomicidade global.** Fencing cooperativo de código e banco sintético não equivalem a homologação SQL física ou multi-instância.
+
+ACK incerto exige avaliação/reconciliação sob autorização própria antes de concluir estado físico ou repetir efeitos às cegas. Esquema/lock incompatível deve falhar fechado, jamais criar DDL ou cair para escrita sem proteção. Despacho permanece desativado por padrão; infraestrutura, banco real, ativação e gates gerais ficam fora desta entrega e sob responsabilidade do integrador/Sergio. Build, tsc, DOM, Docker e suíte geral não foram executados na origem desta continuação; a verificação de tipos autorizada do agregado é documentada externamente.

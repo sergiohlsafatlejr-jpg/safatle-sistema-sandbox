@@ -1,3 +1,4 @@
+import { assertConsumidorXmlAtivo } from "./xmlImportacaoLoteControle";
 import { createHash } from "node:crypto";
 import {
   comporBlocosHonorarios,
@@ -218,6 +219,8 @@ export interface ContaContextoMedicoRepositorio {
     fonte: Omit<FonteMedicaPersistida, "id" | "criadoEm"> & {
       /** Fencing interno de worker, nunca serializado para a tela. */
       loteClaim?: { id: number; claimToken: string };
+      signal?: AbortSignal;
+      deadlineAtMs?: number;
     }
   ): Promise<{
     fonte: FonteMedicaPersistida;
@@ -836,8 +839,11 @@ export function criarContaContextoMedicoService(
     proveniencia?: {
       loteImportacaoId?: number;
       loteClaim?: { id: number; claimToken: string };
+      signal?: AbortSignal;
+      deadlineAtMs?: number;
     }
   ) {
+    assertConsumidorXmlAtivo(proveniencia);
     const avisos = new Set<string>();
     let correlacionadas = 0;
     let criadas = 0;
@@ -921,11 +927,14 @@ export function criarContaContextoMedicoService(
       const composicao: ComposicaoHonorarios = { ...base, revisaoArquivo };
       const versaoSemantica = versaoComposicaoHonorarios(composicao);
       correlacionadas += 1;
+      assertConsumidorXmlAtivo(proveniencia);
       const insertion = await deps.repositorio.inserirFonteSeAusente({
         scope,
         arquivoMedicoId,
         loteImportacaoId: proveniencia?.loteImportacaoId ?? null,
         loteClaim: proveniencia?.loteClaim,
+        signal: proveniencia?.signal,
+        deadlineAtMs: proveniencia?.deadlineAtMs,
         guiaReferencia: grupo.guiaReferencia,
         versaoSemantica,
         versaoSnapshotHospitalar: snapshotHash,
@@ -934,6 +943,7 @@ export function criarContaContextoMedicoService(
         procedimentos,
         composicao,
       });
+      assertConsumidorXmlAtivo(proveniencia);
       if (insertion.criada) criadas += 1;
     }
     return { correlacionadas, criadas, avisos: [...avisos] };
@@ -1165,8 +1175,13 @@ export function criarContaContextoMedicoService(
       loteImportacaoId?: number;
       /** Fencing interno do lote; não vem de router ou tela. */
       loteClaim?: { id: number; claimToken: string };
+      signal?: AbortSignal;
+      deadlineAtMs?: number;
     }) {
-      if (!(await configurado()))
+      assertConsumidorXmlAtivo(input);
+      const disponivel = await configurado();
+      assertConsumidorXmlAtivo(input);
+      if (!disponivel)
         erro(
           "CONFIGURACAO_PENDENTE",
           "Contexto médico ainda não está configurado."
@@ -1189,6 +1204,7 @@ export function criarContaContextoMedicoService(
       if (!Buffer.isBuffer(input.xml))
         erro("PRECONDICAO", "Não foi possível abrir o XML médico autorizado.");
       const parsed = parse(input.xml);
+      assertConsumidorXmlAtivo(input);
       if (!parsed.recognized)
         erro("PRECONDICAO", "O XML não contém guia de honorários reconhecida.");
 
@@ -1213,6 +1229,7 @@ export function criarContaContextoMedicoService(
           referenciasGuias,
           arquivoHospitalIdsPermitidos: input.arquivoHospitalIdsPermitidos,
         });
+      assertConsumidorXmlAtivo(input);
 
       // Antes de escrever, cada guia deve apontar para exatamente um snapshot
       // hospitalar canônico. Não escolhemos a primeira conta quando a mesma guia
@@ -1247,7 +1264,9 @@ export function criarContaContextoMedicoService(
           )
         )
           continue;
+        assertConsumidorXmlAtivo(input);
         const hospital = await snapshot(scope);
+        assertConsumidorXmlAtivo(input);
         if (!hospital) continue;
         const key = [
           scope.arquivoHospitalId,
@@ -1310,6 +1329,7 @@ export function criarContaContextoMedicoService(
       let correlacionadas = 0;
       let criadas = 0;
       for (const { scope, hospital, guias } of guiasPorScope.values()) {
+        assertConsumidorXmlAtivo(input);
         const resultado = await indexarGuiasNoScope(
           scope,
           arquivoId,
@@ -1318,8 +1338,11 @@ export function criarContaContextoMedicoService(
           {
             loteImportacaoId: input.loteImportacaoId,
             loteClaim: input.loteClaim,
+            signal: input.signal,
+            deadlineAtMs: input.deadlineAtMs,
           }
         );
+        assertConsumidorXmlAtivo(input);
         correlacionadas += resultado.correlacionadas;
         criadas += resultado.criadas;
       }

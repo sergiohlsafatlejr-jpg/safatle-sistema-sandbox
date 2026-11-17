@@ -1,3 +1,4 @@
+import { assertConsumidorXmlAtivo } from "./xmlImportacaoLoteControle";
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { getRawPool } from "./db";
@@ -65,6 +66,16 @@ async function aguardarOperacao<T>(
       }, reject)
       .finally(() => signal.removeEventListener("abort", onAbort));
   });
+}
+
+// Cada writer é cooperativo por no máximo 60 s, menor que o lease de 300 s.
+// Prazo absoluto detecta parser/event loop atrasado; não preempta queries/COMMIT.
+function limitarPublicacao(controle: { signal?: AbortSignal; deadlineAtMs?: number }) {
+  assertConsumidorXmlAtivo(controle);
+  return {
+    signal: controle.signal,
+    deadlineAtMs: Math.min(controle.deadlineAtMs ?? Infinity, Date.now() + MAX_ACCOUNT_MS),
+  };
 }
 
 function xmlDispatchEnabled(): boolean {
@@ -615,7 +626,9 @@ async function analisarContasMaterializadasDoLote(
   }
 }
 
-async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
+async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: number): Promise<void> {
+  const controle = { signal, deadlineAtMs };
+  assertConsumidorXmlAtivo(controle);
   assertNotCancelled(signal);
   const pool = await getRawPool();
   assertNotCancelled(signal);
@@ -772,32 +785,36 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
     }
 
     await touch(connection, lote, "processar_hospitalares");
-    assertNotCancelled(signal);
+    assertConsumidorXmlAtivo(controle);
     const totalItensPorItem = new Map<number, number>();
     for (const { item } of hospitalares) {
       try {
+        assertConsumidorXmlAtivo(controle);
         await touch(connection, lote, "processar_hospitalares");
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         const xml = await lerXmlItem(item);
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
+        const controleHospitalar = limitarPublicacao(controle);
         const { totalItens } = await processarArquivoHospitalarDeLote({
           arquivoId: item.arquivoId,
           buffer: xml,
           loteClaim: { id: lote.loteId, claimToken: lote.claimToken },
+          ...controleHospitalar,
         });
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         totalItensPorItem.set(item.id, totalItens);
         await updateItem(connection, lote, item.id, {
           estado: "hospitalar_persistido",
           fase: "processar_hospitalares",
           totalItens,
         });
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
       } catch (err) {
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         if (
           err instanceof Error &&
-          (err.message === "LOTE_LEASE_PERDIDO" ||
+          (err.message === "LOTE_PUBLICACAO_ACK_INCERTO" ||
+            err.message === "LOTE_LEASE_PERDIDO" ||
             err.message === "LOTE_PROCESSAMENTO_CANCELADO")
         )
           throw err;
@@ -813,51 +830,55 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           erroResumo:
             "Não foi possível publicar o snapshot hospitalar deste documento.",
         });
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         await atualizarArquivoStatus(lote, item.arquivoId, "erro");
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         await reagendarLote(
           lote,
           "PUBLICACAO_HOSPITALAR_FALHOU",
           "A publicação do snapshot hospitalar será retomada com segurança."
         );
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         return;
       }
     }
 
     await atualizarProgressoArquivosLote(connection, lote, 55);
-    assertNotCancelled(signal);
+    assertConsumidorXmlAtivo(controle);
     await touch(connection, lote, "materializar_contas");
-    assertNotCancelled(signal);
+    assertConsumidorXmlAtivo(controle);
+    const controleMaterializacao = limitarPublicacao(controle);
     await syncContaConvenioFromFaturamentoTiss({
       estabelecimentoId: lote.estabelecimentoId,
       arquivoIds: hospitalares.map(({ item }) => item.arquivoId),
       loteImportacaoId: lote.loteId,
       loteClaim: { id: lote.loteId, claimToken: lote.claimToken },
+      ...controleMaterializacao,
     });
-    assertNotCancelled(signal);
+    assertConsumidorXmlAtivo(controle);
     for (const { item } of hospitalares) {
       await updateItem(connection, lote, item.id, {
         estado: "conta_materializada",
         fase: "materializar_contas",
       });
-      assertNotCancelled(signal);
+      assertConsumidorXmlAtivo(controle);
     }
     await atualizarProgressoArquivosLote(connection, lote, 85);
-    assertNotCancelled(signal);
+    assertConsumidorXmlAtivo(controle);
 
     await touch(connection, lote, "processar_honorarios");
-    assertNotCancelled(signal);
+    assertConsumidorXmlAtivo(controle);
     const arquivoHospitalIdsPermitidos = hospitalares.map(
       ({ item }) => item.arquivoId
     );
     for (const { item } of honorarios) {
       try {
+        assertConsumidorXmlAtivo(controle);
         await touch(connection, lote, "processar_honorarios");
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         const xml = await lerXmlItem(item);
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
+        const controleMedico = limitarPublicacao(controle);
         const result = await rotearEnvioXmlParaContextoMedico(
           {
             id: item.arquivoId,
@@ -872,9 +893,10 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
             arquivoHospitalIdsPermitidos,
             loteImportacaoId: lote.loteId,
             loteClaim: { id: lote.loteId, claimToken: lote.claimToken },
+            ...controleMedico,
           }
         );
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         if (result.destino !== "contexto_informativo")
           throw new Error("NOT_MEDICAL_XML");
         const totalHonorariosItem = result.indexadas + result.jaIndexadas;
@@ -883,19 +905,20 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           fase: "processar_honorarios",
           totalItens: totalHonorariosItem,
         });
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         await atualizarArquivoStatus(
           lote,
           item.arquivoId,
           "processado",
           totalHonorariosItem
         );
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
       } catch (err) {
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         if (
           err instanceof Error &&
-          (err.message === "LOTE_LEASE_PERDIDO" ||
+          (err.message === "LOTE_PUBLICACAO_ACK_INCERTO" ||
+            err.message === "LOTE_LEASE_PERDIDO" ||
             err.message === "LOTE_PROCESSAMENTO_CANCELADO")
         )
           throw err;
@@ -911,9 +934,9 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           erroResumo:
             "O XML médico não possui associação única com os snapshots deste lote.",
         });
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
         await atualizarArquivoStatus(lote, item.arquivoId, "erro");
-        assertNotCancelled(signal);
+        assertConsumidorXmlAtivo(controle);
       }
     }
 
@@ -1030,7 +1053,7 @@ export async function drenarFilaLotesXmlImportacao(options?: {
           pendenteContinuacao = false;
           break;
         }
-        await executar(lote, signal);
+        await executar(lote, signal, startedAt + maxDurationMs);
         assertNotCancelled(signal);
         processados++;
         tentativasSemExito = 0;

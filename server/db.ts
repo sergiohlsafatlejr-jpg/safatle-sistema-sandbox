@@ -1,3 +1,4 @@
+import { assertConsumidorXmlAtivo, type ControleConsumidorXml } from "./xmlImportacaoLoteControle";
 import { eq, and, desc, like, sql, gte, lte, lt, gt, or, inArray, count, isNull, isNotNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { createPool, Pool } from "mysql2/promise";
@@ -18560,32 +18561,55 @@ export async function replaceFaturamentoTissByArquivo(
   arquivoId: number,
   records: InsertFaturamentoTiss[],
   lote?: { id: number; claimToken: string },
+  controle?: ControleConsumidorXml,
 ): Promise<number> {
+  assertConsumidorXmlAtivo(controle);
   if (!Number.isSafeInteger(arquivoId) || arquivoId <= 0) {
     throw new Error("Arquivo inválido para substituição TISS");
   }
   const db = await getDb();
+  assertConsumidorXmlAtivo(controle);
   if (!db) throw new Error("Database connection failed");
-  await db.transaction(async tx => {
-    if (lote) {
+  let preparadoParaCommit = false;
+  try {
+    await db.transaction(async tx => {
+    const validar = async () => {
+      assertConsumidorXmlAtivo(controle);
+      if (!lote) return;
       const lease = await tx.execute(sql`
-        SELECT id FROM xml_importacao_lotes
-        WHERE id = ${lote.id}
-          AND claim_token = ${lote.claimToken}
-          AND estado = 'processando'
-          AND lease_expires_at > NOW()
+        SELECT l.id FROM xml_importacao_lotes l
+        JOIN xml_importacao_itens i ON i.lote_id = l.id AND i.arquivo_id = ${arquivoId}
+        JOIN arquivos a ON a.id = i.arquivo_id
+          AND a.estabelecimentoId = l.estabelecimento_id AND a.convenioId = l.convenio_id
+        WHERE l.id = ${lote.id} AND l.claim_token = ${lote.claimToken}
+          AND l.estado = 'processando' AND l.lease_expires_at > NOW()
         FOR UPDATE
       `);
-      if (!(lease[0] as unknown as Array<{ id: number }>).length) {
+      assertConsumidorXmlAtivo(controle);
+      if (!Array.isArray(lease[0]) || lease[0].length === 0) {
         throw new Error("LOTE_LEASE_PERDIDO");
       }
-    }
+    };
+    await validar();
     await tx.delete(faturamentoTiss).where(eq(faturamentoTiss.arquivoId, arquivoId));
+    await validar();
     const batchSize = 1_000;
     for (let start = 0; start < records.length; start += batchSize) {
+      assertConsumidorXmlAtivo(controle);
       await tx.insert(faturamentoTiss).values(records.slice(start, start + batchSize));
+      await validar();
     }
-  });
+    // Última guarda antes de devolver o callback (o driver envia COMMIT depois).
+    await validar();
+    assertConsumidorXmlAtivo(controle);
+    preparadoParaCommit = true;
+    });
+  } catch (error) {
+    if (preparadoParaCommit) throw new Error("LOTE_PUBLICACAO_ACK_INCERTO");
+    throw error;
+  }
+  // COMMIT pode ter sido confirmado; abort/ACK tardio nunca é sucesso da requisição.
+  assertConsumidorXmlAtivo(controle);
   return records.length;
 }
 

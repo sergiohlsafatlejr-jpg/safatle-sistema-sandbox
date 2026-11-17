@@ -1,3 +1,4 @@
+import { assertConsumidorXmlAtivo, type ControleConsumidorXml } from "./xmlImportacaoLoteControle";
 /**
  * Processador de arquivos assíncrono com auto-continuação.
  * 
@@ -756,8 +757,10 @@ async function processEnvio(
   skipContaConvenioSync = false,
   ignorarRoteamentoContextoMedico = false,
   restringirAoEscopoArquivo = false,
-  loteClaim?: { id: number; claimToken: string }
+  loteClaim?: { id: number; claimToken: string },
+  controle?: ControleConsumidorXml
 ): Promise<number> {
+  assertConsumidorXmlAtivo(controle);
   // XMLs de honorários são classificados antes de qualquer DELETE/INSERT
   // financeiro. Honorários puros seguem somente o contexto informativo; XML
   // misto ou ambíguo falha fechado.
@@ -801,7 +804,9 @@ async function processEnvio(
   // reimportação. Assim um arquivo inválido ou sem estabelecimento aplicável
   // não remove a versão financeira anterior.
   const { parseFile } = await import("./parsers");
+  assertConsumidorXmlAtivo(controle);
   const parseResult = await parseFile(buffer, arquivo.nome);
+  assertConsumidorXmlAtivo(controle);
   if (!parseResult.success) {
     throw new Error("Falha ao interpretar o arquivo de envio");
   }
@@ -810,7 +815,7 @@ async function processEnvio(
       await db.updateArquivoStatus(arquivoId, "processado");
       await db.updateArquivoProgresso(arquivoId, 100, 0, 0);
     }
-    await plog(arquivoId, "info", "Arquivo de envio sem itens processáveis");
+    if (!loteClaim) await plog(arquivoId, "info", "Arquivo de envio sem itens processáveis");
     return 0;
   }
 
@@ -835,10 +840,12 @@ async function processEnvio(
   for (const procedimento of parseResult.procedimentos) {
     const codigo = String(procedimento.codigoPrestadorExecutante || "").trim();
     if (!codigo || estabelecimentosPorPrestador.has(codigo)) continue;
+    assertConsumidorXmlAtivo(controle);
     const vinculo = await db.getPrestadorPorCodigo(
       codigo,
       Number(arquivo.convenioId)
     );
+    assertConsumidorXmlAtivo(controle);
     const estabelecimentoVinculado = Number(vinculo?.estabelecimentoId);
     const usarVinculo =
       vinculo?.ativo === "sim" &&
@@ -858,6 +865,7 @@ async function processEnvio(
   }
     
   const { mapTipoDespesaParaTipoItem } = await import("./routers");
+  assertConsumidorXmlAtivo(controle);
   const faturamentoRecords: InsertFaturamentoTiss[] =
     parseResult.procedimentos.map((proc: any, idx: number) => {
       const codigoPrestador = String(
@@ -902,11 +910,14 @@ async function processEnvio(
   // A publicação troca somente os itens TISS deste arquivo em uma transação.
   // A projeção Conta Convênio é reconstruída depois por arquivo, lote e
   // competência, sem recalcular ou excluir snapshots de outras versões.
+  assertConsumidorXmlAtivo(controle);
   const totalProcessados = await db.replaceFaturamentoTissByArquivo(
     arquivoId,
     faturamentoRecords,
-    loteClaim
+    loteClaim,
+    controle
   );
+  assertConsumidorXmlAtivo(controle);
   if (!loteClaim) {
     await db.updateArquivoProgresso(
       arquivoId,
@@ -917,7 +928,7 @@ async function processEnvio(
   }
 
       if (skipContaConvenioSync) {
-    await plog(
+    if (!loteClaim) await plog(
       arquivoId,
       "info",
       "Sincronização imediata de Conta Convênio adiada para reconstrução em lote"
@@ -957,7 +968,8 @@ async function processEnvio(
         faturamentoRecords.length,
       );
     }
-  console.log(
+  assertConsumidorXmlAtivo(controle);
+  if (!loteClaim) console.log(
     `[FileProcessor] Concluído: ${totalProcessados} itens extraídos de arquivo enviado.`
   );
   return totalProcessados;
@@ -973,8 +985,12 @@ export async function processarArquivoHospitalarDeLote(input: {
   arquivoId: number;
   buffer: Buffer;
   loteClaim: { id: number; claimToken: string };
+  signal?: AbortSignal;
+  deadlineAtMs?: number;
 }): Promise<{ totalItens: number }> {
+  assertConsumidorXmlAtivo(input);
   const arquivo = await db.getArquivoById(input.arquivoId);
+  assertConsumidorXmlAtivo(input);
   if (
     !arquivo ||
     arquivo.tipoArquivo !== "xml" ||
@@ -991,8 +1007,10 @@ export async function processarArquivoHospitalarDeLote(input: {
     true,
     true,
     true,
-    input.loteClaim
+    input.loteClaim,
+    input
   );
+  assertConsumidorXmlAtivo(input);
   return { totalItens };
 }
 
