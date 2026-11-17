@@ -160,3 +160,39 @@ describe("PR184 transação/autorização/readback", () => {
     const b = banco([]); expect(await aplicarSugestaoContratualDemonstrativo(b.db, input)).toMatchObject({ aplicados: 0, ignorados: { nao_encontrado: 1 } }); expect(b.committed).toHaveLength(0);
   });
 });
+
+describe.each([
+  ["contratos", /FROM contratos_convenios/],
+  ["preços", /FROM tabelasPreco/],
+  ["preflight", /SELECT d.id/],
+  ["readback", /SELECT valor_recurso/],
+] as const)("PR184 guard do driver: %s", (_fase, consulta) => {
+  it.each([
+    { nome: "ACK no lugar de linhas", valor: { affectedRows: 1 } },
+    { nome: "null", valor: null },
+    { nome: "undefined", valor: undefined },
+    { nome: "escalar", valor: "inválido" },
+    { nome: "linha null", valor: [null] },
+    { nome: "linha undefined", valor: [undefined] },
+    { nome: "linha escalar", valor: [1] },
+    { nome: "linha array", valor: [[]] },
+  ])("reverte transação inteira com $nome", async ({ valor }) => {
+    const b = banco();
+    const executar = b.tx.execute.getMockImplementation()!;
+    b.tx.execute.mockImplementation(async q => consulta.test(dialect.sqlToQuery(q).sql) ? [valor] : executar(q));
+    await expect(aplicarSugestaoContratualDemonstrativo(b.db, input)).rejects.toThrow("Linhas contratuais não confirmadas");
+    expect(b.committed).toHaveLength(0);
+    expect(b.rollbacks).toBe(1);
+  });
+
+  if (_fase === "contratos" || _fase === "preços") {
+    it("output inválido não vira sem preço nem recuperação na leitura", async () => {
+      const b = banco();
+      const executar = b.tx.execute.getMockImplementation()!;
+      b.tx.execute.mockImplementation(async q => consulta.test(dialect.sqlToQuery(q).sql) ? [{ affectedRows: 0 }] : executar(q));
+      const result = await enriquecerGlosaContratualDemonstrativo(b.db, 7, [item()]);
+      expect(result[0]).toMatchObject({ statusAuditoriaContrato: "indisponivel", classificacaoContrato: "auditoria_indisponivel", valorRecursoSugeridoContrato: 0 });
+      expect(b.committed).toHaveLength(0);
+    });
+  }
+});

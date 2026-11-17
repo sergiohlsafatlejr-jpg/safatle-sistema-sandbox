@@ -61,8 +61,19 @@ export type ItemGlosaDemonstrativo = {
   valorGlosa?: unknown;
 };
 
+type LinhaGlosaContratual = ItemGlosaDemonstrativo & Record<string, unknown> & { id: number };
+
 const TOLERANCIA = new Decimal(0);
 const MAX_MOEDA = new Decimal("9999999999.99");
+
+/** Valida o contêiner e cada linha; valores/identidades seguem o preflight existente. */
+function linhasDoDriver<T extends object = Record<string, unknown>>(resultado: unknown): T[] {
+  if (!Array.isArray(resultado) || resultado.some(linha =>
+    linha === null || typeof linha !== "object" || Array.isArray(linha))) {
+    throw new Error("Linhas contratuais não confirmadas");
+  }
+  return resultado as T[];
+}
 
 function decimalNaoNegativo(valor: unknown): Decimal | undefined {
   if ((typeof valor !== "string" && typeof valor !== "number") || String(valor).trim() === "") return;
@@ -191,10 +202,10 @@ async function compararItens<T extends ItemGlosaDemonstrativo>(
           AND (cc.dataFim >= ${data} OR (cc.dataFim IS NULL AND cc.status IN ('ativo', 'vencendo')))
         ORDER BY cc.id ${bloquear ? sql`FOR UPDATE` : sql``}
       `);
-      const validos = (contratos as any[]).filter(c => {
+      const validos = linhasDoDriver(contratos).filter(c => {
         const inicio = normalizarDataExecucao(c.dataInicio);
         const fim = normalizarDataExecucao(c.dataFim);
-        return inicio && inicio <= data && (fim ? fim >= data : c.dataFim == null && ["ativo", "vencendo"].includes(c.status));
+        return inicio && inicio <= data && (fim ? fim >= data : c.dataFim == null && ["ativo", "vencendo"].some(status => status === c.status));
       });
       base = campos("indeterminado", "indeterminado");
       if (validos.length === 1) {
@@ -207,7 +218,7 @@ async function compararItens<T extends ItemGlosaDemonstrativo>(
             AND codigo = ${codigo} AND DATE(vigenciaInicio) <= ${data}
           ORDER BY id ${bloquear ? sql`FOR UPDATE` : sql``}
         `);
-        const linhas = precos as PrecoAplicavel[];
+        const linhas = linhasDoDriver<PrecoAplicavel>(precos);
         const preco = selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, convenioId, codigo, data);
         // Nenhuma linha e empate/inativo são situações diferentes.
         base = preco ? classificarGlosaContratual(item, preco) :
@@ -335,7 +346,7 @@ export async function aplicarSugestaoContratualDemonstrativo(
         ${filtroCodigoGlosa}
       ORDER BY d.id FOR UPDATE
     `);
-    const linhas = (rows as any[]).map(r => ({ ...r, id: Number(r.id) }));
+    const linhas = linhasDoDriver(rows).map<LinhaGlosaContratual>(r => ({ ...r, id: Number(r.id) }));
     const vistos = new Set<number>();
     // Não inferir identidade pelo primeiro item; nenhum write antes do preflight.
     for (const r of linhas) {
@@ -353,8 +364,8 @@ export async function aplicarSugestaoContratualDemonstrativo(
       glosa_aceita: 0, recurso_ja_enviado: 0, ja_possui_justificativa: 0, alterado_concorrentemente: 0,
     };
     const elegiveis = linhas.filter(r => {
-      if (Number(r.glosaAceita) !== 0 || ["aceitar", "auto_aceitar"].includes(r.classificacaoGlosa)) { ignorados.glosa_aceita++; return false; }
-      if (r.recursoId != null || ![null, undefined, "sem_recurso", "recurso_criado"].includes(r.recursoStatus)) { ignorados.recurso_ja_enviado++; return false; }
+      if (Number(r.glosaAceita) !== 0 || ["aceitar", "auto_aceitar"].some(decisao => decisao === r.classificacaoGlosa)) { ignorados.glosa_aceita++; return false; }
+      if (r.recursoId != null || ![null, undefined, "sem_recurso", "recurso_criado"].some(status => status === r.recursoStatus)) { ignorados.recurso_ja_enviado++; return false; }
       if (String(r.justificativa ?? "").trim() && !parsed.sobrescreverJustificativa) { ignorados.ja_possui_justificativa++; return false; }
       return true;
     });
@@ -386,7 +397,7 @@ export async function aplicarSugestaoContratualDemonstrativo(
         FROM demonstrativo WHERE id = ${r.id} AND estabelecimentoId = ${parsed.estabelecimentoId}
           AND convenio_id = ${r.convenioId} FOR UPDATE
       `);
-      const confirmados = readback as any[];
+      const confirmados = linhasDoDriver(readback);
       const confirmado = confirmados[0];
       if (confirmados.length !== 1 || !confirmado ||
           !decimalNaoNegativo(confirmado.valorRecurso)?.eq(valor) || confirmado.justificativa !== texto ||
