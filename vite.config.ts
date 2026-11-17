@@ -5,9 +5,10 @@ import fs from "node:fs";
 import path from "path";
 import { defineConfig } from "vite";
 import { vitePluginManusRuntime } from "vite-plugin-manus-runtime";
+import { protegerRuntimePainelTv } from "./scripts/painelTvRuntime";
 
 
-const plugins = [react(), tailwindcss(), jsxLocPlugin(), vitePluginManusRuntime()];
+const plugins = [react(), tailwindcss(), jsxLocPlugin(), protegerRuntimePainelTv(vitePluginManusRuntime())];
 
 export default defineConfig({
   plugins,

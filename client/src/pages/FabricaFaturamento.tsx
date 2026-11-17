@@ -1,6 +1,7 @@
 import { useState, useMemo, useRef, useEffect } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
 import EsteiraAmbulatorialPanel from "@/components/EsteiraAmbulatorialPanel";
+import { useAuth } from "@/_core/hooks/useAuth";
 
 import { FabricaBuscaBancoState } from "@/lib/fabricaBuscaBancoState";
 
@@ -198,6 +199,7 @@ function formatDateStr(d: string | Date | null | undefined) {
 }
 
 export default function FabricaFaturamento() {
+  const { user } = useAuth();
   const [, setLocation] = useLocation();
   const searchString = useSearch();
   const urlParams = new URLSearchParams(searchString);
@@ -922,6 +924,8 @@ export default function FabricaFaturamento() {
         <FabricaPainelTvModal
           open={painelTvOpen}
           onClose={() => setPainelTvOpen(false)}
+          isAdmin={user?.role === "admin"}
+          hospitalEstabelecimentoId={hospitalRelatorioFiltro !== "todos" ? Number(hospitalRelatorioFiltro) : undefined}
           competencia={competenciaRelatorio}
           hospitalNomeFiltro={
             hospitalRelatorioFiltro !== "todos"
