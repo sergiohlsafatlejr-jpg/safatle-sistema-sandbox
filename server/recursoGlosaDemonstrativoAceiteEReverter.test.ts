@@ -11,11 +11,15 @@ const mocks = vi.hoisted(() => ({
   selectResult: [] as any[],
   insertValues: vi.fn(),
   llm: vi.fn(),
+  permissao: vi.fn(),
+  convenio: vi.fn(),
 }));
 
 vi.mock("./db", () => ({
   getDb: mocks.getDb,
   getRawPool: mocks.rawPool,
+  verificarPermissaoEstabelecimento: mocks.permissao,
+  getConvenioById: mocks.convenio,
 }));
 
 vi.mock("./_core/llm", () => ({
@@ -75,6 +79,8 @@ describe("Recurso Glosa Demonstrativo - Reverter Aceite, Cabeçalho Vlr Aceita e
     vi.clearAllMocks();
     mocks.selectResult = [];
     mocks.insertValues.mockResolvedValue([{ insertId: 101 }]);
+    mocks.permissao.mockResolvedValue(true);
+    mocks.convenio.mockImplementation(async id => ({ id, estabelecimentoId: 7 }));
     mocks.execute.mockResolvedValue([{ affectedRows: 1 }]);
     mocks.getDb.mockResolvedValue({
       execute: mocks.execute,
@@ -447,6 +453,10 @@ describe("Recurso Glosa Demonstrativo - Reverter Aceite, Cabeçalho Vlr Aceita e
       expect(demoSql).toContain("classificacao_glosa = 'aceitar'");
       expect(demoSql).toContain("motivo_aceite = COALESCE(NULLIF(TRIM(motivo_aceite), ''), 'Glosa contratual')");
       expect(demoSql).toContain("valor_recurso = 0");
+      expect(mocks.permissao).toHaveBeenCalledWith(42, 7, "editar");
+      expect(demoSql).toContain("AND estabelecimentoId = 7");
+      expect(demoSql).toContain("AND convenio_id = 12");
+      expect(demoSql).toContain("WHEN recurso_id IS NOT NULL THEN recurso_status");
     });
   });
 

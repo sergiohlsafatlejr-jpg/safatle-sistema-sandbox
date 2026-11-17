@@ -207,6 +207,7 @@ describe("contratos de filtros das rotas Recurso Glosa Demonstrativo", () => {
       estabelecimentoId: 7,
       guia: "273757970",
       userId: 1,
+      recebimentoIds: [11, 12],
     });
     expect(res.itensMarcados).toBe(2);
   });
@@ -246,6 +247,7 @@ describe("contratos de filtros das rotas Recurso Glosa Demonstrativo", () => {
       estabelecimentoId: 7,
       guia: "273757970",
       userId: 1,
+      recebimentoIds: [501],
     });
   });
 

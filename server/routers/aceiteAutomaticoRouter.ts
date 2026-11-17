@@ -2,7 +2,8 @@ import { router, protectedProcedure } from "../_core/trpc";
 import { z } from "zod";
 import { getDb } from "../db";
 import { glosasAceiteAutomatico } from "../../drizzle/schema";
-import { eq, and, sql } from "drizzle-orm";
+import { eq, and, or, isNull, sql } from "drizzle-orm";
+import { exigirAcessoEstabelecimento, exigirConvenioDoEstabelecimento } from "../recursoGlosaPermissions";
 
 export const aceiteAutomaticoRouter = router({
   // Listar todos os padrões de aceite automático
@@ -142,18 +143,44 @@ export const aceiteAutomaticoRouter = router({
   // Aplicar padrões nos dados existentes (demonstrativo + recebimentos_excel)
   aplicarNosExistentes: protectedProcedure
     .input(z.object({
-      convenioId: z.number().optional(),
-      estabelecimentoId: z.number().optional(),
-    }).optional())
+      convenioId: z.number().int().positive().optional(),
+      // Preserva o tipo do consumidor que pode estar sem hospital selecionado,
+      // mas nunca permite executar essa entrada: a validação é obrigatória.
+      estabelecimentoId: z.number().int().positive().optional(),
+    }).refine(input => input.estabelecimentoId !== undefined, {
+      message: "Selecione um estabelecimento para aplicar aceite automático",
+      path: ["estabelecimentoId"],
+    }))
     .mutation(async ({ input, ctx }) => {
+      // O único proprietário efetivo é o hospital confirmado. Regras globais
+      // não autorizam aplicar a outros hospitais; visualizar nunca basta.
+      const estabelecimentoId = z.number().int().positive().parse(input.estabelecimentoId);
+      await exigirAcessoEstabelecimento(ctx.user.id, estabelecimentoId, "editar");
+      if (input.convenioId !== undefined) {
+        await exigirConvenioDoEstabelecimento(ctx.user.id, input.convenioId, estabelecimentoId, "editar");
+      }
       const db = await getDb();
       if (!db) throw new Error("Database not available");
       
-      // Buscar todos os padrões ativos
-      const padroes = await db
+      const regras = await db
         .select()
         .from(glosasAceiteAutomatico)
-        .where(eq(glosasAceiteAutomatico.ativo, "sim"));
+        .where(and(
+          eq(glosasAceiteAutomatico.ativo, "sim"),
+          or(eq(glosasAceiteAutomatico.estabelecimentoId, estabelecimentoId), isNull(glosasAceiteAutomatico.estabelecimentoId)),
+        ));
+
+      const padroes = regras.filter(padrao => padrao.estabelecimentoId === null || padrao.estabelecimentoId === estabelecimentoId);
+      // Preflight completo: um vínculo inválido/negado não pode ser descoberto
+      // somente depois de aplicar uma regra anterior.
+      for (const padrao of padroes) {
+        if (padrao.convenioId !== null) {
+          if (!Number.isSafeInteger(padrao.convenioId) || padrao.convenioId <= 0) {
+            throw new Error("Convênio do padrão de aceite inválido");
+          }
+          await exigirConvenioDoEstabelecimento(ctx.user.id, padrao.convenioId, estabelecimentoId, "editar");
+        }
+      }
       
       if (padroes.length === 0) {
         return { success: true, totalAfetados: 0, message: "Nenhum padrão de aceite automático cadastrado." };
@@ -163,9 +190,12 @@ export const aceiteAutomaticoRouter = router({
       let totalAfetados = 0;
       
       for (const padrao of padroes) {
-        // Construir condições para o UPDATE
-        let condicoesDemonstrativo = `codigo_glosa = '${padrao.codigoGlosa.replace(/'/g, "''")}'`;
-        let condicoesExcel = `codigo_glosa = '${padrao.codigoGlosa.replace(/'/g, "''")}'`;
+        // Escopo obrigatório também no SQL; origens sem convênio canônico
+        // compatível ficam fora do efeito, inclusive nas regras globais.
+        let condicoesDemonstrativo = `codigo_glosa = '${padrao.codigoGlosa.replace(/'/g, "''")}' AND estabelecimentoId = ${estabelecimentoId}
+          AND EXISTS (SELECT 1 FROM convenios c WHERE c.id = demonstrativo.convenio_id AND (c.estabelecimentoId IS NULL OR c.estabelecimentoId = ${estabelecimentoId}))`;
+        let condicoesExcel = `codigo_glosa = '${padrao.codigoGlosa.replace(/'/g, "''")}' AND estabelecimentoId = ${estabelecimentoId}
+          AND EXISTS (SELECT 1 FROM convenios c WHERE c.id = recebimentos_excel.convenioId AND (c.estabelecimentoId IS NULL OR c.estabelecimentoId = ${estabelecimentoId}))`;
         
         // Filtro por convênio do padrão
         if (padrao.convenioId) {
@@ -173,20 +203,10 @@ export const aceiteAutomaticoRouter = router({
           condicoesExcel += ` AND convenioId = ${padrao.convenioId}`;
         }
         
-        // Filtro por estabelecimento do padrão
-        if (padrao.estabelecimentoId) {
-          condicoesDemonstrativo += ` AND estabelecimentoId = ${padrao.estabelecimentoId}`;
-          condicoesExcel += ` AND estabelecimentoId = ${padrao.estabelecimentoId}`;
-        }
-        
         // Filtro adicional do input
-        if (input?.convenioId) {
+        if (input.convenioId) {
           condicoesDemonstrativo += ` AND convenio_id = ${input.convenioId}`;
           condicoesExcel += ` AND convenioId = ${input.convenioId}`;
-        }
-        if (input?.estabelecimentoId) {
-          condicoesDemonstrativo += ` AND estabelecimentoId = ${input.estabelecimentoId}`;
-          condicoesExcel += ` AND estabelecimentoId = ${input.estabelecimentoId}`;
         }
         
         // Aplicar na tabela demonstrativo (apenas onde glosa_aceita não está marcada e tem glosa)
@@ -212,7 +232,7 @@ export const aceiteAutomaticoRouter = router({
         const sqlExcel = `
           UPDATE recebimentos_excel 
           SET glosa_aceita = 1, 
-              glosa_aceita_por = '${usuario.replace(/'/g, "''")} (Auto: ${padrao.codigoGlosa})', 
+              glosa_aceita_por = '${usuario.replace(/'/g, "''")} (Auto: ${padrao.codigoGlosa.replace(/'/g, "''")})',
               glosa_aceita_em = NOW(),
               valor_recurso = 0,
               status_recurso_item = 'aceita'

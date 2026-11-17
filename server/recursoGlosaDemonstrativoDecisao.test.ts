@@ -117,8 +117,11 @@ describe("predicado coeso em lista/COUNT/KPIs e três detalhes", () => {
         expect(text).toContain("LIKE '%O''X%'");
         if (decisaoAnalise) expect(text).toContain(`AND d.classificacao_glosa = '${decisaoAnalise}'`);
         else expect(text).not.toContain("AND d.classificacao_glosa");
-        // O join operacional legado não é identidade da decisão nem foi deduplicado.
-        expect(text).toContain("LEFT JOIN recursosGlosa rg_d ON rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item AND rg_d.estabelecimentoId = d.estabelecimentoId");
+        // DEM-02: vínculo explícito evita multiplicar origens e exige a mesma identidade.
+        expect(text).toContain("LEFT JOIN recursosGlosa rg_d ON rg_d.id = d.recurso_id");
+        expect(text).toContain("rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item");
+        expect(text).toContain("rg_d.estabelecimentoId = d.estabelecimentoId AND rg_d.convenioId = d.convenio_id");
+        expect(text).toContain("rg_d.status <> 'cancelado'");
         expect(text).not.toContain("classificacaoGlosa =");
       }
     });

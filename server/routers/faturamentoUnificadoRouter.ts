@@ -969,6 +969,7 @@ export const faturamentoUnificadoRouter = router({
           estabelecimentoId: input.estabelecimentoId,
           guia: input.guia,
           userId: ctx.user.id,
+          recebimentoIds: [input.recebimentoId],
         });
       }
       return result;
@@ -997,6 +998,7 @@ export const faturamentoUnificadoRouter = router({
           estabelecimentoId: input.estabelecimentoId,
           guia: input.guia,
           userId: ctx.user.id,
+          recebimentoIds: [input.recebimentoId],
         });
       }
       return result;
@@ -1023,6 +1025,7 @@ export const faturamentoUnificadoRouter = router({
           estabelecimentoId: input.estabelecimentoId,
           guia: input.guia,
           userId: ctx.user.id,
+          recebimentoIds: input.items.map(item => item.id),
         });
       }
       return result;
@@ -1053,6 +1056,7 @@ export const faturamentoUnificadoRouter = router({
           estabelecimentoId: input.estabelecimentoId,
           guia: input.guia,
           userId: ctx.user.id,
+          recebimentoIds: input.recebimentoIds,
         });
       }
       return result;

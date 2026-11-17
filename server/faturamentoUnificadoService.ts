@@ -5188,7 +5188,10 @@ export async function itensGlosadosDemonstrativo(params: {
       d.tipo_lancamento as tipo
     FROM demonstrativo d
     LEFT JOIN convenios c ON c.id = d.convenio_id
-    LEFT JOIN recursosGlosa rg_d ON rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item AND rg_d.estabelecimentoId = d.estabelecimentoId
+    LEFT JOIN recursosGlosa rg_d ON rg_d.id = d.recurso_id
+      AND rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item
+      AND rg_d.estabelecimentoId = d.estabelecimentoId AND rg_d.convenioId = d.convenio_id
+      AND rg_d.status <> 'cancelado'
     ${whereDemo}
   )`;
 
@@ -6203,136 +6206,162 @@ export async function verificarGuiaFinalizadaECriarRecursos(params: {
   guia: string;
   userId: number;
   convenioId?: number;
+  recebimentoIds?: number[];
 }) {
+  const naoFinalizada = { finalizada: false, recursosCriados: 0 };
+  const estabelecimentoId = exigirIdPositivoDemonstrativo(params.estabelecimentoId, "estabelecimentoId");
+  const userId = exigirIdPositivoDemonstrativo(params.userId, "userId");
+  // Guia informada pelo cliente não é uma origem. A finalização exige pelo
+  // menos um ID efetivamente selecionado no hospital e na guia consultados.
+  if (!params.guia?.trim() || !params.recebimentoIds?.length) return naoFinalizada;
+  const origemIds = [...new Set(params.recebimentoIds.map(id => exigirIdPositivoDemonstrativo(id, "recebimentoId")))];
+  if (params.convenioId !== undefined) exigirIdPositivoDemonstrativo(params.convenioId, "convenioId");
+  const guiaEsc = params.guia.replace(/\\/g, "\\\\").replace(/'/g, "''");
   const db = await getDb();
-  if (!db) return { finalizada: false, recursosCriados: 0 };
+  if (!db) return naoFinalizada;
 
-  const { estabelecimentoId, guia, userId, convenioId } = params;
-  const guiaEsc = guia.replace(/'/g, "''");
-
-  // 1. Buscar todos os itens glosados da guia (demonstrativo + recebimentos_excel)
-  const [rows] = await db.execute(sql.raw(`
-    SELECT * FROM (
-      SELECT 
-        d.id, 'demo' as fonte,
-        d.numero_guia as guia,
-        d.codigo_item as codigoItem,
-        d.descricao_item as descricaoItem,
-        d.nome_beneficiario as paciente,
-        d.convenio_id as convenioId,
-        COALESCE(d.valor_glosa, 0) as valorGlosa,
-        COALESCE(d.valor_recurso, 0) as valorRecurso,
-        d.justificativa_recurso as justificativa,
-        CASE WHEN ${ACEITE_DEMONSTRATIVO_SQL('d')} THEN 1 ELSE 0 END as glosaAceita,
-        d.codigo_glosa as codigoGlosa,
-        d.erro_tiss as erroTiss
+  // Serialização local por origens e atomicidade de INSERT + vínculo. Não é
+  // uma constraint de unicidade distribuída nem reconciliação de dados legados.
+  return db.transaction(async tx => {
+    const [rows] = await tx.execute(sql.raw(`
+      SELECT d.id, 'demo' as fonte, d.numero_guia as guia,
+             d.codigo_item as codigoItem, d.descricao_item as descricaoItem,
+             d.nome_beneficiario as paciente, d.convenio_id as convenioId,
+             c.id as convenioCanonicoId, c.estabelecimentoId as convenioEstabelecimentoId,
+             COALESCE(d.valor_glosa, 0) as valorGlosa, d.valor_recurso as valorRecurso,
+             d.justificativa_recurso as justificativa,
+             CASE WHEN ${ACEITE_DEMONSTRATIVO_SQL('d')} THEN 1 ELSE 0 END as glosaAceita,
+             d.codigo_glosa as codigoGlosa, d.erro_tiss as erroTiss, d.recurso_id as recursoId
       FROM demonstrativo d
-      WHERE d.estabelecimentoId = ${estabelecimentoId} 
-        AND d.numero_guia = '${guiaEsc}' 
-        AND d.valor_glosa > 0
-    ) unified
-  `));
-
-  const itens = rows as any[];
-  if (itens.length === 0) return { finalizada: false, recursosCriados: 0 };
-
-  // 2. Verificar se TODOS os itens estão decididos (aceitos ou com justificativa)
-  const itensPendentes = itens.filter(
-    (item: any) => !item.glosaAceita && (!item.justificativa || item.justificativa.trim() === '')
-  );
-
-  if (itensPendentes.length > 0) {
-    return { finalizada: false, recursosCriados: 0 };
-  }
-
-  // 3. A guia está finalizada! Criar registros na tabela recursosGlosa para itens recursados
-  const itensRecursados = itens.filter(
-    (item: any) => !item.glosaAceita && item.justificativa && item.justificativa.trim() !== ''
-  );
-
-  if (itensRecursados.length === 0) {
-    return { finalizada: true, recursosCriados: 0 };
-  }
-
-  // 4. Verificar quais itens já têm recurso criado (evitar duplicatas)
-  const [guiaRecursos] = await db.execute(sql.raw(`
-    SELECT codigoProcedimento FROM recursosGlosa 
-    WHERE guiaNumero = '${guiaEsc}' 
-      AND estabelecimentoId = ${estabelecimentoId}
-      AND status NOT IN ('cancelado')
-  `));
-  const recursosExistentes = new Set((guiaRecursos as any[]).map((r: any) => r.codigoProcedimento));
-
-  let recursosCriados = 0;
-  const convId = convenioId || (itensRecursados[0]?.convenioId ? Number(itensRecursados[0].convenioId) : null);
-
-  for (const item of itensRecursados) {
-    // Pular se já existe recurso para este item nesta guia
-    if (recursosExistentes.has(item.codigoItem)) continue;
-
-    const motivoGlosa = item.erroTiss || item.codigoGlosa || '';
-    const valorGlosado = Number(item.valorGlosa) || 0;
-    const valorRecurso = Number(item.valorRecurso) || valorGlosado;
-
-    await db.execute(sql.raw(`
-      INSERT INTO recursosGlosa (
-        convenioId, estabelecimentoId, userId,
-        codigoProcedimento, descricaoProcedimento, guiaNumero, pacienteNome,
-        valorCobrado, valorGlosado,
-        motivoGlosaConvenio, justificativaRecurso,
-        status, prioridade, createdAt, updatedAt
-      ) VALUES (
-        ${convId || 'NULL'}, ${estabelecimentoId}, ${userId},
-        '${(item.codigoItem || '').replace(/'/g, "''")}',
-        '${(item.descricaoItem || '').replace(/'/g, "''")}',
-        '${guiaEsc}',
-        '${(item.paciente || '').replace(/'/g, "''")}',
-        ${valorRecurso}, ${valorGlosado},
-        '${motivoGlosa.replace(/'/g, "''")}',
-        '${item.justificativa.replace(/'/g, "''")}',
-        'pendente_envio', 'media', NOW(), NOW()
-      )
+      LEFT JOIN convenios c ON c.id = d.convenio_id
+      WHERE d.estabelecimentoId = ${estabelecimentoId}
+        AND d.numero_guia = '${guiaEsc}' AND d.valor_glosa > 0
+      ORDER BY d.id
+      FOR UPDATE
     `));
-  recursosCriados++;
-    recursosExistentes.add(item.codigoItem);
-  }
+    const itens = rows as any[];
+    if (!itens.length || !origemIds.every(id => itens.some(item => Number(item.id) === id))) return naoFinalizada;
 
-  // 5. Atualizar recurso_status no demonstrativo para itens recursados
-  if (recursosCriados > 0) {
-    const idsRecursados = itensRecursados
-      .filter((item: any) => item.fonte === 'demo')
-      .map((item: any) => item.id);
-    
-    if (idsRecursados.length > 0) {
-      await db.execute(sql.raw(`
-        UPDATE demonstrativo 
-        SET recurso_status = 'recurso_criado',
-            classificacao_glosa = 'recursar'
-        WHERE id IN (${idsRecursados.join(',')})
-          AND estabelecimentoId = ${estabelecimentoId}
-      `));
+    const aceito = (item: any) => item.glosaAceita === true || Number(item.glosaAceita) === 1;
+    const identidade = (convenioId: number, codigo: string) => JSON.stringify([convenioId, codigo]);
+    const grupos = new Map<string, any[]>();
+    const idsVistos = new Set<number>();
+    // Preflight de TODAS as origens antes de qualquer INSERT/UPDATE.
+    for (const item of itens) {
+      const id = Number(item.id);
+      const convId = Number(item.convenioId);
+      const dono = item.convenioEstabelecimentoId;
+      if (!Number.isSafeInteger(id) || id <= 0 || idsVistos.has(id) ||
+          !Number.isSafeInteger(convId) || convId <= 0 || Number(item.convenioCanonicoId) !== convId ||
+          (dono != null && Number(dono) !== estabelecimentoId) ||
+          (params.convenioId !== undefined && convId !== params.convenioId) ||
+          typeof item.codigoItem !== 'string' || !item.codigoItem.trim()) return naoFinalizada;
+      idsVistos.add(id);
+      item.convenioId = convId;
+      const key = identidade(convId, item.codigoItem);
+      grupos.set(key, [...(grupos.get(key) || []), item]);
+      if (!aceito(item) && (typeof item.justificativa !== 'string' || !item.justificativa.trim())) return naoFinalizada;
     }
-  }
+    const itensRecursados = itens.filter(item => !aceito(item));
+    if (!itensRecursados.length) return { finalizada: true, recursosCriados: 0 };
 
-  // 6. Atualizar itens aceitos com recurso_status = 'sem_recurso' e classificacao = 'aceitar'
-  const itensAceitos = itens.filter((item: any) => item.glosaAceita);
-  if (itensAceitos.length > 0) {
-    const idsAceitos = itensAceitos
-      .filter((item: any) => item.fonte === 'demo')
-      .map((item: any) => item.id);
-    
-    if (idsAceitos.length > 0) {
-      await db.execute(sql.raw(`
-        UPDATE demonstrativo 
-        SET classificacao_glosa = 'aceitar'
-        WHERE id IN (${idsAceitos.join(',')})
-          AND estabelecimentoId = ${estabelecimentoId}
-          AND classificacao_glosa = 'pendente'
-      `));
+    const convIds = [...new Set(itens.map(item => item.convenioId))];
+    const [existentes] = await tx.execute(sql.raw(`
+      SELECT id, convenioId, codigoProcedimento, status,
+             (SELECT COUNT(*) FROM demonstrativo origem
+              WHERE origem.recurso_id = recursosGlosa.id AND origem.estabelecimentoId = ${estabelecimentoId}) as quantidadeOrigens,
+             (SELECT MIN(origem.id) FROM demonstrativo origem
+              WHERE origem.recurso_id = recursosGlosa.id AND origem.estabelecimentoId = ${estabelecimentoId}) as origemId
+      FROM recursosGlosa
+      WHERE guiaNumero = '${guiaEsc}' AND estabelecimentoId = ${estabelecimentoId}
+        AND convenioId IN (${convIds.join(',')}) AND status <> 'cancelado'
+      ORDER BY id FOR UPDATE
+    `));
+    const recursos = existentes as any[];
+    const porId = new Map(recursos.map(recurso => [Number(recurso.id), recurso]));
+    const usados = new Set<number>();
+    // Um vínculo existente tem prioridade, mas nunca sobrevive a conflito de
+    // hospital/guia (SQL), convênio/código ou compartilhamento entre origens.
+    for (const item of itens) {
+      if (item.recursoId == null) continue;
+      const recursoId = Number(item.recursoId);
+      const recurso = porId.get(recursoId);
+      if (!Number.isSafeInteger(recursoId) || recursoId <= 0 || !recurso || usados.has(recursoId) ||
+          Number(recurso.convenioId) !== item.convenioId || recurso.codigoProcedimento !== item.codigoItem) return naoFinalizada;
+      if (Number(recurso.quantidadeOrigens) !== 1 || Number(recurso.origemId) !== Number(item.id)) return naoFinalizada;
+      usados.add(recursoId);
     }
-  }
 
-  return { finalizada: true, recursosCriados };
+    const plano: Array<{ item: any; recursoId?: number }> = [];
+    for (const [key, origens] of grupos) {
+      const semVinculo = origens.filter(item => !aceito(item) && item.recursoId == null);
+      if (!semVinculo.length) continue;
+      const candidatos = recursos.filter(recurso => !usados.has(Number(recurso.id)) &&
+        identidade(Number(recurso.convenioId), recurso.codigoProcedimento) === key);
+      // Legado sem origem explícita: somente 1:1 é associável. Não adivinhar
+      // qual repetição legítima gerou um recurso nem suprimir multiplicidade.
+      if (candidatos.some(recurso => Number(recurso.quantidadeOrigens) !== 0)) return naoFinalizada;
+      if (candidatos.length && (origens.length !== 1 || candidatos.length !== 1)) return naoFinalizada;
+      if (candidatos.length) {
+        const recursoId = Number(candidatos[0].id);
+        if (!Number.isSafeInteger(recursoId) || recursoId <= 0) return naoFinalizada;
+        usados.add(recursoId);
+        plano.push({ item: semVinculo[0], recursoId });
+      } else {
+        for (const item of semVinculo) plano.push({ item });
+      }
+    }
+    // Validar valores de todo o plano antes das escritas. Manter o fallback
+    // operacional legado para recurso não aceito; aceite continua excluído.
+    for (const { item } of plano) {
+      const valorGlosado = Number(item.valorGlosa) || 0;
+      const valorRecurso = Number(item.valorRecurso) || valorGlosado;
+      if (!Number.isFinite(valorGlosado) || valorGlosado <= 0 || !Number.isFinite(valorRecurso) || valorRecurso < 0) return naoFinalizada;
+    }
+
+    const escapar = (valor: unknown) => String(valor ?? '').replace(/\\/g, "\\\\").replace(/'/g, "''");
+    let recursosCriados = 0;
+    for (const entrada of plano) {
+      const { item } = entrada;
+      let recursoId = entrada.recursoId;
+      if (recursoId === undefined) {
+        const valorGlosado = Number(item.valorGlosa) || 0;
+        const valorRecurso = Number(item.valorRecurso) || valorGlosado;
+        const [result] = await tx.execute(sql.raw(`
+          INSERT INTO recursosGlosa (
+            convenioId, estabelecimentoId, userId,
+            codigoProcedimento, descricaoProcedimento, guiaNumero, pacienteNome,
+            valorCobrado, valorGlosado, motivoGlosaConvenio, justificativaRecurso,
+            status, prioridade, createdAt, updatedAt
+          ) VALUES (
+            ${item.convenioId}, ${estabelecimentoId}, ${userId},
+            '${escapar(item.codigoItem)}', '${escapar(item.descricaoItem)}', '${guiaEsc}', '${escapar(item.paciente)}',
+            ${valorRecurso}, ${valorGlosado}, '${escapar(item.erroTiss || item.codigoGlosa)}', '${escapar(item.justificativa)}',
+            'pendente_envio', 'media', NOW(), NOW()
+          )
+        `));
+        recursoId = Number((result as { insertId?: unknown }).insertId);
+        if (!Number.isSafeInteger(recursoId) || recursoId <= 0) throw new Error("Identidade de recurso não confirmada; finalização revertida");
+        recursosCriados++;
+      }
+      const [vinculo] = await tx.execute(sql.raw(`
+        UPDATE demonstrativo
+        SET recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status
+              WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status
+              ELSE 'recurso_criado' END,
+            classificacao_glosa = 'recursar', recurso_id = ${recursoId}
+        WHERE id = ${Number(item.id)} AND estabelecimentoId = ${estabelecimentoId}
+          AND numero_guia = '${guiaEsc}' AND convenio_id = ${item.convenioId}
+          AND recurso_id IS NULL
+      `));
+      if (Number((vinculo as { affectedRows?: unknown }).affectedRows) !== 1) {
+        throw new Error("Vínculo de origem não confirmado; finalização revertida");
+      }
+    }
+    // Não sobrescrever flags, zero, justificativas ou andamento de origens já
+    // vinculadas/aceitas. As mutações de decisão continuam responsáveis por elas.
+    return { finalizada: true, recursosCriados };
+  });
 }
 
 
