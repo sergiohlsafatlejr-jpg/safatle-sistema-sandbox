@@ -506,11 +506,23 @@ export async function executarBuscaRetornoRecursoRpa(
     }));
 
     verificarCancelamento();
+    const nomesManifesto = resultadoPython.itens.map(item => item.arquivoXml);
+    const arquivosDeclarados = resultadoPython.arquivos;
+    const manifestoCompleto = arquivosDeclarados.length === resultadoPython.arquivosCaminhos.length &&
+      nomesManifesto.length === arquivosDeclarados.length &&
+      new Set(arquivosDeclarados).size === arquivosDeclarados.length &&
+      new Set(nomesManifesto).size === nomesManifesto.length &&
+      arquivosDeclarados.every((nome, idx) =>
+        /^[A-Za-z0-9._-]+\.xml$/i.test(nome) && nomesManifesto.includes(nome) &&
+        path.resolve(outputDirReal, nome) === resultadoPython.arquivosCaminhos[idx]);
     const utilizavel = resultadoPython.ok === true &&
       (resultadoPython.status === "sucesso" || resultadoPython.status === "sem_dados") &&
+      manifestoCompleto &&
       !(Number(resultadoPython.metricas.erros) > 0) &&
       !(resultadoPython.status === "sem_dados" && resultadoPython.arquivosCaminhos.length > 0);
-    const mensagemPythonSegura = utilizavel ? "Execução RPA concluída." : "Falha na execução do worker RPA.";
+    const mensagemPythonSegura = utilizavel ? "Execução RPA concluída." :
+      !manifestoCompleto ? "Manifesto de retorno ausente, ambíguo ou divergente dos arquivos." :
+        "Falha na execução do worker RPA.";
 
     if (credencialRow) {
       verificarCancelamento();
@@ -602,16 +614,14 @@ export async function executarBuscaRetornoRecursoRpa(
           doc.registroAns === String(credencialRow?.registroAns || convenio.registroAns || "").trim() &&
           doc.codigoPrestador === String(credencialRow?.codigoPrestadorOperadora || "").trim();
         if (!identidadeValida(documento)) throw new Error("Identidade documental divergente.");
-        if (portal === "CASSI") {
-          const manifestos = resultadoPython.itens.filter(item => item.arquivoXml === nomeArquivo);
-          if (manifestos.length !== 1) throw new Error("Manifesto ausente ou ambiguo.");
-          const manifesto = manifestos[0];
-          if (!protocolosConsulta.includes(String(manifesto.protocoloPagamento)) ||
-              manifesto.protocoloRecurso !== documento.protocoloRecurso ||
-              manifesto.revisao !== documento.protocoloRecurso ||
-              manifesto.sha256 !== createHash("sha256").update(buffer).digest("hex")) {
-            throw new Error("Correlacao semantica divergente.");
-          }
+        const manifestos = resultadoPython.itens.filter(item => item.arquivoXml === nomeArquivo);
+        if (manifestos.length !== 1) throw new Error("Manifesto ausente ou ambiguo.");
+        const manifesto = manifestos[0];
+        if ((portal === "CASSI" && !protocolosConsulta.includes(String(manifesto.protocoloPagamento))) ||
+            manifesto.protocoloRecurso !== documento.protocoloRecurso ||
+            manifesto.revisao !== documento.protocoloRecurso ||
+            manifesto.sha256 !== createHash("sha256").update(buffer).digest("hex")) {
+          throw new Error("Correlacao semantica divergente.");
         }
         const conteudoBase64 = buffer.toString("base64");
 

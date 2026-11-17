@@ -53,6 +53,20 @@ vi.mock("../syncDemonstrativo", () => ({
 vi.mock("../db", async () => {
   const atual = await vi.importActual<typeof import("../db")>("../db");
   const drizzleDbMock = {
+    transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>): Promise<unknown> => callback(drizzleDbMock)),
+    insert: (table: unknown) => ({
+      values: async (payload: Record<string, unknown> | unknown[]) => {
+        if (table === arquivos) {
+          const arquivo = await createArquivoMock(payload);
+          return [{ insertId: arquivo.id, affectedRows: 1 }];
+        }
+        if (table === recebimentoTiss) {
+          const count = await insertRecebimentoTissMock(payload);
+          return [{ affectedRows: count }];
+        }
+        throw new Error("Tabela inesperada na transacao sintetica TISS");
+      },
+    }),
     select: () => ({
       from: (table: unknown) => {
         const resolver = () => {
@@ -218,7 +232,10 @@ describe("processarArquivoRpa (modo XML TISS)", () => {
       "application/xml"
     );
     expect(insertRecebimentoTissMock).toHaveBeenCalledTimes(1);
-    expect(syncDemonstrativoByArquivoMock).toHaveBeenCalledWith(901, "xml");
+    expect(syncDemonstrativoByArquivoMock).toHaveBeenCalledWith(901, "xml", {
+      database: expect.objectContaining({ transaction: expect.any(Function), insert: expect.any(Function) }),
+      contexto: undefined,
+    });
     expect(mockState.updatesArquivo.at(-1)).toMatchObject({ status: "processado" });
   });
 

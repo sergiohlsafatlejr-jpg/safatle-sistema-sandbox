@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 from pathlib import Path
 import re
 from typing import Any
@@ -27,6 +28,7 @@ from bradesco_portal_comum import (
     selecionar_opcao_codigo_numerico,
 )
 import rpa_runtime
+from cassi_recurso import validar_xml_cassi_bytes
 
 JS_EXTRAIR_ESTADO_FRAME = """() => {
     const msgEl = Array.from(document.querySelectorAll('td.portaltexto11 strong, strong'))
@@ -54,11 +56,17 @@ JS_EXTRAIR_ESTADO_FRAME = """() => {
         const btn = tds[2].querySelector("input[type='button'], button, a");
         let versao = '';
         let seqDemo = '';
+        let revisao = '';
         if (btn) {
             versao = ((btn.value || '') + ' ' + (btn.innerText || '')).trim();
             const onclick = btn.getAttribute('onclick') || '';
             const m = onclick.match(/seqDemonstrativo=(\\d+)/);
             if (m) seqDemo = m[1];
+            // seqDemonstrativo e versao de XML nao comprovam revisao do recurso.
+            const campo = btn.form && tr.contains(btn.form)
+                ? btn.form.elements.namedItem('numeroProtocoloRevisao') : null;
+            const mr = onclick.match(/[?&]numeroProtocoloRevisao=(\\d+)(?:[&'"\\s)]|$)/);
+            revisao = String(campo?.value || (mr ? mr[1] : '')).trim();
             btn.setAttribute('data-robo-xml', String(idx));
         }
         linhas.push({
@@ -67,6 +75,7 @@ JS_EXTRAIR_ESTADO_FRAME = """() => {
             data_envio: dataEnvio,
             versao: versao,
             seq_demo: seqDemo,
+            revisao: revisao,
         });
         idx++;
     });
@@ -218,18 +227,17 @@ async def baixar_item_recurso(
     if fr is None:
         raise RuntimeError("Frame do Demonstrativo de Recurso nao encontrado.")
     estado = await extrair_estado_frame(fr)
-    alvo = next(
-        (
+    alvos = [
             l
             for l in estado["linhas"]
             if l["protocolo"] == linha["protocolo"]
-            and (not linha.get("seq_demo") or l.get("seq_demo") == linha.get("seq_demo"))
-            and l["versao"]
-        ),
-        None,
-    )
-    if alvo is None:
-        raise RuntimeError(f"Botao de versao XML do protocolo {linha['protocolo']} nao encontrado.")
+            and l.get("seq_demo") == linha.get("seq_demo")
+            and l.get("revisao") == linha.get("revisao")
+            and l.get("versao") == linha.get("versao")
+    ]
+    if len(alvos) != 1 or not linha.get("revisao") or not linha.get("versao"):
+        raise RuntimeError("Selecao de recurso/revisao XML ausente ou ambigua.")
+    alvo = alvos[0]
 
     botao = fr.locator(f'[data-robo-xml="{alvo["idx"]}"]')
     capt.limpar()
@@ -240,6 +248,27 @@ async def baixar_item_recurso(
     sulfixo = f"_{seq_demo}" if seq_demo else ""
     prefixo = rpa_runtime.sanitizar_nome_arquivo(f"{codigo}_{op_val}_{protocolo}{sulfixo}")
     return await capt.salvar(destino, prefixo)
+
+
+def manifesto_recurso_bradesco(caminhos: list[Path], destino: Path, linha: dict[str, Any],
+                               cred: dict[str, Any]) -> dict[str, str]:
+    """Uma selecao deve comprovar exatamente um recibo, nunca inferido do filename."""
+    if len(caminhos) != 1:
+        raise ValueError("Recurso exige exatamente um XML correlacionado.")
+    arq = caminhos[0]
+    if (arq.is_symlink() or arq.resolve() != arq or arq.parent != destino
+            or not arq.is_file() or arq.suffix.lower() != ".xml"
+            or arq.stat().st_size > rpa_runtime.MAX_DOWNLOAD_BYTES):
+        raise ValueError("Arquivo de recurso fora do contrato seguro.")
+    protocolo = str(linha.get("protocolo") or "").strip()
+    revisao = str(linha.get("revisao") or "").strip()
+    dados = arq.read_bytes()
+    if not validar_xml_cassi_bytes(dados, protocolo, revisao,
+                                   str(cred.get("codigoPrestadorOperadora") or "").strip(),
+                                   str(cred.get("registroAns") or "").strip()):
+        raise ValueError("Correlacao documental do recurso/revisao nao comprovada.")
+    return {"arquivoXml": arq.name, "protocoloRecurso": protocolo, "revisao": revisao,
+            "sha256": hashlib.sha256(dados).hexdigest()}
 
 
 async def executar() -> dict[str, Any]:
@@ -440,19 +469,11 @@ async def executar() -> dict[str, Any]:
                                 caminhos = await baixar_item_recurso(
                                     page, capt, codigo, op_val, linha, output_dir
                                 )
-                                for arq in caminhos:
-                                    if arq.suffix.lower() == ".xml" and arq.name not in arquivos_baixados:
-                                        arquivos_baixados.append(arq.name)
-                                itens_info.append(
-                                    {
-                                        "codigoReferenciado": codigo,
-                                        "operadora": op_nome,
-                                        "protocolo": protocolo,
-                                        "dataEnvio": linha.get("data_envio", ""),
-                                        "versao": linha["versao"],
-                                        "qtdArquivos": len(caminhos),
-                                    }
-                                )
+                                manifesto = manifesto_recurso_bradesco(caminhos, output_dir, linha, cred)
+                                if manifesto["arquivoXml"] in arquivos_baixados:
+                                    raise ValueError("Arquivo de recurso duplicado.")
+                                arquivos_baixados.append(manifesto["arquivoXml"])
+                                itens_info.append(manifesto)
                                 baixados_lote += 1
                             except Exception as err_dl:
                                 log.error(f"Erro ao baixar recurso protocolo {protocolo}: {err_dl}")

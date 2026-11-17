@@ -1,10 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logger } from "../_core/logger";
+import { parseRetornoRecursoTissXml } from "../retornosRecursosParser";
+import { RETORNO_XML_MAX_BYTES } from "../../shared/retornosRecursos";
 
 const RESULT_BEGIN = "__RPA_RESULT_BEGIN__";
 const RESULT_END = "__RPA_RESULT_END__";
@@ -400,7 +402,9 @@ export function extrairResultadoStdoutPython(
   stdoutTexto: string,
   outputDirReal: string,
   correlationIdEsperado?: string,
-  segredosErro: readonly (string | null | undefined)[] = []
+  segredosErro: readonly (string | null | undefined)[] = [],
+  exigirManifestoRetorno = true,
+  identidadeEsperada?: Pick<PayloadWorkerPythonRpa["credenciais"], "codigoPrestadorOperadora" | "registroAns">
 ): ResultadoWorkerPythonRpa {
   const bruto = stdoutTexto.trim();
   const inicioIdx = bruto.lastIndexOf(RESULT_BEGIN);
@@ -484,11 +488,36 @@ export function extrairResultadoStdoutPython(
     const minimo: Record<string, unknown> = {};
     for (const k of ["arquivoXml", "protocoloPagamento", "protocoloRecurso", "revisao", "sha256"]) {
       const v = item[k];
+      if (k === "protocoloPagamento" && v === undefined) continue;
       if (typeof v !== "string" || !/^[A-Za-z0-9._-]{1,255}$/.test(v)) invalidar();
       minimo[k] = v;
     }
     if (!arquivos.nomes.includes(minimo.arquivoXml as string) || !/^[a-f0-9]{64}$/.test(minimo.sha256 as string)) invalidar();
     itens.push(minimo);
+  }
+
+  if (exigirManifestoRetorno) {
+    if (new Set(arquivos.nomes).size !== arquivos.nomes.length ||
+        itens.length !== arquivos.nomes.length ||
+        new Set(itens.map(item => item.arquivoXml)).size !== itens.length) invalidar();
+    for (const [idx, nome] of arquivos.nomes.entries()) {
+      const manifesto = itens.find(item => item.arquivoXml === nome);
+      const caminho = arquivos.caminhos[idx];
+      if (!manifesto) throw new ErroPythonBridgeRpa("SAIDA_INVALIDA", "Manifesto de retorno ausente.");
+      if (!/\.xml$/i.test(nome) || fs.statSync(caminho).size > RETORNO_XML_MAX_BYTES) invalidar();
+      try {
+        const buffer = fs.readFileSync(caminho);
+        const documento = parseRetornoRecursoTissXml(buffer);
+        if (manifesto.sha256 !== createHash("sha256").update(buffer).digest("hex") ||
+            manifesto.protocoloRecurso !== documento.protocoloRecurso ||
+            manifesto.revisao !== documento.protocoloRecurso ||
+            (identidadeEsperada &&
+              (documento.codigoPrestador !== identidadeEsperada.codigoPrestadorOperadora ||
+               documento.registroAns !== identidadeEsperada.registroAns))) invalidar();
+      } catch {
+        invalidar();
+      }
+    }
   }
 
   return {
@@ -716,7 +745,9 @@ export async function executarWorkerPythonRpa(
           stdoutTexto,
           outputDirReal,
           correlationId,
-          segredosPayload
+          segredosPayload,
+          opcoes.payload.operacao === "RETORNO_RECURSO" || /^(cassi|bradesco)_recurso\.py$/.test(opcoes.scriptName),
+          opcoes.payload.credenciais
         );
         logger.info({
           message: `[PythonBridge:${opcoes.scriptName}] concluido status=${resultado.status} arquivos=${resultado.arquivos.length} duracaoMs=${Date.now() - inicio} exit=${code}`,

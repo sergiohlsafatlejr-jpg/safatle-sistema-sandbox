@@ -31,6 +31,9 @@ JS_FILTRAR = """async (proto) => {
     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
     body: new URLSearchParams(fd).toString()
   });
+  if (r.ok !== true || !Number.isInteger(r.status) || r.status < 200 || r.status >= 300) {
+    return {ok: false, motivo: 'http_consulta', status: r.status};
+  }
   const html = await r.text();
   const doc = new DOMParser().parseFromString(html, 'text/html');
   if (!doc.querySelector('#formFiltrosProtocolos')) return {ok: false, motivo: 'sessao', status: r.status};
@@ -400,6 +403,15 @@ async def executar() -> dict[str, Any]:
                             "motivo": res.get("motivo", "falha_consulta"),
                         }
                     )
+                    continue
+
+                # O portal nao fornece aqui contrato comprovado de proxima pagina
+                # (form/action/escopo). Nao apresentar resultado parcial como completo.
+                if res.get("paginacao") != "1|1":
+                    erros += 1
+                    itens_info.append({"protocoloPagamento": proto,
+                                       "statusConsulta": "erro",
+                                       "motivo": "paginacao_nao_comprovada"})
                     continue
 
                 rows = res.get("rows") or []
