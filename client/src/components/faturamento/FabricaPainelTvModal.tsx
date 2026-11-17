@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
+import PainelTvLinkDialog from "./PainelTvLinkDialog";
+import { escopoEmissaoPainelTv } from "@/lib/painelTvPublico";
 import {
   descreverAmostraPainelTv,
   LIMITE_AMOSTRA_TV,
@@ -62,6 +64,8 @@ interface FabricaPainelTvModalProps {
   estadoRelatorios?: EstadoDadosPainelTv;
   estadoContas?: EstadoDadosPainelTv;
   onRefresh: () => void;
+  isAdmin?: boolean;
+  hospitalEstabelecimentoId?: number;
 }
 
 function formatCurrency(val: number | string | null | undefined) {
@@ -94,6 +98,8 @@ export default function FabricaPainelTvModal({
   estadoRelatorios = relatoriosRecebidos ? "pronto" : "indisponivel",
   estadoContas = "pronto",
   onRefresh,
+  isAdmin = false,
+  hospitalEstabelecimentoId,
 }: FabricaPainelTvModalProps) {
   const resumoSetores = estadoResumo === "pronto" ? resumoRecebido : undefined;
   const relatoriosData = estadoRelatorios === "pronto" ? relatoriosRecebidos : undefined;
@@ -106,22 +112,23 @@ export default function FabricaPainelTvModal({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [agora, setAgora] = useState<Date>(() => new Date());
   const [segundosParaAtualizar, setSegundosParaAtualizar] = useState<number>(30);
+  const [linkDialogOpen, setLinkDialogOpen] = useState(false);
+  const escopoPublico = escopoEmissaoPainelTv(hospitalEstabelecimentoId, competencia);
+  const refreshAtual = useRef(onRefresh);
+  refreshAtual.current = onRefresh;
+
+  useEffect(() => { setLinkDialogOpen(false); }, [open, hospitalEstabelecimentoId, competencia, isAdmin]);
 
   // Relógio ao vivo + disparo de auto-refresh a cada 30s
   useEffect(() => {
     if (!open) return;
     const timer = setInterval(() => {
       setAgora(new Date());
-      setSegundosParaAtualizar((prev) => {
-        if (prev <= 1) {
-          onRefresh();
-          return 30;
-        }
-        return prev - 1;
-      });
+      setSegundosParaAtualizar((prev) => prev <= 1 ? 30 : prev - 1);
     }, 1000);
-    return () => clearInterval(timer);
-  }, [open, onRefresh]);
+    const refreshTimer = setInterval(() => { refreshAtual.current(); }, 30000);
+    return () => { clearInterval(timer); clearInterval(refreshTimer); };
+  }, [open]);
 
   // Rotação automática de telas na TV a cada 20 segundos
   useEffect(() => {
@@ -300,6 +307,25 @@ export default function FabricaPainelTvModal({
 
         {/* Seletor de Telas e Controles do Modo TV */}
         <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && <Button
+            size="sm"
+            variant="outline"
+            disabled={!escopoPublico}
+            onClick={() => setLinkDialogOpen(true)}
+            title={escopoPublico ? "Compartilhar apenas indicadores agregados deste hospital" : "Selecione um hospital nos filtros dos relatórios"}
+            className="h-8 gap-1.5 bg-blue-950/60 border-blue-700 text-blue-200 hover:bg-blue-900/60 text-xs"
+          >
+            <Tv className="h-3.5 w-3.5" />
+            {escopoPublico ? "Link TV sem login" : "Selecione um hospital"}
+          </Button>}
+          <PainelTvLinkDialog
+            open={linkDialogOpen && open}
+            onClose={() => setLinkDialogOpen(false)}
+            isAdmin={isAdmin}
+            hospitalEstabelecimentoId={hospitalEstabelecimentoId}
+            hospitalNome={hospitalNomeFiltro}
+            competencia={competencia}
+          />
           <div className="flex items-center rounded-lg bg-slate-950 border border-slate-800 p-1 gap-1">
             <button
               type="button"

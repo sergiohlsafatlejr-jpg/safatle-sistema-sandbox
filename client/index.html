@@ -4,6 +4,17 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="google" content="notranslate" />
+    <script>
+      // Executa antes de qualquer script externo; nunca entregar o fragmento a terceiros.
+      if (window.location.pathname === '/painel-tv') {
+        ['referrer', 'robots'].forEach(function(name) {
+          var meta = document.createElement('meta');
+          meta.name = name;
+          meta.content = name === 'referrer' ? 'no-referrer' : 'noindex,nofollow';
+          document.head.appendChild(meta);
+        });
+      }
+    </script>
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0" />
@@ -17,7 +28,12 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
     THIS IS THE END OF A COMMENT BLOCK, BLOCK TO BE DELETED -->
     <!-- SQL.js para leitura de arquivos SQLite -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.min.js"></script>
+    <script>
+      if (window.location.pathname !== '/painel-tv') {
+        // Mantém a ordem síncrona do SQL.js nas páginas privadas.
+        document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.min.js"><\/script>');
+      }
+    </script>
   </head>
 
   <body>
@@ -25,6 +41,7 @@
     <script>
       // Apply theme immediately on page load
       (function() {
+        if (window.location.pathname === '/painel-tv') return;
         const theme = localStorage.getItem('theme') || 'light';
         if (theme === 'dark') {
           document.documentElement.classList.add('dark');
@@ -34,6 +51,7 @@
       })();
       // Apply resolution-aware root font-size immediately before first paint
       (function() {
+        if (window.location.pathname === '/painel-tv') return;
         try {
           var savedScale = JSON.parse(localStorage.getItem('safatle-display-scale') || 'null');
           var vw = window.innerWidth || 1440;
@@ -58,10 +76,15 @@
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>
-    <script
-      defer
-      src="%VITE_ANALYTICS_ENDPOINT%/umami"
-      data-website-id="%VITE_ANALYTICS_WEBSITE_ID%"></script>
+    <script>
+      if (window.location.pathname !== '/painel-tv') {
+        var analytics = document.createElement('script');
+        analytics.defer = true;
+        analytics.src = '%VITE_ANALYTICS_ENDPOINT%/umami';
+        analytics.setAttribute('data-website-id', '%VITE_ANALYTICS_WEBSITE_ID%');
+        document.body.appendChild(analytics);
+      }
+    </script>
   </body>
 
 </html>

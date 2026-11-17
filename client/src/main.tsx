@@ -5,6 +5,8 @@ import { createRoot } from "react-dom/client";
 import superjson from "superjson";
 import App from "./App";
 import { redirectToLoginIfUnauthorized } from "./lib/authRedirect";
+import { isPainelTvPublicoPath } from "./lib/painelTvPublico";
+import PainelTvPublico from "./pages/PainelTvPublico";
 import { EstabelecimentoProvider } from "./contexts/EstabelecimentoContext";
 import "./index.css";
 
@@ -45,9 +47,12 @@ if (typeof window !== "undefined") {
   };
 }
 
-const queryClient = new QueryClient();
+const paginaTvPublica = isPainelTvPublicoPath(window.location.pathname);
+const queryClient = new QueryClient({ defaultOptions: paginaTvPublica
+  ? { queries: { retry: false }, mutations: { retry: false, gcTime: 0 } } : undefined });
 
 queryClient.getQueryCache().subscribe(event => {
+  if (paginaTvPublica) return; // Nunca logar payload/chave nem iniciar login nesta página.
   if (event.type === "updated" && event.action.type === "error") {
     const error = event.query.state.error;
     redirectToLoginIfUnauthorized(error);
@@ -56,6 +61,8 @@ queryClient.getQueryCache().subscribe(event => {
 });
 
 queryClient.getMutationCache().subscribe(event => {
+  if (paginaTvPublica || event.mutation?.options.mutationKey?.some(part =>
+    Array.isArray(part) && part[0] === "fabricaPainelTvPublico")) return;
   if (event.type === "updated" && event.action.type === "error") {
     const error = event.mutation.state.error;
     redirectToLoginIfUnauthorized(error);
@@ -71,7 +78,8 @@ const trpcClient = trpc.createClient({
       fetch(input, init) {
         return globalThis.fetch(input, {
           ...(init ?? {}),
-          credentials: "include",
+          credentials: paginaTvPublica ? "omit" : "include",
+          ...(paginaTvPublica ? { referrerPolicy: "no-referrer" as const } : {}),
         });
       },
     }),
@@ -81,9 +89,11 @@ const trpcClient = trpc.createClient({
 createRoot(document.getElementById("root")!).render(
   <trpc.Provider client={trpcClient} queryClient={queryClient}>
     <QueryClientProvider client={queryClient}>
-      <EstabelecimentoProvider>
-        <App />
-      </EstabelecimentoProvider>
+      {paginaTvPublica ? <PainelTvPublico /> : (
+        <EstabelecimentoProvider>
+          <App />
+        </EstabelecimentoProvider>
+      )}
     </QueryClientProvider>
   </trpc.Provider>
 );
