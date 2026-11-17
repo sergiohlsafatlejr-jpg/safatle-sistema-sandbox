@@ -359,7 +359,7 @@ router.post(
       );
       const result = await drenarFilaLotesXmlImportacao({
         maxDurationMs: 120_000,
-        signal: abortController.signal,
+        signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(120_000)]),
       });
       if (!res.writableEnded) {
         res.json({ success: true, ...result });

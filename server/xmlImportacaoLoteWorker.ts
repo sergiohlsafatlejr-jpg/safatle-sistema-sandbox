@@ -35,9 +35,41 @@ const MAX_HTTP_DRAIN_MS = 120_000;
 const MAX_BATCH_XML_CACHE_BYTES = 24 * 1024 * 1024;
 let processing = false;
 let rerunRequested = false;
-let workerStartupTimer: ReturnType<typeof setTimeout> | null = null;
-let workerPollTimer: ReturnType<typeof setInterval> | null = null;
 let workerAbortController: AbortController | null = null;
+const activeDrains = new Set<AbortController>();
+const MAX_CLAIM_FAILURES = 3;
+// Chunks cooperativos menores que o lease, sem timer de heartbeat/polling.
+const MAX_ACCOUNT_MS = 60_000;
+
+function assertNotCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
+}
+
+async function aguardarOperacao<T>(
+  work: Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("LOTE_PROCESSAMENTO_CANCELADO"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    work
+      .then(value => {
+        try {
+          assertNotCancelled(signal);
+          resolve(value);
+        } catch (error) {
+          reject(error);
+        }
+      }, reject)
+      .finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+function xmlDispatchEnabled(): boolean {
+  return process.env.XML_IMPORTACAO_HTTP_DISPATCH_ENABLED === "true";
+}
 
 function numberId(value: unknown): number {
   const id = Number(value);
@@ -58,12 +90,16 @@ function validarManifestoDoItem(
   }
 }
 
-async function claimNext(): Promise<LoteClaim | null> {
+async function claimNext(signal?: AbortSignal): Promise<LoteClaim | null> {
+  assertNotCancelled(signal);
   const pool = await getRawPool();
-  if (!pool) return null;
+  assertNotCancelled(signal);
+  if (!pool) throw new Error("XML_IMPORTACAO_DATABASE_UNAVAILABLE");
   const connection = await pool.getConnection();
   try {
+    assertNotCancelled(signal);
     await connection.beginTransaction();
+    assertNotCancelled(signal);
     const [rows] = await connection.query<SqlRow[]>(
       `SELECT id,estabelecimento_id,convenio_id,tentativas
        FROM xml_importacao_lotes
@@ -74,6 +110,7 @@ async function claimNext(): Promise<LoteClaim | null> {
        ORDER BY COALESCE(proxima_tentativa_em, created_at), id
        LIMIT 1 FOR UPDATE`
     );
+    assertNotCancelled(signal);
     const row = rows[0];
     if (!row) {
       await connection.commit();
@@ -95,23 +132,20 @@ async function claimNext(): Promise<LoteClaim | null> {
            (estado='enfileirado' AND (proxima_tentativa_em IS NULL OR proxima_tentativa_em <= NOW()))
            OR (estado='processando' AND lease_expires_at < NOW())
          )`,
-      [
-        claimToken,
-        `portal-${process.pid}`,
-        LEASE_SECONDS,
-        loteId,
-      ]
+      [claimToken, `portal-${process.pid}`, LEASE_SECONDS, loteId]
     );
     if (
       Number((claimResult as { affectedRows?: number }).affectedRows ?? 0) !== 1
     ) {
       throw new Error("LOTE_CLAIM_CONCORRENTE");
     }
+    assertNotCancelled(signal);
     const [itemRows] = await connection.query<SqlRow[]>(
       `SELECT id,arquivo_id,storage_key,sha256,tamanho_bytes,tipo_classificado,estado
        FROM xml_importacao_itens WHERE lote_id=? ORDER BY ordem FOR UPDATE`,
       [loteId]
     );
+    assertNotCancelled(signal);
     await connection.commit();
     const claimed: LoteClaim = {
       loteId,
@@ -336,7 +370,9 @@ async function reagendarLote(
 ) {
   const pool = await getRawPool();
   if (!pool) return;
-  const terminal = lote.tentativas >= 3;
+  const terminal =
+    errorCode !== "PROCESSAMENTO_CANCELADO" &&
+    lote.tentativas >= MAX_TENTATIVAS_LOTE;
   if (terminal) {
     await pool.execute(
       `UPDATE xml_importacao_itens i
@@ -377,6 +413,7 @@ async function reagendarLote(
      SET estado=?, fase=?, erro_codigo=?, erro_resumo=?,
          proxima_tentativa_em=CASE WHEN ? THEN NULL ELSE DATE_ADD(NOW(), INTERVAL ? MINUTE) END,
          concluido_em=CASE WHEN ? THEN NOW() ELSE NULL END,
+         tentativas=CASE WHEN ? THEN GREATEST(0,tentativas-1) ELSE tentativas END,
          claim_token=NULL, claimed_by=NULL, lease_expires_at=NULL, updated_at=NOW()
      WHERE id=? AND claim_token=? AND estado='processando' AND lease_expires_at > NOW()`,
     [
@@ -387,6 +424,7 @@ async function reagendarLote(
       terminal ? 1 : 0,
       Math.min(15, Math.max(1, lote.tentativas)),
       terminal ? 1 : 0,
+      errorCode === "PROCESSAMENTO_CANCELADO" ? 1 : 0,
       lote.loteId,
       lote.claimToken,
     ]
@@ -445,7 +483,9 @@ async function atualizarArquivoStatus(
   const pool = await getRawPool();
   if (!pool) throw new Error("XML_IMPORTACAO_DATABASE_UNAVAILABLE");
   const hasTotalItens =
-    typeof totalItens === "number" && Number.isFinite(totalItens) && totalItens >= 0;
+    typeof totalItens === "number" &&
+    Number.isFinite(totalItens) &&
+    totalItens >= 0;
   const sql = hasTotalItens
     ? `UPDATE arquivos a
        INNER JOIN xml_importacao_itens i ON i.arquivo_id=a.id AND i.lote_id=?
@@ -500,6 +540,7 @@ async function analisarContasMaterializadasDoLote(
          AND arquivoHospitalId IN (${placeholders})`,
       [lote.estabelecimentoId, ...arquivoHospitalIds]
     );
+    assertNotCancelled(signal);
     if (!rows.length) return;
 
     const servicoContexto = criarServicoContaContextoMedicoParaUsuario(0);
@@ -507,11 +548,10 @@ async function analisarContasMaterializadasDoLote(
       if (signal?.aborted) {
         throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
       }
-      if (idx > 0 && idx % 15 === 0) {
-        await touch(connection, lote, "finalizar");
-      } else {
-        await verificarLeaseAtivo(connection, lote);
-      }
+      await touch(connection, lote, "finalizar");
+      assertNotCancelled(signal);
+      await verificarLeaseAtivo(connection, lote);
+      assertNotCancelled(signal);
       const row = rows[idx];
       const numeroConta = text(row.numeroConta).trim();
       const arquivoHospitalId = numberId(row.arquivoHospitalId);
@@ -528,23 +568,45 @@ async function analisarContasMaterializadasDoLote(
       };
 
       try {
-        const contextoMedico = await servicoContexto
-          .consultar({ scope })
-          .catch(() => undefined);
-        await verificarLeaseAtivo(connection, lote);
+        const accountSignal = signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(MAX_ACCOUNT_MS)])
+          : AbortSignal.timeout(MAX_ACCOUNT_MS);
+        const contextoMedico = await aguardarOperacao(
+          servicoContexto.consultar({ scope }),
+          accountSignal
+        ).catch(() => {
+          assertNotCancelled(accountSignal);
+          return undefined;
+        });
+        assertNotCancelled(accountSignal);
+        await touch(connection, lote, "finalizar");
+        assertNotCancelled(accountSignal);
         await executarComparacaoESalvar(numeroConta, lote.estabelecimentoId, {
           escopoContextoMedico: scope,
           contextoMedico,
+          loteClaim: { id: lote.loteId, claimToken: lote.claimToken },
+          signal: accountSignal,
         });
+        assertNotCancelled(accountSignal);
+        await touch(connection, lote, "finalizar");
+        assertNotCancelled(signal);
       } catch (err) {
-        if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) {
+        if (
+          err instanceof Error &&
+          (err.message === "LOTE_LEASE_PERDIDO" ||
+            err.message === "LOTE_PROCESSAMENTO_CANCELADO")
+        ) {
           throw err;
         }
         // Falha pontual em uma conta não interrompe o lote enquanto a propriedade estiver ativa.
       }
     }
   } catch (err) {
-    if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) {
+    if (
+      err instanceof Error &&
+      (err.message === "LOTE_LEASE_PERDIDO" ||
+        err.message === "LOTE_PROCESSAMENTO_CANCELADO")
+    ) {
       throw err;
     }
     // Falha auxiliar de consulta não bloqueia a publicação do lote.
@@ -552,12 +614,17 @@ async function analisarContasMaterializadasDoLote(
 }
 
 async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
+  assertNotCancelled(signal);
   const pool = await getRawPool();
+  assertNotCancelled(signal);
   if (!pool) throw new Error("XML_IMPORTACAO_DATABASE_UNAVAILABLE");
   const connection = await pool.getConnection();
   const xmlCache = new Map<number, Buffer>();
   let cachedBytes = 0;
-  const lerXmlItem = async (item: LoteClaim["itens"][number]): Promise<Buffer> => {
+  const lerXmlItem = async (
+    item: LoteClaim["itens"][number]
+  ): Promise<Buffer> => {
+    assertNotCancelled(signal);
     const cached = xmlCache.get(item.id);
     if (cached) {
       xmlCache.delete(item.id);
@@ -575,13 +642,18 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
       item.storageKey,
       { signal }
     );
+    assertNotCancelled(signal);
     await verificarLeaseAtivo(connection, lote);
+    assertNotCancelled(signal);
     validarManifestoDoItem(item, xml);
     return xml;
   };
   try {
+    assertNotCancelled(signal);
     await touch(connection, lote, "classificar");
+    assertNotCancelled(signal);
     await marcarArquivosLoteProcessando(connection, lote);
+    assertNotCancelled(signal);
     const classificados: Array<{
       item: LoteClaim["itens"][number];
       tipo: string;
@@ -590,6 +662,7 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
       if (signal?.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
       try {
         await touch(connection, lote, "classificar");
+        assertNotCancelled(signal);
         const xml = await lerXmlImportacaoProtegido(
           {
             loteId: lote.loteId,
@@ -600,9 +673,12 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           item.storageKey,
           { signal }
         );
+        assertNotCancelled(signal);
         await touch(connection, lote, "classificar");
+        assertNotCancelled(signal);
         validarManifestoDoItem(item, xml);
         const classification = classificarXmlHonorarios(xml);
+        assertNotCancelled(signal);
         const tipo =
           classification.tipo === "nao_honorarios"
             ? "hospitalar"
@@ -618,7 +694,9 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
             erroResumo:
               "O documento mistura estruturas incompatíveis e não foi publicado.",
           });
+          assertNotCancelled(signal);
           await atualizarArquivoStatus(lote, item.arquivoId, "erro");
+          assertNotCancelled(signal);
           continue;
         }
         if (cachedBytes + xml.length <= MAX_BATCH_XML_CACHE_BYTES) {
@@ -630,9 +708,16 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           fase: "classificar",
           tipo,
         });
+        assertNotCancelled(signal);
         classificados.push({ item, tipo });
       } catch (err) {
-        if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) throw err;
+        assertNotCancelled(signal);
+        if (
+          err instanceof Error &&
+          (err.message === "LOTE_LEASE_PERDIDO" ||
+            err.message === "LOTE_PROCESSAMENTO_CANCELADO")
+        )
+          throw err;
         console.warn("[xml-importacao] falha na classificacao", {
           loteId: lote.loteId,
           itemId: item.id,
@@ -645,7 +730,9 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           erroCodigo: "CLASSIFICACAO_FALHOU",
           erroResumo: "Não foi possível validar a estrutura do documento XML.",
         });
+        assertNotCancelled(signal);
         await atualizarArquivoStatus(lote, item.arquivoId, "erro");
+        assertNotCancelled(signal);
       }
     }
 
@@ -653,7 +740,9 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
     // fica visível e auditável, mas nenhuma conta ou fonte médica é associada.
     if (classificados.length !== lote.itens.length) {
       await bloquearClassificadosPorFalhaNoLote(connection, lote, classificados);
+      assertNotCancelled(signal);
       await finalize(lote);
+      assertNotCancelled(signal);
       return;
     }
     const hospitalares = classificados.filter(
@@ -671,31 +760,45 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           erroResumo:
             "O XML de honorários aguarda um XML hospitalar no mesmo lote.",
         });
+        assertNotCancelled(signal);
         await atualizarArquivoStatus(lote, item.arquivoId, "erro");
+        assertNotCancelled(signal);
       }
       await finalize(lote);
+      assertNotCancelled(signal);
       return;
     }
 
     await touch(connection, lote, "processar_hospitalares");
+    assertNotCancelled(signal);
     const totalItensPorItem = new Map<number, number>();
     for (const { item } of hospitalares) {
       try {
         await touch(connection, lote, "processar_hospitalares");
+        assertNotCancelled(signal);
         const xml = await lerXmlItem(item);
+        assertNotCancelled(signal);
         const { totalItens } = await processarArquivoHospitalarDeLote({
           arquivoId: item.arquivoId,
           buffer: xml,
           loteClaim: { id: lote.loteId, claimToken: lote.claimToken },
         });
+        assertNotCancelled(signal);
         totalItensPorItem.set(item.id, totalItens);
         await updateItem(connection, lote, item.id, {
           estado: "hospitalar_persistido",
           fase: "processar_hospitalares",
           totalItens,
         });
+        assertNotCancelled(signal);
       } catch (err) {
-        if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) throw err;
+        assertNotCancelled(signal);
+        if (
+          err instanceof Error &&
+          (err.message === "LOTE_LEASE_PERDIDO" ||
+            err.message === "LOTE_PROCESSAMENTO_CANCELADO")
+        )
+          throw err;
         console.warn("[xml-importacao] falha ao publicar hospitalar", {
           loteId: lote.loteId,
           itemId: item.id,
@@ -708,40 +811,51 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           erroResumo:
             "Não foi possível publicar o snapshot hospitalar deste documento.",
         });
+        assertNotCancelled(signal);
         await atualizarArquivoStatus(lote, item.arquivoId, "erro");
+        assertNotCancelled(signal);
         await reagendarLote(
           lote,
           "PUBLICACAO_HOSPITALAR_FALHOU",
           "A publicação do snapshot hospitalar será retomada com segurança."
         );
+        assertNotCancelled(signal);
         return;
       }
     }
 
     await atualizarProgressoArquivosLote(connection, lote, 55);
+    assertNotCancelled(signal);
     await touch(connection, lote, "materializar_contas");
+    assertNotCancelled(signal);
     await syncContaConvenioFromFaturamentoTiss({
       estabelecimentoId: lote.estabelecimentoId,
       arquivoIds: hospitalares.map(({ item }) => item.arquivoId),
       loteImportacaoId: lote.loteId,
       loteClaim: { id: lote.loteId, claimToken: lote.claimToken },
     });
+    assertNotCancelled(signal);
     for (const { item } of hospitalares) {
       await updateItem(connection, lote, item.id, {
         estado: "conta_materializada",
         fase: "materializar_contas",
       });
+      assertNotCancelled(signal);
     }
     await atualizarProgressoArquivosLote(connection, lote, 85);
+    assertNotCancelled(signal);
 
     await touch(connection, lote, "processar_honorarios");
+    assertNotCancelled(signal);
     const arquivoHospitalIdsPermitidos = hospitalares.map(
       ({ item }) => item.arquivoId
     );
     for (const { item } of honorarios) {
       try {
         await touch(connection, lote, "processar_honorarios");
+        assertNotCancelled(signal);
         const xml = await lerXmlItem(item);
+        assertNotCancelled(signal);
         const result = await rotearEnvioXmlParaContextoMedico(
           {
             id: item.arquivoId,
@@ -758,6 +872,7 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
             loteClaim: { id: lote.loteId, claimToken: lote.claimToken },
           }
         );
+        assertNotCancelled(signal);
         if (result.destino !== "contexto_informativo")
           throw new Error("NOT_MEDICAL_XML");
         const totalHonorariosItem = result.indexadas + result.jaIndexadas;
@@ -766,14 +881,22 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           fase: "processar_honorarios",
           totalItens: totalHonorariosItem,
         });
+        assertNotCancelled(signal);
         await atualizarArquivoStatus(
           lote,
           item.arquivoId,
           "processado",
           totalHonorariosItem
         );
+        assertNotCancelled(signal);
       } catch (err) {
-        if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) throw err;
+        assertNotCancelled(signal);
+        if (
+          err instanceof Error &&
+          (err.message === "LOTE_LEASE_PERDIDO" ||
+            err.message === "LOTE_PROCESSAMENTO_CANCELADO")
+        )
+          throw err;
         console.warn("[xml-importacao] falha ao associar honorarios", {
           loteId: lote.loteId,
           itemId: item.id,
@@ -786,7 +909,9 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
           erroResumo:
             "O XML médico não possui associação única com os snapshots deste lote.",
         });
+        assertNotCancelled(signal);
         await atualizarArquivoStatus(lote, item.arquivoId, "erro");
+        assertNotCancelled(signal);
       }
     }
 
@@ -795,25 +920,32 @@ async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
         estado: "concluido",
         fase: "finalizar",
       });
+      assertNotCancelled(signal);
       await atualizarArquivoStatus(
         lote,
         item.arquivoId,
         "processado",
         totalItensPorItem.get(item.id)
       );
+      assertNotCancelled(signal);
     }
     for (const { item } of honorarios) {
       await finalizarHonorario(connection, lote, item.id);
+      assertNotCancelled(signal);
     }
     await touch(connection, lote, "finalizar");
+    assertNotCancelled(signal);
     await analisarContasMaterializadasDoLote(
       connection,
       lote,
       arquivoHospitalIdsPermitidos,
       signal
     );
+    assertNotCancelled(signal);
     await touch(connection, lote, "finalizar");
+    assertNotCancelled(signal);
     await finalize(lote);
+    assertNotCancelled(signal);
   } finally {
     xmlCache.clear();
     connection.release();
@@ -850,19 +982,36 @@ export async function drenarFilaLotesXmlImportacao(options?: {
   let processados = 0;
   let pendenteContinuacao = false;
   const startedAt = Date.now();
-  const maxDurationMs = options?.maxDurationMs ?? 0;
+  const requestedMs = options?.maxDurationMs ?? MAX_HTTP_DRAIN_MS;
+  const maxDurationMs =
+    Number.isFinite(requestedMs) && requestedMs > 0
+      ? Math.min(requestedMs, MAX_HTTP_DRAIN_MS)
+      : MAX_HTTP_DRAIN_MS;
+  const controller = new AbortController();
+  activeDrains.add(controller);
+  const signal = AbortSignal.any([
+    controller.signal,
+    AbortSignal.timeout(maxDurationMs),
+    ...(options?.signal ? [options.signal] : []),
+    ...(workerAbortController ? [workerAbortController.signal] : []),
+  ]);
   const lotesFalhosNestaDrenagem = new Set<number>();
   let tentativasSemExito = 0;
   try {
     while (true) {
-      if (options?.signal?.aborted || (maxDurationMs > 0 && Date.now() - startedAt >= maxDurationMs)) {
-        pendenteContinuacao = !options?.signal?.aborted && await existeLotePendenteXml().catch(() => false);
+      if (
+        signal.aborted ||
+        (maxDurationMs > 0 && Date.now() - startedAt >= maxDurationMs)
+      ) {
+        pendenteContinuacao =
+          !signal.aborted && (await existeLotePendenteXml().catch(() => false));
         break;
       }
       rerunRequested = false;
       let lote: LoteClaim | null = null;
       try {
-        lote = await claimNext();
+        lote = await claimNext(signal);
+        assertNotCancelled(signal);
         if (!lote) {
           if (rerunRequested && tentativasSemExito < 2) {
             tentativasSemExito++;
@@ -879,14 +1028,17 @@ export async function drenarFilaLotesXmlImportacao(options?: {
           pendenteContinuacao = false;
           break;
         }
-        await executar(lote, options?.signal);
+        await executar(lote, signal);
+        assertNotCancelled(signal);
         processados++;
         tentativasSemExito = 0;
       } catch (error) {
         const leasePerdido =
           error instanceof Error && error.message === "LOTE_LEASE_PERDIDO";
         const cancelado =
-          error instanceof Error && error.message === "LOTE_PROCESSAMENTO_CANCELADO";
+          signal.aborted ||
+          (error instanceof Error &&
+            error.message === "LOTE_PROCESSAMENTO_CANCELADO");
         if (lote) {
           lotesFalhosNestaDrenagem.add(lote.loteId);
         }
@@ -898,34 +1050,47 @@ export async function drenarFilaLotesXmlImportacao(options?: {
           errorName: error instanceof Error ? error.name : "UnknownError",
         });
         // O fencing impede que um claimant vencido agende ou altere o lote do novo
-        // worker. Demais falhas são retomáveis e nunca deixam publicação parcial.
+        // worker. As fases já confirmadas são preservadas; não há atomicidade global do lote.
         if (lote && !leasePerdido) {
           await reagendarLote(
             lote,
-            cancelado ? "PROCESSAMENTO_CANCELADO" : "PROCESSAMENTO_INTERROMPIDO",
             cancelado
-              ? "O processamento foi cancelado e será retomado automaticamente."
-              : "O processamento será retomado automaticamente com segurança."
+              ? "PROCESSAMENTO_CANCELADO"
+              : "PROCESSAMENTO_INTERROMPIDO",
+            cancelado
+              ? "O processamento foi cancelado e aguarda uma nova janela autorizada."
+              : "O processamento aguarda uma nova janela autorizada."
           ).catch(() => undefined);
         }
-        if (cancelado || options?.signal?.aborted) {
-          break;
+        if (cancelado) break;
+        if (!lote) {
+          if (tentativasSemExito >= MAX_CLAIM_FAILURES) break;
+          // Delay limitado de aquisição, cancelável, sem agendamento persistente.
+          const delayMs = 250 * 2 ** (tentativasSemExito - 1);
+          await new Promise<void>(resolve => {
+            const finish = () => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, delayMs);
+            signal.addEventListener("abort", finish, { once: true });
+            if (signal.aborted) finish();
+          });
+          if (signal.aborted) break;
         }
       }
       if (maxDurationMs > 0 && Date.now() - startedAt >= maxDurationMs) {
-        pendenteContinuacao = !options?.signal?.aborted && await existeLotePendenteXml().catch(() => false);
+        pendenteContinuacao =
+          !signal.aborted && (await existeLotePendenteXml().catch(() => false));
         if (pendenteContinuacao) break;
       }
     }
   } finally {
+    activeDrains.delete(controller);
     processing = false;
   }
-  if (!options?.signal?.aborted && (pendenteContinuacao || (rerunRequested && tentativasSemExito === 0))) {
-    rerunRequested = false;
-    dispararProcessamentoLoteXml();
-  } else {
-    rerunRequested = false;
-  }
+  rerunRequested = false;
   return { processados, pendenteContinuacao };
 }
 
@@ -934,11 +1099,10 @@ export async function processarProximoLoteXmlImportacao(): Promise<void> {
   await drenarFilaLotesXmlImportacao();
 }
 
-/**
- * Dispara a drenagem via rota HTTP interna para manter a instância Cloud Run ativa
- * durante o processamento do lote, com fallback direto caso a rota local não responda.
- */
+/** Despacho HTTP opt-in; configuração/HTTP inválidos nunca abrem fallback direto. */
 export function dispararProcessamentoLoteXml(): void {
+  if (!xmlDispatchEnabled() || workerAbortController?.signal.aborted) return;
+  if (!workerAbortController) initializeXmlImportacaoLoteWorker();
   if (processing) {
     rerunRequested = true;
     return;
@@ -947,65 +1111,38 @@ export function dispararProcessamentoLoteXml(): void {
   try {
     secret = resolveInternalProcessingSecret();
   } catch {
-    void drenarFilaLotesXmlImportacao();
     return;
   }
   const port = process.env.PORT || "3000";
+  const signal = workerAbortController
+    ? AbortSignal.any([
+        workerAbortController.signal,
+        AbortSignal.timeout(MAX_HTTP_DRAIN_MS),
+      ])
+    : AbortSignal.timeout(MAX_HTTP_DRAIN_MS);
   void fetch(
     `http://localhost:${port}/api/internal/xml-importacoes/processar`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ secret }),
-      signal: AbortSignal.timeout(MAX_HTTP_DRAIN_MS + 60_000),
+      signal,
     }
   )
     .then(async res => {
       await res.body?.cancel().catch(() => undefined);
-      if (!res.ok) {
-        await drenarFilaLotesXmlImportacao();
-      }
     })
-    .catch(() => {
-      void drenarFilaLotesXmlImportacao();
-    });
+    .catch(() => undefined);
 }
 
-/**
- * Retomada leve para lotes cujo processo foi interrompido. O lease no banco
- * impede duplicidade entre instâncias; o timer não processa arquivos nem cria
- * lote algum quando não há trabalho pendente.
- */
+/** Lifecycle passivo: não instala polling, cron ou retomada automática no boot. */
 export function initializeXmlImportacaoLoteWorker(): void {
-  if (workerStartupTimer || workerPollTimer) return;
-  workerAbortController = new AbortController();
-  const signal = workerAbortController.signal;
-  const retomarSePendente = () => {
-    if (signal.aborted || processing) return;
-    void existeLotePendenteXml()
-      .then(pendente => {
-        if (pendente && !signal.aborted) dispararProcessamentoLoteXml();
-      })
-      .catch(() => undefined);
-  };
-  workerStartupTimer = setTimeout(() => {
-    workerStartupTimer = null;
-    retomarSePendente();
-  }, 2_000);
-  workerStartupTimer.unref();
-  workerPollTimer = setInterval(retomarSePendente, 60_000);
-  workerPollTimer.unref();
+  if (!workerAbortController || workerAbortController.signal.aborted)
+    workerAbortController = new AbortController();
 }
 
 export function shutdownXmlImportacaoLoteWorker(): void {
-  if (workerStartupTimer) {
-    clearTimeout(workerStartupTimer);
-    workerStartupTimer = null;
-  }
-  if (workerPollTimer) {
-    clearInterval(workerPollTimer);
-    workerPollTimer = null;
-  }
   workerAbortController?.abort();
-  workerAbortController = null;
+  for (const controller of activeDrains) controller.abort();
+  // Mantém estado encerrado até uma inicialização explícita, sem reabrir despacho.
 }

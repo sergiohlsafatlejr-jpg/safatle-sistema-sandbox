@@ -303,6 +303,7 @@ describe("xmlImportacaoLoteWorker — drenagem, cache, status e lease SQL", () =
     const secret = "f".repeat(64);
     vi.stubEnv("INTERNAL_PROCESSING_SECRET_KEY", secret);
     vi.stubEnv("PORT", "4123");
+    vi.stubEnv("XML_IMPORTACAO_HTTP_DISPATCH_ENABLED", "true");
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ success: true }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
