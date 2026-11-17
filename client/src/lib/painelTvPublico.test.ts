@@ -23,10 +23,19 @@ describe("TV pública segura", () => {
     const url = new URL(criarLinkPainelTv("https://hospital.exemplo", "chave-ficticia_0123456789"));
     expect(url.pathname).toBe("/painel-tv"); expect(url.search).toBe(""); expect(url.hash).toBe("#chave=chave-ficticia_0123456789");
   });
-  it("exige hospital positivo específico, exclui central e valida competência", () => {
+  it("aba Todos emite escopo explícito, sem ID hospitalar omitido no legado", () => {
+    expect(escopoEmissaoPainelTv(undefined, "2026-11")).toEqual({ escopo: "todos", competencia: "2026-11" });
+  });
+  it("preserva hospital positivo específico e rejeita null, IDs inválidos e central", () => {
     expect(escopoEmissaoPainelTv(123, "2026-11")).toEqual({ hospitalEstabelecimentoId: 123, competencia: "2026-11" });
-    for (const id of [undefined, 0, -1, 1.2, NaN, 2160001]) expect(escopoEmissaoPainelTv(id, "2026-11")).toBeNull();
-    for (const mes of ["0000-01", "2026-00", "2026-13", "2026-1", "2026-11-01"]) expect(escopoEmissaoPainelTv(123, mes)).toBeNull();
+    for (const id of [0, -1, 1.2, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, 2160001]) expect(escopoEmissaoPainelTv(id, "2026-11")).toBeNull();
+    for (const id of [null, "123", "todos", false, {}, []]) expect(escopoEmissaoPainelTv(id as unknown as number, "2026-11")).toBeNull();
+  });
+  it("valida competência antes de aceitar hospital único ou Todos", () => {
+    for (const id of [undefined, 123]) {
+      for (const mes of ["", "0000-01", "2026-00", "2026-13", "2026-1", "2026-11-01", " 2026-11", "2026-11 "]) expect(escopoEmissaoPainelTv(id, mes)).toBeNull();
+      for (const mes of ["2026-01", "2026-12"]) expect(escopoEmissaoPainelTv(id, mes)).not.toBeNull();
+    }
   });
   it("invalida emissões e clipboard tardios ao fechar/trocar escopo", () => {
     const atual = new PainelTvOperacaoAtual(); const emissao = atual.iniciar(); expect(atual.vigente(emissao)).toBe(true);

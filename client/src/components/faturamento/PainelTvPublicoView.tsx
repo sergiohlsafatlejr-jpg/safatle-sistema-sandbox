@@ -37,7 +37,7 @@ export default function PainelTvPublicoView({ data, mensagem }: Props) {
     } catch { setErroTelaCheia(true); }
   };
   const cards = data ? [
-    { titulo: "TOTAL DE CONTAS", valor: numero(data.totalContas), subtitulo: "Total do hospital na competência", Icon: Factory, cor: "text-white" },
+    { titulo: "TOTAL DE CONTAS", valor: numero(data.totalContas), subtitulo: "Total do escopo na competência", Icon: Factory, cor: "text-white" },
     { titulo: "VALOR TOTAL", valor: moeda(data.valorTotal), subtitulo: "Valor agregado das contas", Icon: Target, cor: "text-emerald-400" },
     { titulo: "FATURADAS", valor: numero(data.totalFaturadas), subtitulo: "Produção total da competência", Icon: CheckCircle2, cor: "text-blue-400" },
     { titulo: "ENVIADAS", valor: numero(data.totalEnviadas), subtitulo: "Entregues ao convênio", Icon: Send, cor: "text-emerald-400" },
@@ -50,7 +50,7 @@ export default function PainelTvPublicoView({ data, mensagem }: Props) {
         <div className="p-3 rounded-xl bg-blue-600/20 border border-blue-500/40 text-blue-400"><Tv className="h-8 w-8" /></div>
         <div>
           <h1 className="text-2xl font-extrabold tracking-tight text-white">PAINEL TV · GESTÃO À VISTA SAFATLE</h1>
-          <p className="text-lg text-slate-300 mt-1">{data ? <><strong>{data.hospitalNome}</strong> · Competência {data.competencia}</> : "Indicadores agregados do hospital"}</p>
+          <p className="text-lg text-slate-300 mt-1">{data ? <><strong>{data.hospitalNome}</strong> · Competência {data.competencia} · Indicadores consolidados</> : "Indicadores consolidados"}</p>
         </div>
       </div>
       <div className="flex items-center gap-5">
@@ -99,6 +99,6 @@ export default function PainelTvPublicoView({ data, mensagem }: Props) {
         </div>
       </section>
     </main> : <main className="flex-1 flex items-center justify-center p-8"><div role="status" className="max-w-2xl text-center rounded-2xl bg-slate-900 border border-slate-800 p-12 space-y-4"><Tv className="mx-auto h-12 w-12 text-blue-400" /><h2 className="text-2xl font-bold">{mensagem || "Carregando indicadores..."}</h2><p className="text-lg text-slate-400">Este painel exibe somente indicadores agregados. Não é necessário fazer login.</p></div></main>}
-    <footer className="border-t border-slate-800 px-8 py-4 text-base text-slate-400 flex flex-wrap justify-between gap-2"><span>Totais do hospital e da competência · não é uma amostra</span><span>Sem pacientes, contas individuais ou nomes da equipe</span></footer>
+    <footer className="border-t border-slate-800 px-8 py-4 text-base text-slate-400 flex flex-wrap justify-between gap-2"><span>Totais do escopo e da competência · não é uma amostra</span><span>Sem pacientes, contas individuais ou nomes da equipe</span></footer>
   </div>;
 }

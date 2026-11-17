@@ -40,9 +40,15 @@ export function parsePainelTvHash(hash: string): { token: string | null; estado:
   }
 }
 
-export function escopoEmissaoPainelTv(hospitalId: number | undefined, competencia: string) {
-  return hospitalId !== undefined && Number.isSafeInteger(hospitalId) && hospitalId > 0 && hospitalId !== 2160001
-    && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(competencia)
+export type EscopoEmissaoPainelTv =
+  | { escopo: "todos"; competencia: string }
+  | { hospitalEstabelecimentoId: number; competencia: string };
+
+export function escopoEmissaoPainelTv(hospitalId: number | undefined, competencia: string): EscopoEmissaoPainelTv | null {
+  if (!/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(competencia)) return null;
+  // Somente undefined representa a aba Todos. null e IDs inválidos não ampliam o escopo.
+  if (hospitalId === undefined) return { escopo: "todos", competencia };
+  return Number.isSafeInteger(hospitalId) && hospitalId > 0 && hospitalId !== 2160001
     ? { hospitalEstabelecimentoId: hospitalId, competencia } : null;
 }
 
