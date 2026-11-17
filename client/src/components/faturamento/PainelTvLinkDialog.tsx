@@ -3,7 +3,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
 import { criarLinkPainelTv, escopoEmissaoPainelTv, PainelTvOperacaoAtual } from "@/lib/painelTvPublico";
-import { Copy, Link2 } from "lucide-react";
+import { feedbackErroEmissaoTv } from "@shared/painelTvEmissaoFeedback";
+import { AlertTriangle, CheckCircle2, Copy, Link2 } from "lucide-react";
 
 interface Props {
   open: boolean;
@@ -21,6 +22,7 @@ function EmissaoNoEscopo({ hospitalEstabelecimentoId, hospitalNome, competencia,
   const [pendente, setPendente] = useState(false);
   const [copiando, setCopiando] = useState(false);
   const [mensagem, setMensagem] = useState("");
+  const [feedbackTipo, setFeedbackTipo] = useState<"sucesso" | "erro">("erro");
   const escopo = escopoEmissaoPainelTv(hospitalEstabelecimentoId, competencia);
   useEffect(() => () => { operacao.current.invalidar(); }, []);
   const fechar = () => {
@@ -38,9 +40,18 @@ function EmissaoNoEscopo({ hospitalEstabelecimentoId, hospitalNome, competencia,
     try {
       const resultado = await emitir.mutateAsync(escopo);
       if (!operacao.current.vigente(ticket)) return;
+      if (!resultado || typeof resultado.token !== "string" || !/^[A-Za-z0-9_-]{16,1200}$/.test(resultado.token)
+        || !Number.isSafeInteger(resultado.expiresAt) || resultado.expiresAt <= Date.now()) {
+        throw new Error("invalid-emission-response");
+      }
       setLink({ url: criarLinkPainelTv(window.location.origin, resultado.token), expiresAt: resultado.expiresAt });
-    } catch {
-      if (operacao.current.vigente(ticket)) setMensagem("Não foi possível gerar o link. Tente novamente.");
+      setFeedbackTipo("sucesso");
+      setMensagem("Link da TV gerado com sucesso. Copie o link abaixo para a televisão.");
+    } catch (error) {
+      if (operacao.current.vigente(ticket)) {
+        setFeedbackTipo("erro");
+        setMensagem(feedbackErroEmissaoTv(error));
+      }
     } finally {
       if (operacao.current.vigente(ticket)) setPendente(false);
     }
@@ -52,9 +63,15 @@ function EmissaoNoEscopo({ hospitalEstabelecimentoId, hospitalNome, competencia,
     setCopiando(true);
     try {
       await navigator.clipboard.writeText(link.url);
-      if (operacao.current.vigente(ticket)) setMensagem("Link copiado com sucesso.");
+      if (operacao.current.vigente(ticket)) {
+        setFeedbackTipo("sucesso");
+        setMensagem("Link copiado com sucesso.");
+      }
     } catch {
-      if (operacao.current.vigente(ticket)) setMensagem("Não foi possível copiar. Selecione e copie o link manualmente.");
+      if (operacao.current.vigente(ticket)) {
+        setFeedbackTipo("erro");
+        setMensagem("Não foi possível copiar. Selecione e copie o link manualmente.");
+      }
     } finally {
       if (operacao.current.vigente(ticket)) setCopiando(false);
     }
@@ -75,7 +92,11 @@ function EmissaoNoEscopo({ hospitalEstabelecimentoId, hospitalNome, competencia,
         <p className="text-sm text-slate-400">Válido até {new Date(link.expiresAt).toLocaleString("pt-BR")}. Compartilhe apenas com quem deve visualizar os indicadores deste escopo.</p>
         <Button type="button" variant="outline" onClick={() => { void copiar(); }} disabled={copiando || pendente} className="border-blue-700 bg-blue-950 text-blue-200 hover:bg-blue-900"><Copy className="h-4 w-4 mr-2" />{copiando ? "Copiando..." : "Copiar link"}</Button>
       </div>}
-      {mensagem && <p role="status" className="text-sm text-slate-200">{mensagem}</p>}
+      {mensagem && <div role={feedbackTipo === "erro" ? "alert" : "status"} aria-live={feedbackTipo === "erro" ? "assertive" : "polite"}
+        className={`flex gap-3 rounded-lg border px-4 py-3 text-sm ${feedbackTipo === "erro" ? "border-red-700 bg-red-950/50 text-red-100" : "border-emerald-700 bg-emerald-950/50 text-emerald-100"}`}>
+        {feedbackTipo === "erro" ? <AlertTriangle aria-hidden="true" className="h-5 w-5 shrink-0" /> : <CheckCircle2 aria-hidden="true" className="h-5 w-5 shrink-0" />}
+        <span>{mensagem}</span>
+      </div>}
       <DialogFooter>
         <Button type="button" variant="outline" className="border-slate-700 bg-slate-950 text-slate-200 hover:bg-slate-800" onClick={fechar}>Fechar</Button>
         <Button type="button" disabled={!escopo || pendente || copiando} onClick={() => { void gerar(); }} className="bg-blue-600 text-white hover:bg-blue-700">{pendente ? "Gerando..." : link ? "Gerar novo link" : "Gerar link TV"}</Button>
