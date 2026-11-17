@@ -84,8 +84,8 @@ export async function rotearEnvioXmlParaContextoMedico(
       ambiguas: resultado.ambiguas,
     };
   } catch (error) {
-    assertConsumidorXmlAtivo(opcoes);
     if (erroControleConsumidorXml(error)) throw error;
+    assertConsumidorXmlAtivo(opcoes);
     // A operação automática não deve abrir fallback financeiro quando o contexto
     // não estiver configurado ou quando a correlação canônica não for forte.
     throw new ErroImportacaoXmlMedico();

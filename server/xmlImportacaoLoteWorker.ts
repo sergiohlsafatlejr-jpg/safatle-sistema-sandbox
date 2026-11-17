@@ -810,7 +810,6 @@ async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: nu
         });
         assertConsumidorXmlAtivo(controle);
       } catch (err) {
-        assertConsumidorXmlAtivo(controle);
         if (
           err instanceof Error &&
           (err.message === "LOTE_PUBLICACAO_ACK_INCERTO" ||
@@ -818,6 +817,7 @@ async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: nu
             err.message === "LOTE_PROCESSAMENTO_CANCELADO")
         )
           throw err;
+        assertConsumidorXmlAtivo(controle);
         console.warn("[xml-importacao] falha ao publicar hospitalar", {
           loteId: lote.loteId,
           itemId: item.id,
@@ -914,7 +914,6 @@ async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: nu
         );
         assertConsumidorXmlAtivo(controle);
       } catch (err) {
-        assertConsumidorXmlAtivo(controle);
         if (
           err instanceof Error &&
           (err.message === "LOTE_PUBLICACAO_ACK_INCERTO" ||
@@ -922,6 +921,7 @@ async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: nu
             err.message === "LOTE_PROCESSAMENTO_CANCELADO")
         )
           throw err;
+        assertConsumidorXmlAtivo(controle);
         console.warn("[xml-importacao] falha ao associar honorarios", {
           loteId: lote.loteId,
           itemId: item.id,

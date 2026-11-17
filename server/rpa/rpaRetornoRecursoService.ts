@@ -319,12 +319,13 @@ export async function executarBuscaRetornoRecursoRpa(
   } | null = null;
 
   if (input.credencialId) {
+    const credencialId = input.credencialId;
     const [encontrada] = await fronteiraRpa(contexto, () => db
       .select()
       .from(credenciaisPortais)
       .where(
         and(
-          eq(credenciaisPortais.id, input.credencialId),
+          eq(credenciaisPortais.id, credencialId),
           eq(credenciaisPortais.estabelecimentoId, input.estabelecimentoId),
           eq(credenciaisPortais.ativo, "sim")
         )

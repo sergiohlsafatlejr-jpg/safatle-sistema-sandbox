@@ -47,6 +47,9 @@ const TOKEN_TTL_SEGUNDOS = 15 * 60;
 const LIMITE_CONSULTA_CANDIDATOS = 20_001;
 
 type Db = any;
+// retornosDb devolve exatamente getDb após recusar null. As novas fronteiras
+// cooperativas precisam desse contrato concreto para inferir queries/transação.
+type DbRpa = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 type Importacao = typeof recursosRetornosImportacoes.$inferSelect;
 type Linha = typeof recursosRetornosLinhas.$inferSelect;
 type Revisao = typeof recursosRetornosRevisoes.$inferSelect;
@@ -854,7 +857,7 @@ function colisaoConcorrenteConhecida(error: unknown): boolean {
 }
 
 async function recuperarImportacaoConcorrente(
-  db: Db,
+  db: DbRpa,
   escopo: RetornoEscopo,
   arquivoHash: string,
   respostaHash: string,
@@ -931,7 +934,7 @@ export async function retornosPrever(
     await fronteiraRpa(contexto, () => retornosExigirDocumentoCassi(escopo, documento));
     const arquivoHash = sha256(buffer);
     const respostaHash = identidadeDocumento(documento);
-    const db = await fronteiraRpa(contexto, () => retornosDb());
+    const db = await fronteiraRpa(contexto, (): Promise<DbRpa> => retornosDb());
     const [sameFile] = await fronteiraRpa(contexto, () => db
       .select({ id: recursosRetornosImportacoes.id })
       .from(recursosRetornosImportacoes)
@@ -1033,7 +1036,7 @@ export async function retornosImportar(
       arquivoHash,
       respostaHash
     );
-    const db = await fronteiraRpa(contexto, () => retornosDb());
+    const db = await fronteiraRpa(contexto, (): Promise<DbRpa> => retornosDb());
     const candidates = await fronteiraRpa(contexto, () => buscarCandidatos(db, escopo, documento.linhas));
     const existingByFile = await fronteiraRpa(contexto, () => db
       .select({ id: recursosRetornosImportacoes.id })
@@ -1059,7 +1062,7 @@ export async function retornosImportar(
     // A gravação de arquivo ocorre antes da transação. O registro só é confirmado se a transação completar.
     const arquivo = await fronteiraRpa(contexto, () => salvarArquivoRetorno(buffer, escopo, "xml"));
     const outcome = await fronteiraRpa(contexto, () => db
-      .transaction(async (tx: Db) => {
+      .transaction(async tx => {
         verificarCancelamentoRpa(contexto);
         await fronteiraRpa(contexto, () => retornosExigirDocumentoCassi(escopo, documento, tx));
         if (input.origemRecurso === "portal")
