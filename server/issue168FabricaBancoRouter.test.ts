@@ -146,13 +146,13 @@ describe("Issue168 — provas corrigidas offline, routers e guardas reais", () =
   it("perfil vazio não concede finalizado", async () => { const f = fixture({ sectors: [], account: { setorAtual: "finalizado" } }); await expect(sync(f)).rejects.toMatchObject({ code: "FORBIDDEN" }); expect(m.remote).not.toHaveBeenCalled(); });
   it("cadastro sincronizado e retry são atômicos e idempotentes", async () => {
     const f = fixture({ noAccount: true });
-    const input = { hospitalEstabelecimentoId: 20, convenioId: 30, numeroContaHospital: "CONTA-A", numeroAtendimento: "ATEND-A", numeroGuia: "GUIA-A", nomePaciente: "Paciente sintético", dataEntrada: "2026-10-01", dataRecebimentoSafatle: "2026-10-02", idempotencyKey: "reception-retry-synthetic" };
+    const input = { hospitalEstabelecimentoId: 20, convenioId: 30, numeroContaHospital: "CONTA-A", numeroAtendimento: "ATEND-A", numeroGuia: "GUIA-A", nomePaciente: "Paciente sintético", dataEntrada: "2026-10-01", dataRecebimentoSafatle: "2026-10-02", sincronizarItensDoBanco: true, idempotencyKey: "reception-retry-synthetic" };
     const first = await caller().cadastrarContaRecepcao(input), second = await caller().cadastrarContaRecepcao(input);
     expect(second.id).toBe(first.id); expect(second.replay).toBe(true); expect(f.state.get(fabricaContas)).toHaveLength(1);
     expect(f.history.filter(h => h.acao === "recepcionado_banco")).toHaveLength(1);
     expect(f.summaries).toHaveLength(2);
   });
-  it("cadastro sincronizado falho rollback conta+histórico+snapshot", async () => { const f = fixture({ noAccount: true, fail: contasConvenioItens }); const before = f.summaries.length; await expect(caller().cadastrarContaRecepcao({ hospitalEstabelecimentoId: 20, convenioId: 30, numeroContaHospital: "CONTA-A", numeroAtendimento: "ATEND-A", numeroGuia: "GUIA-A", nomePaciente: "Paciente sintético", dataEntrada: "2026-10-01", dataRecebimentoSafatle: "2026-10-02" })).rejects.toThrow("SYNTHETIC_INSERT_FAILURE"); expect(f.state.get(fabricaContas)).toHaveLength(0); expect(f.history).toHaveLength(0); expect(f.summaries).toHaveLength(before); });
+  it("cadastro sincronizado falho rollback conta+histórico+snapshot", async () => { const f = fixture({ noAccount: true, fail: contasConvenioItens }); const before = f.summaries.length; await expect(caller().cadastrarContaRecepcao({ hospitalEstabelecimentoId: 20, convenioId: 30, numeroContaHospital: "CONTA-A", numeroAtendimento: "ATEND-A", numeroGuia: "GUIA-A", nomePaciente: "Paciente sintético", dataEntrada: "2026-10-01", dataRecebimentoSafatle: "2026-10-02", sincronizarItensDoBanco: true })).rejects.toThrow("SYNTHETIC_INSERT_FAILURE"); expect(f.state.get(fabricaContas)).toHaveLength(0); expect(f.history).toHaveLength(0); expect(f.summaries).toHaveLength(before); });
 });
 
 describe("Issue168 — guardas da auditoria independente", () => {
@@ -255,5 +255,169 @@ describe("Issue168 — guardas da auditoria independente", () => {
     const bind = update.query.params.at(-1);
     expect(bind).toBe(fabricaContas.updatedAt.mapToDriverValue(account.updatedAt));
     expect(fabricaContas.updatedAt.mapFromDriverValue(bind).toISOString()).toBe(account.updatedAt.toISOString());
+  });
+});
+
+describe("Recepção manual — sincronização somente por opção explícita", () => {
+  const input = {
+    hospitalEstabelecimentoId: 20,
+    convenioId: 30,
+    numeroContaHospital: "CONTA-A",
+    numeroAtendimento: "ATEND-A",
+    numeroGuia: "GUIA-A",
+    nomePaciente: "Paciente sintético",
+    dataEntrada: "2026-10-01",
+    dataRecebimentoSafatle: "2026-10-02",
+  };
+  const manualModes = [
+    { mode: "omitido", option: {} },
+    { mode: "false", option: { sincronizarItensDoBanco: false } },
+  ];
+  const identifiers = [
+    { identity: "conta e guia", fields: {} },
+    { identity: "somente conta", fields: { numeroGuia: null } },
+    { identity: "somente guia", fields: { numeroContaHospital: null } },
+    { identity: "sem identificadores", fields: { numeroContaHospital: null, numeroGuia: null } },
+  ];
+  const manualCases = manualModes.flatMap(mode => identifiers.flatMap(identity => [false, true].map(mapped => ({
+    ...mode, ...identity, mapped,
+  }))));
+
+  it.each(manualCases)("$mode / $identity / mapeamento=$mapped cadastra manualmente sem consultar integração", async ({ option, fields, mapped }) => {
+    const f = fixture({ noAccount: true, ...(mapped ? {} : { maps: [], connections: [] }) });
+    // Se o router tentar rede ou motor de regras, o caso não pode passar silenciosamente.
+    m.remote.mockRejectedValue(new Error("SYNTHETIC_REMOTE_MUST_NOT_RUN"));
+    m.compare.mockRejectedValue(new Error("SYNTHETIC_COMPARE_MUST_NOT_RUN"));
+    const beforeItems = f.items.map(item => ({ ...item }));
+    const beforeSummaries = f.summaries.map(summary => ({ ...summary }));
+
+    const result = await caller().cadastrarContaRecepcao({ ...input, ...fields, ...option });
+
+    expect(result).toMatchObject({ sucesso: true, id: expect.any(Number), itensSincronizados: null });
+    expect(f.state.get(fabricaContas)).toHaveLength(1);
+    expect(f.account).toMatchObject({ ...input, ...fields, dataRecebimentoSafatle: "2026-10-02 08:00:00", id: result.id, convenioNome: "Convênio sintético", setorAtual: "recepcao", statusSetor: "fila" });
+    expect(f.account).not.toHaveProperty("contaConvenioResumoId");
+    expect(f.history).toHaveLength(1);
+    expect(f.history[0]).toMatchObject({ fabricaContaId: result.id, hospitalEstabelecimentoId: 20, acao: "recepcionado", usuarioId: 71 });
+    expect(f.items).toEqual(beforeItems);
+    expect(f.summaries).toEqual(beforeSummaries);
+    expect(f.writes.map(w => w.table)).toEqual([fabricaContas, fabricaHistoricoFluxo]);
+    expect(f.db.update).not.toHaveBeenCalled();
+    expect(f.db.transaction).toHaveBeenCalledOnce();
+    expect(f.events.filter(e => ["begin", "commit", "rollback"].includes(e.type)).map(e => e.type)).toEqual(["begin", "commit"]);
+    expect(f.events.some(e => [integracaoMapeamentos, integracaoConexoes].includes(e.table))).toBe(false);
+    expect(m.connect).not.toHaveBeenCalled();
+    expect(m.remote).not.toHaveBeenCalled();
+    expect(m.disconnect).not.toHaveBeenCalled();
+    expect(m.compare).not.toHaveBeenCalled();
+    expect(m.permission).toHaveBeenCalledWith(71, 20, "editar");
+  });
+
+  it.each([fabricaContas, fabricaHistoricoFluxo])("falha manual faz rollback de conta e histórico sem buscar banco", async fail => {
+    const f = fixture({ noAccount: true, maps: [], connections: [], fail });
+    await expect(caller().cadastrarContaRecepcao({ ...input, sincronizarItensDoBanco: false })).rejects.toThrow("SYNTHETIC_INSERT_FAILURE");
+    expect(f.state.get(fabricaContas)).toHaveLength(0);
+    expect(f.history).toHaveLength(0);
+    expect(f.writes).toHaveLength(0);
+    expect(f.events.some(e => e.type === "rollback")).toBe(true);
+    expect(m.remote).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { failure: "sem mapeamento", opts: { maps: [], connections: [] }, code: "PRECONDITION_FAILED", connects: false },
+    { failure: "mapeamento duplicado", opts: { maps: [
+      { id: 1, nome: "Busca Conta", estabelecimentoId: 20, ativo: "sim" },
+      { id: 2, nome: "Busca Conta", estabelecimentoId: 20, ativo: "sim" },
+    ] }, code: "PRECONDITION_FAILED", connects: false },
+    { failure: "conexão inativa", opts: { connections: [{ id: 2, estabelecimentoId: 20, ativo: "nao" }] }, code: "PRECONDITION_FAILED", connects: false },
+    { failure: "conexão de outro hospital", opts: { connections: [{ id: 2, estabelecimentoId: 31, ativo: "sim" }] }, code: "PRECONDITION_FAILED", connects: false },
+    { failure: "query insegura", opts: { query: "DELETE FROM contas WHERE numconta=$1" }, code: "PRECONDITION_FAILED", connects: false },
+    { failure: "erro remoto", opts: {}, remoteError: true, code: "PRECONDITION_FAILED", connects: true },
+    { failure: "identidade ambígua", opts: {}, rows: [row, { ...row, numconta: "CONTA-B" }], code: "CONFLICT", connects: true },
+    { failure: "convênio divergente", opts: {}, rows: [{ ...row, codconv: "OTHER" }], code: "PRECONDITION_FAILED", connects: true },
+    { failure: "conta ausente", opts: {}, rows: [], code: "NOT_FOUND", connects: true },
+  ])("true / $failure falha fechada sem fallback manual ou escrita", async ({ opts, rows, remoteError, code, connects, failure }) => {
+    const f = fixture({ noAccount: true, ...opts });
+    const beforeItems = f.items.map(item => ({ ...item }));
+    const beforeSummaries = f.summaries.map(summary => ({ ...summary }));
+    if (remoteError) m.remote.mockRejectedValue(new Error("SYNTHETIC_REMOTE_FAILURE"));
+    if (rows) m.remote.mockResolvedValue(rows);
+    const rejected = expect(caller().cadastrarContaRecepcao({ ...input, sincronizarItensDoBanco: true })).rejects;
+    await rejected.toMatchObject({ code, ...(failure === "sem mapeamento" ? {
+      message: "Configure exatamente um mapeamento Busca Conta ativo para o hospital proprietário.",
+    } : {}) });
+    expect(f.state.get(fabricaContas)).toHaveLength(0);
+    expect(f.history).toHaveLength(0);
+    expect(f.items).toEqual(beforeItems);
+    expect(f.summaries).toEqual(beforeSummaries);
+    expect(f.writes).toHaveLength(0);
+    expect(f.db.insert).not.toHaveBeenCalled();
+    expect(f.db.update).not.toHaveBeenCalled();
+    expect(m.connect).toHaveBeenCalledTimes(connects ? 1 : 0);
+    expect(m.remote).toHaveBeenCalledTimes(connects ? 1 : 0);
+  });
+
+  it.each([null, "", "   "])("true sem número hospitalar (%s) não degrada para manual", async numeroContaHospital => {
+    const f = fixture({ noAccount: true, maps: [], connections: [] });
+    await expect(caller().cadastrarContaRecepcao({ ...input, numeroContaHospital, sincronizarItensDoBanco: true })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(f.writes).toHaveLength(0);
+    expect(f.db.transaction).not.toHaveBeenCalled();
+    expect(m.connect).not.toHaveBeenCalled();
+    expect(m.remote).not.toHaveBeenCalled();
+  });
+
+  it("true preserva snapshot, histórico, locks e motor de regras na transação existente", async () => {
+    const f = fixture({ noAccount: true });
+    const result = await caller().cadastrarContaRecepcao({ ...input, sincronizarItensDoBanco: true });
+    expect(result).toMatchObject({ sucesso: true, itensSincronizados: { totalItens: 1, statusAuditoriaRegras: "conforme" } });
+    expect(f.db.transaction).toHaveBeenCalledOnce();
+    expect(f.events.filter(e => ["begin", "commit", "rollback"].includes(e.type)).map(e => e.type)).toEqual(["begin", "commit"]);
+    expect(f.events.some(e => e.type === "lock" && e.table === estabelecimentos && e.lock === "update")).toBe(true);
+    expect(f.account).toMatchObject({ hospitalEstabelecimentoId: 20, convenioId: 30, contaConvenioResumoId: f.summaries[1].id, totalItensXml: 1, valorFaturadoFinal: "50.00" });
+    expect(f.history[0]).toMatchObject({ acao: "recepcionado_banco", fabricaContaId: result.id, hospitalEstabelecimentoId: 20 });
+    expect(f.items[1].numeroLote).toBe(`BANCO:v1:${f.summaries[1].id}`);
+    expect(m.remote).toHaveBeenCalledOnce();
+    expect(m.disconnect).toHaveBeenCalledOnce();
+    expect(m.compare).toHaveBeenCalledWith(expect.objectContaining({ estabelecimentoId: 20, banco: f.db }));
+    expect(m.permission).toHaveBeenCalledWith(71, 20, "editar", f.db);
+  });
+
+  it.each([contasConvenioResumo, contasConvenioItens, fabricaHistoricoFluxo])("true mantém rollback completo se falhar escrita bancária", async fail => {
+    const f = fixture({ noAccount: true, fail });
+    const beforeItems = f.items.map(item => ({ ...item }));
+    const beforeSummaries = f.summaries.map(summary => ({ ...summary }));
+    await expect(caller().cadastrarContaRecepcao({ ...input, sincronizarItensDoBanco: true })).rejects.toThrow("SYNTHETIC_INSERT_FAILURE");
+    expect(f.state.get(fabricaContas)).toHaveLength(0);
+    expect(f.history).toHaveLength(0);
+    expect(f.items).toEqual(beforeItems);
+    expect(f.summaries).toEqual(beforeSummaries);
+    expect(f.writes).toHaveLength(0);
+    expect(f.events.filter(e => ["begin", "commit", "rollback"].includes(e.type)).map(e => e.type)).toEqual(["begin", "rollback"]);
+  });
+
+  it.each(manualModes.flatMap(mode => ["central", "hospital", "visualizador", "perfil"].map(restriction => ({ ...mode, restriction }))))("$mode mantém proibição por $restriction antes de escrita ou banco", async ({ option, restriction }) => {
+    const f = fixture({ noAccount: true, maps: [], sectors: restriction === "perfil" ? ["faturamento"] : ["recepcao"] });
+    m.permission.mockImplementation(async (_user, hospital, action) => restriction === "central" ? hospital !== 2160001
+      : restriction === "hospital" ? hospital === 2160001 : restriction === "visualizador" ? action === "visualizar" : true);
+    await expect(caller().cadastrarContaRecepcao({ ...input, ...option })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(f.writes).toHaveLength(0);
+    expect(f.db.transaction).not.toHaveBeenCalled();
+    expect(m.connect).not.toHaveBeenCalled();
+    expect(m.remote).not.toHaveBeenCalled();
+  });
+
+  it.each([{}, { hospitalEstabelecimentoId: 0 }])("não aceita cadastro sem hospital proprietário válido (%j)", async owner => {
+    const f = fixture({ noAccount: true });
+    const { hospitalEstabelecimentoId: _owner, ...withoutOwner } = input;
+    await expect(caller().cadastrarContaRecepcao({ ...withoutOwner, ...owner } as any)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(f.writes).toHaveLength(0);
+    expect(m.remote).not.toHaveBeenCalled();
+  });
+
+  it("central não substitui hospital proprietário do perfil de recepção", async () => {
+    const f = fixture({ noAccount: true, sectors: ["recepcao"] });
+    await expect(caller().cadastrarContaRecepcao({ ...input, hospitalEstabelecimentoId: 2160001 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(f.writes).toHaveLength(0);
+    expect(m.remote).not.toHaveBeenCalled();
   });
 });

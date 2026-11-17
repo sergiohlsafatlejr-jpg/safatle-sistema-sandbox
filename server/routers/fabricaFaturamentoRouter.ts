@@ -863,7 +863,7 @@ export const fabricaFaturamentoRouter = router({
         observacoes: z.string().optional().nullable(),
         encaminharDiretoFaturamento: z.boolean().default(false),
         faturistaId: z.number().optional().nullable(),
-        sincronizarItensDoBanco: z.boolean().optional().default(true),
+        sincronizarItensDoBanco: z.boolean().optional().default(false),
         idempotencyKey: z.string().min(1).max(128).optional(),
       })
     )
@@ -940,8 +940,8 @@ export const fabricaFaturamentoRouter = router({
       };
 
       const numeroConta = values.numeroContaHospital;
-      // Cadastro manual sem número hospitalar não inicia sincronização remota.
-      if (!numeroConta || !input.sincronizarItensDoBanco) {
+      // Informar conta/guia não autoriza busca remota: sincronização é opt-in.
+      if (!input.sincronizarItensDoBanco) {
         const cadastrarManual = async (tx: any) => {
           const [inserted] = await tx.insert(fabricaContas).values(values);
           const id = Number((inserted as any).insertId);
@@ -953,10 +953,11 @@ export const fabricaFaturamentoRouter = router({
         };
         return typeof db.transaction === "function" ? db.transaction(cadastrarManual) : cadastrarManual(db);
       }
-      const busca = input.sincronizarItensDoBanco && numeroConta ? await executarBuscaContaBancoHospitalFabrica({
+      if (!numeroConta) throw new TRPCError({ code: "BAD_REQUEST", message: "Informe o número da conta hospitalar para sincronizar os itens do banco." });
+      const busca = await executarBuscaContaBancoHospitalFabrica({
         db, usuario, hospitalEstabelecimentoId: input.hospitalEstabelecimentoId, numeroContaInput: numeroConta,
-      }) : null;
-      return cadastrarRecepcaoBanco({ db, usuario, usuarioNome, values, colecao: busca?.colecao ?? null,
+      });
+      return cadastrarRecepcaoBanco({ db, usuario, usuarioNome, values, colecao: busca.colecao,
         idempotencyKey: input.idempotencyKey, encaminhar: input.encaminharDiretoFaturamento, observacao: input.observacoes || "" });
     }),
 

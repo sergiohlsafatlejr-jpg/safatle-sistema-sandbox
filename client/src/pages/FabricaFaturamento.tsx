@@ -4,6 +4,7 @@ import EsteiraAmbulatorialPanel from "@/components/EsteiraAmbulatorialPanel";
 import { useAuth } from "@/_core/hooks/useAuth";
 
 import { FabricaBuscaBancoState } from "@/lib/fabricaBuscaBancoState";
+import { identidadeBuscaRecepcao, podeImportarItensBuscaRecepcao } from "@/lib/fabricaRecepcaoManual";
 
 import FabricaPainelTvModal from "@/components/faturamento/FabricaPainelTvModal";
 
@@ -231,8 +232,9 @@ export default function FabricaFaturamento() {
   const [recNumeroGuia, setRecNumeroGuia] = useState<string>("");
   const [recNumeroContaHospital, setRecNumeroContaHospital] = useState<string>("");
   const [recConvenioNomeBanco, setRecConvenioNomeBanco] = useState<string>("");
-  const [recSincronizarItensDoBanco, setRecSincronizarItensDoBanco] = useState<boolean>(true);
+  const [recSincronizarItensDoBanco, setRecSincronizarItensDoBanco] = useState<boolean>(false);
   const [previewBuscaBanco, setPreviewBuscaBanco] = useState<any | null>(null);
+  const identidadePreviewBanco = useRef<string | null>(null);
   const buscaBancoState = useRef(new FabricaBuscaBancoState());
   const tentativasSyncBanco = useRef(new Map<number, { version: string; key: string }>());
   const [recTipoAtendimento, setRecTipoAtendimento] = useState<
@@ -244,10 +246,29 @@ export default function FabricaFaturamento() {
   const [recObservacoes, setRecObservacoes] = useState<string>("");
   const [recEncaminharDireto, setRecEncaminharDireto] = useState<boolean>(true);
   const [recFaturistaId, setRecFaturistaId] = useState<string>("fila_geral");
-  const [manterDadosFixos, setManterDadosFixos] = useState<boolean>(true);
+  const [manterDadosFixos, setManterDadosFixos] = useState<boolean>(false);
+
+  const identidadeAtualRecepcao = identidadeBuscaRecepcao({
+    hospitalId: recHospitalId,
+    numeroContaHospital: recNumeroContaHospital,
+    numeroGuia: recNumeroGuia,
+    numeroAtendimento: recNumeroAtendimento,
+    nomePaciente: recNomePaciente,
+    convenioId: recConvenioId,
+    convenioNome: recConvenioNomeBanco,
+    tipoAtendimento: recTipoAtendimento,
+    dataEntrada: recDataEntrada,
+    dataAlta: recDataAlta,
+    dataRecebimento: recDataRecebimento,
+  });
+  const previewBancoAtualValido = podeImportarItensBuscaRecepcao(
+    true, previewBuscaBanco, identidadePreviewBanco.current, identidadeAtualRecepcao,
+  );
 
   const invalidarBuscaBanco = () => {
     buscaBancoState.current.invalidate();
+    identidadePreviewBanco.current = null;
+    setRecSincronizarItensDoBanco(false);
     setPreviewBuscaBanco(null);
   };
   const limparDadosDependentesRecepcao = () => {
@@ -469,7 +490,10 @@ export default function FabricaFaturamento() {
       }
       recarregarTudo();
     },
-    onError: (err) => toast.error(err.message),
+    onError: (err) => {
+      invalidarBuscaBanco();
+      toast.error(err.message);
+    },
   });
 
   const buscarContaBancoRecepcaoMutation =
@@ -519,8 +543,8 @@ export default function FabricaFaturamento() {
       toast.error("Digite o Nº da Conta do Hospital para buscar.");
       return;
     }
+    invalidarBuscaBanco();
     const ticket = buscaBancoState.current.begin(Number(recHospitalId), num);
-    setPreviewBuscaBanco(null);
     limparDadosDependentesRecepcao();
     buscarContaBancoRecepcaoMutation.mutate({
       hospitalEstabelecimentoId: Number(recHospitalId),
@@ -528,12 +552,26 @@ export default function FabricaFaturamento() {
     }, {
       onSuccess: (res) => {
         if (!buscaBancoState.current.consume(ticket)) return;
+        invalidarBuscaBanco();
         limparDadosDependentesRecepcao();
         if (!res.encontrada || !res.cabecalho) {
           toast.error(res.mensagem);
           return;
         }
         const cab = res.cabecalho;
+        identidadePreviewBanco.current = identidadeBuscaRecepcao({
+          hospitalId: recHospitalId,
+          numeroContaHospital: cab.numeroContaHospital || "",
+          numeroGuia: cab.numeroGuia || "",
+          numeroAtendimento: cab.numeroAtendimento || "",
+          nomePaciente: cab.nomePaciente || "",
+          convenioId: cab.convenioId ? String(cab.convenioId) : "",
+          convenioNome: cab.convenioNome || "",
+          tipoAtendimento: cab.tipoAtendimento || "internacao",
+          dataEntrada: cab.dataEntrada || "",
+          dataAlta: cab.dataAlta || "",
+          dataRecebimento: recDataRecebimento,
+        });
         setPreviewBuscaBanco(res);
         setRecNomePaciente(cab.nomePaciente || "");
         setRecNumeroContaHospital(cab.numeroContaHospital || "");
@@ -549,7 +587,7 @@ export default function FabricaFaturamento() {
       },
       onError: (err) => {
         if (!buscaBancoState.current.consume(ticket)) return;
-        setPreviewBuscaBanco(null);
+        invalidarBuscaBanco();
         toast.error(err.message);
       },
     });
@@ -687,13 +725,18 @@ export default function FabricaFaturamento() {
       toast.error("Informe o nome do paciente.");
       return;
     }
+    // Capture antes de invalidar: o reset de React é assíncrono, o ref não é.
+    const sincronizarItensDoBanco = podeImportarItensBuscaRecepcao(
+      recSincronizarItensDoBanco, previewBuscaBanco,
+      identidadePreviewBanco.current, identidadeAtualRecepcao,
+    );
     invalidarBuscaBanco();
     cadastrarMutation.mutate({
       hospitalEstabelecimentoId: Number(recHospitalId),
       convenioId: recConvenioId && recConvenioId !== "nenhum" ? Number(recConvenioId) : null,
       convenioNome: recConvenioNomeBanco || null,
       numeroContaHospital: recNumeroContaHospital || recNumeroGuia || null,
-      sincronizarItensDoBanco: recSincronizarItensDoBanco,
+      sincronizarItensDoBanco,
       numeroAtendimento: recNumeroAtendimento || null,
       numeroGuia: recNumeroGuia || null,
       nomePaciente: recNomePaciente,
@@ -1189,7 +1232,7 @@ export default function FabricaFaturamento() {
                   1. Recepção de Contas — Cadastro Inicial de Prontuários
                 </CardTitle>
                 <CardDescription>
-                  Cadastre as contas entregues pelos hospitais para a Safatle iniciar o fluxo de faturamento. Ao digitar o nome de um paciente já atendido, o sistema preenche automaticamente Hospital, Convênio e Atendimento.
+                  Cadastre manualmente as contas entregues pelos hospitais. Selecione o Hospital e o Convênio e informe os dados do atendimento atual. Sugestões preenchem apenas o nome do paciente; a integração com o hospital é opcional, pelo botão Buscar Conta.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -1209,7 +1252,7 @@ export default function FabricaFaturamento() {
                             </Badge>
                           </p>
                           <p className="text-xs text-muted-foreground">
-                            Digite o Nº da Conta para puxar Paciente, Convênio, Atendimento, Datas e Itens (se o hospital já tiver baixas de farmácia/setores).
+                            Opcional, para hospitais com integração configurada: clique em Buscar Conta para consultar os dados. Sem conexão, preencha manualmente; itens só serão importados se você marcar a opção após a busca.
                           </p>
                         </div>
                       </div>
@@ -1243,12 +1286,6 @@ export default function FabricaFaturamento() {
                         <Input
                           value={recNumeroContaHospital}
                           onChange={(e) => alterarNumeroContaRecepcao(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              handleBuscarContaNoBancoRecepcao();
-                            }
-                          }}
                           placeholder="Ex: 584920"
                           className="bg-background h-9 font-mono"
                         />
@@ -1313,13 +1350,14 @@ export default function FabricaFaturamento() {
                         {previewBuscaBanco.itensInfo?.possuiItensBaixados ? (
                           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-emerald-200/70">
                             <span>
-                              O hospital já possui itens nesta conta. Ao cadastrar, será gravada uma versão para revisão; ausência de comparação completa mantém a auditoria pendente.
+                              O hospital já possui itens nesta conta. Se você optar por importá-los, será gravada uma versão para revisão; ausência de comparação completa mantém a auditoria pendente.
                             </span>
                             <label className="flex items-center gap-1.5 font-medium cursor-pointer shrink-0">
                               <input
                                 type="checkbox"
-                                checked={recSincronizarItensDoBanco}
-                                onChange={(e) => setRecSincronizarItensDoBanco(e.target.checked)}
+                                checked={recSincronizarItensDoBanco && previewBancoAtualValido}
+                                disabled={!previewBancoAtualValido}
+                                onChange={(e) => setRecSincronizarItensDoBanco(e.target.checked && previewBancoAtualValido)}
                                 className="h-3.5 w-3.5 rounded"
                               />
                               Já importar os {previewBuscaBanco.itensInfo.totalItens} itens na abertura
@@ -1402,7 +1440,7 @@ export default function FabricaFaturamento() {
                           setMostrarSugestoesPaciente(true);
                         }}
                         onFocus={() => setMostrarSugestoesPaciente(true)}
-                        placeholder="Digite o nome do paciente (se já tiver conta anterior, clique para puxar os dados)..."
+                        placeholder="Digite o nome do paciente ou escolha uma sugestão de nome..."
                         required
                       />
                       {mostrarSugestoesPaciente &&
@@ -1411,7 +1449,7 @@ export default function FabricaFaturamento() {
                           <div className="absolute z-30 left-0 right-0 top-[68px] rounded-lg border bg-popover shadow-lg max-h-60 overflow-y-auto divide-y">
                             <div className="px-3 py-1.5 bg-muted/60 text-[11px] font-semibold text-muted-foreground flex items-center justify-between">
                               <span>
-                                Pacientes já cadastrados ({sugestoesPacientes?.length}) — clique para preencher automático
+                                Pacientes já cadastrados ({sugestoesPacientes?.length}) — clique para preencher apenas o nome
                               </span>
                               <button
                                 type="button"
@@ -1428,22 +1466,10 @@ export default function FabricaFaturamento() {
                                 className="w-full text-left px-3 py-2 hover:bg-primary/10 transition-colors flex items-center justify-between gap-2"
                                 onClick={() => {
                                   invalidarBuscaBanco();
-                                  limparDadosDependentesRecepcao();
-                                  setRecNumeroContaHospital("");
                                   setRecNomePaciente(sug.nomePaciente);
-                                  if (sug.hospitalEstabelecimentoId) {
-                                    setRecHospitalId(String(sug.hospitalEstabelecimentoId));
-                                  }
-                                  if (sug.convenioId) {
-                                    setRecConvenioId(String(sug.convenioId));
-                                  }
-                                  if (sug.tipoAtendimento) {
-                                    setRecTipoAtendimento(sug.tipoAtendimento);
-                                  }
-                                  setRecNumeroAtendimento(sug.numeroAtendimento || "");
                                   setMostrarSugestoesPaciente(false);
                                   toast.success(
-                                    `Dados de ${sug.nomePaciente} preenchidos automaticamente!`
+                                    "Nome selecionado. Hospital, convênio e dados do atendimento atual foram preservados."
                                   );
                                 }}
                               >
@@ -1526,7 +1552,7 @@ export default function FabricaFaturamento() {
                       <Input
                         type="date"
                         value={recDataRecebimento}
-                        onChange={(e) => setRecDataRecebimento(e.target.value)}
+                        onChange={(e) => { invalidarBuscaBanco(); setRecDataRecebimento(e.target.value); }}
                         required
                       />
                     </div>
