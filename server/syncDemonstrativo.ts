@@ -1,3 +1,4 @@
+import { fronteiraRpa, verificarCancelamentoRpa, propagarCancelamentoRpa, type ContextoCancelamentoRpa } from "./rpa/rpaCancelamento";
 /**
  * Módulo de sincronização automática da tabela demonstrativo
  * 
@@ -56,30 +57,33 @@ function normalizeDateForDB(dateValue: any): Date | null {
  */
 export async function syncDemonstrativoByArquivo(
   arquivoId: number,
-  origemTipo: 'excel' | 'xml'
+  origemTipo: 'excel' | 'xml',
+  opcoes?: { database: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select" | "delete" | "insert">; contexto?: ContextoCancelamentoRpa }
 ): Promise<{ success: boolean; total: number; error?: string }> {
-  const db = await getDb();
+  const contexto = opcoes?.contexto;
+  verificarCancelamentoRpa(contexto);
+  const db = opcoes?.database ?? (await fronteiraRpa(contexto, () => getDb()));
   if (!db) {
     return { success: false, total: 0, error: 'Database not available' };
   }
 
   try {
-    console.log(`[SyncDemonstrativo] Iniciando sincronização para arquivo ${arquivoId} (${origemTipo})`);
+    if (!opcoes) console.log(`[SyncDemonstrativo] Iniciando sincronização para arquivo ${arquivoId} (${origemTipo})`);
 
     // Primeiro, excluir registros existentes deste arquivo na tabela demonstrativo
-    await db.delete(demonstrativo).where(eq(demonstrativo.arquivoId, arquivoId));
-    console.log(`[SyncDemonstrativo] Registros antigos excluídos para arquivo ${arquivoId}`);
+    await fronteiraRpa(contexto, () => db.delete(demonstrativo).where(eq(demonstrativo.arquivoId, arquivoId)));
+    if (!opcoes) console.log(`[SyncDemonstrativo] Registros antigos excluídos para arquivo ${arquivoId}`);
 
     let records: InsertDemonstrativo[] = [];
 
     if (origemTipo === 'excel') {
       // Buscar dados de recebimentos_excel
-      const excelData = await db
+      const excelData = await fronteiraRpa(contexto, () => db
         .select()
         .from(recebimentosExcel)
-        .where(eq(recebimentosExcel.arquivoId, arquivoId));
+        .where(eq(recebimentosExcel.arquivoId, arquivoId)));
 
-      console.log(`[SyncDemonstrativo] Encontrados ${excelData.length} registros em recebimentos_excel`);
+      if (!opcoes) console.log(`[SyncDemonstrativo] Encontrados ${excelData.length} registros em recebimentos_excel`);
 
       // Mapear para formato demonstrativo
       records = excelData.map((item: any) => {
@@ -189,20 +193,20 @@ export async function syncDemonstrativoByArquivo(
 
     } else if (origemTipo === 'xml') {
       // Buscar dados de recebimento_tiss
-      const xmlData = await db
+      const xmlData = await fronteiraRpa(contexto, () => db
         .select()
         .from(recebimentoTiss)
-        .where(eq(recebimentoTiss.arquivoId, arquivoId));
+        .where(eq(recebimentoTiss.arquivoId, arquivoId)));
 
-      console.log(`[SyncDemonstrativo] Encontrados ${xmlData.length} registros em recebimento_tiss`);
+      if (!opcoes) console.log(`[SyncDemonstrativo] Encontrados ${xmlData.length} registros em recebimento_tiss`);
 
       // Buscar dataPagamento do arquivo como fallback (quando o XML não tem dataPagamento nos itens)
-      const [arquivoInfo] = await db
+      const [arquivoInfo] = await fronteiraRpa(contexto, () => db
         .select({ dataPagamento: arquivos.dataPagamento })
         .from(arquivos)
-        .where(eq(arquivos.id, arquivoId));
+        .where(eq(arquivos.id, arquivoId)));
       const dataPagamentoFallback = arquivoInfo?.dataPagamento || null;
-      console.log(`[SyncDemonstrativo] dataPagamento fallback do arquivo: ${dataPagamentoFallback}`);
+      if (!opcoes) console.log(`[SyncDemonstrativo] dataPagamento fallback do arquivo: ${dataPagamentoFallback}`);
 
       // Mapear para formato demonstrativo
       records = xmlData.map((item: any) => {
@@ -285,19 +289,20 @@ export async function syncDemonstrativoByArquivo(
 
       for (let i = 0; i < records.length; i += batchSize) {
         const batch = records.slice(i, i + batchSize);
-        await db.insert(demonstrativo).values(batch);
+        await fronteiraRpa(contexto, () => db.insert(demonstrativo).values(batch));
         totalInserted += batch.length;
       }
 
-      console.log(`[SyncDemonstrativo] Inseridos ${totalInserted} registros na tabela demonstrativo`);
+      if (!opcoes) console.log(`[SyncDemonstrativo] Inseridos ${totalInserted} registros na tabela demonstrativo`);
       return { success: true, total: totalInserted };
     }
 
-    console.log('[SyncDemonstrativo] Nenhum registro para sincronizar');
+    if (!opcoes) console.log('[SyncDemonstrativo] Nenhum registro para sincronizar');
     return { success: true, total: 0 };
 
   } catch (error) {
-    console.error('[SyncDemonstrativo] Erro na sincronização:', error);
+    propagarCancelamentoRpa(error, contexto);
+    if (!opcoes) console.error('[SyncDemonstrativo] Erro na sincronização:', error);
     return { 
       success: false, 
       total: 0, 

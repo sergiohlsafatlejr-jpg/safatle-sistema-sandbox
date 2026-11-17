@@ -121,21 +121,26 @@ describe("RoboBradesco", () => {
     expect(fs.existsSync(ultimaPasta)).toBe(false);
   });
 
-  it("não inicia importador não cooperativo em chamada cancelável, mesmo antes do abort", async () => {
+  it("importa com signal não abortado e transmite contexto ao importador cooperativo", async () => {
     const signal = new AbortController().signal;
-    vi.mocked(executarWorkerPythonRpa).mockResolvedValueOnce({
-      ok: true, status: "sucesso", mensagem: "synthetic", arquivos: ["qa.xml"],
-      arquivosCaminhos: [], evidencias: [], evidenciasCaminhos: [], itens: [], metricas: {}, outputDir: "",
+    vi.mocked(executarWorkerPythonRpa).mockImplementationOnce(async (opcoes) => {
+      fs.writeFileSync(path.join(String(opcoes.payload.outputDir), "qa.xml"), "<synthetic/>");
+      return {
+        ok: true, status: "sucesso", mensagem: "synthetic", arquivos: ["qa.xml"],
+        arquivosCaminhos: [], evidencias: [], evidenciasCaminhos: [], itens: [], metricas: {}, outputDir: "",
+      };
     });
+    vi.mocked(processarArquivoRpa).mockResolvedValueOnce({ success: true, arquivoId: 1, registros: 1 });
     const chamadasAntes = vi.mocked(processarArquivoRpa).mock.calls.length;
     const resultado = await new RoboBradesco().executar({
       estabelecimentoId: 10, convenioId: 20, registroAns: "005711", codigoPrestadorOperadora: "111",
       url: "https://wwws.bradescosaude.com.br/", login: "synthetic-login", senha: "synthetic-password",
       parametrosExtras: { cpf: "123456" },
     }, { signal });
-    expect(resultado.status).toBe("erro");
-    expect(resultado.arquivosImportados).toBe(0);
-    expect(vi.mocked(processarArquivoRpa).mock.calls.length).toBe(chamadasAntes);
+    expect(resultado.status).toBe("sucesso");
+    expect(resultado.arquivosImportados).toBe(1);
+    expect(vi.mocked(processarArquivoRpa).mock.calls.length).toBe(chamadasAntes + 1);
+    expect(vi.mocked(processarArquivoRpa).mock.calls.at(-1)?.[4]).toEqual({ signal, deadlineAt: expect.any(Number) });
   });
 });
 

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { RoboBase, type CredenciaisConvenio } from "../RoboBase";
 import { validarUrlPortalConvenio } from "../cofreCredenciais";
 import { processarArquivoRpa } from "../importador";
+import { verificarCancelamentoRpa } from "../rpaCancelamento";
 import {
   executarWorkerPythonRpa,
   limparDiretorioJobPythonRpa,
@@ -24,11 +25,11 @@ export class RoboBradesco extends RoboBase {
       dataInicial?: string;
       dataFinal?: string;
       signal?: AbortSignal;
+      deadlineAt?: number;
     }
   ) {
-    const verificarCancelamento = () => {
-      if (parametros?.signal?.aborted) throw new Error("Execução RPA cancelada.");
-    };
+    const contexto = { signal: parametros?.signal, deadlineAt: parametros?.deadlineAt ?? Date.now() + 10 * 60_000 };
+    const verificarCancelamento = () => verificarCancelamentoRpa(contexto);
     verificarCancelamento();
     const scope = this.criarScopeImportacaoRpa(credenciais);
     const downloadPath = this.criarDiretorioDownloadRpa(scope);
@@ -48,7 +49,7 @@ export class RoboBradesco extends RoboBase {
 
       const resultadoPython = await executarWorkerPythonRpa({
         scriptName: "bradesco_demonstrativos.py",
-        timeoutMs: 10 * 60_000,
+        timeoutMs: Math.max(1, contexto.deadlineAt - Date.now()),
         ...(parametros?.signal ? { signal: parametros.signal } : {}),
         payload: {
           correlationId,
@@ -93,18 +94,13 @@ export class RoboBradesco extends RoboBase {
 
       for (const nomeArquivo of resultadoPython.arquivos) {
         verificarCancelamento();
-        // processarArquivoRpa não é cooperativo: não iniciar efeitos que possam
-        // continuar após abort. Liberar somente com integração própria autorizada.
-        if (parametros?.signal) {
-          errosImportacao++;
-          continue;
-        }
         const caminhoSeguro = this.resolverArquivoDownloadRpa(downloadPath, nomeArquivo);
         const importacao = await processarArquivoRpa(
           caminhoSeguro,
           nomeArquivo,
           scope,
-          parametros?.competencia
+          parametros?.competencia,
+          contexto
         );
         verificarCancelamento();
         if (importacao.success) {
@@ -126,9 +122,7 @@ export class RoboBradesco extends RoboBase {
       return {
         status: errosImportacao > 0 ? "erro" : resultadoPython.arquivos.length === 0 ? "sem_dados" : "sucesso",
         mensagem:
-          parametros?.signal && errosImportacao > 0
-            ? "Importação cancelável indisponível; nenhum novo XML foi importado."
-            : resultadoPython.arquivos.length === 0
+          resultadoPython.arquivos.length === 0
             ? "Nenhum arquivo disponível."
             : `Bradesco: ${resultadoPython.arquivos.length} XML(s) baixado(s), ${arquivosImportados} importado(s) (${registrosTotais} registros), ${ignorados} já existente(s).`,
         arquivosBaixados: resultadoPython.arquivos.length,

@@ -1,3 +1,4 @@
+import { fronteiraRpa, verificarCancelamentoRpa, propagarCancelamentoRpa, type ContextoCancelamentoRpa } from "./rpaCancelamento";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -234,11 +235,11 @@ export async function executarBuscaRetornoRecursoRpa(
   input: ExecutarBuscaRetornoRecursoInput,
   userId: number,
   deps: DependenciasRetornoRecursoRpa = DEPENDENCIAS_PADRAO,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deadlineAt = Date.now() + 8 * 60_000
 ): Promise<ResultadoBuscaRetornoRecursoRpa> {
-  const verificarCancelamento = () => {
-    if (signal?.aborted) throw new TRPCError({ code: "TIMEOUT", message: "Execução RPA cancelada." });
-  };
+  const contexto: ContextoCancelamentoRpa = { signal, deadlineAt };
+  const verificarCancelamento = () => verificarCancelamentoRpa(contexto);
   verificarCancelamento();
   if (
     !Number.isSafeInteger(input.estabelecimentoId) ||
@@ -260,7 +261,7 @@ export async function executarBuscaRetornoRecursoRpa(
     });
   }
 
-  const db = await deps.getDb();
+  const db = await fronteiraRpa(contexto, () => deps.getDb());
   if (!db) {
     throw new TRPCError({
       code: "INTERNAL_SERVER_ERROR",
@@ -268,7 +269,7 @@ export async function executarBuscaRetornoRecursoRpa(
     });
   }
 
-  const [convenio] = await db
+  const [convenio] = await fronteiraRpa(contexto, () => db
     .select({
       id: convenios.id,
       nome: convenios.nome,
@@ -279,7 +280,7 @@ export async function executarBuscaRetornoRecursoRpa(
     })
     .from(convenios)
     .where(eq(convenios.id, input.convenioId))
-    .limit(1);
+    .limit(1));
 
   if (!convenio) {
     throw new TRPCError({
@@ -318,7 +319,7 @@ export async function executarBuscaRetornoRecursoRpa(
   } | null = null;
 
   if (input.credencialId) {
-    const [encontrada] = await db
+    const [encontrada] = await fronteiraRpa(contexto, () => db
       .select()
       .from(credenciaisPortais)
       .where(
@@ -328,7 +329,7 @@ export async function executarBuscaRetornoRecursoRpa(
           eq(credenciaisPortais.ativo, "sim")
         )
       )
-      .limit(1);
+      .limit(1));
     if (!encontrada) {
       throw new TRPCError({
         code: "FORBIDDEN",
@@ -344,7 +345,7 @@ export async function executarBuscaRetornoRecursoRpa(
     }
     credencialRow = encontrada;
   } else if (!input.login?.trim() || !input.senha?.trim()) {
-    const [automatica] = await db
+    const [automatica] = await fronteiraRpa(contexto, () => db
       .select()
       .from(credenciaisPortais)
       .where(
@@ -355,7 +356,7 @@ export async function executarBuscaRetornoRecursoRpa(
         )
       )
       .orderBy(desc(credenciaisPortais.id))
-      .limit(1);
+      .limit(1));
     credencialRow = automatica ?? null;
   }
 
@@ -424,12 +425,12 @@ export async function executarBuscaRetornoRecursoRpa(
     protocolosConsulta =
       manuais.length > 0
         ? manuais
-        : await descobrirProtocolosCassiDoBanco(
+        : await fronteiraRpa(contexto, () => descobrirProtocolosCassiDoBanco(
             db,
             input.estabelecimentoId,
             input.convenioId,
             limite
-          );
+          ));
     if (protocolosConsulta.length === 0) {
       return {
         status: "sem_dados",
@@ -464,9 +465,9 @@ export async function executarBuscaRetornoRecursoRpa(
 
   try {
     verificarCancelamento();
-    const resultadoPython = await deps.executarWorkerPythonRpa({
+    const resultadoPython = await fronteiraRpa(contexto, () => deps.executarWorkerPythonRpa({
       scriptName,
-      timeoutMs: 8 * 60_000,
+      timeoutMs: Math.max(1, deadlineAt - Date.now()),
       ...(signal ? { signal } : {}),
       payload: {
         correlationId,
@@ -501,7 +502,7 @@ export async function executarBuscaRetornoRecursoRpa(
                 ...(input.limite ? { limite } : {}),
               },
       },
-    });
+    }));
 
     verificarCancelamento();
     const utilizavel = resultadoPython.ok === true &&
@@ -512,7 +513,7 @@ export async function executarBuscaRetornoRecursoRpa(
 
     if (credencialRow) {
       verificarCancelamento();
-      await db
+      await fronteiraRpa(contexto, () => db
         .update(credenciaisPortais)
         .set({
           ultimoAcesso: new Date(),
@@ -526,7 +527,7 @@ export async function executarBuscaRetornoRecursoRpa(
             eq(credenciaisPortais.id, credencialRow.id),
             eq(credenciaisPortais.estabelecimentoId, input.estabelecimentoId)
           )
-        );
+        ));
     }
 
     verificarCancelamento();
@@ -589,10 +590,10 @@ export async function executarBuscaRetornoRecursoRpa(
         }
       }
       try {
-        const stat = await fs.promises.stat(caminhoSeguro);
+        const stat = await fronteiraRpa(contexto, () => fs.promises.stat(caminhoSeguro));
         verificarCancelamento();
         if (stat.size > RETORNO_XML_MAX_BYTES) throw new Error("Limite XML excedido.");
-        const buffer = await lerXmlLimitado(caminhoSeguro, signal);
+        const buffer = await fronteiraRpa(contexto, () => lerXmlLimitado(caminhoSeguro, signal));
         verificarCancelamento();
         if (buffer.length > RETORNO_XML_MAX_BYTES) throw new Error("Limite XML excedido.");
         const documento = parseRetornoRecursoTissXml(buffer);
@@ -614,14 +615,15 @@ export async function executarBuscaRetornoRecursoRpa(
         const conteudoBase64 = buffer.toString("base64");
 
         verificarCancelamento();
-        const previa = await deps.retornosPrever(
+        const previa = await fronteiraRpa(contexto, () => deps.retornosPrever(
           {
             estabelecimentoId: input.estabelecimentoId,
             convenioId: input.convenioId,
             conteudoBase64,
           },
-          userId
-        );
+          userId,
+          contexto
+        ));
 
         verificarCancelamento();
         if (previa.documento.protocoloRecurso !== documento.protocoloRecurso ||
@@ -657,13 +659,7 @@ export async function executarBuscaRetornoRecursoRpa(
         }
 
         verificarCancelamento();
-        // O importador vigente não recebe signal/deadline. Não iniciar escrita que
-        // possa sobreviver ao cancelamento HTTP; integração cooperativa é pendente.
-        if (signal) {
-          configuracaoPendente = true;
-          continue;
-        }
-        const importado = await deps.retornosImportar(
+        const importado = await fronteiraRpa(contexto, () => deps.retornosImportar(
           {
             estabelecimentoId: input.estabelecimentoId,
             convenioId: input.convenioId,
@@ -676,8 +672,9 @@ export async function executarBuscaRetornoRecursoRpa(
             tokenPrevia: previa.tokenPrevia,
             confirmar: true,
           },
-          userId
-        );
+          userId,
+          contexto
+        ));
 
         verificarCancelamento();
         importados++;
@@ -690,6 +687,7 @@ export async function executarBuscaRetornoRecursoRpa(
           totalItens: previa.totalItens,
         });
       } catch (errArq: unknown) {
+        propagarCancelamentoRpa(errArq, contexto);
         verificarCancelamento();
         errosImportacao++;
         const msgBruta =
@@ -721,9 +719,7 @@ export async function executarBuscaRetornoRecursoRpa(
               : "erro";
 
     const mensagemFinal =
-      configuracaoPendente && signal
-        ? "Importação cancelável indisponível; nenhum novo XML foi importado."
-        : arquivosBaixados === 0
+      arquivosBaixados === 0
         ? "Nenhum arquivo disponível."
         : `${portal}: ${arquivosBaixados} XML(s) baixado(s), ${importados} importado(s) para /retornos-recursos, ${jaImportados} já existente(s)${errosImportacao > 0 ? `, ${errosImportacao} erro(s)` : ""}${configuracaoPendente ? " (armazenamento de retornos pendente)" : ""}.`;
 
