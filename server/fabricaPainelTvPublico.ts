@@ -3,6 +3,7 @@ import { TRPCError } from "@trpc/server";
 import { sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "./db";
+import { MENSAGENS_EMISSAO_TV, MENSAGEM_EMISSAO_TV_GENERICA, type CodigoEmissaoTv } from "../shared/painelTvEmissaoFeedback";
 import {
   ESTABELECIMENTO_CENTRAL_SAFATLE,
   exigirAcessoFabrica,
@@ -137,6 +138,21 @@ async function autorizarTodos(usuario: UsuarioHospital): Promise<number[]> {
   return hospitaisSchema.parse(await resolverHospitaisAutorizados(usuario, undefined, "visualizar"));
 }
 
+// Tipo privado: mensagens lançadas por banco/providers nunca passam pela whitelist
+// apenas porque imitam um texto conhecido. Nenhuma causa interna é encadeada.
+class ErroEmissaoTv extends TRPCError {
+  constructor(readonly diagnostico: CodigoEmissaoTv) {
+    super({ code: "FORBIDDEN", message: MENSAGENS_EMISSAO_TV[diagnostico] });
+  }
+}
+export function sanitizarErroEmissaoTv(error: unknown): TRPCError {
+  if (error instanceof ErroEmissaoTv) return new ErroEmissaoTv(error.diagnostico);
+  if (error instanceof TRPCError && error.code === "BAD_REQUEST") {
+    return new ErroEmissaoTv("TV_ENTRADA_INVALIDA");
+  }
+  return new TRPCError({ code: "FORBIDDEN", message: MENSAGEM_EMISSAO_TV_GENERICA });
+}
+
 export async function emitirLinkPainelTvPublico(
   usuario: UsuarioHospital | null,
   input: z.infer<typeof emitirLinkPainelTvSchema>,
@@ -144,13 +160,17 @@ export async function emitirLinkPainelTvPublico(
   if (!usuario || usuario.role !== "admin" || !idSchema.safeParse(usuario.id).success) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Apenas administradores podem emitir links da TV." });
   }
+  let etapa: "entrada" | "configuracao" | "autorizacao" | "emissao" = "entrada";
   try {
     const validado = emitirLinkPainelTvSchema.parse(input);
     const todos = "escopo" in validado;
+    etapa = "configuracao";
     const chave = chaveToken(todos ? 2 : 1);
     const emissor = { id: usuario.id, role: "admin" };
+    etapa = "autorizacao";
     if (todos) await autorizarTodos(emissor);
     else await autorizarHospital(emissor, validado.hospitalEstabelecimentoId);
+    etapa = "emissao";
     const issuedAt = Date.now();
     const payload = payloadSchema.parse({
       ...(todos ? { v: 2, escopo: "todos" } : { v: 1, hospitalId: validado.hospitalEstabelecimentoId }),
@@ -159,8 +179,13 @@ export async function emitirLinkPainelTvPublico(
       nonce: randomBytes(16).toString("base64url"),
     });
     return { token: cifrar(payload, chave), expiresAt: payload.expiresAt };
-  } catch {
-    throw new TRPCError({ code: "FORBIDDEN", message: "Não foi possível emitir o link da TV para o hospital informado." });
+  } catch (error) {
+    const diagnostico: CodigoEmissaoTv = etapa === "entrada" ? "TV_ENTRADA_INVALIDA"
+      : etapa === "configuracao" ? "TV_CONFIGURACAO_INVALIDA"
+      : etapa === "autorizacao" ? (error instanceof TRPCError && error.code === "FORBIDDEN"
+        ? "TV_ACESSO_NEGADO" : "TV_VALIDACAO_INDISPONIVEL")
+      : "TV_EMISSAO_INDISPONIVEL";
+    throw new ErroEmissaoTv(diagnostico);
   }
 }
 

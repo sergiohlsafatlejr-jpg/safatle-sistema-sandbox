@@ -4,6 +4,7 @@ import puppeteer, { type Browser, type Page } from "puppeteer";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { MENSAGENS_EMISSAO_TV } from "@shared/painelTvEmissaoFeedback";
 
 // DOM real, sem jsdom, bootstrap privado, HTTP server ou acesso ao backend.
 // O transporte administrativo é a única substituição dos componentes do produto.
@@ -15,7 +16,7 @@ import FabricaPainelTvModal from './client/src/components/faturamento/FabricaPai
 import PainelTvPublicoView from './client/src/components/faturamento/PainelTvPublicoView';
 import PainelTvPublico from './client/src/pages/PainelTvPublico';
 window.fixture={hospitalNome:'Todos os Hospitais',competencia:'2026-11',updatedAt:Date.now(),expiresAt:Date.now()+2592000000,totalContas:1240,valorTotal:2480000,totalFaturadas:980,totalEnviadas:850,metaContas:1400,metaValor:3200000,vencidas25d:18,sla60h:32,devolvidasErro:14,setores:['Recepção','Faturamento','Auditoria Interna','Auditoria Externa','Limpeza de Prontuário','Enviado / Recursos'].map((nome,i)=>({id:'setor'+i,nome,totalContas:[85,112,76,65,52,850][i],valorTotal:[170000,224000,152000,130000,104000,1700000][i],emFila:[60,74,40,32,24,0][i],emAndamento:[25,38,36,33,28,0][i],devolvidasErro:[0,8,4,2,0,0][i]}))};
-window.tvMock={calls:[],pending:[],publicCalls:[],options:[],request(input){this.calls.push(input);return new Promise((resolve,reject)=>this.pending.push({resolve,reject}));},ok(token='ficticio_link_0123456789'){this.pending.shift().resolve({token,expiresAt:Date.now()+2592000000});},fail(){this.pending.shift().reject(new Error('offline'));}};
+window.tvMock={calls:[],pending:[],publicCalls:[],options:[],request(input){this.calls.push(input);return new Promise((resolve,reject)=>this.pending.push({resolve,reject}));},ok(token='ficticio_link_0123456789'){this.pending.shift().resolve({token,expiresAt:Date.now()+2592000000});},fail(error){this.pending.shift().reject(error??new Error('offline'));}};
 window.clipboardMock={writes:[],pending:[]};
 Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText(url){window.clipboardMock.writes.push(url);return new Promise((resolve,reject)=>window.clipboardMock.pending.push({resolve,reject}));}}});
 const root=createRoot(document.getElementById('root'));
@@ -195,6 +196,43 @@ describe("Link TV Todos — componentes React reais em DOM offline", () => {
     await page.evaluate(() => (window as any).tvMock.fail());
     await page.waitForFunction('document.body.innerText.includes("Não foi possível gerar o link.")'); await noLink();
     expect(await text()).not.toContain("Copiar link");
+  });
+  it.each(Object.entries(MENSAGENS_EMISSAO_TV))("diagnóstico %s mostra alerta vermelho e nunca um link/sucesso", async (code, message) => {
+    await render("renderDialog"); await generate();
+    await page.evaluate(message => (window as any).tvMock.fail({ message, data: { code: "FORBIDDEN" } }), message);
+    await page.waitForFunction(code => document.querySelector('[role="alert"]')?.textContent?.includes(code), {}, code);
+    expect(await page.$eval('[role="alert"]', element => element.className)).toContain("border-red-700");
+    expect(await page.$eval('[role="alert"]', element => element.getAttribute("aria-live"))).toBe("assertive");
+    expect(await text()).not.toContain("gerado com sucesso"); expect(await disabled("Gerar link TV")).toBe(false); await noLink();
+    expect(await text()).not.toContain("Copiar link"); expect(pageErrors).toEqual([]); expect(unexpectedRequests).toEqual([]);
+  });
+  it("sucesso só aparece após retorno e usa status verde", async () => {
+    await render("renderDialog"); await generate();
+    expect(await text()).not.toContain("Link da TV gerado com sucesso"); await noLink();
+    await resolve(); await page.waitForFunction('document.body.innerText.includes("Link da TV gerado com sucesso")');
+    expect(await page.$eval('[role="status"]', element => element.className)).toContain("border-emerald-700");
+    expect(await page.$('[role="alert"]')).toBeNull();
+    await click("Gerar novo link"); await noLink(); expect(await text()).not.toContain("gerado com sucesso");
+  });
+  it.each([null, {}, { token: "curto", expiresAt: Date.now() + 86400000 }, { token: "token_invalid%0123456789", expiresAt: Date.now() + 86400000 }, { token: "token_ficticio_0123456789", expiresAt: 0 }, { token: "token_ficticio_0123456789", expiresAt: NaN }])("retorno inválido %s nunca anuncia sucesso nem mostra link", async result => {
+    await render("renderDialog"); await generate();
+    await page.evaluate(result => (window as any).tvMock.pending.shift().resolve(result), result);
+    await page.waitForFunction('document.body.innerText.includes("TV_FALHA_NAO_IDENTIFICADA")');
+    await noLink(); expect(await text()).not.toContain("gerado com sucesso"); expect(await page.$('[role="alert"]')).not.toBeNull();
+    expect(await disabled("Gerar link TV")).toBe(false); expect(pageErrors).toEqual([]);
+  });
+  it("erro interno desconhecido mostra código neutro sem mensagem bruta", async () => {
+    await render("renderDialog"); await generate();
+    await page.evaluate(() => (window as any).tvMock.fail({ message: "internal-sensitive-marker", data: { code: "INTERNAL_SERVER_ERROR" } }));
+    await page.waitForFunction('document.body.innerText.includes("TV_FALHA_NAO_IDENTIFICADA")');
+    expect(await text()).not.toContain("internal-sensitive-marker"); await noLink();
+  });
+  it("falha da emissão anterior não invade o novo escopo", async () => {
+    await render("renderDialog"); await generate();
+    await render("renderDialog", { hospitalEstabelecimentoId: 123, hospitalNome: "Hospital Fictício A" });
+    await page.evaluate(message => (window as any).tvMock.fail({ message, data: { code: "FORBIDDEN" } }), MENSAGENS_EMISSAO_TV.TV_CONFIGURACAO_INVALIDA);
+    await settle(); expect(await page.$('[role="alert"]')).toBeNull(); await noLink();
+    expect(await text()).not.toContain("TV_CONFIGURACAO_INVALIDA");
   });
   it("TV anônima mostra consolidado, rótulos neutros e nenhum cadastro, hospital individual ou equipe", async () => {
     await page.evaluate(() => (window as any).renderView({ ...(window as any).fixture, hospitais: [{ nome: "HOSPITAL INDIVIDUAL PROIBIDO" }], pacientes: [{ nome: "PACIENTE PROIBIDO" }], contas: [{ numero: "CONTA PROIBIDA" }], equipe: [{ nome: "EQUIPE PROIBIDA" }], cadastros: [{ nome: "CADASTRO PROIBIDO" }] }));

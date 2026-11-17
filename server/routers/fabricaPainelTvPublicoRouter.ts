@@ -6,6 +6,7 @@ import {
   emitirLinkPainelTvPublico,
   emitirLinkPainelTvSchema,
   erroLinkTvInvalido,
+  sanitizarErroEmissaoTv,
 } from "../fabricaPainelTvPublico";
 
 const publicoTv = publicProcedure.use(async ({ ctx, next }) => {
@@ -37,10 +38,10 @@ const emitirTv = adminProcedure.use(async ({ ctx, next }) => {
   ctx.res.setHeader("X-Robots-Tag", "noindex,nofollow");
   try {
     const result = await next();
-    if (!result.ok) throw new Error("emissao-negada");
+    if (!result.ok) throw result.error;
     return result;
-  } catch {
-    throw new TRPCError({ code: "FORBIDDEN", message: "Não foi possível emitir o link da TV para o hospital informado." });
+  } catch (error) {
+    throw sanitizarErroEmissaoTv(error);
   }
 });
 
