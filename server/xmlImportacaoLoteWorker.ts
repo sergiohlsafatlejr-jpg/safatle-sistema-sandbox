@@ -1159,6 +1159,13 @@ export async function drenarFilaLotesXmlImportacao(options?: {
       try {
         lote = await claimNext(signal, controle.deadlineAtMs);
         assertConsumidorXmlAtivo(controle);
+        // A aquisição se recuperou dentro desta drenagem. Nenhum writer havia
+        // sido iniciado na falha anterior; não conservar esse diagnóstico
+        // transitório após uma resposta autoritativa bem-sucedida do claim.
+        if (categoria === "LOTE_AQUISICAO_FALHOU") {
+          estado = "concluido";
+          categoria = null;
+        }
         if (!lote) {
           if (await existeLoteXmlQuarentenado()) {
             estado = "quarentena";
