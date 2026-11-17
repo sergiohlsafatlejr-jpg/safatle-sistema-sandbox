@@ -16,11 +16,10 @@ import { eq, desc, and, sql, like, gte, lte, asc, inArray } from "drizzle-orm";
 import { isNull, or } from "drizzle-orm";
 import { chaveContaPagar, contasPagarImportSchema, normalizarNome } from "../../shared/contasPagarImport";
 import { SAFATLE_ESTABELECIMENTO_ID } from "../../shared/const";
-import { dataCivilFinanceiraSchema, dataCivilParaBanco, hojeCivilBrasil, somarDiasCivis, somarMesesCivis, valorDataCivil } from "../../shared/financeiroCivilDate";
+import { dataCivilFinanceiraSchema, dataCivilParaBanco, hojeCivilBrasil, somarDiasCivis, valorDataCivil } from "../../shared/financeiroCivilDate";
 import { clienteDaUnidade, exigirClienteDaEmpresa, exigirEmpresaDaUnidade, exigirRecebiveisDaUnidade, exigirTransacoesDaUnidade, exigirUnidadeFinanceira, recebivelDaUnidade, transacaoDaUnidade } from "../financeiroEscopo";
 import { carregarNotaFiscalBase64, decodificarPdfNF, NF_MAX_BASE64, salvarNotaFiscalDuravel, type NotaFiscalScope } from "../financeiroNotaFiscal";
 import { codigoBoletoConfirmado, emitirBoletoReservado, fingerprintBoleto, prepararClaimBoleto } from "../financeiroBoleto";
-import { autorizarCopiaFinanceira, bloquearEmpresasDaCopia, bloquearAvancoMensalSemIdentidadeDuravel } from "../financeiroCopiaSegura";
 
 // Para filtrar DATE, compare DATE com DATE: usar Date (meio-dia) excluiria o dia inicial.
 const limiteDiaCivil = (iso: string) => sql`DATE(${iso})`;
@@ -52,73 +51,6 @@ async function exigirBancoDaUnidade(bancoId: number, estabelecimentoId: number) 
     .limit(1);
   if (!banco) throw new TRPCError({ code: "FORBIDDEN", message: "Banco não pertence ao estabelecimento informado" });
   return banco;
-}
-
-const duplicarEmLoteInputSchema = z.object({
-  ids: z.array(z.number().int().positive()).min(1).max(500),
-  estabelecimentoId: z.number().int().positive(),
-  avancarMeses: z.number().int().min(1).max(120).optional(),
-});
-
-/** Define descrição e vencimento para duplicação em lote: mesma data recebe "(cópia)"; avanço de meses preserva a descrição e ajusta fim de mês. */
-function montarCamposDuplicacaoLote(
-  original: { descricao: string; dataVencimento: Date | string },
-  avancarMeses?: number,
-) {
-  const vencimentoIso = valorDataCivil(original.dataVencimento);
-  if (!vencimentoIso) {
-    throw new TRPCError({ code: "CONFLICT", message: "Data de vencimento inválida no registro original" });
-  }
-  try {
-    if (!avancarMeses) {
-      return { descricao: `${original.descricao} (cópia)`, dataVencimento: dataCivilParaBanco(vencimentoIso) };
-    }
-    return {
-      descricao: original.descricao,
-      dataVencimento: dataCivilParaBanco(somarMesesCivis(vencimentoIso, avancarMeses)),
-    };
-  } catch {
-    throw new TRPCError({ code: "BAD_REQUEST", message: "Data de vencimento destino fora do limite civil permitido" });
-  }
-}
-
-async function exigirBancosConsistentesNaCopia(
-  tx: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
-  estabelecimentoId: number,
-  originais: ReadonlyArray<{ bancoId: number | null }>,
-) {
-  const bancoIds = [...new Set(originais.map(o => o.bancoId).filter((id): id is number => id != null))];
-  if (!bancoIds.length) return;
-  const bancos = [];
-  // Locks de PK EXISTENTE, ordem determinística; sem depender de range/gap locks.
-  for (const id of bancoIds.sort((a, b) => a - b)) {
-    const [banco] = await tx.select({ id: finBancos.id }).from(finBancos)
-      .where(and(eq(finBancos.id, id), eq(finBancos.estabelecimentoId, estabelecimentoId))).for("update");
-    if (banco) bancos.push(banco);
-  }
-  const encontrados = new Set(bancos.map(b => b.id));
-  if (bancoIds.some(id => !encontrados.has(id))) {
-    throw new TRPCError({ code: "CONFLICT", message: "Cópia bloqueada: registro original referencia banco incompatível com o estabelecimento." });
-  }
-}
-
-async function exigirClientesConsistentesNaCopia(
-  tx: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
-  originais: ReadonlyArray<{ empresaId: number | null; clienteId: number | null }>,
-) {
-  const pares = originais.filter((o): o is { empresaId: number; clienteId: number } => o.empresaId != null && o.clienteId != null);
-  if (!pares.length) return;
-  const clienteIds = [...new Set(pares.map(p => p.clienteId))];
-  const clientes = [];
-  for (const id of clienteIds.sort((a, b) => a - b)) {
-    const [cliente] = await tx.select({ id: finClientes.id, empresaId: finClientes.empresaId }).from(finClientes)
-      .where(eq(finClientes.id, id)).for("update");
-    if (cliente) clientes.push(cliente);
-  }
-  const empresaPorCliente = new Map(clientes.map(c => [c.id, c.empresaId]));
-  if (pares.some(p => empresaPorCliente.get(p.clienteId) !== p.empresaId)) {
-    throw new TRPCError({ code: "CONFLICT", message: "Cópia bloqueada: recebível original referencia cliente incompatível com a empresa." });
-  }
 }
 
 const notaFiscalIO = { put: storagePut, get: storageGet, fetch: (...args: Parameters<typeof fetch>) => fetch(...args) };
@@ -467,7 +399,9 @@ const transacoesRouter = router({
       limit: z.number().default(50),
     }))
     .query(async ({ input, ctx }) => {
-      await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "visualizar");
+      if (ctx.user.role !== "admin" && !await verificarPermissaoEstabelecimento(ctx.user.id, input.estabelecimentoId)) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Sem acesso ao estabelecimento" });
+      }
       await garantirEstruturaFinanceira();
       const db = (await getDb())!;
       const p = input;
@@ -523,7 +457,9 @@ const transacoesRouter = router({
       pago: z.enum(["sim", "nao"]).optional(), observacoes: z.string().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
-      await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "editar");
+      if (ctx.user.role !== "admin" && !await verificarPermissaoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar")) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Sem permissão de edição neste estabelecimento" });
+      }
       await garantirEstruturaFinanceira();
       const db = (await getDb())!;
       const [empresa] = await db.select({ id: finEmpresas.id }).from(finEmpresas)
@@ -583,54 +519,37 @@ const transacoesRouter = router({
   }),
   duplicar: protectedProcedure.input(z.object({ id: z.number().int().positive(), estabelecimentoId: z.number().int().positive() })).mutation(async ({ input, ctx }) => {
     await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "editar");
-    const escopoInicial = await exigirTransacoesDaUnidade([input.id], input.estabelecimentoId);
+    await exigirTransacoesDaUnidade([input.id], input.estabelecimentoId);
     const db = (await getDb())!;
-    return db.transaction(async tx => {
-      await autorizarCopiaFinanceira(tx, ctx.user.id, input.estabelecimentoId);
-      const empresasBloqueadas = await bloquearEmpresasDaCopia(tx, input.estabelecimentoId, escopoInicial);
-      const [original] = await tx.select().from(finTransacoes).where(and(eq(finTransacoes.id, input.id), transacaoDaUnidade(input.estabelecimentoId))).for("update");
-      if (!original) throw new TRPCError({ code: "FORBIDDEN" });
-      if (original.empresaId == null || !empresasBloqueadas.has(original.empresaId)) throw new TRPCError({ code: "CONFLICT", message: "Origem alterada durante a cópia; atualize a lista" });
-      await exigirBancosConsistentesNaCopia(tx, input.estabelecimentoId, [original]);
-      await autorizarCopiaFinanceira(tx, ctx.user.id, input.estabelecimentoId);
-      const [result] = await tx.insert(finTransacoes).values({
+    const [original] = await db.select().from(finTransacoes).where(and(eq(finTransacoes.id, input.id), transacaoDaUnidade(input.estabelecimentoId))).limit(1);
+    if (!original) throw new Error("Registro não encontrado");
+    const [result] = await db.insert(finTransacoes).values({
+      empresaId: original.empresaId, categoriaId: original.categoriaId, tipoId: original.tipoId,
+      custoId: original.custoId, bancoId: original.bancoId, centroCustoId: original.centroCustoId,
+      descricao: `${original.descricao} (cópia)`, valor: original.valor,
+      dataVencimento: original.dataVencimento, dataPagamento: null,
+      pago: "nao", observacoes: original.observacoes, userId: ctx.user.id,
+    });
+    return { id: result.insertId };
+  }),
+  duplicarEmLote: protectedProcedure.input(z.object({ ids: z.array(z.number().int().positive()).min(1).max(500), estabelecimentoId: z.number().int().positive() })).mutation(async ({ input, ctx }) => {
+    await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "editar");
+    await exigirTransacoesDaUnidade(input.ids, input.estabelecimentoId);
+    const db = (await getDb())!;
+    await db.transaction(async tx => {
+      const originais = await tx.select().from(finTransacoes).where(and(inArray(finTransacoes.id, input.ids), transacaoDaUnidade(input.estabelecimentoId))).for("update");
+      if (originais.length !== input.ids.length) throw new TRPCError({ code: "FORBIDDEN" });
+      for (const original of originais) {
+        await tx.insert(finTransacoes).values({
         empresaId: original.empresaId, categoriaId: original.categoriaId, tipoId: original.tipoId,
         custoId: original.custoId, bancoId: original.bancoId, centroCustoId: original.centroCustoId,
         descricao: `${original.descricao} (cópia)`, valor: original.valor,
-        dataVencimento: montarCamposDuplicacaoLote(original).dataVencimento, dataPagamento: null,
+        dataVencimento: original.dataVencimento, dataPagamento: null,
         pago: "nao", observacoes: original.observacoes, userId: ctx.user.id,
-      });
-      return { id: result.insertId };
-    });
-  }),
-  duplicarEmLote: protectedProcedure.input(duplicarEmLoteInputSchema).mutation(async ({ input, ctx }) => {
-    await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "editar");
-    const escopoInicial = await exigirTransacoesDaUnidade(input.ids, input.estabelecimentoId);
-    const idsOrdenados = [...input.ids].sort((a, b) => a - b);
-    const db = (await getDb())!;
-    return db.transaction(async tx => {
-      await autorizarCopiaFinanceira(tx, ctx.user.id, input.estabelecimentoId);
-      const empresasBloqueadas = await bloquearEmpresasDaCopia(tx, input.estabelecimentoId, escopoInicial);
-      const originais = [];
-      for (const id of idsOrdenados) {
-        const [original] = await tx.select().from(finTransacoes).where(and(eq(finTransacoes.id, id), transacaoDaUnidade(input.estabelecimentoId))).for("update");
-        if (original) originais.push(original);
+        });
       }
-      if (originais.length !== idsOrdenados.length) throw new TRPCError({ code: "FORBIDDEN" });
-      if (originais.some(o => o.empresaId == null || !empresasBloqueadas.has(o.empresaId))) throw new TRPCError({ code: "CONFLICT", message: "Origem alterada durante a cópia; atualize a lista" });
-      await exigirBancosConsistentesNaCopia(tx, input.estabelecimentoId, originais);
-      const novos = originais.map(original => ({
-        empresaId: original.empresaId, categoriaId: original.categoriaId, tipoId: original.tipoId,
-        custoId: original.custoId, bancoId: original.bancoId, centroCustoId: original.centroCustoId,
-        ...montarCamposDuplicacaoLote(original, input.avancarMeses),
-        valor: original.valor, dataPagamento: null,
-        pago: "nao" as const, observacoes: original.observacoes, userId: ctx.user.id,
-      }));
-      bloquearAvancoMensalSemIdentidadeDuravel(input.avancarMeses);
-      await autorizarCopiaFinanceira(tx, ctx.user.id, input.estabelecimentoId);
-      await tx.insert(finTransacoes).values(novos);
-      return { count: originais.length };
     });
+    return { count: input.ids.length };
   }),
   marcarPago: protectedProcedure.input(z.object({ id: z.number().int().positive(), estabelecimentoId: z.number().int().positive(), dataPagamento: dataCivilFinanceiraSchema.optional() })).mutation(async ({ input, ctx }) => {
     await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "editar");
@@ -850,57 +769,39 @@ const recebiveisRouter = router({
   }),
   duplicar: protectedProcedure.input(z.object({ id: z.number().int().positive(), estabelecimentoId: z.number().int().positive() })).mutation(async ({ input, ctx }) => {
     await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "editar");
-    const escopoInicial = await exigirRecebiveisDaUnidade([input.id], input.estabelecimentoId);
+    await exigirRecebiveisDaUnidade([input.id], input.estabelecimentoId);
     const db = (await getDb())!;
-    return db.transaction(async tx => {
-      await autorizarCopiaFinanceira(tx, ctx.user.id, input.estabelecimentoId);
-      const empresasBloqueadas = await bloquearEmpresasDaCopia(tx, input.estabelecimentoId, escopoInicial);
-      const [original] = await tx.select().from(finRecebiveis).where(and(eq(finRecebiveis.id, input.id), recebivelDaUnidade(input.estabelecimentoId))).for("update");
-      if (!original) throw new TRPCError({ code: "FORBIDDEN" });
-      if (original.empresaId == null || !empresasBloqueadas.has(original.empresaId)) throw new TRPCError({ code: "CONFLICT", message: "Origem alterada durante a cópia; atualize a lista" });
-      await exigirBancosConsistentesNaCopia(tx, input.estabelecimentoId, [original]);
-      await exigirClientesConsistentesNaCopia(tx, [original]);
-      await autorizarCopiaFinanceira(tx, ctx.user.id, input.estabelecimentoId);
-      const [result] = await tx.insert(finRecebiveis).values({
+    const [original] = await db.select().from(finRecebiveis).where(and(eq(finRecebiveis.id, input.id), recebivelDaUnidade(input.estabelecimentoId))).limit(1);
+    if (!original) throw new Error("Registro não encontrado");
+    const [result] = await db.insert(finRecebiveis).values({
+      empresaId: original.empresaId, clienteId: original.clienteId, tipoId: original.tipoId,
+      bancoId: original.bancoId, descricao: `${original.descricao} (cópia)`, valor: original.valor,
+      dataVencimento: original.dataVencimento, dataRecebimento: null,
+      recebido: "nao", tipoServico: original.tipoServico, descricaoServico: original.descricaoServico,
+      observacoes: original.observacoes, userId: ctx.user.id,
+    });
+    return { id: result.insertId };
+  }),
+  duplicarEmLote: protectedProcedure.input(z.object({ ids: z.array(z.number().int().positive()).min(1).max(500), estabelecimentoId: z.number().int().positive(), avancarMeses: z.number().optional() })).mutation(async ({ input, ctx }) => {
+    await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "editar");
+    await exigirRecebiveisDaUnidade(input.ids, input.estabelecimentoId);
+    const db = (await getDb())!;
+    const originais = await db.select().from(finRecebiveis).where(and(inArray(finRecebiveis.id, input.ids), recebivelDaUnidade(input.estabelecimentoId)));
+    if (originais.length === 0) throw new Error("Nenhum registro encontrado");
+    await db.transaction(async (tx) => { for (const original of originais) {
+      let dataVenc = new Date(original.dataVencimento);
+      if (input.avancarMeses) {
+        dataVenc.setMonth(dataVenc.getMonth() + input.avancarMeses);
+      }
+      await tx.insert(finRecebiveis).values({
         empresaId: original.empresaId, clienteId: original.clienteId, tipoId: original.tipoId,
         bancoId: original.bancoId, descricao: `${original.descricao} (cópia)`, valor: original.valor,
-        dataVencimento: montarCamposDuplicacaoLote(original).dataVencimento, dataRecebimento: null,
+        dataVencimento: dataVenc, dataRecebimento: null,
         recebido: "nao", tipoServico: original.tipoServico, descricaoServico: original.descricaoServico,
         observacoes: original.observacoes, userId: ctx.user.id,
       });
-      return { id: result.insertId };
-    });
-  }),
-  duplicarEmLote: protectedProcedure.input(duplicarEmLoteInputSchema).mutation(async ({ input, ctx }) => {
-    await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "editar");
-    const escopoInicial = await exigirRecebiveisDaUnidade(input.ids, input.estabelecimentoId);
-    const idsOrdenados = [...input.ids].sort((a, b) => a - b);
-    const db = (await getDb())!;
-    return db.transaction(async tx => {
-      await autorizarCopiaFinanceira(tx, ctx.user.id, input.estabelecimentoId);
-      const empresasBloqueadas = await bloquearEmpresasDaCopia(tx, input.estabelecimentoId, escopoInicial);
-      const originais = [];
-      for (const id of idsOrdenados) {
-        const [original] = await tx.select().from(finRecebiveis).where(and(eq(finRecebiveis.id, id), recebivelDaUnidade(input.estabelecimentoId))).for("update");
-        if (original) originais.push(original);
-      }
-      if (originais.length !== idsOrdenados.length) throw new TRPCError({ code: "FORBIDDEN" });
-      if (originais.some(o => o.empresaId == null || !empresasBloqueadas.has(o.empresaId))) throw new TRPCError({ code: "CONFLICT", message: "Origem alterada durante a cópia; atualize a lista" });
-      await exigirBancosConsistentesNaCopia(tx, input.estabelecimentoId, originais);
-      await exigirClientesConsistentesNaCopia(tx, originais);
-      const novos = originais.map(original => ({
-        empresaId: original.empresaId, clienteId: original.clienteId, tipoId: original.tipoId,
-        bancoId: original.bancoId,
-        ...montarCamposDuplicacaoLote(original, input.avancarMeses),
-        valor: original.valor, dataRecebimento: null,
-        recebido: "nao" as const, tipoServico: original.tipoServico, descricaoServico: original.descricaoServico,
-        observacoes: original.observacoes, userId: ctx.user.id,
-      }));
-      bloquearAvancoMensalSemIdentidadeDuravel(input.avancarMeses);
-      await autorizarCopiaFinanceira(tx, ctx.user.id, input.estabelecimentoId);
-      await tx.insert(finRecebiveis).values(novos);
-      return { count: originais.length };
-    });
+    } });
+    return { count: originais.length };
   }),
   excluirEmLote: protectedProcedure.input(z.object({ ids: z.array(z.number().int().positive()).min(1).max(500), estabelecimentoId: z.number().int().positive() })).mutation(async ({ input, ctx }) => {
     await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "excluir");
@@ -944,7 +845,7 @@ const recebiveisRouter = router({
         const buffer = Buffer.from(input.base64File, "base64");
         const data = await pdfParse(buffer);
         const lines = data.text.split("\n").map((l: string) => l.trim()).filter((l: string) => l.length > 0);
-
+        
         // Helper: parse a Brazilian number string ("1.234,56" -> 1234.56)
         const parseBR = (s: string) => parseFloat(s.replace(/\./g, "").replace(",", "."));
 
@@ -1141,7 +1042,7 @@ const recebiveisRouter = router({
             senha: guia?.senha || null,
           });
         }
-
+        
         return { success: true, items: extracted };
       } catch (err: any) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Erro ao processar PDF: " + err.message });
@@ -1150,7 +1051,7 @@ const recebiveisRouter = router({
   salvarSaudeCaixaNoDemonstrativo: protectedProcedure
     .input(z.object({
       itens: z.array(z.any()),
-      arquivoId: z.number().optional(),
+      arquivoId: z.number().optional(), 
       convenioId: z.number().optional(),
       dataReferencia: z.string().optional(),
       dataPagamento: z.string().optional(),
@@ -1203,7 +1104,7 @@ const recebiveisRouter = router({
         quantidade: String(item.quantidade),
         valorInformado: String(item.valorApresentado),
         valorPago: String(item.valorPago),
-        valorGlosa: String(item.valorGlosa),
+        valorGlosa: String(item.valorGlosa), 
         situacaoItem: item.valorGlosa > 0 && item.valorPago === 0 ? "GLOSADO" : item.valorGlosa > 0 ? "PARCIAL" : "PAGO",
         codigoGlosa: item.motivoGlosa || null
       }));
@@ -1226,7 +1127,7 @@ const recebiveisRouter = router({
         for (const padrao of padroesAplicaveis) {
           const cod = padrao.codigoGlosa.replace(/'/g, "''");
           await db.execute(sqlOp.raw(`
-            UPDATE demonstrativo
+            UPDATE demonstrativo 
             SET glosa_aceita = 1, glosa_aceita_por = 'Sistema (Aceite Auto: ${cod})', glosa_aceita_em = NOW(), valor_recurso = 0, recurso_status = 'sem_recurso'
             WHERE arquivo_id = ${arquivoId} AND codigo_glosa = '${cod}' AND (glosa_aceita IS NULL OR glosa_aceita = 0) AND valor_glosa > 0
           `));
@@ -1343,7 +1244,7 @@ const recebiveisRouter = router({
       await exigirUnidadeFinanceira(ctx.user.id, empresa.estabelecimentoId, "visualizar");
       if (!recebivel.bancoId) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Recebível sem banco vinculado" });
       await exigirBancoDaUnidade(recebivel.bancoId, empresa.estabelecimentoId);
-
+      
       const result = await downloadBoletoPdf(codigoBoletoConfirmado(recebivel.boletoSolicitacaoId), recebivel.bancoId);
       if (result.error) throw new TRPCError({ code: "BAD_REQUEST", message: "Não foi possível recuperar o boleto. Confira o protocolo ou solicite reconciliação." });
       return result;
@@ -1361,16 +1262,16 @@ const recebiveisRouter = router({
       await exigirUnidadeFinanceira(ctx.user.id, empresa.estabelecimentoId, "editar");
       if (!recebivel.bancoId) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Recebível sem banco vinculado" });
       await exigirBancoDaUnidade(recebivel.bancoId, empresa.estabelecimentoId);
-
+      
       const codigoSolicitacao = codigoBoletoConfirmado(recebivel.boletoSolicitacaoId);
       if (!recebivel.notaFiscalKey) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Anexe e confira a NF antes de enviar boleto + NF." });
       const base64Nf = await carregarNotaFiscalRecebivelBase64({ estabelecimentoId: empresa.estabelecimentoId, empresaId: recebivel.empresaId!, recebivelId: recebivel.id }, recebivel.notaFiscalKey);
       const pdfResult = await downloadBoletoPdf(codigoSolicitacao, recebivel.bancoId);
       if (!pdfResult || !pdfResult.pdf) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Falha ao recuperar o PDF do Banco Inter" });
-
+      
       const enviado = await enviarBoletoPorEmail(input.email, pdfResult.pdf, codigoSolicitacao, recebivel.valor, base64Nf);
       if (!enviado) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Falha ao enviar o e-mail via provedor. Verifique as credenciais SMTP." });
-
+      
       const [delivery] = await db.update(finRecebiveis).set({ emailEnviado: "sim" }).where(and(eq(finRecebiveis.id, input.recebivelId), eq(finRecebiveis.empresaId, recebivel.empresaId!), eq(finRecebiveis.notaFiscalKey, recebivel.notaFiscalKey!), recebivel.boletoSolicitacaoId === null ? isNull(finRecebiveis.boletoSolicitacaoId) : eq(finRecebiveis.boletoSolicitacaoId, recebivel.boletoSolicitacaoId)));
       if (delivery.affectedRows !== 1) throw new TRPCError({ code: "CONFLICT", message: "E-mail enviado da versão anterior, mas NF/cobrança mudou. Confira a versão atual antes de nova entrega." });
       return { success: true };
@@ -1425,7 +1326,7 @@ const recebiveisRouter = router({
       const [empresa] = await db.select({ estabelecimentoId: finEmpresas.estabelecimentoId }).from(finEmpresas).where(eq(finEmpresas.id, recebivel.empresaId!)).limit(1);
       if (!empresa?.estabelecimentoId) throw new TRPCError({ code: "FORBIDDEN", message: "Recebível sem unidade vinculada" });
       await exigirUnidadeFinanceira(ctx.user.id, empresa.estabelecimentoId, "editar");
-
+      
       if (recebivel.boletoSolicitacaoId) {
         codigoBoletoConfirmado(recebivel.boletoSolicitacaoId);
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Cobrança vinculada: use a entrega explícita de boleto + NF." });
@@ -1434,7 +1335,7 @@ const recebiveisRouter = router({
 
       const enviado = await enviarNotaFiscalPorEmail(input.email, base64Nf, recebivel.valor);
       if (!enviado) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Falha ao enviar o e-mail via SMTP." });
-
+      
       const [delivery] = await db.update(finRecebiveis).set({ emailEnviado: "sim" }).where(and(eq(finRecebiveis.id, input.recebivelId), eq(finRecebiveis.empresaId, recebivel.empresaId!), eq(finRecebiveis.notaFiscalKey, recebivel.notaFiscalKey!), recebivel.boletoSolicitacaoId === null ? isNull(finRecebiveis.boletoSolicitacaoId) : eq(finRecebiveis.boletoSolicitacaoId, recebivel.boletoSolicitacaoId)));
       if (delivery.affectedRows !== 1) throw new TRPCError({ code: "CONFLICT", message: "E-mail enviado da versão anterior, mas NF/cobrança mudou. Confira a versão atual antes de nova entrega." });
       return { success: true };
@@ -2091,15 +1992,7 @@ const centrosCustoRouter = router({
 // ============================================================
 const importadorRouter = router({
   importarContasPagar: protectedProcedure
-    .input(contasPagarImportSchema.superRefine((input, ctx) => {
-      input.items.forEach((item, index) => {
-        for (const campo of ["dataVencimento", "dataPagamento"] as const) {
-          if (item[campo] != null && !dataCivilFinanceiraSchema.safeParse(item[campo]).success) {
-            ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["items", index, campo], message: "Data fora do limite civil financeiro (1900–9999)" });
-          }
-        }
-      });
-    }))
+    .input(contasPagarImportSchema)
     .mutation(async ({ input, ctx }) => {
       const jaVistas = new Map<string, number>();
       for (const item of input.items) {
@@ -2108,7 +2001,9 @@ const importadorRouter = router({
         if (anterior !== undefined) throw new TRPCError({ code: "BAD_REQUEST", message: `Linha ${item.linha}: lançamento repetido em relação à linha ${anterior}; nenhuma conta importada` });
         jaVistas.set(chave, item.linha);
       }
-      await exigirUnidadeFinanceira(ctx.user.id, input.estabelecimentoId, "editar");
+      if (ctx.user.role !== "admin" && !await verificarPermissaoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar")) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Sem permissão de edição neste estabelecimento" });
+      }
       await garantirEstruturaFinanceira();
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Banco indisponível" });

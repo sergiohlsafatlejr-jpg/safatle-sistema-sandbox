@@ -47,44 +47,6 @@ const MONTHS = [
   { value: "10", label: "Outubro" }, { value: "11", label: "Novembro" }, { value: "12", label: "Dezembro" },
 ];
 
-interface BarraAcoesEmLoteProps {
-  selectedCount: number;
-  totalSelecionado: number;
-  itemLabel: string;
-  isDuplicando: boolean;
-  isDuplicandoProximoMes: boolean;
-  isExcluindo?: boolean;
-  onLimpar: () => void;
-  onDuplicar: () => void;
-  onExcluir: () => void;
-}
-
-function BarraAcoesEmLote({
-  selectedCount,
-  totalSelecionado,
-  itemLabel,
-  isDuplicando,
-  isDuplicandoProximoMes,
-  isExcluindo,
-  onLimpar,
-  onDuplicar,
-  onExcluir,
-}: BarraAcoesEmLoteProps) {
-  if (selectedCount === 0) return null;
-  const bloqueado = isDuplicando || isDuplicandoProximoMes || Boolean(isExcluindo);
-  return (
-    <div className="flex items-center justify-between rounded-lg border border-primary/20 bg-primary/5 p-3">
-      <span className="text-sm font-medium">{selectedCount} item(ns) selecionado(s) — Total: <span className="font-bold text-primary">{formatCurrency(totalSelecionado)}</span></span>
-      <div className="flex gap-2">
-        <Button size="sm" variant="outline" className="h-7 text-xs" onClick={onLimpar} disabled={bloqueado}><X className="h-3 w-3 mr-1" /> Limpar</Button>
-        <Button size="sm" variant="outline" className="h-7 text-xs text-violet-600 border-violet-300 hover:bg-violet-50" onClick={() => { if (confirm(`Duplicar ${selectedCount} ${itemLabel}?`)) onDuplicar(); }} disabled={bloqueado}><Copy className="h-3 w-3 mr-1" /> {isDuplicando ? "Duplicando..." : "Duplicar selecionados"}</Button>
-        <Button size="sm" variant="outline" className="h-7 text-xs text-blue-600 border-blue-300 hover:bg-blue-50" disabled title="Avanço mensal indisponível: identidade durável de origem e competência ainda não implementada. Nada foi duplicado; não repita por outro caminho."><Copy className="h-3 w-3 mr-1" /> Mensal indisponível</Button>
-        <Button size="sm" variant="destructive" className="h-7 text-xs" onClick={() => { if (confirm(`Excluir ${selectedCount} ${itemLabel}?`)) onExcluir(); }} disabled={bloqueado}><Trash2 className="h-3 w-3 mr-1" /> {isExcluindo ? "Excluindo..." : "Excluir selecionados"}</Button>
-      </div>
-    </div>
-  );
-}
-
 // ==================== DASHBOARD ====================
 function FinDashboard() {
   const { estabelecimentoAtual } = useEstabelecimento();
@@ -661,15 +623,7 @@ function ContasPagar() {
     onError: (e) => toast.error(e.message),
   });
   const duplicarEmLote = trpc.financeiro.transacoes.duplicarEmLote.useMutation({
-    onSuccess: (data, variables) => {
-      utils.financeiro.invalidate();
-      setSelectedIds(new Set());
-      toast.success(
-        variables.avancarMeses
-          ? `${data.count} conta(s) duplicada(s) para o próximo mês!`
-          : `${data.count} conta(s) duplicada(s)!`,
-      );
-    },
+    onSuccess: (data) => { utils.financeiro.invalidate(); setSelectedIds(new Set()); toast.success(`${data.count} conta(s) duplicada(s)!`); },
     onError: (e) => toast.error(e.message),
   });
   const excluirEmLote = trpc.financeiro.transacoes.excluirEmLote.useMutation({
@@ -983,17 +937,17 @@ function ContasPagar() {
           )}
         </div>
       </div>
-      <BarraAcoesEmLote
-        selectedCount={selectedIds.size}
-        totalSelecionado={totalSelecionado}
-        itemLabel="conta(s)"
-        isDuplicando={duplicarEmLote.isPending && !duplicarEmLote.variables?.avancarMeses}
-        isDuplicandoProximoMes={duplicarEmLote.isPending && Boolean(duplicarEmLote.variables?.avancarMeses)}
-        isExcluindo={excluirEmLote.isPending}
-        onLimpar={() => setSelectedIds(new Set())}
-        onDuplicar={() => { if (estabelecimentoId) duplicarEmLote.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}
-        onExcluir={() => { if (estabelecimentoId) excluirEmLote.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}
-      />
+      {selectedIds.size > 0 && (
+        <div className="flex items-center justify-between rounded-lg border border-primary/20 bg-primary/5 p-3">
+          <span className="text-sm font-medium">{selectedIds.size} item(ns) selecionado(s) — Total: <span className="font-bold text-primary">{formatCurrency(totalSelecionado)}</span></span>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setSelectedIds(new Set())}><X className="h-3 w-3 mr-1" /> Limpar</Button>
+            <Button size="sm" variant="outline" className="h-7 text-xs text-violet-600 border-violet-300 hover:bg-violet-50" onClick={() => { if (estabelecimentoId && confirm(`Duplicar ${selectedIds.size} conta(s)?`)) duplicarEmLote.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }} disabled={duplicarEmLote.isPending}><Copy className="h-3 w-3 mr-1" /> {duplicarEmLote.isPending ? "Duplicando..." : "Duplicar selecionados"}</Button>
+            <Button size="sm" variant="outline" className="h-7 text-xs text-blue-600 border-blue-300 hover:bg-blue-50" disabled title="Indisponível: duplicação para próximo mês exige regra de vencimento"><Copy className="h-3 w-3 mr-1" /> Duplicar p/ prox. mês</Button>
+            <Button size="sm" variant="destructive" className="h-7 text-xs" onClick={() => { if (estabelecimentoId && confirm(`Excluir ${selectedIds.size} conta(s)?`)) excluirEmLote.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}><Trash2 className="h-3 w-3 mr-1" /> Excluir selecionados</Button>
+          </div>
+        </div>
+      )}
       <div className="text-xs text-muted-foreground text-right">{items.length} registro(s) encontrado(s)</div>
 
       {/* Dialog de Edição - Contas a Pagar */}
@@ -1105,15 +1059,7 @@ function ContasReceber() {
     onError: (e) => toast.error(e.message),
   });
   const duplicarEmLoteRecebivel = trpc.financeiro.recebiveis.duplicarEmLote.useMutation({
-    onSuccess: (data, variables) => {
-      utils.financeiro.invalidate();
-      setSelectedIds(new Set());
-      toast.success(
-        variables.avancarMeses
-          ? `${data.count} recebível(is) duplicado(s) para o próximo mês!`
-          : `${data.count} recebível(is) duplicado(s)!`,
-      );
-    },
+    onSuccess: (data) => { utils.financeiro.invalidate(); setSelectedIds(new Set()); toast.success(`${data.count} recebível(is) duplicado(s)!`); },
     onError: (e) => toast.error(e.message),
   });
   const excluirEmLoteRecebivel = trpc.financeiro.recebiveis.excluirEmLote.useMutation({
@@ -1475,17 +1421,16 @@ function ContasReceber() {
           )}
         </div>
       </div>
-      <BarraAcoesEmLote
-        selectedCount={selectedIds.size}
-        totalSelecionado={totalSelecionado}
-        itemLabel="recebível(is)"
-        isDuplicando={duplicarEmLoteRecebivel.isPending && !duplicarEmLoteRecebivel.variables?.avancarMeses}
-        isDuplicandoProximoMes={duplicarEmLoteRecebivel.isPending && Boolean(duplicarEmLoteRecebivel.variables?.avancarMeses)}
-        isExcluindo={excluirEmLoteRecebivel.isPending}
-        onLimpar={() => setSelectedIds(new Set())}
-        onDuplicar={() => { if (estabelecimentoId) duplicarEmLoteRecebivel.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}
-        onExcluir={() => { if (estabelecimentoId) excluirEmLoteRecebivel.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}
-      />
+      {selectedIds.size > 0 && (
+        <div className="flex items-center justify-between rounded-lg border border-primary/20 bg-primary/5 p-3">
+          <span className="text-sm font-medium">{selectedIds.size} item(ns) selecionado(s) — Total: <span className="font-bold text-primary">{formatCurrency(totalSelecionado)}</span></span>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setSelectedIds(new Set())}><X className="h-3 w-3 mr-1" /> Limpar</Button>
+            <Button size="sm" variant="outline" className="h-7 text-xs text-violet-600 border-violet-300 hover:bg-violet-50" onClick={() => { if (confirm(`Duplicar ${selectedIds.size} recebível(is)?`)) duplicarEmLoteRecebivel.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }} disabled={duplicarEmLoteRecebivel.isPending}><Copy className="h-3 w-3 mr-1" /> {duplicarEmLoteRecebivel.isPending ? "Duplicando..." : "Duplicar selecionados"}</Button>
+            <Button size="sm" variant="destructive" className="h-7 text-xs" onClick={() => { if (confirm(`Excluir ${selectedIds.size} recebível(is)?`)) excluirEmLoteRecebivel.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}><Trash2 className="h-3 w-3 mr-1" /> Excluir selecionados</Button>
+          </div>
+        </div>
+      )}
       <div className="text-xs text-muted-foreground text-right">{items.length} registro(s) encontrado(s)</div>
 
       {/* Dialog de Edição - Contas a Receber */}
