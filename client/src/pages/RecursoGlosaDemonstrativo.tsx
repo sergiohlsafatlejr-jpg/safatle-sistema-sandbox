@@ -12,7 +12,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
-import { Search, ChevronDown, ChevronRight, Sparkles, Copy, Check, Ban, Users, ListTree, Tag, ArrowLeft, BarChart3, FileText, FilePlus2, Download, Loader2, BookOpen, Gavel, RotateCcw, Zap } from "lucide-react";
+import { Search, ChevronDown, ChevronRight, Sparkles, Copy, Check, Ban, Users, ListTree, Tag, ArrowLeft, BarChart3, FileText, FilePlus2, Download, Loader2, BookOpen, Gavel, RotateCcw, Zap, Scale } from "lucide-react";
 import * as XLSX from "xlsx";
 import { resolverGlosaDicionario } from "@shared/glossaryGlosas";
 import { LancamentoGlosaManualDialog } from "@/components/LancamentoGlosaManualDialog";
@@ -37,6 +37,10 @@ import {
 } from "@/components/recurso-glosa/recursoGlosaDemonstrativo";
 
 import { ImportarDecisoesGlosaDialog } from "@/components/glosas/ImportarDecisoesGlosaDialog";
+import {
+  CLASSIFICACAO_CONTRATO_UI, contestavelPorContrato, idsContestaveisContrato,
+  resumirComparativoContratual, type ClassificacaoGlosaContrato,
+} from "@/components/recurso-glosa/recursoGlosaContrato";
 
 export default function RecursoGlosaDemonstrativo() {
   const { estabelecimentoAtual } = useEstabelecimento();
@@ -394,6 +398,45 @@ export default function RecursoGlosaDemonstrativo() {
     },
     onError: (err) => toast.error(`Erro: ${err.message}`),
   });
+
+  const aplicarContratoMutation = trpc.faturamentoUnificado.aplicarSugestaoContratualDemonstrativo.useMutation({
+    onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
+    onSuccess: (res, _variables, origem) => {
+      if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
+      if (res.aplicados > 0) toast.success(`Fundamentação contratual aplicada em ${res.aplicados} item(ns) · ${formatCurrency(res.valorTotalSugerido)} em recurso`);
+      else toast.info("Nenhum item foi alterado pela fundamentação contratual.");
+      const mantidos = res.ignorados.ja_possui_justificativa;
+      if (mantidos > 0) toast.info(`${mantidos} item(ns) com justificativa existente foram mantidos.`);
+      const outros = Object.values(res.ignorados).reduce((total, qtd) => total + qtd, 0) - mantidos;
+      if (outros > 0) toast.warning(`${outros} item(ns) ignorados (aceitos, vinculados, fora do recorte ou não contestáveis).`);
+      setSelectedDetalheIds(new Set());
+      refetchDetalheGuia(); refetchDetalheItem(); refetchDetalheMotivo(); refetch();
+    },
+    onError: (err, _variables, origem) => {
+      if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
+      toast.error(`Erro ao aplicar fundamentação contratual: ${err.message}`);
+    },
+  });
+
+  const handleAplicarContrato = (rows: any[], sobrescreverJustificativa = false) => {
+    if (!podeAgirNoDetalhe() || aplicarContratoMutation.isPending) return;
+    const ids = idsContestaveisContrato(rows).filter(id => detalheAtivoRows.some((r: any) => r.id === id));
+    if (!ids.length || ids.length > MAX_RECEBIMENTO_IDS_DEMONSTRATIVO) return;
+    aplicarContratoMutation.mutate({
+      estabelecimentoId, recebimentoIds: ids, sobrescreverJustificativa,
+      convenioId: convenioIdNumero, competencias: competenciasSelecionadas, datasPagto: datasPagtoSelecionadas,
+      decisao,
+      guia: agrupamento === 'guia' ? expandedGuia || undefined : undefined,
+      item: agrupamento === 'item' ? expandedItem || undefined : undefined,
+      codigoGlosa: agrupamento === 'motivo' ? expandedMotivo || undefined : undefined,
+    });
+  };
+  const handleAplicarContratoItem = (row: any) => {
+    if (!podeAgirNoDetalhe() || aplicarContratoMutation.isPending) return;
+    const sobrescrever = !!String(row.justificativa ?? "").trim();
+    if (sobrescrever && !window.confirm("Este item já possui justificativa. Substituir explicitamente a justificativa e o valor de recurso pela fundamentação contratual?")) return;
+    handleAplicarContrato([row], sobrescrever);
+  };
 
   // Handlers
   const handleSalvarJustificativa = () => {
@@ -1344,6 +1387,7 @@ export default function RecursoGlosaDemonstrativo() {
     const aceitos = rows.filter((d: any) => isItemAceitoDemonstrativo(d));
     const idsNaoAceitos = idsRecebimentosVisiveis(naoAceitos);
     const mutacaoEmCurso =
+      aplicarContratoMutation.isPending ||
       gerarIAMutation.isPending ||
       aceitarEmLoteMutation.isPending ||
       replicarMutation.isPending ||
@@ -1454,6 +1498,80 @@ export default function RecursoGlosaDemonstrativo() {
     );
   }
 
+  // Faixa-resumo do comparativo contratual (calculado no servidor por item)
+  function renderResumoContratual(data: any[], acoesBloqueadas: boolean) {
+    if (!data.some((row: any) => row.classificacaoContrato)) return null;
+    const alvo = selectedVisibleRows.length > 0 ? selectedVisibleRows : data;
+    const r = resumirComparativoContratual(alvo);
+    if (r.indisponiveis === r.total) {
+      return <p role="status" className="mb-2 text-xs text-red-700">Comparativo contratual indisponível no momento. Tente novamente em instantes.</p>;
+    }
+    return (
+      <div className="mb-3 flex flex-col gap-2 rounded-md border border-indigo-200 bg-indigo-50/60 p-2.5 text-xs dark:border-indigo-800 dark:bg-indigo-950/20 md:flex-row md:items-center md:justify-between">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="flex items-center gap-1 font-semibold text-indigo-900 dark:text-indigo-200"><Scale className="h-3.5 w-3.5" /> Comparativo contratual</span>
+          <span className="font-semibold text-emerald-700 dark:text-emerald-300">{r.contestaveis} contestáve{r.contestaveis === 1 ? 'l' : 'is'} · {formatCurrency(r.valorRecuperavel)} sugerido (revisar)</span>
+          {r.legitimas > 0 && <span className="text-slate-600 dark:text-slate-300">{r.legitimas} glosa(s) procede(m) pelo contrato</span>}
+          {r.conformes > 0 && <span className="text-sky-700 dark:text-sky-300">{r.conformes} com preço OK (analisar motivo)</span>}
+          {r.semPreco > 0 && <span className="text-amber-700 dark:text-amber-300">{r.semPreco} sem preço na tabela</span>}
+          {r.semBase > 0 && <span className="text-muted-foreground">{r.semBase} sem base contratual</span>}
+          {r.indisponiveis > 0 && <span className="text-red-700">{r.indisponiveis} indisponível(is)</span>}
+        </div>
+        <Button
+          size="sm"
+          className="h-7 shrink-0 bg-emerald-600 text-xs text-white hover:bg-emerald-700"
+          title={r.contestaveisComJustificativa > 0 ? `${r.contestaveisComJustificativa} item(ns) com justificativa existente serão mantidos` : 'Aplica valor de recurso e justificativa contratual nos itens contestáveis'}
+          disabled={acoesBloqueadas || r.contestaveis === 0 || aplicarContratoMutation.isPending}
+          onClick={() => handleAplicarContrato(alvo)}
+        >
+          {aplicarContratoMutation.isPending ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Gavel className="mr-1 h-3 w-3" />}
+          Aplicar fundamentação contratual ({r.contestaveis})
+        </Button>
+      </div>
+    );
+  }
+
+  // Colunas "Contratado" e "Contrato" da tabela de detalhe
+  function renderCelulasContrato(row: any, acoesBloqueadas: boolean) {
+    const ui = row.classificacaoContrato ? CLASSIFICACAO_CONTRATO_UI[row.classificacaoContrato as ClassificacaoGlosaContrato] : undefined;
+    const detalhePreco = row.valorContratadoUnitario != null
+      ? `Unitário contratado ${formatCurrency(Number(row.valorContratadoUnitario))}${row.tabelaContratual ? ` · ${row.tabelaContratual}` : ''}${row.vigenciaTabelaContratual ? ` (vigente desde ${formatDate(row.vigenciaTabelaContratual)})` : ''}`
+      : undefined;
+    return (
+      <>
+        <td className="p-2 text-right" title={detalhePreco}>
+          {row.valorContratadoTotal != null ? (
+            formatCurrency(Number(row.valorContratadoTotal))
+          ) : row.valorContratadoUnitario != null ? (
+            <span className="text-muted-foreground">{formatCurrency(Number(row.valorContratadoUnitario))}/un</span>
+          ) : (
+            <span className="text-muted-foreground">-</span>
+          )}
+        </td>
+        <td className="p-2">
+          {ui ? (
+            <div className="flex flex-col items-start gap-0.5">
+              <Badge variant="outline" className={`text-[10px] ${ui.className}`} title={ui.descricao}>{ui.label}</Badge>
+              {contestavelPorContrato(row) && (
+                <button
+                  type="button"
+                  className="text-[10px] font-medium text-emerald-700 hover:underline disabled:opacity-50"
+                  disabled={acoesBloqueadas || operacaoBloqueada || aplicarContratoMutation.isPending}
+                  title="Aplicar valor de recurso e fundamentação contratual neste item"
+                  onClick={(e) => { e.stopPropagation(); handleAplicarContratoItem(row); }}
+                >
+                  Fundamentar {formatCurrency(Number(row.valorRecursoSugeridoContrato))}
+                </button>
+              )}
+            </div>
+          ) : (
+            <span className="text-muted-foreground">-</span>
+          )}
+        </td>
+      </>
+    );
+  }
+
   // Função auxiliar para renderizar tabela de detalhe
   function renderDetalheTable(data: any[], tipo: 'guia' | 'item' | 'motivo', carregando = false, comErro = false, acoesBloqueadas = false) {
     if (carregando) return <p className="text-sm text-muted-foreground">Carregando detalhes...</p>;
@@ -1468,6 +1586,7 @@ export default function RecursoGlosaDemonstrativo() {
     return (
       <div className="overflow-x-auto">
         {excedeLimiteAcoes(data) && <p role="status" className="mb-2 text-xs text-amber-700">As ações em lote aceitam até {MAX_RECEBIMENTO_IDS_DEMONSTRATIVO} registros. Reduza o período ou selecione um motivo para continuar; nenhuma linha será omitida automaticamente.</p>}
+        {renderResumoContratual(data, acoesBloqueadas || operacaoBloqueada)}
         <table className="w-full text-xs" aria-label={tipo === 'item' ? 'Guias do item' : undefined}>
           <thead className="bg-background border-b">
             <tr>
@@ -1491,6 +1610,8 @@ export default function RecursoGlosaDemonstrativo() {
               <th className="p-2 text-right">Faturado</th>
               <th className="p-2 text-right">Pago</th>
               <th className="p-2 text-right">Glosa</th>
+              <th className="p-2 text-right" title="Valor total da tabela vigente na data histórica de execução">Contratado</th>
+              <th className="p-2 text-left">Contrato</th>
               <th className="p-2 text-left">Cód. Glosa</th>
               <th className="p-2 text-left">Motivo</th>
               <th className="p-2 text-right">Vlr Recurso</th>
@@ -1526,6 +1647,7 @@ export default function RecursoGlosaDemonstrativo() {
                 <td className="p-2 text-right">{formatCurrency(row.valorFaturado)}</td>
                 <td className="p-2 text-right">{formatCurrency(row.valorPago)}</td>
                 <td className="p-2 text-right text-red-600">{formatCurrency(row.valorGlosa)}</td>
+                {renderCelulasContrato(row, acoesBloqueadas)}
                 <td className="p-2 font-mono" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.textoFormatado || ""}>{row.codigoGlosa || '-'}</td>
                 <td className="p-2 max-w-[180px] truncate" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa || ""}>{resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa}</td>
                 <td className="p-2 text-right" data-valor-recurso-exibicao>

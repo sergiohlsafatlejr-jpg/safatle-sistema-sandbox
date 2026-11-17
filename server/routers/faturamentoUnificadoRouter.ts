@@ -30,6 +30,7 @@ import {
   recursoGlosaDemonstrativoRecorteSchema,
 } from "../../shared/recursoGlosaDemonstrativoFiltros";
 import { decisaoAnaliseDemonstrativoSchema } from "../../shared/recursoGlosaDemonstrativoDecisao";
+import { aplicarContratoDemonstrativoSchema, aplicarSugestaoContratualDemonstrativo } from "../glosaContratualDemonstrativo";
 import { lerDemonstrativoComDecisao } from "../recursoGlosaDemonstrativoDecisaoLeitura";
 
 const filtrosDemonstrativoSchema = recursoGlosaDemonstrativoRecorteSchema.pick({
@@ -1096,6 +1097,19 @@ export const faturamentoUnificadoRouter = router({
       return await faturamentoService.replicarJustificativasDemonstrativo(input);
     }),
 
+  aplicarSugestaoContratualDemonstrativo: protectedProcedure
+    .input(aplicarContratoDemonstrativoSchema)
+    .mutation(async ({ input, ctx }) => {
+      try {
+        await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+        const db = await getDb();
+        if (!db) throw new Error("Banco indisponível");
+        return await aplicarSugestaoContratualDemonstrativo(db, { ...input, userId: ctx.user.id });
+      } catch (err) {
+        if (err instanceof TRPCError && ["FORBIDDEN", "UNAUTHORIZED", "BAD_REQUEST"].includes(err.code)) throw err;
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível aplicar a fundamentação contratual; nenhuma alteração foi confirmada" });
+      }
+    }),
   gerarJustificativasIADemonstrativo: protectedProcedure
     .input(z.object({
       estabelecimentoId: idPositivoDemonstrativoSchema,

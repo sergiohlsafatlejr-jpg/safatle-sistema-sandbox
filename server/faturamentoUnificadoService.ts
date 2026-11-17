@@ -10,6 +10,8 @@ import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { glosasAceiteAutomatico } from "../drizzle/schema";
 import { buscarPrecosPorItens, dataReferenciaUnica } from "./contratosPrecoAplicavel";
 import { enriquecerCobrancaContratualPorItem } from "./faturamentoDossieIssue182";
+import { enriquecerGlosaContratualDemonstrativo } from "./glosaContratualDemonstrativo";
+import { CODIGO_GLOSA_DEMONSTRATIVO_SQL } from "./recursoGlosaDemonstrativoCodigoSql";
 import { registrarGlosaManualSegura, type RegistrarGlosaManualInput, type RegistrarGlosaManualResult } from "./glosaManualService";
 import {
   dataPagamentoDemonstrativoSchema,
@@ -5123,9 +5125,6 @@ export async function datasPagamentoDemonstrativo(params: {
 const ACEITE_DEMONSTRATIVO_SQL = (alias = "d") =>
   `(COALESCE(${alias}.glosa_aceita, 0) = 1 OR COALESCE(${alias}.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar'))`;
 
-const CODIGO_GLOSA_DEMONSTRATIVO_SQL = (alias = "d") =>
-  `COALESCE(NULLIF(TRIM(${alias}.codigo_glosa), ''), CASE WHEN ${alias}.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(${alias}.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END)`;
-
 /**
  * Itens glosados do demonstrativo (UNION demonstrativo + recebimentos_excel) para recurso
  * Suporta agrupamento por guia, item e motivo
@@ -5391,7 +5390,8 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
     ORDER BY guia, dataExecucao
   `));
 
-  const results = (rows as any[]).map((r: any) => ({
+  const auditadas = await enriquecerGlosaContratualDemonstrativo(db, recorte.estabelecimentoId, rows as any[]);
+  const results = auditadas.map((r: any) => ({
     ...r,
     convenioId: r.convenioId != null ? Number(r.convenioId) : null,
     valorFaturado: Number(r.valorFaturado),
@@ -5444,6 +5444,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
     `));
 
     if ((envioRows as any[]).length > 0) {
+      // Sem comparativo por item: a PK de resumo não identifica cada linha do envio.
       // Retornar os itens do envio com o motivo de glosa da guia
       return (envioRows as any[]).map((r: any) => ({
         ...r,
@@ -5523,7 +5524,8 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
     ) unified
     ORDER BY guia, dataExecucao
   `));
-  return (rows as any[]).map((r: any) => ({
+  const auditadas = await enriquecerGlosaContratualDemonstrativo(db, recorte.estabelecimentoId, rows as any[]);
+  return auditadas.map((r: any) => ({
     ...r,
     convenioId: r.convenioId != null ? Number(r.convenioId) : null,
     valorFaturado: Number(r.valorFaturado),
@@ -5598,7 +5600,8 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
     ) unified
     ORDER BY guia, dataExecucao
   `));
-  return (rows as any[]).map((r: any) => ({
+  const auditadas = await enriquecerGlosaContratualDemonstrativo(db, recorte.estabelecimentoId, rows as any[]);
+  return auditadas.map((r: any) => ({
     ...r,
     convenioId: r.convenioId != null ? Number(r.convenioId) : null,
     valorFaturado: Number(r.valorFaturado),
