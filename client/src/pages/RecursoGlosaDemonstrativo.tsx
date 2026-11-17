@@ -393,6 +393,7 @@ export default function RecursoGlosaDemonstrativo() {
       recebimentoId: editingValorRecurso.id,
       valor: parseFloat(editingValorRecurso.value) || 0,
       fonte: editingValorRecurso.fonte,
+      estabelecimentoId,
     });
   };
 
@@ -710,8 +711,8 @@ export default function RecursoGlosaDemonstrativo() {
           {entradaBloqueada && <p role="status" className="mb-3 text-sm text-amber-700">Leitura do recorte, edição, ações e exportação bloqueadas até validar o acesso no hospital corrente. O carregamento do hospital não libera o modo legado.</p>}
           {modoConferencia && <div role="status" className="mb-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm space-y-2">
             <div className="space-y-1">
-              <p><strong>Conferência somente leitura — decisão registrada.</strong> O recorte atual usa a classificação {filtroDecisao}, inclusive decisões manuais.</p>
-              <p>Para editar justificativas, aceitar itens, colocar em aceite automático ou voltar itens para recurso, habilite o modo operacional.</p>
+              <p><strong>Conferência somente leitura — decisão registrada.</strong> O recorte atual usa a classificação {filtroDecisao}, inclusive decisões manuais; não identifica o lote exato de uma planilha.</p>
+              <p>Hospital, convênio, competências, datas e busca delimitam esta tela. A análise usa outro recorte; as contagens podem diferir. Esta apresentação não altera aceite operacional, valores ou andamento no banco. <strong>Exportação desabilitada neste modo:</strong> o exportador existente não aplica o filtro de decisão. Para editar justificativas, aceitar itens, colocar em aceite automático, voltar itens para recurso ou exportar, habilite o modo operacional.</p>
             </div>
             <Button
               size="sm"
@@ -1427,7 +1428,7 @@ export default function RecursoGlosaDemonstrativo() {
               <th className="p-2 text-left">Cód. Glosa</th>
               <th className="p-2 text-left">Motivo</th>
               <th className="p-2 text-right">Vlr Recurso</th>
-              <th className="p-2 text-center">Aceite / decisão<span className="block text-[10px] font-normal">Aceitar ou voltar p/ recurso</span></th>
+              <th className="p-2 text-center">Aceite / decisão<span className="block text-[10px] font-normal">{modoConferencia ? "Somente leitura — Decisão não muda a flag operacional" : "Aceitar ou voltar p/ recurso"}</span></th>
               <th className="p-2 text-left">Status da decisão / orientação da análise</th>
               <th className="p-2 text-left">Justificativa do recurso</th>
             </tr>
@@ -1489,7 +1490,7 @@ export default function RecursoGlosaDemonstrativo() {
                       <Badge variant="destructive" className="text-xs">
                         <Ban className="h-3 w-3 mr-1" /> Aceita
                       </Badge>
-                      {row.glosaAceitaPor ? (
+                      {!exibicao.aceiteDecisao && exibicao.aceiteOperacional && row.glosaAceitaPor ? (
                         <div className="text-[10px] text-muted-foreground flex items-center justify-center gap-1 max-w-[160px]" title={row.glosaAceitaPor}>
                           {isAceiteAuto && (
                             <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700 text-[9px] font-semibold border border-purple-200 shrink-0">

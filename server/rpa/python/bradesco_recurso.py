@@ -246,6 +246,8 @@ async def baixar_item_recurso(
 async def executar() -> dict[str, Any]:
     log = rpa_runtime.configurar_logger("bradesco_recurso")
     payload = rpa_runtime.ler_payload_stdin()
+    correlation_id = rpa_runtime.extrair_correlacao_payload(payload)
+    hosts_permitidos = rpa_runtime.resolver_hosts_permitidos("BRADESCO")
 
     output_dir = rpa_runtime.garantir_diretorio_seguro(payload.get("outputDir", ""))
     headless = rpa_runtime.resolver_headless(payload)
@@ -261,7 +263,7 @@ async def executar() -> dict[str, Any]:
     senha = str(cred.get("senha") or "").strip()
 
     if not cnpj or not senha or not cpf:
-        return {
+        return rpa_runtime.anexar_correlacao({
             "ok": False,
             "status": "erro",
             "mensagem": "Bradesco exige CNPJ (login), CPF do responsavel (parametrosExtras.cpf) e senha.",
@@ -269,7 +271,21 @@ async def executar() -> dict[str, Any]:
             "evidencias": [],
             "itens": [],
             "metricas": {},
-        }
+        }, correlation_id)
+
+    try:
+        rpa_runtime.validar_url_destino_portal(url_login, hosts_permitidos, verificar_dns=True)
+        rpa_runtime.validar_url_destino_portal(url_home, hosts_permitidos, verificar_dns=True)
+    except Exception as err_url:
+        return rpa_runtime.anexar_correlacao({
+            "ok": False,
+            "status": "erro",
+            "mensagem": rpa_runtime.sanitizar_mensagem_erro(err_url, (senha, cpf, cnpj)),
+            "arquivos": [],
+            "evidencias": [],
+            "itens": [],
+            "metricas": {},
+        }, correlation_id)
 
     data_ini, data_fim = rpa_runtime.interpretar_competencia(params.get("competencia"))
     data_ini_param = str(params.get("dataInicial") or "").strip()
@@ -280,7 +296,7 @@ async def executar() -> dict[str, Any]:
     dt_ini_obj = datetime.datetime.strptime(data_ini, "%d/%m/%Y").date()
     hoje = datetime.date.today()
     if dt_ini_obj > hoje:
-        return {
+        return rpa_runtime.anexar_correlacao({
             "ok": True,
             "status": "sem_dados",
             "mensagem": f"Periodo {data_ini} a {data_fim} esta no futuro; nenhum recurso consultado.",
@@ -288,7 +304,7 @@ async def executar() -> dict[str, Any]:
             "evidencias": [],
             "itens": [],
             "metricas": {"periodo": f"{data_ini} a {data_fim}", "arquivosBaixados": 0},
-        }
+        }, correlation_id)
     data_fim = limitar_data_hoje(data_fim)
 
     filtro_operadora = str(params.get("operadoraFiltro") or extras.get("operadoraFiltro") or "").strip()
@@ -317,8 +333,9 @@ async def executar() -> dict[str, Any]:
             viewport={"width": 1366, "height": 768},
             locale="pt-BR",
         )
+        await rpa_runtime.configurar_politica_navegacao_contexto(context, hosts_permitidos)
         page = await context.new_page()
-        capt = CapturadorDownloads(context, page)
+        capt = CapturadorDownloads(context, page, hosts_permitidos=hosts_permitidos)
         dialogos: list[str] = []
 
         async def _on_dialog(dialog: Any) -> None:
@@ -331,7 +348,7 @@ async def executar() -> dict[str, Any]:
         page.on("dialog", _on_dialog)
 
         try:
-            await fazer_login(page, url_login, cnpj, cpf, senha)
+            await fazer_login(page, url_login, cnpj, cpf, senha, hosts_permitidos=hosts_permitidos)
             frame = await abrir_demonstrativo_recurso(page, url_home)
 
             todas_operadoras = await listar_operadoras(frame)
@@ -363,14 +380,16 @@ async def executar() -> dict[str, Any]:
                     if achado and achado not in a_processar:
                         a_processar.append(achado)
                 if not a_processar:
-                    if len(disponiveis) == 1:
-                        a_processar = disponiveis
-                    else:
-                        raise RuntimeError(
-                            "Codigo do prestador configurado nao encontrado no modulo de recursos do Bradesco."
-                        )
+                    raise RuntimeError(
+                        "Codigo do prestador configurado nao encontrado no modulo de recursos do Bradesco."
+                    )
             else:
-                a_processar = disponiveis
+                if len(disponiveis) == 1:
+                    a_processar = disponiveis
+                else:
+                    raise RuntimeError(
+                        "Credencial sem codigoPrestadorOperadora configurado e multiplos referenciados disponiveis no Bradesco."
+                    )
 
             for codigo in a_processar:
                 for op in operadoras_exec:
@@ -440,7 +459,7 @@ async def executar() -> dict[str, Any]:
                                     evidencias.append(ev)
 
             status_final = "sucesso" if arquivos_baixados else "sem_dados"
-            return {
+            return rpa_runtime.anexar_correlacao({
                 "ok": True,
                 "status": status_final,
                 "mensagem": (
@@ -459,34 +478,34 @@ async def executar() -> dict[str, Any]:
                     "arquivosBaixados": len(arquivos_baixados),
                     "erros": total_erros,
                 },
-            }
+            }, correlation_id)
 
         except ErroPortalLogin as err_login:
             ev = await rpa_runtime.salvar_evidencia(page, output_dir, err_login.status)
             if ev:
                 evidencias.append(ev)
-            return {
+            return rpa_runtime.anexar_correlacao({
                 "ok": False,
                 "status": err_login.status,
-                "mensagem": str(err_login),
+                "mensagem": rpa_runtime.sanitizar_mensagem_erro(err_login, (senha, cpf, cnpj)),
                 "arquivos": [],
                 "evidencias": evidencias,
                 "itens": [],
                 "metricas": {},
-            }
+            }, correlation_id)
         except Exception as err:
             ev = await rpa_runtime.salvar_evidencia(page, output_dir, "erro_geral")
             if ev:
                 evidencias.append(ev)
-            return {
+            return rpa_runtime.anexar_correlacao({
                 "ok": False,
                 "status": "erro",
-                "mensagem": str(err),
+                "mensagem": rpa_runtime.sanitizar_mensagem_erro(err, (senha, cpf, cnpj)),
                 "arquivos": [],
                 "evidencias": evidencias,
                 "itens": [],
                 "metricas": {},
-            }
+            }, correlation_id)
         finally:
             await browser.close()
 

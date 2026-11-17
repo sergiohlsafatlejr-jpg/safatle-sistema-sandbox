@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { RoboBase, type CredenciaisConvenio } from "../RoboBase";
 import { validarUrlPortalConvenio } from "../cofreCredenciais";
 import { processarArquivoRpa } from "../importador";
 import {
   executarWorkerPythonRpa,
   limparDiretorioJobPythonRpa,
+  sanitizarTextoErroWorkerRpa,
 } from "../pythonBridge";
 import { logger } from "../../_core/logger";
 
@@ -17,22 +19,35 @@ export class RoboBradesco extends RoboBase {
 
   async executar(
     credenciais: CredenciaisConvenio,
-    parametros?: { competencia?: string; dataInicial?: string; dataFinal?: string }
+    parametros?: {
+      competencia?: string;
+      dataInicial?: string;
+      dataFinal?: string;
+      signal?: AbortSignal;
+    }
   ) {
     const scope = this.criarScopeImportacaoRpa(credenciais);
     const downloadPath = this.criarDiretorioDownloadRpa(scope);
 
     try {
+      if (!credenciais.codigoPrestadorOperadora?.trim()) {
+        throw new Error(
+          "Credencial Bradesco exige código do prestador (referenciado) configurado."
+        );
+      }
       const urlValidada = validarUrlPortalConvenio(
         credenciais.url || URL_PADRAO_BRADESCO,
         "BRADESCO",
         credenciais.registroAns
       );
+      const correlationId = randomUUID();
 
       const resultadoPython = await executarWorkerPythonRpa({
         scriptName: "bradesco_demonstrativos.py",
         timeoutMs: 10 * 60_000,
+        ...(parametros?.signal ? { signal: parametros.signal } : {}),
         payload: {
+          correlationId,
           operacao: "DEMONSTRATIVOS",
           credenciais: {
             url: urlValidada,
@@ -55,9 +70,12 @@ export class RoboBradesco extends RoboBase {
       });
 
       if (!resultadoPython.ok) {
+        const msgSegura = sanitizarTextoErroWorkerRpa(resultadoPython.mensagem, [
+          credenciais.senha,
+          credenciais.login,
+        ]);
         throw new Error(
-          resultadoPython.mensagem ||
-            `Execução Bradesco falhou (${resultadoPython.status}).`
+          msgSegura || `Execução Bradesco falhou (${resultadoPython.status}).`
         );
       }
 

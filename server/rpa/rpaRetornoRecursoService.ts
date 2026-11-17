@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { and, desc, eq, isNotNull } from "drizzle-orm";
@@ -17,6 +18,7 @@ import {
   criarDiretorioTemporarioPythonRpa,
   executarWorkerPythonRpa,
   limparDiretorioJobPythonRpa,
+  sanitizarTextoErroWorkerRpa,
 } from "./pythonBridge";
 
 const URL_PADRAO_PORTAL = {
@@ -57,6 +59,7 @@ export interface ResultadoArquivoRetornoRpa {
 }
 
 export interface ResultadoBuscaRetornoRecursoRpa {
+  correlationId?: string;
   status:
     | "sucesso"
     | "ja_importado"
@@ -205,10 +208,19 @@ async function lerPrimeiraEvidenciaBase64(
  * Executa a busca automática de retornos de recursos nos portais CASSI ou Bradesco via
  * worker Python isolado e importa os XMLs baixados diretamente para `/retornos-recursos`.
  */
+function normalizarTokenProtocoloArquivo(protocolo: string): string {
+  return String(protocolo ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[._]+|[._]+$/g, "");
+}
+
 export async function executarBuscaRetornoRecursoRpa(
   input: ExecutarBuscaRetornoRecursoInput,
   userId: number,
-  deps: DependenciasRetornoRecursoRpa = DEPENDENCIAS_PADRAO
+  deps: DependenciasRetornoRecursoRpa = DEPENDENCIAS_PADRAO,
+  signal?: AbortSignal
 ): Promise<ResultadoBuscaRetornoRecursoRpa> {
   if (
     !Number.isSafeInteger(input.estabelecimentoId) ||
@@ -366,6 +378,14 @@ export async function executarBuscaRetornoRecursoRpa(
     });
   }
 
+  if (portal === "BRADESCO" && !credencialRow?.codigoPrestadorOperadora?.trim()) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message:
+        "Bradesco exige o código do prestador (referenciado) configurado na credencial.",
+    });
+  }
+
   const urlValidada = validarUrlPortalConvenio(
     input.url?.trim() || credencialRow?.urlLogin || URL_PADRAO_PORTAL[portal],
     portal,
@@ -409,12 +429,21 @@ export async function executarBuscaRetornoRecursoRpa(
   const outputDirReal = path.resolve(outputDir);
   const scriptName =
     portal === "BRADESCO" ? "bradesco_recurso.py" : "cassi_recurso.py";
+  const correlationId = randomUUID();
+  const segredosCredencial = [
+    senhaEfetiva,
+    loginEfetivo,
+    typeof extrasEfetivos.cpf === "string" ? extrasEfetivos.cpf : undefined,
+    typeof extrasEfetivos.cnpj === "string" ? extrasEfetivos.cnpj : undefined,
+  ];
 
   try {
     const resultadoPython = await deps.executarWorkerPythonRpa({
       scriptName,
       timeoutMs: 8 * 60_000,
+      ...(signal ? { signal } : {}),
       payload: {
+        correlationId,
         operacao: "RETORNO_RECURSO",
         outputDir: outputDirReal,
         headless: resolverModoHeadlessRetorno(),
@@ -452,6 +481,10 @@ export async function executarBuscaRetornoRecursoRpa(
       resultadoPython.evidenciasCaminhos
     );
 
+    const mensagemPythonSegura = resultadoPython.ok
+      ? resultadoPython.mensagem
+      : sanitizarTextoErroWorkerRpa(resultadoPython.mensagem, segredosCredencial);
+
     if (credencialRow) {
       await db
         .update(credenciaisPortais)
@@ -460,7 +493,7 @@ export async function executarBuscaRetornoRecursoRpa(
           statusAcesso: resultadoPython.ok ? "sucesso" : "erro",
           mensagemErro: resultadoPython.ok
             ? null
-            : resultadoPython.mensagem.slice(0, 1000),
+            : (mensagemPythonSegura || `Falha no portal ${portal}.`).slice(0, 1000),
         })
         .where(
           and(
@@ -472,10 +505,11 @@ export async function executarBuscaRetornoRecursoRpa(
 
     if (!resultadoPython.ok) {
       return {
+        correlationId,
         status: resultadoPython.status,
         portal,
         mensagem:
-          resultadoPython.mensagem ||
+          mensagemPythonSegura ||
           `Execução do portal ${portal} não concluída.`,
         protocolosConsultados: protocolosConsulta.length,
         arquivosBaixados: 0,
@@ -507,6 +541,23 @@ export async function executarBuscaRetornoRecursoRpa(
       }
 
       const nomeArquivo = path.basename(caminhoSeguro);
+      if (portal === "CASSI") {
+        const tokensEsperados = protocolosConsulta
+          .map((p) => normalizarTokenProtocoloArquivo(p))
+          .filter(Boolean);
+        const correspondeProtocolo = tokensEsperados.some(
+          (tok) => nomeArquivo.startsWith(`${tok}__`) || nomeArquivo === `${tok}.xml`
+        );
+        if (!correspondeProtocolo) {
+          errosImportacao++;
+          resultadosArquivo.push({
+            arquivo: nomeArquivo,
+            status: "erro",
+            erro: "Arquivo XML devolvido fora da correlação dos protocolos consultados na CASSI.",
+          });
+          continue;
+        }
+      }
       try {
         const buffer = await fs.promises.readFile(caminhoSeguro);
         const conteudoBase64 = buffer.toString("base64");
@@ -573,8 +624,11 @@ export async function executarBuscaRetornoRecursoRpa(
         });
       } catch (errArq: unknown) {
         errosImportacao++;
-        const msg =
+        const msgBruta =
           errArq instanceof Error ? errArq.message : "Erro ao importar XML.";
+        const msg =
+          sanitizarTextoErroWorkerRpa(msgBruta, segredosCredencial) ||
+          "Erro ao importar XML.";
         logger.warn({
           message: `[RetornoRecursoRpa] Falha ao importar ${nomeArquivo}: ${msg}`,
         });
@@ -604,6 +658,7 @@ export async function executarBuscaRetornoRecursoRpa(
         : `${portal}: ${arquivosBaixados} XML(s) baixado(s), ${importados} importado(s) para /retornos-recursos, ${jaImportados} já existente(s)${errosImportacao > 0 ? `, ${errosImportacao} erro(s)` : ""}${configuracaoPendente ? " (armazenamento de retornos pendente)" : ""}.`;
 
     return {
+      correlationId,
       status: statusFinal,
       portal,
       mensagem: mensagemFinal,

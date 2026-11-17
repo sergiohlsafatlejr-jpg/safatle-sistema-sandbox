@@ -955,18 +955,16 @@ export const faturamentoUnificadoRouter = router({
     }),
 
   salvarJustificativaDemonstrativo: protectedProcedure
-    .input(z.object({ recebimentoId: z.number(), justificativa: z.string(), fonte: z.string().optional(), estabelecimentoId: z.number().optional(), guia: z.string().optional() }))
+    .input(z.object({ recebimentoId: idPositivoDemonstrativoSchema, justificativa: z.string(), fonte: z.string().optional(), estabelecimentoId: idPositivoDemonstrativoSchema, guia: z.string().optional() }))
     .mutation(async ({ input, ctx }) => {
-      if (input.estabelecimentoId) {
-        await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
-      }
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       const result = await faturamentoService.salvarJustificativaDemonstrativo(
         input.recebimentoId,
         input.justificativa,
         input.fonte,
         input.estabelecimentoId,
       );
-      if (input.estabelecimentoId && input.guia) {
+      if (input.guia) {
         await faturamentoService.verificarGuiaFinalizadaECriarRecursos({
           estabelecimentoId: input.estabelecimentoId,
           guia: input.guia,
@@ -977,17 +975,16 @@ export const faturamentoUnificadoRouter = router({
     }),
 
   salvarValorRecursoDemonstrativo: protectedProcedure
-    .input(z.object({ recebimentoId: z.number(), valor: z.number(), fonte: z.string().optional() }))
-    .mutation(async ({ input }) => {
-      return await faturamentoService.salvarValorRecursoDemonstrativo(input.recebimentoId, input.valor, input.fonte);
+    .input(z.object({ recebimentoId: idPositivoDemonstrativoSchema, valor: z.number().finite().min(0), fonte: z.string().optional(), estabelecimentoId: idPositivoDemonstrativoSchema }))
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      return await faturamentoService.salvarValorRecursoDemonstrativo(input.recebimentoId, input.valor, input.fonte, input.estabelecimentoId);
     }),
 
   marcarGlosaAceitaDemonstrativo: protectedProcedure
-    .input(z.object({ recebimentoId: z.number(), aceita: z.boolean(), fonte: z.string().optional(), estabelecimentoId: z.number().optional(), guia: z.string().optional() }))
+    .input(z.object({ recebimentoId: idPositivoDemonstrativoSchema, aceita: z.boolean(), fonte: z.string().optional(), estabelecimentoId: idPositivoDemonstrativoSchema, guia: z.string().optional() }))
     .mutation(async ({ input, ctx }) => {
-      if (input.estabelecimentoId) {
-        await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
-      }
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       const result = await faturamentoService.marcarGlosaAceitaDemonstrativo(
         input.recebimentoId,
         input.aceita,
@@ -995,7 +992,7 @@ export const faturamentoUnificadoRouter = router({
         input.fonte,
         input.estabelecimentoId,
       );
-      if (input.estabelecimentoId && input.guia) {
+      if (input.guia) {
         await faturamentoService.verificarGuiaFinalizadaECriarRecursos({
           estabelecimentoId: input.estabelecimentoId,
           guia: input.guia,
@@ -1014,6 +1011,7 @@ export const faturamentoUnificadoRouter = router({
       guia: z.string().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       const result = await faturamentoService.marcarGlosaAceitaEmLoteDemonstrativo(
         input.items,
         input.aceita,
@@ -1067,7 +1065,8 @@ export const faturamentoUnificadoRouter = router({
       codigoGlosa: z.string().optional(),
       justificativa: z.string(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await faturamentoService.replicarJustificativasDemonstrativo(input);
     }),
 
@@ -1076,7 +1075,8 @@ export const faturamentoUnificadoRouter = router({
       estabelecimentoId: idPositivoDemonstrativoSchema,
       recebimentoIds: recebimentoIdsDemonstrativoSchema,
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await faturamentoService.gerarJustificativasIADemonstrativo(input);
     }),
 
@@ -1142,7 +1142,8 @@ export const faturamentoUnificadoRouter = router({
       busca: z.string().optional(),
       apenasRecursados: z.boolean().optional(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "visualizar");
       return await faturamentoService.exportarPlanilhaRecursoDemonstrativo(input);
     }),
 });

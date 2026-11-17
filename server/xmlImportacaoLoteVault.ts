@@ -266,17 +266,24 @@ export async function salvarXmlImportacaoProtegido(
   }
 }
 
+const STORAGE_READ_TIMEOUT_MS = 30_000;
+
 export async function lerXmlImportacaoProtegido(
   scope: XmlImportacaoVaultScope,
-  storageKey: string
+  storageKey: string,
+  opcoes?: { signal?: AbortSignal }
 ): Promise<Buffer> {
   assertStorageKey(storageKey, scope);
-  const result = await storageGet(storageKey);
+  const timeoutSignal = AbortSignal.timeout(STORAGE_READ_TIMEOUT_MS);
+  const readSignal = opcoes?.signal
+    ? AbortSignal.any([timeoutSignal, opcoes.signal])
+    : timeoutSignal;
+  const result = await storageGet(storageKey, readSignal);
   if (result.key !== storageKey)
     throw new Error("XML_IMPORTACAO_STORAGE_READ_FAILED");
   const url = await assertPublicStorageUrl(result.url);
   const response = await fetch(url, {
-    signal: AbortSignal.timeout(30_000),
+    signal: readSignal,
     redirect: "error",
   });
   if (!response.ok || !response.body)

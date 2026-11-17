@@ -172,27 +172,40 @@ async function buscarConvenioCandidatoPorAns(
   });
   if (porAns.length > 0) return escolherUnico(porAns);
 
-  try {
-    const todasCreds = await db.select().from(credenciaisPortais);
-    const convIdsCred = new Set(
-      (todasCreds || [])
-        .filter((cr: any) => {
-          if (cr.ativo === "nao") return false;
-          const mesmoEstab =
-            cr.estabelecimentoId === null ||
-            cr.estabelecimentoId === undefined ||
-            Number(cr.estabelecimentoId) === Number(hospitalEstabId);
-          return mesmoEstab && registrosAnsEquivalentes(cr.registroAns, ansRef);
-        })
-        .map((cr: any) => Number(cr.convenioId))
-        .filter((id: number) => Number.isSafeInteger(id) && id > 0)
-    );
-    if (convIdsCred.size > 0) {
-      const porCred = candidatosHospital.filter((c: any) => convIdsCred.has(Number(c.id)));
-      if (porCred.length > 0) return escolherUnico(porCred);
+  const todasCreds = await db.select().from(credenciaisPortais);
+  if (!Array.isArray(todasCreds)) {
+    throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Falha ao consultar credenciais do convênio." });
+  }
+  const credsMatchAns = todasCreds.filter((cr: any) => {
+    if (cr.ativo === "nao") return false;
+    const mesmoEstab =
+      cr.estabelecimentoId === null ||
+      cr.estabelecimentoId === undefined ||
+      Number(cr.estabelecimentoId) === Number(hospitalEstabId);
+    return mesmoEstab && registrosAnsEquivalentes(cr.registroAns, ansRef);
+  });
+  const credsHospital = credsMatchAns.filter((cr: any) => Number(cr.estabelecimentoId) === Number(hospitalEstabId));
+  const credsEscopo = credsHospital.length > 0 ? credsHospital : credsMatchAns;
+  const convIdsCred = new Set(
+    credsEscopo
+      .map((cr: any) => Number(cr.convenioId))
+      .filter((id: number) => Number.isSafeInteger(id) && id > 0)
+  );
+  if (convIdsCred.size > 1) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Há mais de uma credencial ativa conflitante para o Registro ANS informado.",
+    });
+  }
+  if (convIdsCred.size === 1) {
+    const porCred = candidatosHospital.filter((c: any) => convIdsCred.has(Number(c.id)));
+    if (porCred.length === 0) {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: "Credencial ativa aponta para convênio indisponível ou fora do hospital.",
+      });
     }
-  } catch {
-    // Ignora falha auxiliar caso credenciaisPortais não esteja disponível em mock de teste
+    return escolherUnico(porCred);
   }
 
   const aliasesAns = buscarAliasesOperadoraPorRegistroAns(ansRef);
@@ -247,36 +260,42 @@ async function resolverConvenioDoHospital(
   let ansRef = registroAnsXml?.trim() || "";
   let codigoRef = "";
 
+  let convOrig: any = null;
   if (convenioIdInput) {
-    try {
-      const [convOrig] = await db
-        .select()
-        .from(convenios)
-        .where(eq(convenios.id, Number(convenioIdInput)))
-        .limit(1);
-      if (convOrig) {
-        if (!nomeRef && convOrig.nome) nomeRef = String(convOrig.nome).trim();
-        if (!ansRef && convOrig.registroAns) ansRef = String(convOrig.registroAns).trim();
-        if (convOrig.codigo) codigoRef = String(convOrig.codigo).trim();
+    const rowsOrig = await db
+      .select()
+      .from(convenios)
+      .where(eq(convenios.id, Number(convenioIdInput)))
+      .limit(1);
+    if (!Array.isArray(rowsOrig)) {
+      throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Falha ao consultar convênio selecionado." });
+    }
+    convOrig = rowsOrig[0] ?? null;
+    if (convOrig) {
+      const origAns = String(convOrig.registroAns || "").trim();
+      if (ansRef && origAns && !registrosAnsEquivalentes(origAns, ansRef)) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Registro ANS do XML conflita com o convênio selecionado.",
+        });
       }
-    } catch {
-      // Ignora falha de leitura auxiliar
+      if (!nomeRef && convOrig.nome) nomeRef = String(convOrig.nome).trim();
+      if (!ansRef && origAns) ansRef = origAns;
+      if (convOrig.codigo) codigoRef = String(convOrig.codigo).trim();
     }
   }
 
-  let candidatosHospital: any[] = [];
-  try {
-    const todosConvenios = await db.select().from(convenios);
-    candidatosHospital = (todosConvenios || []).filter(
-      (c: any) =>
-        c.ativo !== "nao" &&
-        (Number(c.estabelecimentoId) === Number(hospitalEstabId) ||
-          c.estabelecimentoId === null ||
-          c.estabelecimentoId === undefined)
-    );
-  } catch {
-    candidatosHospital = [];
+  const todosConvenios = await db.select().from(convenios);
+  if (!Array.isArray(todosConvenios)) {
+    throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Falha ao consultar cadastro de convênios." });
   }
+  const candidatosHospital: any[] = todosConvenios.filter(
+    (c: any) =>
+      c.ativo !== "nao" &&
+      (Number(c.estabelecimentoId) === Number(hospitalEstabId) ||
+        c.estabelecimentoId === null ||
+        c.estabelecimentoId === undefined)
+  );
 
   const ordenarPreferenciaHospital = (lista: any[]) =>
     [...lista].sort((a, b) => {
@@ -311,6 +330,19 @@ async function resolverConvenioDoHospital(
       ansRef,
       escolherUnico,
     );
+    if (escolhido && convenioIdInput && Number(escolhido.id) !== Number(convenioIdInput)) {
+      const mesmoNomeLocal =
+        convOrig &&
+        Number(convOrig.estabelecimentoId ?? 0) === 0 &&
+        Number(escolhido.estabelecimentoId) === Number(hospitalEstabId) &&
+        normalizarTextoMatch(convOrig.nome) === normalizarTextoMatch(escolhido.nome);
+      if (!mesmoNomeLocal) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Registro ANS do XML identifica outro convênio diferente do selecionado.",
+        });
+      }
+    }
   }
 
   if (!escolhido && nomeRef) {
@@ -320,16 +352,6 @@ async function resolverConvenioDoHospital(
     );
     if (porNomeExato.length > 0) {
       escolhido = escolherUnico(porNomeExato);
-    } else {
-      const primeiroToken = nomeNorm.split(" ")[0];
-      if (primeiroToken && primeiroToken.length >= 3) {
-        const porNomeParcial = ordenarPreferenciaHospital(
-          candidatosHospital.filter((c: any) =>
-            normalizarTextoMatch(c.nome).includes(primeiroToken)
-          )
-        );
-        if (porNomeParcial.length > 0) escolhido = escolherUnico(porNomeParcial);
-      }
     }
   }
 
@@ -3077,7 +3099,7 @@ export const fabricaFaturamentoRouter = router({
             registrosAnsDistintos.push(rAns);
           }
         }
-        if (!input.convenioId && registrosAnsDistintos.length > 1) {
+        if (registrosAnsDistintos.length > 1) {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message:

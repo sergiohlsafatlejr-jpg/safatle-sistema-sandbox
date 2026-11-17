@@ -11,8 +11,11 @@ const { service, permissoes } = vi.hoisted(() => ({
     itensGlosadosDetalhePorItemDemonstrativo: vi.fn(),
     itensGlosadosDetalhePorMotivoDemonstrativo: vi.fn(),
     replicarJustificativasDemonstrativo: vi.fn(),
+    salvarJustificativaDemonstrativo: vi.fn(),
+    salvarValorRecursoDemonstrativo: vi.fn(),
     marcarGlosaAceitaDemonstrativo: vi.fn(),
     marcarGlosaAceitaEmLoteDemonstrativo: vi.fn(),
+    exportarPlanilhaRecursoDemonstrativo: vi.fn(),
     gerarJustificativasIADemonstrativo: vi.fn(),
     colocarEmAceiteAutomaticoDemonstrativo: vi.fn(),
     verificarGuiaFinalizadaECriarRecursos: vi.fn(),
@@ -244,5 +247,35 @@ describe("contratos de filtros das rotas Recurso Glosa Demonstrativo", () => {
       guia: "273757970",
       userId: 1,
     });
+  });
+
+  it("exige estabelecimentoId positivo e permissão de edição em salvarValorRecursoDemonstrativo e marcarGlosaAceitaEmLoteDemonstrativo", async () => {
+    const api = caller();
+
+    await expect(
+      (api.salvarValorRecursoDemonstrativo as (arg: unknown) => Promise<unknown>)({
+        recebimentoId: 501,
+        valorRecurso: 100,
+      }),
+    ).rejects.toThrow();
+    expect(service.salvarValorRecursoDemonstrativo).not.toHaveBeenCalled();
+
+    const { TRPCError } = await import("@trpc/server");
+    permissoes.exigirAcessoEstabelecimento.mockRejectedValueOnce(
+      new TRPCError({ code: "FORBIDDEN", message: "Sem permissão de edição" }),
+    );
+
+    await expect(
+      api.marcarGlosaAceitaEmLoteDemonstrativo({
+        estabelecimentoId: 7,
+        items: [
+          { id: 501, fonte: "demo" },
+          { id: 502, fonte: "demo" },
+        ],
+        aceita: true,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(permissoes.exigirAcessoEstabelecimento).toHaveBeenCalledWith(1, 7, "editar");
+    expect(service.marcarGlosaAceitaEmLoteDemonstrativo).not.toHaveBeenCalled();
   });
 });

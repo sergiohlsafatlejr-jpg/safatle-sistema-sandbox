@@ -19,7 +19,7 @@ fs.mkdirSync(OUT, { recursive: true });
     build.onResolve({ filter: /^@shared\// }, a => ({ path: path.join(ROOT, 'shared', a.path.slice(8) + '.ts') }));
     build.onLoad({ filter: /.*/, namespace: 'stub' }, a => ({ loader: 'tsx', resolveDir: ROOT, contents: a.path.includes('useAuth') ? 'export const useAuth = () => ({user: {id: 1, name: "Usuário Sintético"}});' : 'export default function Layout({children}) {return <main>{children}</main>;}' }));
   } }] });
-  const { default: puppeteer } = await import(req.resolve('puppeteer'));
+  const { default: puppeteer } = await import(require('node:url').pathToFileURL(req.resolve('puppeteer')).href);
   const browser = await puppeteer.launch({ executablePath: process.env.DECISION_BRIDGE_CHROMIUM || '/usr/bin/chromium', headless: true, pipe: true, args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'] });
   const evidence = { synthetic: true, source: 'current-authorized-worktree', tests: [], errors: [], warnings: [], security: {} };
   let requests = 0;

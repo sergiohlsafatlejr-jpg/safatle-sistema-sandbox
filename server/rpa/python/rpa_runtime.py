@@ -9,14 +9,18 @@ Regras de seguranca e isolamento:
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import socket
+import stat
 import sys
+from typing import Any, Callable, Iterable
+from urllib.parse import urljoin, urlparse
 import zipfile
-from typing import Any
 
 
 RESULT_BEGIN = "__RPA_RESULT_BEGIN__"
@@ -123,38 +127,366 @@ def caminho_unico(pasta_base: Path, nome_arquivo: str) -> Path:
         idx += 1
 
 
-def extrair_zip_seguro(caminho_zip: Path, pasta_destino: Path, prefixo: str) -> list[Path]:
-    """Extrai arquivos regulares de um .zip para pasta_destino bloqueando ZipSlip."""
+MAX_ZIP_ENTRIES = 100
+MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_ZIP_RATIO = 100
+MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
+MAX_REDIRECT_HOPS = 3
+EXTENSOES_ARQUIVO_PERMITIDAS = (".xml", ".xlsx", ".xls")
+
+DOMAIN_ALLOWLIST_POR_PORTAL: dict[str, tuple[str, ...]] = {
+    "BRADESCO": ("bradescosaude.com.br", "orizon.com.br", "orizonbrasil.com.br"),
+    "CASSI": ("cassi.com.br",),
+}
+
+_REDE_CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
+_REDE_TEST_V4_1 = ipaddress.ip_network("192.0.2.0/24")
+_REDE_TEST_V4_2 = ipaddress.ip_network("198.51.100.0/24")
+_REDE_TEST_V4_3 = ipaddress.ip_network("203.0.113.0/24")
+_REDE_BENCH_V4 = ipaddress.ip_network("198.18.0.0/15")
+
+
+def resolver_hosts_permitidos(portal: str) -> tuple[str, ...]:
+    chave = str(portal or "").strip().upper()
+    if chave not in DOMAIN_ALLOWLIST_POR_PORTAL:
+        raise ValueError(f"Portal RPA nao reconhecido na allowlist: {portal}")
+    return DOMAIN_ALLOWLIST_POR_PORTAL[chave]
+
+
+def _host_corresponde_allowlist(hostname: str, hosts_permitidos: Iterable[str]) -> bool:
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        return False
+    for permitido in hosts_permitidos:
+        dom = str(permitido or "").strip().lower().lstrip(".").rstrip(".")
+        if dom and (host == dom or host.endswith(f".{dom}")):
+            return True
+    return False
+
+
+def ip_eh_publico(ip_str: str) -> bool:
+    """Retorna True apenas para IPs globais roteaveis (bloqueando privados/loopback/CGNAT/link-local)."""
+    texto = str(ip_str or "").split("%", 1)[0].strip()
+    try:
+        ip_obj = ipaddress.ip_address(texto)
+    except ValueError:
+        return False
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return ip_eh_publico(str(ip_obj.ipv4_mapped))
+        primeiro = int(ip_obj) >> 112
+        segundo = (int(ip_obj) >> 96) & 0xFFFF
+        if primeiro < 0x2000 or primeiro > 0x3FFF:
+            return False
+        if primeiro == 0x2002 or (primeiro == 0x2001 and (segundo < 0x0200 or segundo == 0x0DB8)):
+            return False
+        return bool(
+            ip_obj.is_global and not ip_obj.is_private and not ip_obj.is_reserved and not ip_obj.is_multicast
+        )
+    if (
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or ip_obj in _REDE_CGNAT_V4
+        or ip_obj in _REDE_BENCH_V4
+        or ip_obj in _REDE_TEST_V4_1
+        or ip_obj in _REDE_TEST_V4_2
+        or ip_obj in _REDE_TEST_V4_3
+    ):
+        return False
+    return True
+
+
+def _resolver_ips_dns_padrao(hostname: str) -> list[str]:
+    infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and sockaddr[0]:
+            ips.append(str(sockaddr[0]))
+    return ips
+
+
+def validar_url_destino_portal(
+    url: str,
+    hosts_permitidos: Iterable[str],
+    verificar_dns: bool = True,
+    resolver_dns: Callable[[str], Iterable[str]] | None = None,
+) -> str:
+    """Valida URL HTTPS de portal TISS contra allowlist oficial e anti-SSRF (sem userinfo/IP/privado)."""
+    bruto = str(url or "").strip()
+    if not bruto:
+        raise ValueError("URL do portal vazia.")
+    parsed = urlparse(bruto)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Politica RPA exige esquema HTTPS para navegacao e downloads.")
+    if parsed.username or parsed.password:
+        raise ValueError("URL com credenciais embutidas (userinfo) e proibida.")
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ValueError("URL sem hostname valido.")
+    try:
+        ipaddress.ip_address(hostname.strip("[]"))
+        raise ValueError("Politica RPA bloqueia acesso direto por endereco IP literal.")
+    except ValueError as err_ip:
+        if "Politica RPA bloqueia" in str(err_ip):
+            raise
+    if hostname in ("localhost", "localhost.localdomain") or hostname.endswith(
+        (".local", ".internal", ".localhost", ".arpa", ".home")
+    ):
+        raise ValueError("Hostname interno bloqueado pela politica SSRF.")
+    if not _host_corresponde_allowlist(hostname, hosts_permitidos):
+        raise ValueError(f"Host '{hostname}' fora da allowlist oficial do portal.")
+    if verificar_dns:
+        func_dns = resolver_dns or _resolver_ips_dns_padrao
+        try:
+            ips = list(func_dns(hostname))
+        except Exception as err:
+            raise ValueError(f"Falha ao resolver DNS do host '{hostname}'.") from err
+        if not ips:
+            raise ValueError(f"Nenhum endereco DNS resolvido para '{hostname}'.")
+        for ip_addr in ips:
+            if not ip_eh_publico(ip_addr):
+                raise ValueError(f"Destino '{hostname}' resolveu para IP nao publico.")
+    return bruto
+
+
+def validar_url_download_ou_blob(
+    url: str,
+    hosts_permitidos: Iterable[str],
+    verificar_dns: bool = True,
+    resolver_dns: Callable[[str], Iterable[str]] | None = None,
+) -> None:
+    """Valida URL de download direto: HTTPS na allowlist ou blob: com origem HTTPS na allowlist."""
+    bruto = str(url or "").strip()
+    if not bruto:
+        raise ValueError("URL de download vazia.")
+    if bruto.lower().startswith("blob:"):
+        origem_interna = bruto[5:].split("#", 1)[0]
+        validar_url_destino_portal(
+            origem_interna, hosts_permitidos, verificar_dns=verificar_dns, resolver_dns=resolver_dns
+        )
+        return
+    validar_url_destino_portal(bruto, hosts_permitidos, verificar_dns=verificar_dns, resolver_dns=resolver_dns)
+
+
+async def configurar_politica_navegacao_contexto(context: Any, hosts_permitidos: Iterable[str]) -> None:
+    """Instala interceptador de rede no BrowserContext bloqueando SSRF e navegacoes/fetch off-allowlist."""
+    permitidos = tuple(hosts_permitidos)
+
+    async def _interceptar(route: Any) -> None:
+        req = route.request
+        url = str(getattr(req, "url", "") or "")
+        lower = url.lower()
+        resource_type = str(getattr(req, "resource_type", "") or "").lower()
+
+        if lower.startswith(("about:", "data:", "blob:")):
+            if lower.startswith("blob:"):
+                try:
+                    validar_url_download_ou_blob(url, permitidos, verificar_dns=False)
+                except Exception:
+                    await route.abort("blockedbyclient")
+                    return
+            await route.continue_()
+            return
+
+        parsed = urlparse(url)
+        scheme = parsed.scheme.lower()
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if scheme != "https" or not hostname or parsed.username or parsed.password:
+            await route.abort("blockedbyclient")
+            return
+        try:
+            ipaddress.ip_address(hostname.strip("[]"))
+            await route.abort("blockedbyclient")
+            return
+        except ValueError:
+            pass
+        if hostname in ("localhost", "localhost.localdomain") or hostname.endswith(
+            (".local", ".internal", ".localhost", ".arpa", ".home")
+        ):
+            await route.abort("blockedbyclient")
+            return
+
+        is_nav = False
+        try:
+            is_nav = bool(req.is_navigation_request())
+        except Exception:
+            is_nav = False
+        if is_nav or resource_type in ("document", "frame", "iframe", "xhr", "fetch", "eventsource", "websocket"):
+            try:
+                validar_url_destino_portal(url, permitidos, verificar_dns=True)
+            except Exception:
+                await route.abort("blockedbyclient")
+                return
+        await route.continue_()
+
+    await context.route("**/*", _interceptar)
+
+
+def validar_contexto_antes_de_credenciais(
+    page: Any,
+    hosts_permitidos: Iterable[str],
+    form_action: str | None = None,
+    verificar_dns: bool = True,
+    resolver_dns: Callable[[str], Iterable[str]] | None = None,
+) -> None:
+    """Garante antes de preencher login/senha/acao que URL atual e frames pertencem ao portal autorizado."""
+    permitidos = tuple(hosts_permitidos)
+    validar_url_destino_portal(
+        str(getattr(page, "url", "") or ""), permitidos, verificar_dns=verificar_dns, resolver_dns=resolver_dns
+    )
+    for fr in getattr(page, "frames", []) or []:
+        fr_url = str(getattr(fr, "url", "") or "").strip()
+        if not fr_url or fr_url.lower().startswith(("about:", "chrome-error://")):
+            continue
+        validar_url_destino_portal(
+            fr_url, permitidos, verificar_dns=verificar_dns, resolver_dns=resolver_dns
+        )
+    if form_action is not None:
+        action_url = urljoin(str(getattr(page, "url", "") or ""), str(form_action or "").strip())
+        validar_url_destino_portal(
+            action_url, permitidos, verificar_dns=verificar_dns, resolver_dns=resolver_dns
+        )
+
+
+def extrair_correlacao_payload(payload: dict[str, Any]) -> str | None:
+    valor = str(payload.get("correlationId") or "").strip()
+    return valor or None
+
+
+def anexar_correlacao(resposta: dict[str, Any], correlation_id: str | None) -> dict[str, Any]:
+    if correlation_id:
+        resposta["correlationId"] = correlation_id
+    return resposta
+
+
+def sanitizar_mensagem_erro(err: Any, segredos: Iterable[Any] = ()) -> str:
+    """Remove stack traces, caminhos locais, tokens em URL e segredos de mensagens devolvidas pelo worker."""
+    texto = str(err or "").strip()
+    if not texto:
+        return "Falha na execucao do worker RPA."
+    if "Traceback (most recent call last):" in texto:
+        linhas = [l.strip() for l in texto.splitlines() if l.strip()]
+        texto = linhas[-1] if linhas else "Falha interna no worker RPA."
+    if "Call log:" in texto:
+        texto = texto.split("Call log:", 1)[0].strip()
+    texto = re.sub(r"\s+", " ", texto).strip()
+    for segredo in segredos:
+        s = str(segredo or "").strip()
+        if len(s) >= 3:
+            texto = texto.replace(s, "***")
+    texto = re.sub(r"[A-Za-z]:\\[^\s\x27\x22]+", "[caminho-local]", texto)
+    texto = re.sub(r"/(?:tmp|var|home|Users|app|root|etc)/[^\s\x27\x22]+", "[caminho-local]", texto)
+    texto = re.sub(r"(https?://[^\s?#]+)\?[^\s\x27\x22]+", r"\1?[params-ocultados]", texto)
+    texto = re.sub(r"\b\d{11,14}\b", lambda m: mascarar_segredo(m.group(0)), texto)
+    if len(texto) > 240:
+        texto = texto[:237].rstrip() + "..."
+    return texto or "Falha na execucao do worker RPA."
+
+
+def extrair_zip_seguro(
+    caminho_zip: Path,
+    pasta_destino: Path,
+    prefixo: str,
+    extensoes_permitidas: tuple[str, ...] = EXTENSOES_ARQUIVO_PERMITIDAS,
+    max_entries: int = MAX_ZIP_ENTRIES,
+    max_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
+    max_ratio: int = MAX_ZIP_RATIO,
+) -> list[Path]:
+    """Extrai arquivos regulares de um .zip para pasta_destino bloqueando ZipSlip, symlinks e ZipBomb."""
     if not zipfile.is_zipfile(caminho_zip):
+        ext_simples = caminho_zip.suffix.lower()
+        if ext_simples not in extensoes_permitidas:
+            try:
+                caminho_zip.unlink()
+            except OSError:
+                pass
+            raise ValueError(f"Extensao de arquivo nao permitida no download: {ext_simples or '(sem extensao)'}")
+        if caminho_zip.exists() and caminho_zip.stat().st_size > max_entry_bytes:
+            try:
+                caminho_zip.unlink()
+            except OSError:
+                pass
+            raise ValueError(f"Arquivo excede o limite maximo de {max_entry_bytes} bytes.")
         return [caminho_zip]
 
+    pasta_resolvida = pasta_destino.resolve()
     prefixo_limpo = sanitizar_nome_arquivo(prefixo, "item")
     extraidos: list[Path] = []
-    with zipfile.ZipFile(caminho_zip, "r") as zf:
-        for member in zf.infolist():
-            if member.is_dir():
-                continue
-            nome_interno = sanitizar_nome_arquivo(Path(member.filename).name)
-            if not nome_interno:
-                continue
-            nome_final = (
-                nome_interno
-                if nome_interno.startswith(f"{prefixo_limpo}__")
-                else f"{prefixo_limpo}__{nome_final}"
-            )
-            destino = caminho_unico(pasta_destino, nome_final)
-            with zf.open(member, "r") as src, open(destino, "wb") as dst:
-                while True:
-                    chunk = src.read(65536)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-            extraidos.append(destino)
-
+    criado_atual: Path | None = None
+    total_lido = 0
     try:
-        caminho_zip.unlink()
-    except OSError:
-        pass
+        with zipfile.ZipFile(caminho_zip, "r") as zf:
+            membros = zf.infolist()
+            if len(membros) > max_entries:
+                raise ValueError(f"Arquivo ZIP excede limite maximo de {max_entries} entradas.")
+            for member in membros:
+                if member.is_dir():
+                    continue
+                modo_unix = (member.external_attr >> 16) & 0o170000
+                if stat.S_ISLNK(member.external_attr >> 16) or modo_unix == stat.S_IFLNK:
+                    raise ValueError(f"Entrada symlink nao permitida no ZIP: {member.filename}")
+
+                caminho_bruto = str(member.filename or "").replace("\\", "/")
+                posix_rel = PurePosixPath(caminho_bruto)
+                if posix_rel.is_absolute() or ".." in posix_rel.parts or caminho_bruto.startswith("/"):
+                    raise ValueError(f"Entrada ZipSlip detectada no ZIP: {member.filename}")
+
+                nome_interno = sanitizar_nome_arquivo(posix_rel.name)
+                if not nome_interno:
+                    continue
+                ext = Path(nome_interno).suffix.lower()
+                if ext not in extensoes_permitidas:
+                    raise ValueError(f"Extensao nao permitida dentro do ZIP: {nome_interno}")
+                if member.file_size > max_entry_bytes:
+                    raise ValueError(f"Entrada ZIP excede limite de {max_entry_bytes} bytes.")
+
+                nome_final = (
+                    nome_interno
+                    if nome_interno.startswith(f"{prefixo_limpo}__")
+                    else f"{prefixo_limpo}__{nome_interno}"
+                )
+                destino = caminho_unico(pasta_resolvida, nome_final)
+                if not destino.resolve().is_relative_to(pasta_resolvida):
+                    raise ValueError(f"Destino fora da pasta isolada: {member.filename}")
+
+                lido_entrada = 0
+                criado_atual = destino
+                with zf.open(member, "r") as src, open(destino, "wb") as dst:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        lido_entrada += len(chunk)
+                        total_lido += len(chunk)
+                        if lido_entrada > max_entry_bytes:
+                            raise ValueError("Entrada ZIP excedeu o tamanho maximo permitido durante leitura.")
+                        if total_lido > max_total_bytes:
+                            raise ValueError("ZIP excedeu o tamanho total maximo permitido na extracao.")
+                        if member.compress_size > 0 and (lido_entrada / member.compress_size) > max_ratio:
+                            raise ValueError("Razao de compressao suspeita (ZipBomb) detectada no ZIP.")
+                        dst.write(chunk)
+                extraidos.append(destino)
+                criado_atual = None
+    except Exception:
+        for arq in ([criado_atual] if criado_atual else []) + extraidos:
+            try:
+                arq.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        try:
+            caminho_zip.unlink()
+        except OSError:
+            pass
     return extraidos
 
 

@@ -348,16 +348,28 @@ router.post(
       res.status(403).json({ error: "Forbidden" });
       return;
     }
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableFinished) abortController.abort();
+    };
+    res.on("close", onClose);
     try {
       const { drenarFilaLotesXmlImportacao } = await import(
         "./xmlImportacaoLoteWorker"
       );
       const result = await drenarFilaLotesXmlImportacao({
         maxDurationMs: 120_000,
+        signal: abortController.signal,
       });
-      res.json({ success: true, ...result });
+      if (!res.writableEnded) {
+        res.json({ success: true, ...result });
+      }
     } catch {
-      res.status(500).json({ error: "Processing failed" });
+      if (!res.headersSent) {
+        res.status(500).json({ error: "Processing failed" });
+      }
+    } finally {
+      res.off("close", onClose);
     }
   }
 );

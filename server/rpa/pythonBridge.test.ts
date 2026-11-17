@@ -218,4 +218,172 @@ describe("pythonBridge segurança e isolamento", () => {
     expect(res.itens[0]).toEqual({ temCofreEnv: false, argvLen: 1 });
     expect(res.metricas).toEqual({ loginRecebido: "usuario_teste" });
   });
+
+  it("rejeita correlationId divergente, cancela via AbortSignal e sanitiza mensagens de erro", async () => {
+    const scriptsDir = resolverDiretorioScriptsPythonRpa();
+    const scriptCorr = `_tmp_corr_${Date.now()}.py`;
+    const scriptAbort = `_tmp_abort_${Date.now()}.py`;
+    arquivosTempScripts.push(path.join(scriptsDir, scriptCorr), path.join(scriptsDir, scriptAbort));
+
+    fs.writeFileSync(
+      path.join(scriptsDir, scriptCorr),
+      [
+        "import rpa_runtime",
+        "payload = rpa_runtime.ler_payload_stdin()",
+        "rpa_runtime.emitir_resultado({",
+        "  'correlationId': 'correlacao-errada',",
+        "  'ok': False,",
+        "  'status': 'erro',",
+        "  'mensagem': 'Falha em C:\\segredo\\arquivo.py?token=abc',",
+        "  'arquivos': [], 'evidencias': [], 'itens': [], 'metricas': {}",
+        "})",
+      ].join("\n"),
+      "utf8"
+    );
+
+    await expect(
+      executarWorkerPythonRpa({
+        scriptName: scriptCorr,
+        timeoutMs: 15_000,
+        payload: {
+          correlationId: "cid-esperado-123",
+          operacao: "TESTE_CORR",
+          credenciais: {
+            url: "https://wwws.bradescosaude.com.br/",
+            login: "12345678000199",
+            senha: "segredo-login-123",
+          },
+        },
+      })
+    ).rejects.toThrow(/Correlação/i);
+
+    fs.writeFileSync(
+      path.join(scriptsDir, scriptAbort),
+      [
+        "import time, rpa_runtime",
+        "rpa_runtime.ler_payload_stdin()",
+        "time.sleep(10)",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 150);
+    await expect(
+      executarWorkerPythonRpa({
+        scriptName: scriptAbort,
+        timeoutMs: 15_000,
+        signal: ac.signal,
+        payload: {
+          operacao: "TESTE_ABORT",
+          credenciais: {
+            url: "https://wwws.bradescosaude.com.br/",
+            login: "usuario",
+            senha: "senha",
+          },
+        },
+      })
+    ).rejects.toThrow(/cancelada|esgotado/i);
+
+    const outDir = criarDiretorioTemporarioPythonRpa("teste_sanit");
+    dirsTemp.push(outDir);
+    const parsedErr = extrairResultadoStdoutPython(
+      '__RPA_RESULT_BEGIN__\n{"correlationId":"cid-1","ok":false,"status":"erro","mensagem":"Erro Traceback em C:\\\\Users\\\\app\\\\secret.txt https://portal.bradescosaude.com.br/dl?token=xyz CPF 11122233344 senha123"}\n__RPA_RESULT_END__',
+      outDir,
+      "cid-1",
+      ["senha123", "11122233344"]
+    );
+    expect(parsedErr.mensagem).not.toContain("token=xyz");
+    expect(parsedErr.mensagem).not.toContain("11122233344");
+    expect(parsedErr.mensagem).not.toContain("senha123");
+    expect(parsedErr.mensagem).toContain("[caminho-local]");
+    expect(parsedErr.mensagem).toContain("[params-ocultados]");
+  });
+
+  it("rpa_runtime.py bloqueia ZipSlip, symlinks, extensao invalida, ZipBomb, SSRF e frames externos antes de credenciais", async () => {
+    const scriptsDir = resolverDiretorioScriptsPythonRpa();
+    const scriptSec = `_tmp_py_sec_${Date.now()}.py`;
+    arquivosTempScripts.push(path.join(scriptsDir, scriptSec));
+
+    fs.writeFileSync(
+      path.join(scriptsDir, scriptSec),
+      [
+        "import io, stat, zipfile",
+        "from pathlib import Path",
+        "import rpa_runtime",
+        "payload = rpa_runtime.ler_payload_stdin()",
+        "out = rpa_runtime.garantir_diretorio_seguro(payload['outputDir'])",
+        "hosts = rpa_runtime.resolver_hosts_permitidos('BRADESCO')",
+        "# 1. SSRF / Allowlist",
+        "def chk_err(fn):",
+        "    try:",
+        "        fn()",
+        "        raise AssertionError('Esperava ValueError')",
+        "    except ValueError:",
+        "        pass",
+        "chk_err(lambda: rpa_runtime.validar_url_destino_portal('http://wwws.bradescosaude.com.br/a', hosts, verificar_dns=False))",
+        "chk_err(lambda: rpa_runtime.validar_url_destino_portal('https://user:pass@wwws.bradescosaude.com.br/', hosts, verificar_dns=False))",
+        "chk_err(lambda: rpa_runtime.validar_url_destino_portal('https://127.0.0.1/', hosts, verificar_dns=False))",
+        "chk_err(lambda: rpa_runtime.validar_url_destino_portal('https://evil.example.com/', hosts, verificar_dns=False))",
+        "chk_err(lambda: rpa_runtime.validar_url_destino_portal('https://wwws.bradescosaude.com.br/', hosts, verificar_dns=True, resolver_dns=lambda _h: ['10.0.0.1']))",
+        "chk_err(lambda: rpa_runtime.validar_url_destino_portal('https://wwws.bradescosaude.com.br/', hosts, verificar_dns=True, resolver_dns=lambda _h: ['100.64.0.5']))",
+        "assert rpa_runtime.validar_url_destino_portal('https://wwws.bradescosaude.com.br/login', hosts, verificar_dns=True, resolver_dns=lambda _h: ['200.155.80.1'])",
+        "# 2. Validacao de frames e form action antes de credenciais",
+        "class FakeFrame:",
+        "    def __init__(self, url): self.url = url",
+        "class FakePage:",
+        "    def __init__(self, url, frames): self.url, self.frames = url, frames",
+        "chk_err(lambda: rpa_runtime.validar_contexto_antes_de_credenciais(FakePage('https://wwws.bradescosaude.com.br/', [FakeFrame('https://evil.com/phish')]), hosts, verificar_dns=False))",
+        "chk_err(lambda: rpa_runtime.validar_contexto_antes_de_credenciais(FakePage('https://wwws.bradescosaude.com.br/', [FakeFrame('about:blank')]), hosts, form_action='https://evil.com/post', verificar_dns=False))",
+        "rpa_runtime.validar_contexto_antes_de_credenciais(FakePage('https://wwws.bradescosaude.com.br/', [FakeFrame('chrome-error://chromewebdata/')]), hosts, form_action='/PCBS/login.do', verificar_dns=False)",
+        "# 3. ZipSlip",
+        "z_slip = out / 'slip.zip'",
+        "with zipfile.ZipFile(z_slip, 'w') as zf:",
+        "    zf.writestr('../escape.xml', '<ok/>')",
+        "chk_err(lambda: rpa_runtime.extrair_zip_seguro(z_slip, out, 'p'))",
+        "# 4. Symlink",
+        "z_sym = out / 'sym.zip'",
+        "with zipfile.ZipFile(z_sym, 'w') as zf:",
+        "    zi = zipfile.ZipInfo('link.xml')",
+        "    zi.create_system = 3",
+        "    zi.external_attr = (stat.S_IFLNK | 0o777) << 16",
+        "    zf.writestr(zi, '/etc/passwd')",
+        "chk_err(lambda: rpa_runtime.extrair_zip_seguro(z_sym, out, 'p'))",
+        "# 5. Extensao nao permitida",
+        "z_ext = out / 'badext.zip'",
+        "with zipfile.ZipFile(z_ext, 'w') as zf:",
+        "    zf.writestr('payload.html', '<html></html>')",
+        "chk_err(lambda: rpa_runtime.extrair_zip_seguro(z_ext, out, 'p'))",
+        "# 6. ZipBomb (ratio / total)",
+        "z_bomb = out / 'bomb.zip'",
+        "with zipfile.ZipFile(z_bomb, 'w', compression=zipfile.ZIP_DEFLATED) as zf:",
+        "    zf.writestr('huge.xml', b'A' * (3 * 1024 * 1024))",
+        "chk_err(lambda: rpa_runtime.extrair_zip_seguro(z_bomb, out, 'p', max_ratio=50))",
+        "assert list(out.iterdir()) == [], f'Arquivos residuais encontrados: {list(out.iterdir())}'",
+        "rpa_runtime.emitir_resultado({",
+        "  'correlationId': payload.get('correlationId'),",
+        "  'ok': True, 'status': 'sucesso', 'mensagem': 'Python security OK',",
+        "  'arquivos': [], 'evidencias': [], 'itens': [], 'metricas': {'verificacoes': 6}",
+        "})",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const res = await executarWorkerPythonRpa({
+      scriptName: scriptSec,
+      timeoutMs: 15_000,
+      payload: {
+        correlationId: "cid-sec-01",
+        operacao: "TESTE_PY_SEC",
+        credenciais: {
+          url: "https://wwws.bradescosaude.com.br/",
+          login: "u",
+          senha: "s",
+        },
+      },
+    });
+    dirsTemp.push(res.outputDir);
+    expect(res.ok).toBe(true);
+    expect(res.metricas).toEqual({ verificacoes: 6 });
+  });
 });

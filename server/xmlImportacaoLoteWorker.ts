@@ -30,10 +30,14 @@ type LoteClaim = {
 };
 
 const LEASE_SECONDS = 5 * 60;
+const MAX_TENTATIVAS_LOTE = 3;
 const MAX_HTTP_DRAIN_MS = 120_000;
 const MAX_BATCH_XML_CACHE_BYTES = 24 * 1024 * 1024;
 let processing = false;
 let rerunRequested = false;
+let workerStartupTimer: ReturnType<typeof setTimeout> | null = null;
+let workerPollTimer: ReturnType<typeof setInterval> | null = null;
+let workerAbortController: AbortController | null = null;
 
 function numberId(value: unknown): number {
   const id = Number(value);
@@ -80,6 +84,7 @@ async function claimNext(): Promise<LoteClaim | null> {
     const convenioId = numberId(row.convenio_id);
     if (!loteId || !estabelecimentoId || !convenioId)
       throw new Error("XML_IMPORTACAO_CLAIM_INVALID");
+    const tentativasAnteriores = Number(row.tentativas ?? 0);
     const claimToken = randomUUID().replace(/-/g, "");
     const [claimResult] = await connection.execute(
       `UPDATE xml_importacao_lotes
@@ -108,12 +113,12 @@ async function claimNext(): Promise<LoteClaim | null> {
       [loteId]
     );
     await connection.commit();
-    return {
+    const claimed: LoteClaim = {
       loteId,
       estabelecimentoId,
       convenioId,
       claimToken,
-      tentativas: Number(row.tentativas ?? 0) + 1,
+      tentativas: tentativasAnteriores + 1,
       itens: itemRows.map(item => ({
         id: numberId(item.id),
         arquivoId: numberId(item.arquivo_id),
@@ -124,6 +129,15 @@ async function claimNext(): Promise<LoteClaim | null> {
         estado: text(item.estado),
       })),
     };
+    if (tentativasAnteriores >= MAX_TENTATIVAS_LOTE) {
+      await reagendarLote(
+        claimed,
+        "LOTE_TENTATIVAS_ESGOTADAS",
+        "O lote excedeu o limite de tentativas anteriores e foi encerrado."
+      );
+      return null;
+    }
+    return claimed;
   } catch (error) {
     await connection.rollback().catch(() => undefined);
     throw error;
@@ -472,7 +486,8 @@ async function bloquearClassificadosPorFalhaNoLote(
 async function analisarContasMaterializadasDoLote(
   connection: PoolConnection,
   lote: LoteClaim,
-  arquivoHospitalIds: readonly number[]
+  arquivoHospitalIds: readonly number[],
+  signal?: AbortSignal
 ) {
   if (!arquivoHospitalIds.length) return;
   try {
@@ -489,8 +504,13 @@ async function analisarContasMaterializadasDoLote(
 
     const servicoContexto = criarServicoContaContextoMedicoParaUsuario(0);
     for (let idx = 0; idx < rows.length; idx++) {
+      if (signal?.aborted) {
+        throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
+      }
       if (idx > 0 && idx % 15 === 0) {
-        await touch(connection, lote, "finalizar").catch(() => undefined);
+        await touch(connection, lote, "finalizar");
+      } else {
+        await verificarLeaseAtivo(connection, lote);
       }
       const row = rows[idx];
       const numeroConta = text(row.numeroConta).trim();
@@ -511,20 +531,27 @@ async function analisarContasMaterializadasDoLote(
         const contextoMedico = await servicoContexto
           .consultar({ scope })
           .catch(() => undefined);
+        await verificarLeaseAtivo(connection, lote);
         await executarComparacaoESalvar(numeroConta, lote.estabelecimentoId, {
           escopoContextoMedico: scope,
           contextoMedico,
         });
-      } catch {
-        // Falha na análise de uma guia específica não bloqueia a finalização do lote.
+      } catch (err) {
+        if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) {
+          throw err;
+        }
+        // Falha pontual em uma conta não interrompe o lote enquanto a propriedade estiver ativa.
       }
     }
-  } catch {
-    // Análise automática pós-lote é best-effort e nunca impede a publicação do lote.
+  } catch (err) {
+    if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) {
+      throw err;
+    }
+    // Falha auxiliar de consulta não bloqueia a publicação do lote.
   }
 }
 
-async function executar(lote: LoteClaim): Promise<void> {
+async function executar(lote: LoteClaim, signal?: AbortSignal): Promise<void> {
   const pool = await getRawPool();
   if (!pool) throw new Error("XML_IMPORTACAO_DATABASE_UNAVAILABLE");
   const connection = await pool.getConnection();
@@ -545,8 +572,10 @@ async function executar(lote: LoteClaim): Promise<void> {
         convenioId: lote.convenioId,
         arquivoId: item.arquivoId,
       },
-      item.storageKey
+      item.storageKey,
+      { signal }
     );
+    await verificarLeaseAtivo(connection, lote);
     validarManifestoDoItem(item, xml);
     return xml;
   };
@@ -558,7 +587,9 @@ async function executar(lote: LoteClaim): Promise<void> {
       tipo: string;
     }> = [];
     for (const item of lote.itens) {
+      if (signal?.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
       try {
+        await touch(connection, lote, "classificar");
         const xml = await lerXmlImportacaoProtegido(
           {
             loteId: lote.loteId,
@@ -566,8 +597,10 @@ async function executar(lote: LoteClaim): Promise<void> {
             convenioId: lote.convenioId,
             arquivoId: item.arquivoId,
           },
-          item.storageKey
+          item.storageKey,
+          { signal }
         );
+        await touch(connection, lote, "classificar");
         validarManifestoDoItem(item, xml);
         const classification = classificarXmlHonorarios(xml);
         const tipo =
@@ -599,7 +632,7 @@ async function executar(lote: LoteClaim): Promise<void> {
         });
         classificados.push({ item, tipo });
       } catch (err) {
-        if (err instanceof Error && err.message === "LOTE_LEASE_PERDIDO") throw err;
+        if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) throw err;
         console.warn("[xml-importacao] falha na classificacao", {
           loteId: lote.loteId,
           itemId: item.id,
@@ -662,7 +695,7 @@ async function executar(lote: LoteClaim): Promise<void> {
           totalItens,
         });
       } catch (err) {
-        if (err instanceof Error && err.message === "LOTE_LEASE_PERDIDO") throw err;
+        if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) throw err;
         console.warn("[xml-importacao] falha ao publicar hospitalar", {
           loteId: lote.loteId,
           itemId: item.id,
@@ -740,7 +773,7 @@ async function executar(lote: LoteClaim): Promise<void> {
           totalHonorariosItem
         );
       } catch (err) {
-        if (err instanceof Error && err.message === "LOTE_LEASE_PERDIDO") throw err;
+        if (err instanceof Error && (err.message === "LOTE_LEASE_PERDIDO" || err.message === "LOTE_PROCESSAMENTO_CANCELADO")) throw err;
         console.warn("[xml-importacao] falha ao associar honorarios", {
           loteId: lote.loteId,
           itemId: item.id,
@@ -776,7 +809,8 @@ async function executar(lote: LoteClaim): Promise<void> {
     await analisarContasMaterializadasDoLote(
       connection,
       lote,
-      arquivoHospitalIdsPermitidos
+      arquivoHospitalIdsPermitidos,
+      signal
     );
     await touch(connection, lote, "finalizar");
     await finalize(lote);
@@ -800,10 +834,14 @@ async function existeLotePendenteXml(): Promise<boolean> {
   return rows.length > 0;
 }
 
-/** Drena os lotes XML prontos na fila, respeitando o limite opcional de janela HTTP. */
+/** Drena os lotes XML prontos na fila, respeitando orçamento HTTP, sinal de cancelamento e backoff de falha. */
 export async function drenarFilaLotesXmlImportacao(options?: {
   maxDurationMs?: number;
+  signal?: AbortSignal;
 }): Promise<{ processados: number; pendenteContinuacao: boolean }> {
+  if (options?.signal?.aborted) {
+    return { processados: 0, pendenteContinuacao: false };
+  }
   if (processing) {
     rerunRequested = true;
     return { processados: 0, pendenteContinuacao: false };
@@ -813,24 +851,50 @@ export async function drenarFilaLotesXmlImportacao(options?: {
   let pendenteContinuacao = false;
   const startedAt = Date.now();
   const maxDurationMs = options?.maxDurationMs ?? 0;
+  const lotesFalhosNestaDrenagem = new Set<number>();
+  let tentativasSemExito = 0;
   try {
     while (true) {
+      if (options?.signal?.aborted || (maxDurationMs > 0 && Date.now() - startedAt >= maxDurationMs)) {
+        pendenteContinuacao = !options?.signal?.aborted && await existeLotePendenteXml().catch(() => false);
+        break;
+      }
       rerunRequested = false;
       let lote: LoteClaim | null = null;
       try {
         lote = await claimNext();
         if (!lote) {
-          if (rerunRequested) continue;
+          if (rerunRequested && tentativasSemExito < 2) {
+            tentativasSemExito++;
+            continue;
+          }
           break;
         }
-        await executar(lote);
+        if (lotesFalhosNestaDrenagem.has(lote.loteId)) {
+          await reagendarLote(
+            lote,
+            "PROCESSAMENTO_INTERROMPIDO",
+            "O processamento será retomado na próxima janela sem repetição imediata."
+          ).catch(() => undefined);
+          pendenteContinuacao = false;
+          break;
+        }
+        await executar(lote, options?.signal);
         processados++;
+        tentativasSemExito = 0;
       } catch (error) {
         const leasePerdido =
           error instanceof Error && error.message === "LOTE_LEASE_PERDIDO";
+        const cancelado =
+          error instanceof Error && error.message === "LOTE_PROCESSAMENTO_CANCELADO";
+        if (lote) {
+          lotesFalhosNestaDrenagem.add(lote.loteId);
+        }
+        tentativasSemExito++;
         console.warn("[xml-importacao] lote interrompido", {
           loteId: lote?.loteId ?? null,
           leasePerdido,
+          cancelado,
           errorName: error instanceof Error ? error.name : "UnknownError",
         });
         // O fencing impede que um claimant vencido agende ou altere o lote do novo
@@ -838,22 +902,29 @@ export async function drenarFilaLotesXmlImportacao(options?: {
         if (lote && !leasePerdido) {
           await reagendarLote(
             lote,
-            "PROCESSAMENTO_INTERROMPIDO",
-            "O processamento será retomado automaticamente com segurança."
+            cancelado ? "PROCESSAMENTO_CANCELADO" : "PROCESSAMENTO_INTERROMPIDO",
+            cancelado
+              ? "O processamento foi cancelado e será retomado automaticamente."
+              : "O processamento será retomado automaticamente com segurança."
           ).catch(() => undefined);
+        }
+        if (cancelado || options?.signal?.aborted) {
+          break;
         }
       }
       if (maxDurationMs > 0 && Date.now() - startedAt >= maxDurationMs) {
-        pendenteContinuacao = await existeLotePendenteXml().catch(() => false);
+        pendenteContinuacao = !options?.signal?.aborted && await existeLotePendenteXml().catch(() => false);
         if (pendenteContinuacao) break;
       }
     }
   } finally {
     processing = false;
   }
-  if (pendenteContinuacao || rerunRequested) {
+  if (!options?.signal?.aborted && (pendenteContinuacao || (rerunRequested && tentativasSemExito === 0))) {
     rerunRequested = false;
     dispararProcessamentoLoteXml();
+  } else {
+    rerunRequested = false;
   }
   return { processados, pendenteContinuacao };
 }
@@ -906,15 +977,35 @@ export function dispararProcessamentoLoteXml(): void {
  * lote algum quando não há trabalho pendente.
  */
 export function initializeXmlImportacaoLoteWorker(): void {
+  if (workerStartupTimer || workerPollTimer) return;
+  workerAbortController = new AbortController();
+  const signal = workerAbortController.signal;
   const retomarSePendente = () => {
+    if (signal.aborted || processing) return;
     void existeLotePendenteXml()
       .then(pendente => {
-        if (pendente) dispararProcessamentoLoteXml();
+        if (pendente && !signal.aborted) dispararProcessamentoLoteXml();
       })
       .catch(() => undefined);
   };
-  const startupTimer = setTimeout(retomarSePendente, 2_000);
-  startupTimer.unref();
-  const timer = setInterval(retomarSePendente, 60_000);
-  timer.unref();
+  workerStartupTimer = setTimeout(() => {
+    workerStartupTimer = null;
+    retomarSePendente();
+  }, 2_000);
+  workerStartupTimer.unref();
+  workerPollTimer = setInterval(retomarSePendente, 60_000);
+  workerPollTimer.unref();
+}
+
+export function shutdownXmlImportacaoLoteWorker(): void {
+  if (workerStartupTimer) {
+    clearTimeout(workerStartupTimer);
+    workerStartupTimer = null;
+  }
+  if (workerPollTimer) {
+    clearInterval(workerPollTimer);
+    workerPollTimer = null;
+  }
+  workerAbortController?.abort();
+  workerAbortController = null;
 }

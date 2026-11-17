@@ -34,6 +34,39 @@ import { inserirFilaXmlAtomica } from "../rpa/rpaFilaAtomica";
 import { validarCodigoPrestadorRpa, validarConvenioRpa } from "../rpa/rpaImportadorScope";
 import { executarBuscaRetornoRecursoRpa } from "../rpa/rpaRetornoRecursoService";
 
+async function comAbortSignalHttp<T>(
+  resObj: unknown,
+  fn: (signal?: AbortSignal) => Promise<T>
+): Promise<T> {
+  const res = resObj as
+    | {
+        writableEnded?: boolean;
+        on?: (ev: string, listener: () => void) => void;
+        off?: (ev: string, listener: () => void) => void;
+        removeListener?: (ev: string, listener: () => void) => void;
+      }
+    | undefined;
+  if (typeof res?.on !== "function") {
+    return await fn(undefined);
+  }
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  res.on("close", onClose);
+  try {
+    return await fn(controller.signal);
+  } finally {
+    if (typeof res.off === "function") {
+      res.off("close", onClose);
+    } else if (typeof res.removeListener === "function") {
+      res.removeListener("close", onClose);
+    }
+  }
+}
+
 const ESTADOS_ELEGIVEIS_LIBERACAO = [
   "IMPORTADO",
   "SIMULADO_OK",
@@ -245,20 +278,23 @@ export const rpaRouter = router({
           message: `Iniciando execução manual do robô ${input.convenioNome} (Estab #${estabId})`,
         });
 
-        const resultado = await robo.executar(
-          {
-            url: finalUrl,
-            login: finalLogin,
-            senha: finalSenha,
-            estabelecimentoId: estabId,
-            convenioId: input.convenioId,
-            codigoPrestadorOperadora: input.codigoPrestadorOperadora,
-            registroAns,
-            ...(parametrosExtrasCofre ? { parametrosExtras: parametrosExtrasCofre } : {}),
-          },
-          {
-            competencia: input.competencia || "",
-          }
+        const resultado: any = await comAbortSignalHttp<any>(ctx.res, (signal) =>
+          robo.executar(
+            {
+              url: finalUrl,
+              login: finalLogin,
+              senha: finalSenha,
+              estabelecimentoId: estabId,
+              convenioId: input.convenioId,
+              codigoPrestadorOperadora: input.codigoPrestadorOperadora,
+              registroAns,
+              ...(parametrosExtrasCofre ? { parametrosExtras: parametrosExtrasCofre } : {}),
+            },
+            {
+              competencia: input.competencia || "",
+              ...(signal ? { signal } : {}),
+            }
+          )
         );
 
         try {
@@ -329,9 +365,13 @@ export const rpaRouter = router({
         "editar"
       );
       try {
-        return await executarBuscaRetornoRecursoRpa(
-          { ...input, estabelecimentoId: estabId },
-          ctx.user.id
+        return await comAbortSignalHttp(ctx.res, (signal) =>
+          executarBuscaRetornoRecursoRpa(
+            { ...input, estabelecimentoId: estabId },
+            ctx.user.id,
+            undefined,
+            signal
+          )
         );
       } catch (error: unknown) {
         if (error instanceof TRPCError) throw error;

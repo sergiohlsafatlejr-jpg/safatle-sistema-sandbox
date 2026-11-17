@@ -22,7 +22,7 @@ fs.mkdirSync(OUT, { recursive: true });
       build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'tsx', contents: 'export const useAuth = () => ({user: {id: 1, name: "Usuário FICTÍCIO"}});' }));
     } }] });
   if (bundle.outputFiles[0].text.includes('mysql2') || bundle.outputFiles[0].text.includes('DATABASE_URL')) throw new Error('Backend/database reached browser bundle');
-  const { default: puppeteer } = await import(req.resolve('puppeteer'));
+  const { default: puppeteer } = await import(require('node:url').pathToFileURL(req.resolve('puppeteer')).href);
   const browser = await puppeteer.launch({ executablePath: process.env.STATUS_DISPLAY_CHROMIUM || '/usr/bin/chromium',
     headless: true, pipe: true, args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'] });
   const evidence = { synthetic: true, source: 'current-authorized-worktree-page', tests: [], errors: [], warnings: [], security: {} };
@@ -73,7 +73,8 @@ fs.mkdirSync(OUT, { recursive: true });
     await test('sim_badges_saved_and_operational_divergence_preserved', async () => {
       await expand('GUIA-SIM'); const s = await snap();
       return [s.decisions.length === 2 && s.decisions.every(d => d.badge === 'A recursar (Sim)') &&
-        s.text.includes('Aceita (operacional)') && s.text.includes('Não marcado') && s.text.includes('Aceite Auto FICTÍCIO') &&
+        // b0892f0 unificou selo Aceita com origem em data-aceite-origem; divergência operacional continua visível.
+        s.visual.find(v => v.id === 801)?.badge === 'Aceita' && s.visual.find(v => v.id === 801)?.origin === 'Aceite operacional' && s.text.includes('Não marcado') && s.text.includes('Aceite Auto FICTÍCIO') &&
         s.text.includes('JUSTIFICATIVA FICTÍCIA PRESERVADA') && s.text.includes('podem divergir') && noWrites(s), s];
     });
     await test('click_decision_and_open_details_zero_mutations', async () => {
@@ -163,19 +164,20 @@ fs.mkdirSync(OUT, { recursive: true });
         await page.screenshot({ path: path.join(OUT, `aceitas-zero-ficticios-${group}.png`), fullPage: true });
         return [visualExpected(before) && visualExpected(after) && noWrites(before) && noWrites(after) && after.raw === baseline.raw &&
           !q.input.decisaoAnalise && after.inputs.every(i => i.type === 'file' || !/125|140/.test(i.value)) &&
-          !after.text.includes('OPERADOR FICTÍCIO NÃO EXIBIR COMO MANUAL') && after.text.includes('Indicadores operacionais') &&
-          after.text.includes('Totais operacionais dos agrupamentos') && after.text.includes('Excel permanecem operacionais') &&
+          !after.text.includes('OPERADOR FICTÍCIO NÃO EXIBIR COMO MANUAL') && after.text.includes('têm o valor somado em Aceite e Vlr Aceita') &&
+          // b0892f0 substituiu o aviso "Indicadores operacionais/Excel permanecem operacionais" pela regra unificada de Aceite e Vlr Aceita.
           JSON.stringify(after.kpis) === JSON.stringify(baseline.kpis) &&
           (group !== 'guia' || after.groups[0].money.join('|') === 'R$ 240,00|R$ 40,00|R$ 200,00|R$ 75,00|R$ 25,00') &&
           after.buttons.some(b => b.text.includes('Gerar IA') && !b.disabled) &&
           after.buttons.some(b => b.text.includes('Aceitar filtradas') && !b.disabled) &&
-          after.visual.find(v => v.id === 904).badgeClickable &&
-          [902,903,905].every(id => after.visual.find(v => v.id === id).valueClickable && after.visual.find(v => v.id === id).acceptButton), { before,after }];
+          // b0892f0 moveu a reversão de aceite do clique no Badge para o botão "Voltar p/ recurso".
+          !after.visual.find(v => v.id === 904).badgeClickable && after.visual.find(v => v.id === 904).revertButton &&
+          [902,903,905].every(id => after.visual.find(v => v.id === id).valueClickable && after.visual.find(v => v.id === id).acceptButton && !after.visual.find(v => v.id === id).revertButton), { before,after }];
       });
     }
     await test('accepted_zero_not_inferred_from_url_accept_filter', async () => {
       await api('visual',aceitarURL); await expand('GUIA-MISTA'); const s = await snap();
-      return [visualExpected(s) && s.visual.every(v => !v.valueClickable && !v.badgeClickable && !v.acceptButton) && noWrites(s) && s.raw === baseline.raw,s];
+      return [visualExpected(s) && s.visual.every(v => !v.valueClickable && !v.badgeClickable && !v.acceptButton && !v.revertButton) && noWrites(s) && s.raw === baseline.raw,s];
     });
     await test('accepted_zero_invalid_hospital_url_never_opens_details', async () => {
       await api('visual'); await expand('GUIA-MISTA'); const before = await snap(); await api('observe');

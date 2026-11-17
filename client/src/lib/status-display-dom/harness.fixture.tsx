@@ -66,7 +66,9 @@ const api = {
           origin: accept?.getAttribute('data-aceite-origem'), acceptText: accept?.textContent,
           badge: badge?.textContent?.trim(), destructive: badge?.className.includes('bg-destructive'),
           badgeClickable: !!props(badge)?.onClick, badgeTabIndex: badge?.getAttribute('tabindex'),
-          acceptButton: !!accept?.querySelector('button'), justification: n.lastElementChild.textContent,
+          acceptButton: [...(accept?.querySelectorAll('button') || [])].some(b => b.textContent?.trim() === 'Aceitar'),
+          revertButton: [...(accept?.querySelectorAll('button') || [])].some(b => b.textContent?.includes('Voltar p/ recurso')),
+          justification: n.lastElementChild.textContent,
         };
       }),
       inputs: [...document.querySelectorAll('input')].map(n => ({ value: n.value, type: n.type })),

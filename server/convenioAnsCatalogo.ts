@@ -12,7 +12,6 @@ export const MAPA_REGISTRO_ANS_OPERADORAS: Readonly<Record<string, readonly stri
   "346659": ["CASSI"],
   "312924": ["SAUDE CAIXA", "CAIXA ECONOMICA", "CAIXA"],
   "417548": ["IPASGO SAUDE", "IPASGO"],
-  "000000": ["IPASGO SAUDE", "IPASGO"],
   "323080": ["GEAP SAUDE", "GEAP"],
 };
 

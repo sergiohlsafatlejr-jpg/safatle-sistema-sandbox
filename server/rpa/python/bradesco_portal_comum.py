@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any
+from urllib.parse import urljoin
 
 import rpa_runtime
 
@@ -26,8 +27,11 @@ class ErroPortalLogin(RuntimeError):
 class CapturadorDownloads:
     """Captura download direto ou popup abrindo XML e grava dentro do outputDir."""
 
-    def __init__(self, context: Any, page: Any) -> None:
+    def __init__(
+        self, context: Any, page: Any, hosts_permitidos: tuple[str, ...] | None = None
+    ) -> None:
         self.context = context
+        self.hosts_permitidos = hosts_permitidos or rpa_runtime.resolver_hosts_permitidos("BRADESCO")
         self.fila: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         page.on("download", self._on_download)
         context.on("page", self._on_page)
@@ -57,6 +61,9 @@ class CapturadorDownloads:
                 pass
 
         if tipo == "download":
+            url_dl = str(getattr(obj, "url", "") or "").strip()
+            if url_dl:
+                rpa_runtime.validar_url_download_ou_blob(url_dl, self.hosts_permitidos, verificar_dns=True)
             nome_orig = rpa_runtime.sanitizar_nome_arquivo(obj.suggested_filename or f"{prefixo}.xml")
             nome_alvo = nome_orig if nome_orig.startswith(f"{prefixo}__") else f"{prefixo}__{nome_orig}"
             caminho = rpa_runtime.caminho_unico(destino, nome_alvo)
@@ -69,15 +76,46 @@ class CapturadorDownloads:
                 if popup.url and popup.url != "about:blank":
                     break
                 await asyncio.sleep(0.5)
-            resposta = await self.context.request.get(popup.url, timeout=60000)
+            url_atual = rpa_runtime.validar_url_destino_portal(
+                str(popup.url or ""), self.hosts_permitidos, verificar_dns=True
+            )
+            resposta = None
+            for _ in range(rpa_runtime.MAX_REDIRECT_HOPS + 1):
+                resposta = await self.context.request.get(url_atual, timeout=60000, max_redirects=0)
+                if resposta.status in (301, 302, 303, 307, 308):
+                    headers = getattr(resposta, "headers", None) or {}
+                    loc = headers.get("location") or headers.get("Location") or ""
+                    if not loc:
+                        raise RuntimeError("Redirect de download sem cabecalho Location.")
+                    url_atual = rpa_runtime.validar_url_destino_portal(
+                        urljoin(url_atual, loc), self.hosts_permitidos, verificar_dns=True
+                    )
+                    continue
+                break
+            else:
+                raise RuntimeError("Numero maximo de redirects excedido ao baixar XML no Bradesco.")
+
+            if resposta is None or resposta.status < 200 or resposta.status >= 300:
+                raise RuntimeError(
+                    f"Download de demonstrativo falhou com status HTTP {getattr(resposta, 'status', 'desconhecido')}."
+                )
+            url_final = str(getattr(resposta, "url", "") or url_atual)
+            rpa_runtime.validar_url_destino_portal(url_final, self.hosts_permitidos, verificar_dns=True)
             conteudo = await resposta.body()
+            if len(conteudo) > rpa_runtime.MAX_DOWNLOAD_BYTES:
+                raise ValueError("Conteudo baixado no popup excede o limite maximo permitido.")
         finally:
             try:
                 await popup.close()
             except Exception:
                 pass
 
-        caminho = rpa_runtime.caminho_unico(destino, f"{prefixo}__{prefixo}.xml")
+        eh_zip = conteudo.startswith(b"PK\x03\x04")
+        inicio = conteudo.lstrip()[:256].lower()
+        if not eh_zip and (not inicio.startswith(b"<") or inicio.startswith((b"<html", b"<!doctype html"))):
+            raise ValueError("Resposta do popup de download nao e XML ou ZIP valido.")
+        ext_popup = ".zip" if eh_zip else ".xml"
+        caminho = rpa_runtime.caminho_unico(destino, f"{prefixo}__{prefixo}{ext_popup}")
         caminho.write_bytes(conteudo)
         return rpa_runtime.extrair_zip_seguro(caminho, destino, prefixo)
 
@@ -149,9 +187,19 @@ async def detectar_captcha_ou_msg(page: Any) -> tuple[bool, str]:
     return tem_captcha, msg
 
 
-async def fazer_login(page: Any, url_login: str, cnpj: str, cpf: str, senha: str) -> None:
+async def fazer_login(
+    page: Any,
+    url_login: str,
+    cnpj: str,
+    cpf: str,
+    senha: str,
+    hosts_permitidos: tuple[str, ...] | None = None,
+) -> None:
     """Autentica no Portal Referenciado Bradesco usando CPF, CNPJ e senha."""
+    hosts = hosts_permitidos or rpa_runtime.resolver_hosts_permitidos("BRADESCO")
+    rpa_runtime.validar_url_destino_portal(url_login, hosts, verificar_dns=True)
     await goto_com_retry(page, url_login)
+    rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts)
     await page.locator("#cnpjRef").wait_for(state="visible", timeout=30000)
     await page.wait_for_timeout(1000)
     await aceitar_cookies(page)
@@ -169,8 +217,10 @@ async def fazer_login(page: Any, url_login: str, cnpj: str, cpf: str, senha: str
         await page.locator("#pj").click(force=True)
     await page.wait_for_timeout(400)
 
+    rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts)
     await digitar(page, page.locator("#cpfRefPJ"), cpf)
     await digitar(page, page.locator("#cnpjRef"), cnpj)
+    rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts)
     await page.locator("#senhaRef").fill(senha)
     await page.locator("#btLoginReferenciado").click()
 
@@ -179,6 +229,7 @@ async def fazer_login(page: Any, url_login: str, cnpj: str, cpf: str, senha: str
         if "loginReferenciado" not in page.url and "PCBS-GerenciadorPortal" in page.url:
             await page.wait_for_load_state("domcontentloaded")
             await page.wait_for_timeout(1500)
+            rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts)
             return
         await page.wait_for_timeout(1000)
 
@@ -211,9 +262,13 @@ async def clicar_menu_faturamento(
     padrao_item: re.Pattern[str],
     seletor_frame_pronto: str,
     nome_tela: str,
+    hosts_permitidos: tuple[str, ...] | None = None,
 ) -> Any:
     """Abre um item do menu Faturamento na home do Bradesco e aguarda o iframe ficar pronto."""
+    hosts = hosts_permitidos or rpa_runtime.resolver_hosts_permitidos("BRADESCO")
+    rpa_runtime.validar_url_destino_portal(url_home, hosts, verificar_dns=True)
     await goto_com_retry(page, url_home)
+    rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts)
     if "loginReferenciado" in page.url:
         raise ErroPortalLogin("login_falhou", "Sessao expirada no portal Bradesco.")
     await page.wait_for_timeout(2500)

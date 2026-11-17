@@ -6,7 +6,27 @@ export type BancoContratosPreco = NonNullable<Awaited<ReturnType<typeof getDb>>>
 export type PrecoAplicavel = Pick<TabelaPreco,
   "id" | "convenioId" | "estabelecimentoId" | "codigo" | "nome" | "valor" |
   "tipo" | "porte" | "vigenciaInicio" | "ativo"
->;
+> & {
+  procedimentoFonte?: string | null;
+};
+
+const FONTES_TABELA_PORTES = new Set(["preco_portes", "porte_anestesico"]);
+
+export function ehLinhaTabelaPrecoPorte(preco: {
+  procedimentoFonte?: unknown;
+  tipo?: unknown;
+}): boolean {
+  const fonte = String(preco.procedimentoFonte ?? "").trim().toLowerCase();
+  return FONTES_TABELA_PORTES.has(fonte);
+}
+
+export function parseValorTabelaPreco(valor: unknown): number | null {
+  if (valor === null || valor === undefined) return null;
+  if (typeof valor === "string" && valor.trim() === "") return null;
+  const num = typeof valor === "number" ? valor : Number(String(valor).trim());
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
 export type ConsultaPrecoAplicavel = {
   estabelecimentoId: number;
   convenioId: number;
@@ -73,12 +93,16 @@ export function selecionarPrecosAplicaveis(
   const elegiveis = precos.filter(preco => {
     const inicio = normalizarDataExecucao(preco.vigenciaInicio);
     return preco.ativo === "sim" && preco.convenioId === params.convenioId &&
+      !ehLinhaTabelaPrecoPorte(preco) &&
+      parseValorTabelaPreco(preco.valor) !== null &&
       (preco.estabelecimentoId === params.estabelecimentoId || preco.estabelecimentoId === null) &&
       codigos.has(preco.codigo.trim()) && inicio !== undefined && inicio <= params.dataReferencia;
-  }).sort((a, b) =>
-    Number(b.estabelecimentoId === params.estabelecimentoId) - Number(a.estabelecimentoId === params.estabelecimentoId) ||
-    b.vigenciaInicio.getTime() - a.vigenciaInicio.getTime() || b.id - a.id,
-  );
+  }).sort((a, b) => {
+    const da = normalizarDataExecucao(a.vigenciaInicio) || "";
+    const db = normalizarDataExecucao(b.vigenciaInicio) || "";
+    return Number(b.estabelecimentoId === params.estabelecimentoId) - Number(a.estabelecimentoId === params.estabelecimentoId) ||
+      db.localeCompare(da) || b.id - a.id;
+  });
   const vistos = new Set<string>();
   return elegiveis.filter(preco => {
     const codigo = preco.codigo.trim();
@@ -217,6 +241,7 @@ export async function buscarPrecosAplicaveis(
       nome: tabelasPreco.nome,
       valor: tabelasPreco.valor,
       tipo: tabelasPreco.tipo,
+      procedimentoFonte: tabelasPreco.procedimentoFonte,
       porte: tabelasPreco.porte,
       vigenciaInicio: tabelasPreco.vigenciaInicio,
       ativo: tabelasPreco.ativo,
@@ -234,7 +259,7 @@ export async function buscarPrecosAplicaveis(
       vigenciaInicio: tabelasPreco.vigenciaInicio,
       ativo: tabelasPreco.ativo,
     }).from(tabelasPreco).innerJoin(convenios, eq(convenios.id, tabelasPreco.convenioId)).where(condicao).orderBy(...ordenacao);
-    precos = baseRows.map((row: any) => ({ ...row, porte: row?.porte ?? null }));
+    precos = baseRows.map((row: any) => ({ ...row, procedimentoFonte: row?.procedimentoFonte ?? null, porte: row?.porte ?? null }));
   }
   // Nenhum LIMIT antes da seleção: versões repetidas não podem ocultar códigos.
   return selecionarPrecosAplicaveis(precos, params);

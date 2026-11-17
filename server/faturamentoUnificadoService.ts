@@ -5366,7 +5366,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
         d.data_aceite as dataAceite,
         CASE WHEN ${aceiteExpr} THEN 0 WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
         CASE WHEN ${aceiteExpr} THEN 1 ELSE 0 END as glosaAceita,
-        d.glosa_aceita_por as glosaAceitaPor,
+        CASE WHEN COALESCE(d.glosa_aceita, 0) = 1 THEN d.glosa_aceita_por ELSE NULL END as glosaAceitaPor,
         d.recurso_status as recursoStatus,
         d.recurso_id as recursoId
       FROM demonstrativo d
@@ -5497,7 +5497,7 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
         d.data_aceite as dataAceite,
         CASE WHEN ${aceiteExpr} THEN 0 WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
         CASE WHEN ${aceiteExpr} THEN 1 ELSE 0 END as glosaAceita,
-        d.glosa_aceita_por as glosaAceitaPor,
+        CASE WHEN COALESCE(d.glosa_aceita, 0) = 1 THEN d.glosa_aceita_por ELSE NULL END as glosaAceitaPor,
         d.recurso_status as recursoStatus,
         d.recurso_id as recursoId
       FROM demonstrativo d
@@ -5570,7 +5570,7 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
         d.data_aceite as dataAceite,
         CASE WHEN ${aceiteExpr} THEN 0 WHEN d.valor_recurso IS NOT NULL AND d.valor_recurso > 0 THEN d.valor_recurso ELSE COALESCE(d.valor_glosa, 0) END as valorRecurso,
         CASE WHEN ${aceiteExpr} THEN 1 ELSE 0 END as glosaAceita,
-        d.glosa_aceita_por as glosaAceitaPor,
+        CASE WHEN COALESCE(d.glosa_aceita, 0) = 1 THEN d.glosa_aceita_por ELSE NULL END as glosaAceitaPor,
         d.recurso_status as recursoStatus,
         d.recurso_id as recursoId
       FROM demonstrativo d
@@ -5595,16 +5595,24 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
 /**
  * Salvar justificativa de recurso no demonstrativo
  */
+function exigirIdPositivoDemonstrativo(valor: number | undefined, campo: string): number {
+  if (typeof valor !== "number" || !Number.isSafeInteger(valor) || valor <= 0) {
+    throw new Error(`${campo} inválido no demonstrativo`);
+  }
+  return valor;
+}
+
 export async function salvarJustificativaDemonstrativo(
   recebimentoId: number,
   justificativa: string,
   fonte?: string,
   estabelecimentoId?: number,
 ) {
+  const recId = exigirIdPositivoDemonstrativo(recebimentoId, "recebimentoId");
+  const estabId = exigirIdPositivoDemonstrativo(estabelecimentoId, "estabelecimentoId");
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  const escaped = justificativa.replace(/'/g, "''");
-  const estabFilter = estabelecimentoId ? ` AND estabelecimentoId = ${Number(estabelecimentoId)}` : "";
+  const escaped = justificativa.replace(/\\/g, "\\\\").replace(/'/g, "''");
 
   if (justificativa.trim() !== "") {
     await db.execute(sql.raw(
@@ -5619,14 +5627,14 @@ export async function salvarJustificativaDemonstrativo(
            data_aceite = NULL,
            valor_recurso = CASE WHEN valor_recurso IS NULL OR valor_recurso = 0 THEN valor_glosa ELSE valor_recurso END,
            recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'recurso_criado' END
-       WHERE id = ${recebimentoId}${estabFilter}`
+       WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
     ));
   } else {
     await db.execute(sql.raw(
       `UPDATE demonstrativo
        SET justificativa_recurso = '',
            recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
-       WHERE id = ${recebimentoId}${estabFilter}`
+       WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
     ));
   }
   return { success: true };
@@ -5635,12 +5643,23 @@ export async function salvarJustificativaDemonstrativo(
 /**
  * Salvar valor recurso no demonstrativo
  */
-export async function salvarValorRecursoDemonstrativo(recebimentoId: number, valor: number, fonte?: string) {
+export async function salvarValorRecursoDemonstrativo(
+  recebimentoId: number,
+  valor: number,
+  fonte?: string,
+  estabelecimentoId?: number,
+) {
+  const recId = exigirIdPositivoDemonstrativo(recebimentoId, "recebimentoId");
+  const estabId = exigirIdPositivoDemonstrativo(estabelecimentoId, "estabelecimentoId");
+  if (typeof valor !== "number" || !Number.isFinite(valor) || valor < 0) {
+    throw new Error("Valor de recurso inválido");
+  }
+  const valorNormalizado = Number(valor.toFixed(2));
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   // Unificado: sempre usa tabela demonstrativo
   await db.execute(sql.raw(
-    `UPDATE demonstrativo SET valor_recurso = ${valor} WHERE id = ${recebimentoId}`
+    `UPDATE demonstrativo SET valor_recurso = ${valorNormalizado} WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
   ));
   return { success: true };
 }
@@ -5655,10 +5674,11 @@ export async function marcarGlosaAceitaDemonstrativo(
   fonte?: string,
   estabelecimentoId?: number,
 ) {
+  const recId = exigirIdPositivoDemonstrativo(recebimentoId, "recebimentoId");
+  const estabId = exigirIdPositivoDemonstrativo(estabelecimentoId, "estabelecimentoId");
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  const escapedUser = usuario.replace(/'/g, "''");
-  const estabFilter = estabelecimentoId ? ` AND estabelecimentoId = ${Number(estabelecimentoId)}` : "";
+  const escapedUser = usuario.replace(/\\/g, "\\\\").replace(/'/g, "''");
 
   if (aceita) {
     await db.execute(sql.raw(
@@ -5671,7 +5691,7 @@ export async function marcarGlosaAceitaDemonstrativo(
            data_aceite = COALESCE(data_aceite, NOW()),
            valor_recurso = 0,
            recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status ELSE 'sem_recurso' END
-       WHERE id = ${recebimentoId}${estabFilter}`
+       WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
     ));
   } else {
     await db.execute(sql.raw(
@@ -5692,7 +5712,7 @@ export async function marcarGlosaAceitaDemonstrativo(
              WHEN justificativa_recurso IS NOT NULL AND TRIM(justificativa_recurso) != '' THEN 'recurso_criado'
              ELSE 'sem_recurso'
            END
-       WHERE id = ${recebimentoId}${estabFilter}`
+       WHERE id = ${recId} AND estabelecimentoId = ${estabId}`
     ));
   }
   return { success: true };

@@ -435,4 +435,178 @@ describe("rpaRetornoRecursoService", () => {
     expect(mock.updates[0]?.statusAcesso).toBe("erro");
     expect(fs.existsSync(pastaJob)).toBe(false);
   });
+
+  it("exige codigoPrestadorOperadora no Bradesco antes de acionar worker e sanitiza erros salvos", async () => {
+    const pastaJob = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_sem_cod_"));
+    const mock = criarDbRetornoMock({
+      convenio: {
+        id: 3,
+        nome: "Bradesco Saúde",
+        codigo: "BRADESCO",
+        registroAns: "005711",
+        estabelecimentoId: 10,
+        ativo: "sim",
+      },
+      credencial: {
+        id: 50,
+        convenioId: 3,
+        estabelecimentoId: 10,
+        codigoPrestadorOperadora: null,
+        registroAns: "005711",
+        login: "12345678000199",
+        senha: "enc",
+        urlLogin: null,
+        parametrosExtras: { cpf: "11122233344" },
+      },
+    });
+    const executarWorkerMock = vi.fn();
+
+    await expect(
+      executarBuscaRetornoRecursoRpa(
+        { estabelecimentoId: 10, convenioId: 3, competencia: "10/2026" },
+        7,
+        {
+          getDb: async () => mock.db as any,
+          executarWorkerPythonRpa: executarWorkerMock,
+          criarDiretorioTemporarioPythonRpa: () => pastaJob,
+          limparDiretorioJobPythonRpa: (dir) => {
+            if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+          },
+          retornosPrever: vi.fn(),
+          retornosImportar: vi.fn(),
+          obterSenhaParaRobo: () => "senha-plana",
+        }
+      )
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(executarWorkerMock).not.toHaveBeenCalled();
+    if (fs.existsSync(pastaJob)) fs.rmSync(pastaJob, { recursive: true, force: true });
+  });
+
+  it("recusa XML CASSI fora da correlacao dos protocolos consultados, propaga AbortSignal e sanitiza erro", async () => {
+    const pastaJob = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_cassi_corr_"));
+    const xmlIntruso = path.join(pastaJob, "999999__recurso_1.xml");
+    fs.writeFileSync(xmlIntruso, "<mensagemTISS/>");
+
+    const mock = criarDbRetornoMock({
+      convenio: {
+        id: 2,
+        nome: "CASSI",
+        codigo: "CASSI",
+        registroAns: "346659",
+        estabelecimentoId: 10,
+        ativo: "sim",
+      },
+      credencial: {
+        id: 40,
+        convenioId: 2,
+        estabelecimentoId: 10,
+        registroAns: "346659",
+        login: "12345678000199",
+        senha: "enc",
+        urlLogin: null,
+        parametrosExtras: {},
+      },
+    });
+
+    const controller = new AbortController();
+    const executarWorkerMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: "sucesso",
+      mensagem: "OK",
+      arquivos: ["999999__recurso_1.xml"],
+      arquivosCaminhos: [xmlIntruso],
+      evidencias: [],
+      evidenciasCaminhos: [],
+      itens: [],
+      metricas: {},
+      outputDir: pastaJob,
+    });
+    const retornosPrever = vi.fn();
+
+    const res = await executarBuscaRetornoRecursoRpa(
+      { estabelecimentoId: 10, convenioId: 2, protocolos: ["777"] },
+      7,
+      {
+        getDb: async () => mock.db as any,
+        executarWorkerPythonRpa: executarWorkerMock,
+        criarDiretorioTemporarioPythonRpa: () => pastaJob,
+        limparDiretorioJobPythonRpa: (dir) => {
+          if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+        },
+        retornosPrever: retornosPrever as any,
+        retornosImportar: vi.fn(),
+        obterSenhaParaRobo: () => "senha-super-secreta",
+      },
+      controller.signal
+    );
+
+    expect(executarWorkerMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        signal: controller.signal,
+        payload: expect.objectContaining({
+          correlationId: expect.any(String),
+        }),
+      })
+    );
+    expect(retornosPrever).not.toHaveBeenCalled();
+    expect(res.errosImportacao).toBe(1);
+    expect(res.resultadosArquivo[0]).toMatchObject({
+      arquivo: "999999__recurso_1.xml",
+      status: "erro",
+    });
+
+    const pastaErr = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_san_err_"));
+    const executarErroMock = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: "erro",
+      mensagem:
+        "Erro C:\\Users\\app\\worker.py https://servicosonline.cassi.com.br/x?tok=secret senha-super-secreta",
+      arquivos: [],
+      arquivosCaminhos: [],
+      evidencias: [],
+      evidenciasCaminhos: [],
+      itens: [],
+      metricas: {},
+      outputDir: pastaErr,
+    });
+    const mockErr = criarDbRetornoMock({
+      convenio: {
+        id: 2,
+        nome: "CASSI",
+        codigo: "CASSI",
+        registroAns: "346659",
+        estabelecimentoId: 10,
+        ativo: "sim",
+      },
+      credencial: {
+        id: 40,
+        convenioId: 2,
+        estabelecimentoId: 10,
+        registroAns: "346659",
+        login: "12345678000199",
+        senha: "enc",
+        urlLogin: null,
+        parametrosExtras: {},
+      },
+    });
+    const resErr = await executarBuscaRetornoRecursoRpa(
+      { estabelecimentoId: 10, convenioId: 2, protocolos: ["777"] },
+      7,
+      {
+        getDb: async () => mockErr.db as any,
+        executarWorkerPythonRpa: executarErroMock,
+        criarDiretorioTemporarioPythonRpa: () => pastaErr,
+        limparDiretorioJobPythonRpa: (dir) => {
+          if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+        },
+        retornosPrever: vi.fn(),
+        retornosImportar: vi.fn(),
+        obterSenhaParaRobo: () => "senha-super-secreta",
+      }
+    );
+    expect(resErr.mensagem).not.toContain("tok=secret");
+    expect(resErr.mensagem).not.toContain("senha-super-secreta");
+    expect(mockErr.updates.at(-1)?.mensagemErro).not.toContain("tok=secret");
+    expect(mockErr.updates.at(-1)?.mensagemErro).not.toContain("senha-super-secreta");
+  });
 });

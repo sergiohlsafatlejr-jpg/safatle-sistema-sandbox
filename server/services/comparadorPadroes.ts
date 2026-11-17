@@ -1,6 +1,6 @@
 import { getDb } from "../db";
 import { TRPCError } from "@trpc/server";
-import { consultarTabelaPrecosAtivaPorConvenio, normalizarDataExecucao, dataReferenciaUnica, selecionarPrecosAplicaveis } from "../contratosPrecoAplicavel";
+import { consultarTabelaPrecosAtivaPorConvenio, ehLinhaTabelaPrecoPorte, normalizarDataExecucao, parseValorTabelaPreco, dataReferenciaUnica, selecionarPrecosAplicaveis } from "../contratosPrecoAplicavel";
 import { contasConvenioItens, contasConvenioResumo, padraoPrecoConvenio, padraoGlosaConvenio, padraoQuantidadeItem, padroesCobranca, logAnaliseComparacao, convenios, convenioMapeamento, vinculacaoCodigos } from "../../drizzle/schema";
 import { eq, and, sql, or, inArray, isNull } from "drizzle-orm";
 import { logger } from "../_core/logger";
@@ -140,14 +140,12 @@ async function carregarMapaTabelaPrecos({
   const itensValidos: ItemTabelaPrecoIndexado[] = [];
 
   for (const r of rows) {
-    if (!r || typeof r.codigo !== "string" || r.valor == null || !tiposValidos.has(r.tipo)) {
+    if (!r || typeof r.codigo !== "string" || !tiposValidos.has(r.tipo) || ehLinhaTabelaPrecoPorte(r)) {
       continue;
     }
-    if (r.procedimentoFonte === "preco_portes" || r.procedimentoFonte === "porte_anestesico") {
-      continue;
-    }
-    const valorNum = parseFloat(String(r.valor));
-    if (!Number.isFinite(valorNum) || valorNum <= 0) continue;
+    const valorNum = parseValorTabelaPreco(r.valor);
+    if (valorNum === null) continue;
+    const inicioIso = normalizarDataExecucao(r.vigenciaInicio);
 
     itensValidos.push({
       id: Number(r.id || 0),
@@ -158,9 +156,7 @@ async function carregarMapaTabelaPrecos({
       codigo: r.codigo.trim(),
       nome: typeof r.nome === "string" ? r.nome : "",
       valor: valorNum,
-      vigenciaInicio: normalizarDataExecucao(r.vigenciaInicio)
-        ? r.vigenciaInicio instanceof Date ? r.vigenciaInicio : new Date(String(r.vigenciaInicio))
-        : new Date(NaN),
+      vigenciaInicio: inicioIso ? new Date(`${inicioIso}T00:00:00.000Z`) : new Date(NaN),
       ativo: r.ativo,
       porte: r.porte ?? null,
     });

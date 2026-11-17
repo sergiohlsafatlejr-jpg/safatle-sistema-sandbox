@@ -315,4 +315,88 @@ describe("xmlImportacaoLoteWorker — drenagem, cache, status e lease SQL", () =
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({ secret });
   });
+
+  it("interrompe comparador imediatamente ao perder lease (LOTE_LEASE_PERDIDO) sem seguir para demais contas", async () => {
+    const xml1 = Buffer.from("<mensagemTISS><guia>1</guia></mensagemTISS>");
+    const pool = makeFakePool([
+      {
+        loteId: 40,
+        estabelecimentoId: 3,
+        convenioId: 7,
+        tentativas: 0,
+        itens: [{ id: 101, arquivoId: 201, storageKey: "k1", xml: xml1 }],
+      },
+    ]);
+    const origQuery = pool.connection.query;
+    let leaseCheckCount = 0;
+    pool.connection.query = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("FROM contas_convenio_resumo")) {
+        return [[{ contaId: 1001 }, { contaId: 1002 }]];
+      }
+      if (sql.includes("lease_expires_at > NOW()")) {
+        leaseCheckCount++;
+        return leaseCheckCount >= 2 ? [[]] : [[{ id: 1 }]];
+      }
+      return origQuery(sql, params);
+    });
+    pool.connection.execute = vi.fn(async (sql: string, params?: unknown[]) => {
+      pool.executedSqls.push({ sql, params: params ?? [] });
+      if (sql.includes("SET fase=?, heartbeat_em=NOW()") && params?.[0] === "comparando") {
+        return [{ affectedRows: 0 }];
+      }
+      return [{ affectedRows: 1 }];
+    });
+    mocks.getRawPool.mockResolvedValue(pool);
+    mocks.lerXmlImportacaoProtegido.mockResolvedValue(xml1);
+
+    const res = await drenarFilaLotesXmlImportacao();
+    expect(res).toEqual({ processados: 0, pendenteContinuacao: false });
+    expect(mocks.consultarContexto).not.toHaveBeenCalled();
+    expect(mocks.executarComparacaoESalvar).not.toHaveBeenCalled();
+  });
+
+  it("encerra lote com tentativas >= 3 como erro definitivo sem re-executar importacao", async () => {
+    const xml1 = Buffer.from("<mensagemTISS><guia>1</guia></mensagemTISS>");
+    const pool = makeFakePool([
+      {
+        loteId: 50,
+        estabelecimentoId: 3,
+        convenioId: 7,
+        tentativas: 3,
+        itens: [{ id: 101, arquivoId: 201, storageKey: "k1", xml: xml1 }],
+      },
+    ]);
+    mocks.getRawPool.mockResolvedValue(pool);
+
+    const res = await drenarFilaLotesXmlImportacao();
+    expect(res).toEqual({ processados: 0, pendenteContinuacao: false });
+    expect(mocks.lerXmlImportacaoProtegido).not.toHaveBeenCalled();
+    expect(mocks.syncContaConvenioFromFaturamentoTiss).not.toHaveBeenCalled();
+    const erroFinal = pool.executedSqls.find(
+      (c) =>
+        c.sql.includes("UPDATE xml_importacao_lotes") &&
+        c.params[0] === "concluido_com_erros" &&
+        c.params[2] === "LOTE_TENTATIVAS_ESGOTADAS"
+    );
+    expect(erroFinal).toBeDefined();
+  });
+
+  it("respeita AbortSignal ja abortado interrompendo o loop de drenagem antes de reivindicar lotes", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const pool = makeFakePool([
+      {
+        loteId: 60,
+        estabelecimentoId: 3,
+        convenioId: 7,
+        tentativas: 0,
+        itens: [],
+      },
+    ]);
+    mocks.getRawPool.mockResolvedValue(pool);
+
+    const res = await drenarFilaLotesXmlImportacao({ signal: ac.signal });
+    expect(res).toEqual({ processados: 0, pendenteContinuacao: false });
+    expect(pool.connection.beginTransaction).not.toHaveBeenCalled();
+  });
 });

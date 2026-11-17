@@ -67,6 +67,7 @@ export class ErroPythonBridgeRpa extends Error {
 }
 
 export interface PayloadWorkerPythonRpa {
+  correlationId?: string;
   operacao?: string;
   credenciais: {
     url: string;
@@ -84,6 +85,7 @@ export interface PayloadWorkerPythonRpa {
 }
 
 export interface ResultadoWorkerPythonRpa {
+  correlationId?: string;
   ok: boolean;
   status: "sucesso" | "login_falhou" | "captcha" | "sem_dados" | "erro";
   mensagem: string;
@@ -317,10 +319,75 @@ function resolverListaArquivosSaida(outputDirReal: string, nomes: unknown): { no
   return { nomes: nomesValidados, caminhos: caminhosValidados };
 }
 
-function mascararSegredosTexto(texto: string, senha?: string): string {
+function coletarSegredosPayload(
+  credenciais?: PayloadWorkerPythonRpa["credenciais"]
+): string[] {
+  if (!credenciais) return [];
+  const lista: string[] = [];
+  const add = (val: unknown) => {
+    if (typeof val !== "string") return;
+    const s = val.trim();
+    if (s.length >= 3 && !lista.includes(s)) lista.push(s);
+    const digitos = s.replace(/\D/g, "");
+    if (digitos.length >= 6 && !lista.includes(digitos)) lista.push(digitos);
+  };
+  add(credenciais.senha);
+  add(credenciais.login);
+  const extras = credenciais.parametrosExtras;
+  if (extras && typeof extras === "object") {
+    add(extras.cpf);
+    add(extras.cnpj);
+    add(extras.senha);
+  }
+  return lista;
+}
+
+function mascararSegredosTexto(
+  texto: string,
+  segredos?: string | readonly (string | null | undefined)[]
+): string {
   let out = texto;
-  if (senha && senha.length > 0) {
-    out = out.split(senha).join("***");
+  const lista =
+    typeof segredos === "string"
+      ? [segredos]
+      : Array.isArray(segredos)
+        ? segredos
+        : [];
+  for (const segredo of lista) {
+    if (typeof segredo === "string" && segredo.length >= 3) {
+      out = out.split(segredo).join("***");
+    }
+  }
+  return out;
+}
+
+/**
+ * Remove caminhos locais, querystrings, tracebacks e segredos de mensagens devolvidas pelos workers RPA.
+ */
+export function sanitizarTextoErroWorkerRpa(
+  texto: string,
+  segredos: readonly (string | null | undefined)[] = []
+): string {
+  let out = String(texto ?? "").trim();
+  if (!out) return "";
+  if (out.includes("Traceback (most recent call last):")) {
+    const linhas = out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    out = linhas[linhas.length - 1] ?? "Falha interna no worker RPA.";
+  }
+  if (out.includes("Call log:")) {
+    out = out.split("Call log:")[0].trim();
+  }
+  out = mascararSegredosTexto(out, segredos);
+  out = out.replace(/[A-Za-z]:\\[^\s'"]+/g, "[caminho-local]");
+  out = out.replace(/\/(?:tmp|var|home|Users|app|root|etc)\/[^\s'"]+/g, "[caminho-local]");
+  out = out.replace(/(https?:\/\/[^\s?#]+)\?[^\s'"]+/g, "$1?[params-ocultados]");
+  out = out.replace(/\b\d{11,14}\b/g, (dig) => `${dig.slice(0, 2)}***${dig.slice(-2)}`);
+  out = out.replace(/\s+/g, " ").trim();
+  if (out.length > 240) {
+    out = `${out.slice(0, 237).trimEnd()}...`;
   }
   return out;
 }
@@ -328,9 +395,29 @@ function mascararSegredosTexto(texto: string, senha?: string): string {
 /**
  * Extrai o último envelope JSON estruturado emitido entre `RESULT_BEGIN` e `RESULT_END`.
  */
+function coletarSenhasPayload(
+  credenciais?: PayloadWorkerPythonRpa["credenciais"]
+): string[] {
+  if (!credenciais) return [];
+  const lista: string[] = [];
+  const add = (val: unknown) => {
+    if (typeof val !== "string") return;
+    const s = val.trim();
+    if (s.length >= 1 && !lista.includes(s)) lista.push(s);
+  };
+  add(credenciais.senha);
+  const extras = credenciais.parametrosExtras;
+  if (extras && typeof extras === "object") {
+    add(extras.senha);
+  }
+  return lista;
+}
+
 export function extrairResultadoStdoutPython(
   stdoutTexto: string,
-  outputDirReal: string
+  outputDirReal: string,
+  correlationIdEsperado?: string,
+  segredosErro: readonly (string | null | undefined)[] = []
 ): ResultadoWorkerPythonRpa {
   const bruto = stdoutTexto.trim();
   const inicioIdx = bruto.lastIndexOf(RESULT_BEGIN);
@@ -358,6 +445,19 @@ export function extrairResultadoStdoutPython(
     );
   }
 
+  const correlationRecebido =
+    typeof parsed.correlationId === "string" && parsed.correlationId.trim()
+      ? parsed.correlationId.trim()
+      : undefined;
+  if (correlationIdEsperado && correlationRecebido !== correlationIdEsperado) {
+    throw new ErroPythonBridgeRpa(
+      "SAIDA_INVALIDA",
+      correlationRecebido
+        ? "Correlação de resposta do worker Python divergente."
+        : "Worker Python não devolveu correlationId esperado no envelope."
+    );
+  }
+
   const arquivos = resolverListaArquivosSaida(outputDirReal, parsed.arquivos);
   const evidencias = resolverListaArquivosSaida(outputDirReal, parsed.evidencias);
   const statusValido =
@@ -371,10 +471,18 @@ export function extrairResultadoStdoutPython(
         ? "sucesso"
         : "erro";
 
+  const mensagemLimpa =
+    typeof parsed.mensagem === "string"
+      ? statusValido === "erro" || !parsed.ok
+        ? sanitizarTextoErroWorkerRpa(parsed.mensagem, segredosErro)
+        : parsed.mensagem
+      : "";
+
   return {
+    ...(correlationRecebido ? { correlationId: correlationRecebido } : {}),
     ok: Boolean(parsed.ok),
     status: statusValido,
-    mensagem: typeof parsed.mensagem === "string" ? parsed.mensagem : "",
+    mensagem: mensagemLimpa,
     arquivos: arquivos.nomes,
     arquivosCaminhos: arquivos.caminhos,
     evidencias: evidencias.nomes,
@@ -417,7 +525,13 @@ export async function executarWorkerPythonRpa(
           ? false
           : process.env.NODE_ENV === "production";
 
+  const correlationId =
+    typeof opcoes.payload.correlationId === "string" && opcoes.payload.correlationId.trim()
+      ? opcoes.payload.correlationId.trim()
+      : undefined;
+
   const payloadFinal: PayloadWorkerPythonRpa = {
+    ...(correlationId ? { correlationId } : {}),
     operacao: opcoes.payload.operacao,
     credenciais: opcoes.payload.credenciais,
     parametros: opcoes.payload.parametros ?? {},
@@ -426,7 +540,8 @@ export async function executarWorkerPythonRpa(
   };
 
   const inicio = Date.now();
-  const senhaBruta = opcoes.payload.credenciais?.senha;
+  const senhasPayload = coletarSenhasPayload(opcoes.payload.credenciais);
+  const segredosPayload = coletarSegredosPayload(opcoes.payload.credenciais);
 
   return new Promise((resolve, reject) => {
     let child: ChildProcess;
@@ -454,6 +569,8 @@ export async function executarWorkerPythonRpa(
     let stderrBytes = 0;
     let falha: ErroPythonBridgeRpa | undefined;
     let encerrado = false;
+    let settled = false;
+    let fallbackKillTimer: ReturnType<typeof setTimeout> | undefined;
 
     const encerrarFilho = () => {
       if (encerrado) return;
@@ -462,19 +579,24 @@ export async function executarWorkerPythonRpa(
       } catch {
         // Processo já finalizado.
       }
-    };
-
-    const abortar = (erro: ErroPythonBridgeRpa) => {
-      if (falha) return;
-      falha = erro;
-      encerrarFilho();
+      if (process.platform === "win32" && typeof child.pid === "number" && child.pid > 0) {
+        try {
+          const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+            shell: false,
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          killer.unref();
+        } catch {
+          // Ignora falha ao acionar taskkill.
+        }
+      }
     };
 
     const onAbort = () =>
       abortar(
         new ErroPythonBridgeRpa("TEMPO_ESGOTADO", "Execução do worker Python cancelada.")
       );
-    opcoes.signal?.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(
       () =>
@@ -489,8 +611,25 @@ export async function executarWorkerPythonRpa(
 
     const limparRecursos = () => {
       clearTimeout(timer);
+      if (fallbackKillTimer) clearTimeout(fallbackKillTimer);
       opcoes.signal?.removeEventListener("abort", onAbort);
     };
+
+    function abortar(erro: ErroPythonBridgeRpa) {
+      if (falha) return;
+      falha = erro;
+      encerrarFilho();
+      fallbackKillTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        encerrado = true;
+        limparRecursos();
+        reject(erro);
+      }, 1500);
+      fallbackKillTimer.unref?.();
+    }
+
+    opcoes.signal?.addEventListener("abort", onAbort, { once: true });
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (falha) return;
@@ -523,6 +662,8 @@ export async function executarWorkerPythonRpa(
     child.once("error", (err: NodeJS.ErrnoException) => {
       encerrado = true;
       limparRecursos();
+      if (settled) return;
+      settled = true;
       if (falha) {
         reject(falha);
         return;
@@ -541,10 +682,12 @@ export async function executarWorkerPythonRpa(
     child.once("close", (code) => {
       encerrado = true;
       limparRecursos();
+      if (settled) return;
+      settled = true;
 
       const stderrSafe = mascararSegredosTexto(
         Buffer.concat(stderrChunks).toString("utf8").trim(),
-        senhaBruta
+        segredosPayload
       );
       if (stderrSafe) {
         const linhas = stderrSafe.split(/\r?\n/).slice(-12).join(" | ");
@@ -560,11 +703,16 @@ export async function executarWorkerPythonRpa(
 
       const stdoutTexto = mascararSegredosTexto(
         Buffer.concat(stdoutChunks).toString("utf8"),
-        senhaBruta
+        senhasPayload
       );
 
       try {
-        const resultado = extrairResultadoStdoutPython(stdoutTexto, outputDirReal);
+        const resultado = extrairResultadoStdoutPython(
+          stdoutTexto,
+          outputDirReal,
+          correlationId,
+          segredosPayload
+        );
         logger.info({
           message: `[PythonBridge:${opcoes.scriptName}] concluido status=${resultado.status} arquivos=${resultado.arquivos.length} duracaoMs=${Date.now() - inicio} exit=${code}`,
         });

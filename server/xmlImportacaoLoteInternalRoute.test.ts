@@ -84,7 +84,7 @@ describe("POST /api/internal/xml-importacoes/processar", () => {
         processados: 1,
         pendenteContinuacao: false,
       });
-      expect(mocks.drenar).toHaveBeenCalledWith({ maxDurationMs: 120_000 });
+      expect(mocks.drenar).toHaveBeenCalledWith({ maxDurationMs: 120_000, signal: expect.any(AbortSignal) });
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

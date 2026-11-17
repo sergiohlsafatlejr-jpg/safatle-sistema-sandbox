@@ -1,7 +1,9 @@
 import { TRPCError } from "@trpc/server";
 import {
   consultarTabelaPrecosAtivaPorConvenio,
+  ehLinhaTabelaPrecoPorte,
   normalizarDataExecucao,
+  parseValorTabelaPreco,
   selecionarPrecosAplicaveis,
   type PrecoAplicavel,
 } from "../contratosPrecoAplicavel";
@@ -127,14 +129,13 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
     });
     for (const row of precosRows) {
       const codBruto = String(row.codigo || "").trim();
-      if (!codBruto || !Number.isFinite(Number(row.valor)) || Number(row.valor) <= 0) continue;
-      // Portes não são valores unitários faturáveis.
-      if (row.procedimentoFonte === "preco_portes" || row.procedimentoFonte === "porte_anestesico") continue;
+      if (!codBruto || ehLinhaTabelaPrecoPorte(row)) continue;
+      const valorNum = parseValorTabelaPreco(row.valor);
+      if (valorNum === null) continue;
+      const inicioIso = normalizarDataExecucao(row.vigenciaInicio);
       const preco: PrecoAplicavel = {
         ...row, codigo: codBruto,
-        vigenciaInicio: normalizarDataExecucao(row.vigenciaInicio)
-          ? row.vigenciaInicio instanceof Date ? row.vigenciaInicio : new Date(String(row.vigenciaInicio))
-          : new Date(NaN),
+        vigenciaInicio: inicioIso ? new Date(`${inicioIso}T00:00:00.000Z`) : new Date(NaN),
       };
       for (const chave of new Set([codBruto, normalizarCodigoProcedimento(codBruto)].filter(Boolean))) {
         const versoes = mapaPrecosPorCodigo.get(chave) ?? [];
@@ -394,7 +395,7 @@ export async function validarGuiaAmbulatorial(
     })[0] : undefined;
     const precoContratado = precoSelecionado ? { ...precoSelecionado, valor: Number(precoSelecionado.valor) } : undefined;
 
-    if (precoContratado) {
+    if (precoContratado && precoContratado.valor > 0) {
       const qtd = Number(proc.quantidade) || 1;
       const vuXml =
         Number(proc.valorUnitario) ||

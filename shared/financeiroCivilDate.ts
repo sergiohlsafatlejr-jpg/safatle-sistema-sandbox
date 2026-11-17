@@ -32,10 +32,24 @@ export function dataCivilParaBanco(iso: string): Date {
   return new Date(`${iso}T12:00:00.000Z`);
 }
 
+const ANO_CIVIL_MIN = 1900;
+const ANO_CIVIL_MAX = 9999;
+
+function validarLimiteCivil(resultado: string, ano: number): string {
+  if (ano < ANO_CIVIL_MIN || ano > ANO_CIVIL_MAX || !/^\d{4}-\d{2}-\d{2}$/.test(resultado) || parseDataCivil(resultado) !== resultado) {
+    throw new Error(`Data civil fora do limite permitido (${ANO_CIVIL_MIN}-${ANO_CIVIL_MAX}): ${resultado}`);
+  }
+  return resultado;
+}
+
 export function somarDiasCivis(iso: string, dias: number): string {
-  const date = dataCivilParaBanco(iso);
+  const normalizada = valorDataCivil(iso);
+  if (!normalizada) throw new Error(`Data civil inválida: ${iso}`);
+  if (!Number.isInteger(dias)) throw new Error(`Quantidade de dias inválida: ${dias}`);
+  const date = dataCivilParaBanco(normalizada);
   date.setUTCDate(date.getUTCDate() + dias);
-  return date.toISOString().slice(0, 10);
+  const ano = date.getUTCFullYear();
+  return validarLimiteCivil(date.toISOString().slice(0, 10), ano);
 }
 
 /** Soma meses civis preservando o dia; ajusta para o último dia do mês destino quando não existir (ex.: 31/01 -> 28/02). */
@@ -44,12 +58,16 @@ export function somarMesesCivis(iso: string, meses: number): string {
   if (!normalizada) throw new Error(`Data civil inválida: ${iso}`);
   if (!Number.isInteger(meses)) throw new Error(`Quantidade de meses inválida: ${meses}`);
   const [ano, mes, dia] = normalizada.split("-").map(Number);
+  if (ano < ANO_CIVIL_MIN || ano > ANO_CIVIL_MAX) {
+    throw new Error(`Data civil fora do limite permitido (${ANO_CIVIL_MIN}-${ANO_CIVIL_MAX}): ${normalizada}`);
+  }
   const totalMeses = ano * 12 + (mes - 1) + meses;
   const novoAno = Math.floor(totalMeses / 12);
   const novoMes = ((totalMeses % 12) + 12) % 12 + 1;
   const ultimoDia = new Date(Date.UTC(novoAno, novoMes, 0)).getUTCDate();
   const novoDia = Math.min(dia, ultimoDia);
-  return `${String(novoAno).padStart(4, "0")}-${String(novoMes).padStart(2, "0")}-${String(novoDia).padStart(2, "0")}`;
+  const resultado = `${String(novoAno).padStart(4, "0")}-${String(novoMes).padStart(2, "0")}-${String(novoDia).padStart(2, "0")}`;
+  return validarLimiteCivil(resultado, novoAno);
 }
 
 export function hojeCivilBrasil(now = new Date()): string {
