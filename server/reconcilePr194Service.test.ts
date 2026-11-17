@@ -121,7 +121,7 @@ describe("PR194 — Excel e mutações", () => {
       const start = db.indexOf(`export async function ${name}(`);
       const end = db.indexOf("\nexport async function ", start + 1);
       const body = db.slice(start, end > 0 ? end : undefined);
-      expect(body).toMatch(/COALESCE\(NULLIF\(TRIM\((?:d\.)?justificativa_recurso\), ''\), NULLIF\(TRIM\((?:d\.)?classificacao_motivo\), ''\)\)/);
+      expect(body).toMatch(/CASE WHEN (?:d\.)?justificativa_recurso IS NULL THEN NULLIF\(TRIM\((?:d\.)?classificacao_motivo\), ''\) ELSE TRIM\((?:d\.)?justificativa_recurso\) END/);
       expect(body).not.toContain("classificacao_glosa IN ('recursar', 'auto_recursar')");
       if (name.includes("Convenio")) {
         expect(body).toContain("d.recurso_status = 'recurso_criado'");

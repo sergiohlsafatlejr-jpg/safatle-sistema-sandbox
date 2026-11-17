@@ -12,6 +12,14 @@ Excel separa decisão, motivo do aceite, orientação da análise e defesa. Acei
 
 Edição explícita da defesa sincroniza o motivo e preserva FK/status enviado, deferido e indeferido, inclusive sem FK. O fallback descritivo de orientação em cinco leituras de lote/XML não muda elegibilidade, reserva nem status. Preflight bloqueia lote com aceite antes de legado/storage/XML, sem ocultar a origem aceita e ressuscitá-la pelo fallback. Seleção/reserva continuam exigindo `recurso_criado`, ausência de FK, escopo e ausência de aceite.
 
+### Corretiva R1 — defesa apagada
+
+A revisão independente do SHA `748fd4fd0ead9804318f8fa3b3bf280fa6c1086b` reproduziu defesa manual apagada sendo recuperada pela cópia em `classificacao_motivo`. As cinco projeções agora permitem orientação somente quando `justificativa_recurso IS NULL`. String vazia (inclusive espaços SQL após TRIM) permanece vazia: não apaga orientação/decisão nem promove silenciosamente o texto antigo a defesa. Não há DDL nem mudança de elegibilidade, flags, status, FK, escopo, reserva ou transação.
+
+O contrato manual do router é `z.string()`, sem `nullable`; o serviço recebe string e grava `''` ao apagar. NULL não é uma remoção aceita por esse fluxo: a tentativa direta falha antes de escrever. Mantém-se NULL como ausência para o fallback legado, sem migração/backfill ou inferência sobre a origem de dados históricos. Caso outro escritor passe a representar remoção por NULL, precisará preservar o marcador vazio explícito; não se pode distinguir os dois históricos apenas olhando uma coluna nula.
+
+`reconcilePr194DefesaApagada.test.ts` executa salvar/exportar reais, cinco SQLs reais em memória e prefixo AST real do XML com preflight, mais a expressão real do campo ANS. O teste para antes de metadados/artefato/envio. Fixtures issue163/issue182 recebem campos nulos e o helper real ausente na extração; assertivas e proibição de escritas dos consumidores são preservadas. A prova issue182 de rejeição XML usa fundamentação nula no item do escopo, pois o novo caminho filtra itens externos antes da projeção. Evidências, resultados da reprodução exata e limites da corretiva ficam no relatório sanitizado `CORRECAO-R1.md` fora do Git.
+
 ## Validação offline em 17/11/2026
 
 - 24 suítes focadas: **533/533 testes**, incluindo o wrapper DOM #194 (**15/15 cenários**).

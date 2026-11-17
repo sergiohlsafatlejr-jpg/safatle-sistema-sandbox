@@ -19,7 +19,7 @@ it.each([{ glosaAceita: 1 }, { glosaAceita: true }, { glosaAceita: 0, classifica
   expect(mocks.storage).not.toHaveBeenCalled(); expect(mocks.extract).not.toHaveBeenCalled(); expect(mocks.xml).not.toHaveBeenCalled();
   const query = dialect.sqlToQuery(db.execute.mock.calls[0][0]);
   expect(query.params).toEqual([88, 7, 8]); expect(query.sql).toContain("d.glosa_aceita AS glosaAceita");
-  expect(query.sql).toContain("COALESCE(NULLIF(TRIM(d.justificativa_recurso), ''), NULLIF(TRIM(d.classificacao_motivo), ''))");
+  expect(query.sql).toContain("CASE WHEN d.justificativa_recurso IS NULL THEN NULLIF(TRIM(d.classificacao_motivo), '') ELSE TRIM(d.justificativa_recurso) END");
 });
 it("reserva não aceita decisão Sim sem status operacional; zero seleção reverte sem INSERT", async () => {
   const insert = vi.fn(); const queries: any[] = []; let rollbacks = 0;

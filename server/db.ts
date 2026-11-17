@@ -9372,6 +9372,8 @@ export async function getDetalhesLoteRecurso(loteId: number, dbOverride?: any) {
 
   if (!lote) return null;
 
+  // NULL permite o fallback legado; string vazia é remoção explícita da defesa
+  // (salvarJustificativaDemonstrativo) e não recupera classificacao_motivo.
   const [demoRows] = await db.execute(sql`
     SELECT
       d.id,
@@ -9390,7 +9392,7 @@ export async function getDetalhesLoteRecurso(loteId: number, dbOverride?: any) {
       d.protocolo AS protocolo,
       d.erro_tiss AS erroTiss,
       COALESCE(NULLIF(TRIM(d.erro_tiss), ''), d.codigo_glosa) AS motivoGlosa,
-      COALESCE(NULLIF(TRIM(d.justificativa_recurso), ''), NULLIF(TRIM(d.classificacao_motivo), '')) AS justificativa
+      CASE WHEN d.justificativa_recurso IS NULL THEN NULLIF(TRIM(d.classificacao_motivo), '') ELSE TRIM(d.justificativa_recurso) END AS justificativa
     FROM demonstrativo d
     WHERE d.recurso_id = ${loteId}
       AND d.estabelecimentoId = ${lote.estabelecimentoId}
@@ -10390,7 +10392,7 @@ export async function getRecursosAgrupadosPorConvenio(params: {
       d.descricao_item as descricaoProcedimento,
       d.valor_glosa as valorGlosado,
       COALESCE(d.valor_recurso, d.valor_glosa) as valorCobrado,
-      COALESCE(NULLIF(TRIM(d.justificativa_recurso), ''), NULLIF(TRIM(d.classificacao_motivo), '')) as justificativa,
+      CASE WHEN d.justificativa_recurso IS NULL THEN NULLIF(TRIM(d.classificacao_motivo), '') ELSE TRIM(d.justificativa_recurso) END as justificativa,
       d.recurso_status as status,
       d.classificacao_glosa as classificacaoGlosa,
       'demonstrativo' as fonte,
@@ -10716,7 +10718,7 @@ export async function getRecursosDoConvenio(params: {
       d.descricao_item as descricaoProcedimento,
       d.valor_glosa as valorGlosado,
       COALESCE(d.valor_recurso, d.valor_glosa) as valorCobrado,
-      COALESCE(NULLIF(TRIM(d.justificativa_recurso), ''), NULLIF(TRIM(d.classificacao_motivo), '')) as justificativa,
+      CASE WHEN d.justificativa_recurso IS NULL THEN NULLIF(TRIM(d.classificacao_motivo), '') ELSE TRIM(d.justificativa_recurso) END as justificativa,
       d.recurso_status as status,
       d.classificacao_glosa as classificacaoGlosa,
       COALESCE(d.data_execucao, d.data_referencia, d.data_pagamento) as dataGlosa,
@@ -10810,7 +10812,7 @@ export async function getRecursosLoteParaExportacao(loteId: number, dbOverride?:
       d.sequencial_item AS sequencialItem,
       d.erro_tiss AS erroTiss,
       d.codigo_glosa AS motivoGlosaConvenio,
-      COALESCE(NULLIF(TRIM(d.justificativa_recurso), ''), NULLIF(TRIM(d.classificacao_motivo), '')) AS justificativaRecurso,
+      CASE WHEN d.justificativa_recurso IS NULL THEN NULLIF(TRIM(d.classificacao_motivo), '') ELSE TRIM(d.justificativa_recurso) END AS justificativaRecurso,
       d.codigo_item AS codigoProcedimento,
       d.descricao_item AS descricaoProcedimento,
       d.recurso_status AS status,
@@ -11198,7 +11200,7 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
     SELECT id, glosa_aceita as glosaAceita, classificacao_glosa as classificacaoGlosa, numero_guia as guiaNumero, codigo_item as codigoProcedimento,
            descricao_item as descricaoProcedimento, COALESCE(valor_glosa, 0) as valorGlosado,
            COALESCE(valor_recurso, valor_glosa, 0) as valorRecursado,
-           codigo_glosa as motivoGlosaConvenio, COALESCE(NULLIF(TRIM(justificativa_recurso), ''), NULLIF(TRIM(classificacao_motivo), '')) as justificativaRecurso,
+           codigo_glosa as motivoGlosaConvenio, CASE WHEN justificativa_recurso IS NULL THEN NULLIF(TRIM(classificacao_motivo), '') ELSE TRIM(justificativa_recurso) END as justificativaRecurso,
            data_execucao as dataGlosa, codigo_glosa as codigoGlosa
     FROM demonstrativo
     WHERE recurso_id = ${loteId}

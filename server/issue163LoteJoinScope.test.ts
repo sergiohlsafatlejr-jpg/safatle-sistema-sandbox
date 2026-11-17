@@ -27,7 +27,7 @@ const lote = {
 };
 const columns = {
   conciliados_automatico: ["id", "faturamentoUnificadoId", "estabelecimentoId", "convenioId", "numeroGuia", "codigoItem", "dataExecucao", "recebimentoOrigem", "recebimentoId", "xmlRecursoLoteId", "pacienteNome", "descricaoItem", "valorGlosa", "valorRecurso", "valorPago", "statusRecursoItem", "motivoGlosa", "codigoGlosa", "quantidade"],
-  demonstrativo: ["id", "estabelecimentoId", "convenio_id", "numero_guia", "codigo_item", "data_execucao", "sequencial_item", "protocolo", "erro_tiss", "codigo_glosa", "recurso_id", "nome_beneficiario", "carteira_beneficiario", "descricao_item", "valor_glosa", "valor_recurso", "valor_pago", "data_pagamento", "data_referencia", "recurso_status", "justificativa_recurso", "quantidade"],
+  demonstrativo: ["id", "estabelecimentoId", "convenio_id", "numero_guia", "codigo_item", "data_execucao", "sequencial_item", "protocolo", "erro_tiss", "codigo_glosa", "recurso_id", "nome_beneficiario", "carteira_beneficiario", "descricao_item", "valor_glosa", "valor_recurso", "valor_pago", "data_pagamento", "data_referencia", "recurso_status", "justificativa_recurso", "classificacao_motivo", "glosa_aceita", "classificacao_glosa", "quantidade"],
   faturamento_unificado: ["id", "estabelecimentoId", "convenioId", "numeroGuia", "codigoItem", "dataExecucao", "origemSistema", "origemId", "protocolo"],
   faturamento_tiss: ["id", "estabelecimentoId", "convenioId", "numero_guia_prestador", "numero_guia_operadora", "codigo_item", "data_execucao", "sequencial_item"],
   recursos_glosa_justificativas: ["id", "conciliadoId", "justificativa"],
@@ -55,6 +55,7 @@ function demo(overrides: Row = {}): Row {
     descricao_item: "Item fictício demo", valor_glosa: "99.00", valor_recurso: "99.00",
     valor_pago: "88.00", data_pagamento: "2026-10-10", data_referencia: "2026-10-01",
     recurso_status: "recurso_criado", justificativa_recurso: "Texto fictício", quantidade: "1",
+    classificacao_motivo: null, glosa_aceita: null, classificacao_glosa: null,
     ...overrides,
   };
 }
