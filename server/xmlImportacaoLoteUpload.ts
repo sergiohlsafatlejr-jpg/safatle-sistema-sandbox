@@ -362,7 +362,7 @@ router.post(
         signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(120_000)]),
       });
       if (!res.writableEnded) {
-        res.json({ success: true, ...result });
+        res.json({ success: result.estado === "concluido" || result.estado === "ocupado", ...result });
       }
     } catch {
       if (!res.headersSent) {

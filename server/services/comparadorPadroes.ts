@@ -1,3 +1,4 @@
+import { assertConsumidorXmlAtivo } from "../xmlImportacaoLoteControle";
 import { getDb } from "../db";
 import { TRPCError } from "@trpc/server";
 import { consultarTabelaPrecosAtivaPorConvenio, ehLinhaTabelaPrecoPorte, normalizarDataExecucao, parseValorTabelaPreco, dataReferenciaUnica, selecionarPrecosAplicaveis } from "../contratosPrecoAplicavel";
@@ -1477,11 +1478,12 @@ export async function executarComparacaoESalvar(
     contextoMedico?: ContaContextoMedicoResultado;
     loteClaim?: { id: number; claimToken: string };
     signal?: AbortSignal;
+    deadlineAtMs?: number;
     banco?: NonNullable<Awaited<ReturnType<typeof getDb>>>;
   },
 ): Promise<ResultadoComparacao> {
   const assertSignal = () => {
-    if (opcoes?.signal?.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
+    assertConsumidorXmlAtivo(opcoes);
   };
   assertSignal();
   const db = opcoes?.banco ?? await getDb();
@@ -1545,6 +1547,7 @@ export async function executarComparacaoESalvar(
       .select({ codigoItem: contasConvenioItens.codigoItem })
       .from(contasConvenioItens)
       .where(and(...itemScopeConditions));
+    assertSignal();
     const codigosExistentes = new Set(itensExistentes.map(i => i.codigoItem).filter(Boolean));
 
     for (const div of resultado.divergencias) {
@@ -1566,6 +1569,7 @@ export async function executarComparacaoESalvar(
       .from(contasConvenioItens)
       .where(and(...itemScopeConditions));
 
+    assertSignal();
     for (const item of itens) {
       const divs = item.codigoItem ? divPorItem.get(item.codigoItem) : undefined;
       // Classificar status: qualquer divergência (incluindo aviso) marca como divergente
@@ -1583,6 +1587,7 @@ export async function executarComparacaoESalvar(
           divergencias: divs || null,
         })
         .where(and(eq(contasConvenioItens.id, item.id), ...itemScopeConditions));
+      assertSignal();
     }
 
     const statusResumo =
@@ -1603,6 +1608,7 @@ export async function executarComparacaoESalvar(
         divergenciasGerais: divergenciasGerais.length > 0 ? divergenciasGerais : null,
       })
       .where(and(...resumoScopeConditions));
+    assertSignal();
 
     // Salvar log de análise para rastreabilidade
     const divCritico = resultado.divergencias.filter(d => d.severidade === "critico").length;
