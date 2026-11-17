@@ -11,10 +11,10 @@ describe("worker de lote XML — estados terminais", () => {
     expect(worker).toContain("bloquearClassificadosPorFalhaNoLote");
     expect(worker).toContain("LOTE_COM_DOCUMENTO_INVALIDO");
     expect(worker).toContain(
-      "await bloquearClassificadosPorFalhaNoLote(connection, lote, classificados);"
+      "await bloquearClassificadosPorFalhaNoLote(connection, lote, classificados, controle);"
     );
     expect(worker).toContain(
-      'await atualizarArquivoStatus(lote, item.arquivoId, "erro");'
+      'await atualizarArquivoStatus(lote, item.arquivoId, "erro", undefined, controle);'
     );
   });
 

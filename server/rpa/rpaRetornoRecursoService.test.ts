@@ -14,6 +14,14 @@ import {
 import { processarArquivoRpa } from "./importador";
 import { executarWorkerPythonRpa, limparDiretorioJobPythonRpa } from "./pythonBridge";
 
+const forbiddenEffects = vi.hoisted(() => ({ ia: vi.fn(), storage: vi.fn() }));
+vi.mock("../_core/llm", () => ({ invokeLLM: forbiddenEffects.ia }));
+vi.mock("../retornosRecursosStorage", () => ({
+  armazenamentoRetornosPronto: () => true,
+  lerArquivoRetorno: forbiddenEffects.storage,
+  salvarArquivoRetorno: forbiddenEffects.storage,
+}));
+
 vi.mock("./pythonBridge", async () => {
   const atual = await vi.importActual<typeof import("./pythonBridge")>("./pythonBridge");
   return {
@@ -508,10 +516,11 @@ describe("rpaRetornoRecursoService", () => {
     if (fs.existsSync(pastaJob)) fs.rmSync(pastaJob, { recursive: true, force: true });
   });
 
-  it("recusa XML CASSI fora da correlacao dos protocolos consultados, propaga AbortSignal e sanitiza erro", async () => {
+  it("recusa XML CASSI fora da correlacao antes da prévia, propaga AbortSignal/deadline e sanitiza erro", async () => {
     const pastaJob = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_cassi_corr_"));
     const xmlIntruso = path.join(pastaJob, "999999__recurso_1.xml");
-    fs.writeFileSync(xmlIntruso, "<mensagemTISS/>");
+    const bytesIntruso = xmlSintetico("1");
+    fs.writeFileSync(xmlIntruso, bytesIntruso);
 
     const mock = criarDbRetornoMock({
       convenio: {
@@ -536,6 +545,7 @@ describe("rpaRetornoRecursoService", () => {
     });
 
     const controller = new AbortController();
+    const deadlineAt = Date.now() + 60_000;
     const executarWorkerMock = vi.fn().mockResolvedValueOnce({
       ok: true,
       status: "sucesso",
@@ -544,14 +554,17 @@ describe("rpaRetornoRecursoService", () => {
       arquivosCaminhos: [xmlIntruso],
       evidencias: [],
       evidenciasCaminhos: [],
-      itens: [],
+      itens: [manifestoSintetico("999999__recurso_1.xml", "999999", "1", bytesIntruso)],
       metricas: {},
       outputDir: pastaJob,
     });
     const retornosPrever = vi.fn();
+    const retornosImportar = vi.fn();
+    forbiddenEffects.ia.mockClear();
+    forbiddenEffects.storage.mockClear();
 
     const res = await executarBuscaRetornoRecursoRpa(
-      { estabelecimentoId: 10, convenioId: 2, protocolos: ["777"] },
+      { estabelecimentoId: 10, convenioId: 2, protocolos: ["777"], limite: 20 },
       7,
       {
         getDb: async () => mock.db as any,
@@ -561,10 +574,11 @@ describe("rpaRetornoRecursoService", () => {
           if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
         },
         retornosPrever: retornosPrever as any,
-        retornosImportar: vi.fn(),
+        retornosImportar: retornosImportar as any,
         obterSenhaParaRobo: () => "senha-super-secreta",
       },
-      controller.signal
+      controller.signal,
+      deadlineAt
     );
 
     expect(executarWorkerMock).toHaveBeenCalledWith(
@@ -575,10 +589,24 @@ describe("rpaRetornoRecursoService", () => {
         }),
       })
     );
+    const workerOptions = (executarWorkerMock.mock.calls as unknown as Array<[{
+      timeoutMs: number; payload: { parametros: unknown };
+    }]>)[0][0];
+    expect(workerOptions.timeoutMs).toBeGreaterThan(0);
+    expect(workerOptions.timeoutMs).toBeLessThanOrEqual(60_000);
+    expect(workerOptions.payload.parametros).toEqual({ protocolos: ["777"], limite: 20 });
     expect(retornosPrever).not.toHaveBeenCalled();
+    expect(retornosImportar).not.toHaveBeenCalled();
+    expect(forbiddenEffects.ia).not.toHaveBeenCalled();
+    expect(forbiddenEffects.storage).not.toHaveBeenCalled();
     expect(res.errosImportacao).toBe(1);
+    expect(res.arquivosBaixados).toBe(1);
+    expect(res.importados).toBe(0);
+    expect(res.jaImportados).toBe(0);
     expect(res.resultadosArquivo).toEqual([]);
+    expect(res.itensPortal).toEqual([]);
     expect(res.status).toBe("erro");
+    expect(fs.existsSync(pastaJob)).toBe(false);
 
     const pastaErr = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_san_err_"));
     const executarErroMock = vi.fn().mockResolvedValueOnce({
@@ -634,5 +662,8 @@ describe("rpaRetornoRecursoService", () => {
     expect(resErr.mensagem).not.toContain("senha-super-secreta");
     expect(mockErr.updates.at(-1)?.mensagemErro).not.toContain("tok=secret");
     expect(mockErr.updates.at(-1)?.mensagemErro).not.toContain("senha-super-secreta");
+    expect(resErr.mensagem).not.toContain("C:\\Users");
+    expect(resErr.mensagem).not.toContain("https://");
+    expect(fs.existsSync(pastaErr)).toBe(false);
   });
 });

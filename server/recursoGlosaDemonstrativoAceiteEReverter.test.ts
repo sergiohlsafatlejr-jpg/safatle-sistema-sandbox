@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
 import type { TrpcContext } from "./_core/context";
 
 const mocks = vi.hoisted(() => ({
@@ -72,6 +73,50 @@ function makeCaller() {
     res: {} as TrpcContext["res"],
   };
   return aceiteAutomaticoRouter.createCaller(ctx);
+}
+
+function mockAceiteTransacional(headers: unknown[] = [
+  { affectedRows: 2 }, { affectedRows: 1 }, { affectedRows: 1 },
+]) {
+  const dialect = new MySqlDialect();
+  const queries: Array<{ sql: string; params: unknown[] }> = [];
+  const persisted: string[] = [];
+  const transactions = { commits: 0, rollbacks: 0 };
+  let active = false;
+  const execute = vi.fn(async (query: Parameters<MySqlDialect["sqlToQuery"]>[0]) => {
+    if (!active) throw new Error("Escrita fora da transação");
+    const compiled = dialect.sqlToQuery(query);
+    queries.push(compiled);
+    if (!/^\s*(UPDATE (demonstrativo|recebimentos_excel)|INSERT INTO auditLog)/.test(compiled.sql)) {
+      throw new Error("SQL não modelado");
+    }
+    if (headers.length === 0) throw new Error("ACK não previsto");
+    const header = headers.shift();
+    if (header instanceof Error) throw header;
+    persisted.push(compiled.sql);
+    return [header, []]; // Envelope MySQL2 real, nunca [[ResultSetHeader]].
+  });
+  mocks.getDb.mockResolvedValue({
+    select: () => ({ from: () => ({ where: async () => mocks.selectResult }) }),
+    execute: vi.fn(() => { throw new Error("Escrita fora da transação"); }),
+    transaction: async (work: (tx: { execute: typeof execute }) => Promise<unknown>) => {
+      if (active) throw new Error("Transação aninhada não modelada");
+      const snapshot = [...persisted];
+      active = true;
+      try {
+        const result = await work({ execute });
+        transactions.commits++;
+        return result;
+      } catch (error) {
+        persisted.splice(0, persisted.length, ...snapshot);
+        transactions.rollbacks++;
+        throw error;
+      } finally {
+        active = false;
+      }
+    },
+  });
+  return { queries, persisted, transactions, execute };
 }
 
 describe("Recurso Glosa Demonstrativo - Reverter Aceite, Cabeçalho Vlr Aceita e Aceite Automático", () => {
@@ -439,24 +484,45 @@ describe("Recurso Glosa Demonstrativo - Reverter Aceite, Cabeçalho Vlr Aceita e
           ativo: "sim",
         },
       ];
-      mocks.execute
-        .mockResolvedValueOnce([[{ affectedRows: 2 }]])
-        .mockResolvedValueOnce([[{ affectedRows: 1 }]]);
+      const db = mockAceiteTransacional();
 
       const caller = makeCaller();
       const res = await caller.aplicarNosExistentes({ estabelecimentoId: 7 });
 
-      expect(res).toMatchObject({ success: true, totalAfetados: 3 });
-      const demoSql = extrairSql(mocks.execute.mock.calls[0][0]);
+      expect(res).toEqual({ success: true, totalAfetados: 3, message: "3 itens marcados como aceite automático." });
+      const demoSql = db.queries[0].sql;
       expect(demoSql).toContain("UPDATE demonstrativo");
-      expect(demoSql).toContain("glosa_aceita_por = 'Admin Hospital (Aceite Auto: 1708)'");
+      expect(demoSql).toContain("glosa_aceita_por = ?");
       expect(demoSql).toContain("classificacao_glosa = 'aceitar'");
-      expect(demoSql).toContain("motivo_aceite = COALESCE(NULLIF(TRIM(motivo_aceite), ''), 'Glosa contratual')");
+      expect(demoSql).toContain("motivo_aceite = COALESCE(NULLIF(TRIM(motivo_aceite), ''), ?)");
       expect(demoSql).toContain("valor_recurso = 0");
       expect(mocks.permissao).toHaveBeenCalledWith(42, 7, "editar");
-      expect(demoSql).toContain("AND estabelecimentoId = 7");
-      expect(demoSql).toContain("AND convenio_id = 12");
+      expect(demoSql).toContain("AND estabelecimentoId = ?");
+      expect(demoSql).toContain("AND convenio_id = ?");
+      expect(db.queries[0].params).toEqual(["Admin Hospital (Aceite Auto: 1708)", "Glosa contratual", "1708", 7, 7, 12]);
       expect(demoSql).toContain("WHEN recurso_id IS NOT NULL THEN recurso_status");
+      expect(db.queries[1].sql).toContain("UPDATE recebimentos_excel");
+      expect(db.queries[2].sql).toContain("INSERT INTO auditLog");
+      expect(db.queries[2].params).toEqual([42, "Admin Hospital", JSON.stringify({ totalAfetados: 3, quantidadePadroes: 1, convenioId: null }), 7]);
+      expect(db.persisted).toHaveLength(3);
+      expect(db.transactions).toEqual({ commits: 1, rollbacks: 0 });
+      expect(mocks.execute).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["envelope antigo aninhado", [{ affectedRows: 2 }]],
+      ["contagem textual", { affectedRows: "2" }],
+      ["header ausente", undefined],
+      ["contagem negativa", { affectedRows: -1 }],
+      ["auditoria zero linhas", { affectedRows: 0 }],
+      ["falha de auditoria", new Error("AUDIT_SYNTHETIC_FAILURE")],
+    ])("aplicarNosExistentes reverte os dois updates sem sucesso quando %s", async (_case, auditHeader) => {
+      mocks.selectResult = [{ id: 5, codigoGlosa: "1708", convenioId: 12, estabelecimentoId: 7, motivoAceite: "Glosa contratual", ativo: "sim" }];
+      const db = mockAceiteTransacional([{ affectedRows: 2 }, { affectedRows: 1 }, auditHeader]);
+      await expect(makeCaller().aplicarNosExistentes({ estabelecimentoId: 7 })).rejects.toThrow();
+      expect(db.queries).toHaveLength(3);
+      expect(db.persisted).toEqual([]);
+      expect(db.transactions).toEqual({ commits: 0, rollbacks: 1 });
     });
   });
 

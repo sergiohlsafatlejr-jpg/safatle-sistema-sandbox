@@ -47,7 +47,7 @@ describe("POST /api/internal/xml-importacoes/processar", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.stubEnv("INTERNAL_PROCESSING_SECRET_KEY", secret);
-    mocks.drenar.mockResolvedValue({ processados: 1, pendenteContinuacao: false });
+    mocks.drenar.mockResolvedValue({ processados: 1, pendenteContinuacao: false, estado: "concluido", categoria: null });
   });
 
   afterEach(() => {
@@ -83,8 +83,29 @@ describe("POST /api/internal/xml-importacoes/processar", () => {
         success: true,
         processados: 1,
         pendenteContinuacao: false,
+        estado: "concluido",
+        categoria: null,
       });
       expect(mocks.drenar).toHaveBeenCalledWith({ maxDurationMs: 120_000, signal: expect.any(AbortSignal) });
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it.each([
+    ["quarentena", "LOTE_FASE_INCONCLUSIVA"],
+    ["quarentena", "LOTE_PUBLICACAO_ACK_INCERTO"],
+    ["interrompido", "LOTE_PROCESSAMENTO_CANCELADO"],
+  ])("não anuncia sucesso para %s / %s mesmo após um lote processado", async (estado, categoria) => {
+    mocks.drenar.mockResolvedValue({ processados: 1, pendenteContinuacao: false, estado, categoria });
+    const { server, url } = await startTestServer();
+    try {
+      const res = await fetch(`${url}/api/internal/xml-importacoes/processar`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ secret }),
+      });
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toEqual({ success: false, processados: 1, pendenteContinuacao: false, estado, categoria });
+      expect(mocks.drenar).toHaveBeenCalledOnce();
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
