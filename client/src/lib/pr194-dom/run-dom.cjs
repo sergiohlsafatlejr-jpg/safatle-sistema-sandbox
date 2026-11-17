@@ -106,6 +106,25 @@ fs.mkdirSync(OUT, { recursive: true }); fs.mkdirSync(PRIVATE, { recursive: true 
       await fresh(); await click('Importar decisões (Excel)'); await api('upload'); await api('resolve'); await click('Aplicar 2'); await api('resolve',{aplicados:1}); const s=await snap();
       return [s.text.includes('Resposta divergente da prévia') && s.invalidations.length===0,s];
     });
+    await test('composition_contract_filter_visible_ids_and_stale_response', async () => {
+      await fresh(); await api('select','Decisão operacional','recursar'); await expand(); await api('capture');
+      await click('Fundamentar R$'); const sent=await snap(); const call=sent.calls.at(-1);
+      await api('select','Decisão operacional','aceita'); await api('fire','contract'); await api('fire','contractBulk');
+      await api('resolve'); const s=await snap();
+      return [call?.endpoint==='faturamentoUnificado.aplicarSugestaoContratualDemonstrativo' && call.payload.decisao==='recursar' && call.payload.estabelecimentoId===101 && call.payload.guia==='GUIA-SINTETICA' && JSON.stringify(call.payload.recebimentoIds)==='[801]' && !('valor' in call.payload) && !('classificacaoGlosa' in call.payload) && s.calls.length===1 && s.refetches.length===0 && !s.text.includes('Fundamentação contratual aplicada') && !s.text.includes('Itens glosados da guia'),{sent,s}];
+    });
+    await test('composition_import_confirmation_closes_contract_details_and_handlers', async () => {
+      await fresh(); await expand(); await api('capture'); await click('Importar decisões (Excel)');
+      await api('upload'); await api('resolve'); await click('Aplicar 2'); await api('resolve');
+      await api('fire','contract'); await api('fire','contractBulk'); const s=await snap();
+      return [s.calls.length===2 && s.calls.every(c=>c.endpoint==='recursos.importarDecisoesPlanilha') && !s.text.includes('Itens glosados da guia') && !s.text.includes('Fundamentar R$') && ['glosa','faturamentoUnificado','recursos','contratosConvenios'].every(n=>s.invalidations.includes(n)),s];
+    });
+    await test('composition_readonly_sim_keeps_contract_badge_but_blocks_actions', async () => {
+      await api('fresh','/recurso-glosa-demonstrativo?decisaoAnalise=recursar&hospital=101&convenio=11');
+      await expand(); await api('capture'); await api('fire','contract'); await api('fire','contractBulk'); const s=await snap();
+      const contract=s.buttons.filter(b=>b.text.includes('Fundamentar R$') || b.text.includes('Aplicar fundamentação contratual'));
+      return [s.text.includes('Comparativo contratual') && s.text.includes('ORIENTAÇÃO SIM') && contract.length===2 && contract.every(b=>b.disabled) && s.calls.length===0 && list(s).input.decisaoAnalise==='recursar' && !list(s).input.decisao,s];
+    });
     evidence.summary={total:evidence.tests.length,passed:evidence.tests.filter(t=>t.ok).length,failed:evidence.tests.filter(t=>!t.ok).length};
     evidence.security={databaseUrlEmpty:true,backendImported:false,rendererRequestsAttempted:requests,rendererRequestsAllAborted:true,chromiumPrivatePipe:true,globalGuard:true};
     fs.writeFileSync(path.join(PRIVATE,'dom-evidence.json'),JSON.stringify(evidence,null,2)+'\n');

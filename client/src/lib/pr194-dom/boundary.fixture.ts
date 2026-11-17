@@ -16,7 +16,9 @@ export function useEstabelecimento() {
 const convenios = [{ id: 11, nome: 'Convênio Sintético A' }, { id: 22, nome: 'Convênio Sintético B' }];
 const base = { fonte: 'demo', guia: 'GUIA-SINTETICA', paciente: 'Paciente sintético', lote: 'LOTE-SINTETICO', protocolo: 'PROTOCOLO-SINTETICO', dataExecucao: '2026-10-01', qtde: 1, valorFaturado: 120, valorPago: 20, valorGlosa: 100, valorRecurso: 100, codigoGlosa: '1701', motivoGlosa: 'Motivo sintético', tipo: 'Procedimento', convenioId: 11 };
 export const rows = [
-  { ...base, id: 801, codigo: 'COD-SIM', descricao: 'Procedimento sintético Sim', classificacaoGlosa: 'recursar', classificacaoMotivo: 'ORIENTAÇÃO SIM — somente leitura', justificativa: '', glosaAceita: false },
+  { ...base, id: 801, codigo: 'COD-SIM', descricao: 'Procedimento sintético Sim', classificacaoGlosa: 'recursar', classificacaoMotivo: 'ORIENTAÇÃO SIM — somente leitura', justificativa: '', glosaAceita: false,
+    classificacaoContrato: 'glosa_indevida', valorContratadoUnitario: 70, valorContratadoTotal: 70,
+    valorRecursoSugeridoContrato: 50, tabelaContratual: 'Tabela TAXAS', vigenciaTabelaContratual: '2026-01-01' },
   { ...base, id: 802, codigo: 'COD-NAO', descricao: 'Procedimento sintético Não', classificacaoGlosa: 'aceitar', classificacaoMotivo: 'ORIENTAÇÃO NÃO — não é defesa', motivoAceite: 'Motivo Não sintético', dataAceite: '2026-11-13T12:00:00Z', justificativa: 'DEFESA ANTIGA preservada', glosaAceita: false },
   { ...base, id: 803, codigo: 'COD-MANUAL', descricao: 'Decisão manual sintética', classificacaoGlosa: 'recursar', classificacaoMotivo: 'ORIENTAÇÃO MANUAL registrada', justificativa: 'DEFESA MANUAL antiga', glosaAceita: true, motivoGlosa: 'Outro motivo sintético' },
 ];

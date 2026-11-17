@@ -92,6 +92,8 @@ const api = {
     const buttons = [...document.querySelectorAll('button')];
     const find = (text: string) => reactProps(buttons.find(n => n.textContent.includes(text)))?.onClick;
     retained = { import: find('Importar decisões (Excel)'), kpi: reactProps(document.querySelector('[aria-label="Filtrar Aceite"]'))?.onClick, ia: find('Gerar IA'), bulk: find('Aceitar filtradas'), export: find('Exportar Planilha'), manual: find('Lançar Glosa Manual'), bridge: find('Abrir Recurso Demonstrativo') };
+    retained.contract = find('Fundamentar R$');
+    retained.contractBulk = find('Aplicar fundamentação contratual');
     retained.expand = reactProps([...document.querySelectorAll('tbody tr')].find(n => n.textContent.includes('GUIA-SINTETICA')))?.onClick;
     const editor = [...document.querySelectorAll('span')].find(n => n.textContent.includes('Clique para adicionar'));
     retained.editor = reactProps(editor)?.onClick;
@@ -103,6 +105,10 @@ const api = {
   fire(kind: string, value?: string) { if (retained[kind]) flushSync(() => retained[kind](value ?? { stopPropagation() {} })); },
   resolve(overrides = {}) {
     const pending = waiting.shift(); if (!pending) throw new Error('No waiting import');
+    if (pending.call.endpoint === 'faturamentoUnificado.aplicarSugestaoContratualDemonstrativo') {
+      pending.resolve({ aplicados: 1, valorTotalSugerido: 50, ignorados: { ja_possui_justificativa: 0 }, ...overrides });
+      return;
+    }
     const linhas = pending.call.payload.linhas;
     pending.resolve({ totalLinhas: linhas.length, casados: linhas.length, naoEncontrados: 0, ignorados: 0, aRecursar: 1, aAceitar: 1,
       aplicados: pending.call.payload.aplicar ? linhas.length : 0, jaAplicados: 0, planoPrevio: 'opaque-synthetic-bridge', planoExpiraEm: Date.now() + 60000,
