@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { MySqlDialect } from 'drizzle-orm/mysql-core';
 import type { TrpcContext } from './_core/context';
 
 const mocks = vi.hoisted(() => ({
   getDb: vi.fn(), execute: vi.fn(), permission: vi.fn(), convention: vi.fn(),
   patterns: [] as any[], rows: [] as any[], resources: [] as any[],
+  queries: [] as Array<{ sql: string; params: unknown[] }>,
   sqls: [] as string[], commits: 0, rollbacks: 0, failLink: false, failInsert: false,
 }));
 vi.mock('./db', () => ({
@@ -28,17 +30,18 @@ const finalization = (extra = {}) => service.verificarGuiaFinalizadaECriarRecurs
 });
 const writes = () => mocks.sqls.filter(s => /^\s*(UPDATE|INSERT)/.test(s));
 const inserts = () => mocks.sqls.filter(s => s.includes('INSERT INTO recursosGlosa'));
-const destinations = () => inserts().map(s => Number(s.match(/VALUES\s*\(\s*(\d+)/)![1]));
+const destinations = () => mocks.queries.filter(q => q.sql.includes('INSERT INTO recursosGlosa')).map(q => q.params[0]);
 const pattern = (extra = {}) => ({ codigoGlosa: '100', estabelecimentoId: 7, convenioId: 11, motivoAceite: 'Motivo sintético', ...extra });
-const sqlText = (s: any): string => s.queryChunks.map((p: any) => p.value?.join('') || '').join('');
+const dialect = new MySqlDialect();
 
 beforeEach(() => {
   vi.clearAllMocks();
-  Object.assign(mocks, { patterns: [], rows: [], resources: [], sqls: [], commits: 0, rollbacks: 0, failLink: false, failInsert: false });
+  Object.assign(mocks, { patterns: [], rows: [], resources: [], queries: [], sqls: [], commits: 0, rollbacks: 0, failLink: false, failInsert: false });
   mocks.permission.mockResolvedValue(true);
   mocks.convention.mockImplementation(async id => ({ id, estabelecimentoId: id === 33 ? 8 : 7 }));
   mocks.execute.mockImplementation(async q => {
-    const s = sqlText(q); mocks.sqls.push(s);
+    const compiled = dialect.sqlToQuery(q);
+    const s = compiled.sql; mocks.sqls.push(s); mocks.queries.push(compiled);
     if (s.includes("SELECT d.id, 'demo'")) return [mocks.rows];
     if (s.includes('SELECT id, convenioId, codigoProcedimento')) return [mocks.resources.map(r => {
       const owners = mocks.rows.filter(item => item.recursoId != null && Number(item.recursoId) === Number(r.id));
@@ -46,8 +49,8 @@ beforeEach(() => {
     })];
     if (s.includes('INSERT INTO recursosGlosa')) return [{ insertId: mocks.failInsert ? 0 : 500 + inserts().length, affectedRows: 1 }];
     if (s.includes('recurso_id IS NULL')) return [{ affectedRows: mocks.failLink ? 0 : 1 }];
-    // Preserve the existing router's driver envelope.
-    if (s.includes('UPDATE recebimentos_excel') || s.includes('Aceite Auto:')) return [[{ affectedRows: 1 }]];
+    // MySQL2/Drizzle execute returns [ResultSetHeader, fields], not [[header]].
+    if (s.includes('UPDATE recebimentos_excel') || s.includes('UPDATE demonstrativo') || s.includes('INSERT INTO auditLog')) return [{ affectedRows: 1 }, []];
     if (s.includes('SELECT COUNT(DISTINCT')) return [[{ total: 0 }]];
     if (s.includes('as totalItens,')) return [[{}]];
     return [{ affectedRows: 1 }];
@@ -88,14 +91,18 @@ describe('DEM-01: endpoint real fechado por proprietário antes do efeito', () =
   it('regra global só aplica ao hospital confirmado com convênio canônico', async () => {
     mocks.patterns = [pattern({ estabelecimentoId: null, convenioId: null })];
     const r = await auto().aplicarNosExistentes({ estabelecimentoId: 7 });
-    expect(r.totalAfetados).toBe(2); expect(writes()).toHaveLength(2);
-    for (const s of writes()) {
-      expect(s).toContain('AND estabelecimentoId = 7'); expect(s).toContain('EXISTS (SELECT 1 FROM convenios');
+    const updates = writes().filter(s => /^\s*UPDATE/.test(s));
+    expect(r.totalAfetados).toBe(2); expect(updates).toHaveLength(2);
+    for (const s of updates) {
+      expect(s).toContain('AND estabelecimentoId = ?'); expect(s).toContain('EXISTS (SELECT 1 FROM convenios');
     }
-    expect(writes()[0]).toContain('valor_recurso = 0');
-    expect(writes()[0]).toContain("classificacao_glosa = 'aceitar'");
-    expect(writes()[0]).toContain('WHEN recurso_id IS NOT NULL THEN recurso_status');
-    expect(writes()[0]).toContain('COALESCE(NULLIF(TRIM(motivo_aceite)');
+    for (const q of mocks.queries.filter(q => /^\s*UPDATE/.test(q.sql))) expect(q.params).toEqual(expect.arrayContaining(['100', 7]));
+    expect(updates[0]).toContain('valor_recurso = 0');
+    expect(updates[0]).toContain("classificacao_glosa = 'aceitar'");
+    expect(updates[0]).toContain('WHEN recurso_id IS NOT NULL THEN recurso_status');
+    expect(updates[0]).toContain('COALESCE(NULLIF(TRIM(motivo_aceite)');
+    expect(writes().filter(s => s.includes('INSERT INTO auditLog'))).toHaveLength(1);
+    expect(mocks.commits).toBe(1); expect(mocks.rollbacks).toBe(0);
   });
   it('regra de hospital diferente jamais amplia o proprietário efetivo', async () => {
     mocks.patterns = [pattern({ estabelecimentoId: 8 })];
@@ -109,7 +116,8 @@ describe('DEM-02: consumidor real preserva origem, convênio e multiplicidade', 
     const r = await finalization();
     expect(r).toEqual({ finalizada: true, recursosCriados: 2 }); expect(destinations()).toEqual([11, 22]);
     const links = writes().filter(s => s.includes('recurso_id IS NULL'));
-    expect(links).toHaveLength(2); expect(links[0]).toContain('convenio_id = 11'); expect(links[1]).toContain('convenio_id = 22');
+    expect(links).toHaveLength(2); expect(links[0]).toContain('convenio_id = ?'); expect(links[1]).toContain('convenio_id = ?');
+    expect(mocks.queries.filter(q => q.sql.includes('recurso_id IS NULL')).map(q => q.params.at(-1))).toEqual([11, 22]);
     expect(mocks.commits).toBe(1); expect(mocks.rollbacks).toBe(0);
   });
   it('duas origens legítimas no mesmo convênio/código não são suprimidas', async () => {
@@ -120,7 +128,8 @@ describe('DEM-02: consumidor real preserva origem, convênio e multiplicidade', 
     mocks.rows = [source()]; mocks.resources = [{ id: 90, convenioId: 22, codigoProcedimento: 'A', status: 'enviado' }];
     expect((await finalization()).recursosCriados).toBe(1); expect(destinations()).toEqual([11]);
     const selection = mocks.sqls.find(s => s.includes('SELECT id, convenioId'))!;
-    expect(selection).toContain('convenioId IN (11)'); expect(selection).toContain("status <> 'cancelado'");
+    expect(selection).toContain('convenioId IN (?)'); expect(selection).toContain("status <> 'cancelado'");
+    expect(mocks.queries.find(q => q.sql === selection)?.params).toEqual(['SINTETICA', 7, 11]);
   });
   it('replay com vínculo explícito não duplica nem altera andamento', async () => {
     mocks.rows = [source(1, 11, { recursoId: 90 })];
@@ -130,7 +139,8 @@ describe('DEM-02: consumidor real preserva origem, convênio e multiplicidade', 
   it('legado 1:1 recebe vínculo sem recriar e com proteção de andamento', async () => {
     mocks.rows = [source()]; mocks.resources = [{ id: 90, convenioId: 11, codigoProcedimento: 'A', status: 'enviado' }];
     expect((await finalization()).recursosCriados).toBe(0); expect(inserts()).toEqual([]);
-    expect(writes()[0]).toContain('recurso_id = 90');
+    expect(writes()[0]).toContain('recurso_id = ?');
+    expect(mocks.queries.find(q => q.sql.includes('recurso_id IS NULL'))?.params).toEqual([90, 1, 7, 'SINTETICA', 11]);
     expect(writes()[0]).toContain("WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status");
   });
   it.each([

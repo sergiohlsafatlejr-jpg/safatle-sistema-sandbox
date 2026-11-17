@@ -6216,29 +6216,28 @@ export async function verificarGuiaFinalizadaECriarRecursos(params: {
   if (!params.guia?.trim() || !params.recebimentoIds?.length) return naoFinalizada;
   const origemIds = [...new Set(params.recebimentoIds.map(id => exigirIdPositivoDemonstrativo(id, "recebimentoId")))];
   if (params.convenioId !== undefined) exigirIdPositivoDemonstrativo(params.convenioId, "convenioId");
-  const guiaEsc = params.guia.replace(/\\/g, "\\\\").replace(/'/g, "''");
   const db = await getDb();
   if (!db) return naoFinalizada;
 
   // Serialização local por origens e atomicidade de INSERT + vínculo. Não é
   // uma constraint de unicidade distribuída nem reconciliação de dados legados.
   return db.transaction(async tx => {
-    const [rows] = await tx.execute(sql.raw(`
+    const [rows] = await tx.execute(sql`
       SELECT d.id, 'demo' as fonte, d.numero_guia as guia,
              d.codigo_item as codigoItem, d.descricao_item as descricaoItem,
              d.nome_beneficiario as paciente, d.convenio_id as convenioId,
              c.id as convenioCanonicoId, c.estabelecimentoId as convenioEstabelecimentoId,
              COALESCE(d.valor_glosa, 0) as valorGlosa, d.valor_recurso as valorRecurso,
              d.justificativa_recurso as justificativa,
-             CASE WHEN ${ACEITE_DEMONSTRATIVO_SQL('d')} THEN 1 ELSE 0 END as glosaAceita,
+             CASE WHEN (COALESCE(d.glosa_aceita, 0) = 1 OR COALESCE(d.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar')) THEN 1 ELSE 0 END as glosaAceita,
              d.codigo_glosa as codigoGlosa, d.erro_tiss as erroTiss, d.recurso_id as recursoId
       FROM demonstrativo d
       LEFT JOIN convenios c ON c.id = d.convenio_id
       WHERE d.estabelecimentoId = ${estabelecimentoId}
-        AND d.numero_guia = '${guiaEsc}' AND d.valor_glosa > 0
+        AND d.numero_guia = ${params.guia} AND d.valor_glosa > 0
       ORDER BY d.id
       FOR UPDATE
-    `));
+    `);
     const itens = rows as any[];
     if (!itens.length || !origemIds.every(id => itens.some(item => Number(item.id) === id))) return naoFinalizada;
 
@@ -6263,20 +6262,21 @@ export async function verificarGuiaFinalizadaECriarRecursos(params: {
       if (!aceito(item) && (typeof item.justificativa !== 'string' || !item.justificativa.trim())) return naoFinalizada;
     }
     const itensRecursados = itens.filter(item => !aceito(item));
-    if (!itensRecursados.length) return { finalizada: true, recursosCriados: 0 };
 
     const convIds = [...new Set(itens.map(item => item.convenioId))];
-    const [existentes] = await tx.execute(sql.raw(`
+    const [existentes] = await tx.execute(sql`
       SELECT id, convenioId, codigoProcedimento, status,
              (SELECT COUNT(*) FROM demonstrativo origem
-              WHERE origem.recurso_id = recursosGlosa.id AND origem.estabelecimentoId = ${estabelecimentoId}) as quantidadeOrigens,
+              WHERE origem.recurso_id = recursosGlosa.id) as quantidadeOrigens,
              (SELECT MIN(origem.id) FROM demonstrativo origem
-              WHERE origem.recurso_id = recursosGlosa.id AND origem.estabelecimentoId = ${estabelecimentoId}) as origemId
+              WHERE origem.recurso_id = recursosGlosa.id) as origemId
       FROM recursosGlosa
-      WHERE guiaNumero = '${guiaEsc}' AND estabelecimentoId = ${estabelecimentoId}
-        AND convenioId IN (${convIds.join(',')}) AND status <> 'cancelado'
+      WHERE guiaNumero = ${params.guia} AND estabelecimentoId = ${estabelecimentoId}
+        AND convenioId IN (${sql.join(convIds.map(id => sql`${id}`), sql`, `)}) AND status <> 'cancelado'
       ORDER BY id FOR UPDATE
-    `));
+    `);
+    // Os agregados internos contam TODOS os proprietários por FK imutável,
+    // sem retornar identidade/dados de outro hospital ao chamador.
     const recursos = existentes as any[];
     const porId = new Map(recursos.map(recurso => [Number(recurso.id), recurso]));
     const usados = new Set<number>();
@@ -6291,6 +6291,8 @@ export async function verificarGuiaFinalizadaECriarRecursos(params: {
       if (Number(recurso.quantidadeOrigens) !== 1 || Number(recurso.origemId) !== Number(item.id)) return naoFinalizada;
       usados.add(recursoId);
     }
+
+    if (!itensRecursados.length) return { finalizada: true, recursosCriados: 0 };
 
     const plano: Array<{ item: any; recursoId?: number }> = [];
     for (const [key, origens] of grupos) {
@@ -6319,7 +6321,6 @@ export async function verificarGuiaFinalizadaECriarRecursos(params: {
       if (!Number.isFinite(valorGlosado) || valorGlosado <= 0 || !Number.isFinite(valorRecurso) || valorRecurso < 0) return naoFinalizada;
     }
 
-    const escapar = (valor: unknown) => String(valor ?? '').replace(/\\/g, "\\\\").replace(/'/g, "''");
     let recursosCriados = 0;
     for (const entrada of plano) {
       const { item } = entrada;
@@ -6327,7 +6328,7 @@ export async function verificarGuiaFinalizadaECriarRecursos(params: {
       if (recursoId === undefined) {
         const valorGlosado = Number(item.valorGlosa) || 0;
         const valorRecurso = Number(item.valorRecurso) || valorGlosado;
-        const [result] = await tx.execute(sql.raw(`
+        const [result] = await tx.execute(sql`
           INSERT INTO recursosGlosa (
             convenioId, estabelecimentoId, userId,
             codigoProcedimento, descricaoProcedimento, guiaNumero, pacienteNome,
@@ -6335,26 +6336,26 @@ export async function verificarGuiaFinalizadaECriarRecursos(params: {
             status, prioridade, createdAt, updatedAt
           ) VALUES (
             ${item.convenioId}, ${estabelecimentoId}, ${userId},
-            '${escapar(item.codigoItem)}', '${escapar(item.descricaoItem)}', '${guiaEsc}', '${escapar(item.paciente)}',
-            ${valorRecurso}, ${valorGlosado}, '${escapar(item.erroTiss || item.codigoGlosa)}', '${escapar(item.justificativa)}',
+            ${item.codigoItem}, ${String(item.descricaoItem ?? '')}, ${params.guia}, ${String(item.paciente ?? '')},
+            ${valorRecurso}, ${valorGlosado}, ${String(item.erroTiss || item.codigoGlosa || '')}, ${item.justificativa},
             'pendente_envio', 'media', NOW(), NOW()
           )
-        `));
+        `);
         recursoId = Number((result as { insertId?: unknown }).insertId);
         if (!Number.isSafeInteger(recursoId) || recursoId <= 0) throw new Error("Identidade de recurso não confirmada; finalização revertida");
         recursosCriados++;
       }
-      const [vinculo] = await tx.execute(sql.raw(`
+      const [vinculo] = await tx.execute(sql`
         UPDATE demonstrativo
         SET recurso_status = CASE WHEN recurso_id IS NOT NULL THEN recurso_status
               WHEN recurso_status IN ('recurso_enviado', 'recurso_deferido', 'recurso_indeferido') THEN recurso_status
               ELSE 'recurso_criado' END,
             classificacao_glosa = 'recursar', recurso_id = ${recursoId}
         WHERE id = ${Number(item.id)} AND estabelecimentoId = ${estabelecimentoId}
-          AND numero_guia = '${guiaEsc}' AND convenio_id = ${item.convenioId}
+          AND numero_guia = ${params.guia} AND convenio_id = ${item.convenioId}
           AND recurso_id IS NULL
-      `));
-      if (Number((vinculo as { affectedRows?: unknown }).affectedRows) !== 1) {
+      `);
+      if ((vinculo as { affectedRows?: unknown }).affectedRows !== 1) {
         throw new Error("Vínculo de origem não confirmado; finalização revertida");
       }
     }
