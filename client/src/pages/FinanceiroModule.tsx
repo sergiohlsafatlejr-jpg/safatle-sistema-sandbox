@@ -56,7 +56,6 @@ interface BarraAcoesEmLoteProps {
   isExcluindo?: boolean;
   onLimpar: () => void;
   onDuplicar: () => void;
-  onDuplicarProximoMes: () => void;
   onExcluir: () => void;
 }
 
@@ -69,7 +68,6 @@ function BarraAcoesEmLote({
   isExcluindo,
   onLimpar,
   onDuplicar,
-  onDuplicarProximoMes,
   onExcluir,
 }: BarraAcoesEmLoteProps) {
   if (selectedCount === 0) return null;
@@ -80,7 +78,7 @@ function BarraAcoesEmLote({
       <div className="flex gap-2">
         <Button size="sm" variant="outline" className="h-7 text-xs" onClick={onLimpar} disabled={bloqueado}><X className="h-3 w-3 mr-1" /> Limpar</Button>
         <Button size="sm" variant="outline" className="h-7 text-xs text-violet-600 border-violet-300 hover:bg-violet-50" onClick={() => { if (confirm(`Duplicar ${selectedCount} ${itemLabel}?`)) onDuplicar(); }} disabled={bloqueado}><Copy className="h-3 w-3 mr-1" /> {isDuplicando ? "Duplicando..." : "Duplicar selecionados"}</Button>
-        <Button size="sm" variant="outline" className="h-7 text-xs text-blue-600 border-blue-300 hover:bg-blue-50" onClick={() => { if (confirm(`Duplicar ${selectedCount} ${itemLabel} para o próximo mês?`)) onDuplicarProximoMes(); }} disabled={bloqueado} title="Mantém a descrição original e avança o vencimento em 1 mês (ajustando para o último dia do mês quando necessário)"><Copy className="h-3 w-3 mr-1" /> {isDuplicandoProximoMes ? "Duplicando..." : "Duplicar p/ prox. mês"}</Button>
+        <Button size="sm" variant="outline" className="h-7 text-xs text-blue-600 border-blue-300 hover:bg-blue-50" disabled title="Avanço mensal indisponível: identidade durável de origem e competência ainda não implementada. Nada foi duplicado; não repita por outro caminho."><Copy className="h-3 w-3 mr-1" /> Mensal indisponível</Button>
         <Button size="sm" variant="destructive" className="h-7 text-xs" onClick={() => { if (confirm(`Excluir ${selectedCount} ${itemLabel}?`)) onExcluir(); }} disabled={bloqueado}><Trash2 className="h-3 w-3 mr-1" /> {isExcluindo ? "Excluindo..." : "Excluir selecionados"}</Button>
       </div>
     </div>
@@ -994,7 +992,6 @@ function ContasPagar() {
         isExcluindo={excluirEmLote.isPending}
         onLimpar={() => setSelectedIds(new Set())}
         onDuplicar={() => { if (estabelecimentoId) duplicarEmLote.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}
-        onDuplicarProximoMes={() => { if (estabelecimentoId) duplicarEmLote.mutate({ ids: Array.from(selectedIds), estabelecimentoId, avancarMeses: 1 }); }}
         onExcluir={() => { if (estabelecimentoId) excluirEmLote.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}
       />
       <div className="text-xs text-muted-foreground text-right">{items.length} registro(s) encontrado(s)</div>
@@ -1487,7 +1484,6 @@ function ContasReceber() {
         isExcluindo={excluirEmLoteRecebivel.isPending}
         onLimpar={() => setSelectedIds(new Set())}
         onDuplicar={() => { if (estabelecimentoId) duplicarEmLoteRecebivel.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}
-        onDuplicarProximoMes={() => { if (estabelecimentoId) duplicarEmLoteRecebivel.mutate({ ids: Array.from(selectedIds), estabelecimentoId, avancarMeses: 1 }); }}
         onExcluir={() => { if (estabelecimentoId) excluirEmLoteRecebivel.mutate({ ids: Array.from(selectedIds), estabelecimentoId }); }}
       />
       <div className="text-xs text-muted-foreground text-right">{items.length} registro(s) encontrado(s)</div>
