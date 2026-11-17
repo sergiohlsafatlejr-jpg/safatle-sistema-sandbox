@@ -45,6 +45,8 @@ const emitirTv = adminProcedure.use(async ({ ctx, next }) => {
 });
 
 export const fabricaPainelTvPublicoRouter = router({
+  // Contrato estrito: hospital único legado OU { escopo: "todos", competencia }.
+  // Emissão permanece admin; nenhum ID/lista de permissões vem do cliente em TODOS.
   emitirLink: emitirTv.input(emitirLinkPainelTvSchema).mutation(({ ctx, input }) =>
     emitirLinkPainelTvPublico(ctx.user, input)),
   // Mutation é intencional mesmo sendo somente SELECT: token somente no corpo POST.

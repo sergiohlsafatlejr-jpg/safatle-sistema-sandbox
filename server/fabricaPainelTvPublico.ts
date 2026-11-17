@@ -11,7 +11,7 @@ import {
   type UsuarioHospital,
 } from "./hospitalScope";
 
-const DOMINIO = "safatle:tv-public:v1";
+const DOMINIOS = { 1: "safatle:tv-public:v1", 2: "safatle:tv-public:v2" } as const;
 const VALIDADE_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_TOKEN = 1200;
 export const MENSAGEM_LINK_TV_INVALIDO = "Link da TV inválido ou expirado.";
@@ -19,21 +19,27 @@ const MENSAGEM_LIMITE = "Limite de consultas da TV excedido. Tente novamente em 
 
 const idSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const hospitalSchema = idSchema.refine(id => id !== ESTABELECIMENTO_CENTRAL_SAFATLE);
-export const emitirLinkPainelTvSchema = z.object({
+const competenciaSchema = z.string().regex(/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/);
+const hospitaisSchema = z.array(hospitalSchema).min(1).refine(ids => new Set(ids).size === ids.length);
+// Ramos estritos: TODOS nunca aceita IDs/permissões do cliente ou campos do ramo hospital.
+export const emitirLinkPainelTvSchema = z.union([z.object({
   hospitalEstabelecimentoId: hospitalSchema,
-  competencia: z.string().regex(/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/),
-}).strict();
+  competencia: competenciaSchema,
+}).strict(), z.object({ escopo: z.literal("todos"), competencia: competenciaSchema }).strict()]);
 export const consultarPainelTvSchema = z.object({ token: z.string().min(1).max(MAX_TOKEN) }).strict();
 
-const payloadSchema = z.object({
-  v: z.literal(1),
+const camposPayload = {
   issuerId: idSchema,
-  hospitalId: hospitalSchema,
-  competencia: emitirLinkPainelTvSchema.shape.competencia,
+  competencia: competenciaSchema,
   issuedAt: idSchema,
   expiresAt: idSchema,
   nonce: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
-}).strict();
+};
+const payloadSchema = z.discriminatedUnion("v", [
+  z.object({ v: z.literal(1), hospitalId: hospitalSchema, ...camposPayload }).strict(),
+  // Declara o conjunto dinâmico autorizado do emissor, não uma lista congelada na emissão.
+  z.object({ v: z.literal(2), escopo: z.literal("todos"), ...camposPayload }).strict(),
+]);
 type Payload = z.infer<typeof payloadSchema>;
 
 const contagemSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -43,7 +49,7 @@ const setorSchema = z.object({
   emAndamento: contagemSchema, devolvidasErro: contagemSchema,
 }).strict();
 const indicadoresSchema = z.object({
-  hospitalNome: z.string().min(1).max(255), competencia: emitirLinkPainelTvSchema.shape.competencia,
+  hospitalNome: z.string().min(1).max(255), competencia: competenciaSchema,
   updatedAt: idSchema, expiresAt: idSchema, totalContas: contagemSchema,
   valorTotal: z.number().finite(), totalFaturadas: contagemSchema, totalEnviadas: contagemSchema,
   metaContas: contagemSchema, metaValor: z.number().finite(), vencidas25d: contagemSchema,
@@ -58,31 +64,32 @@ export function erroLinkTvInvalido(): TRPCError {
 function erroLimite(): TRPCError {
   return new TRPCError({ code: "TOO_MANY_REQUESTS", message: MENSAGEM_LIMITE });
 }
-function chaveToken(): Buffer {
+function chaveToken(versao: Payload["v"]): Buffer {
   const secret = process.env.JWT_SECRET;
   if (typeof secret !== "string" || secret.trim().length < 32) throw erroLinkTvInvalido();
   // Separação de domínio na derivação SHA-256 e no AAD. Não há chave de fallback.
-  return createHash("sha256").update(DOMINIO).update("\0").update(secret).digest();
+  return createHash("sha256").update(DOMINIOS[versao]).update("\0").update(secret).digest();
 }
 function cifrar(payload: Payload, chave: Buffer): string {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", chave, iv);
-  cipher.setAAD(Buffer.from(DOMINIO, "utf8"));
+  cipher.setAAD(Buffer.from(DOMINIOS[payload.v], "utf8"));
   const corpo = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
-  return Buffer.concat([Buffer.from([1]), iv, cipher.getAuthTag(), corpo]).toString("base64url");
+  return Buffer.concat([Buffer.from([payload.v]), iv, cipher.getAuthTag(), corpo]).toString("base64url");
 }
 function verificarToken(token: unknown, agora: number): Payload {
   if (typeof token !== "string" || token.length > MAX_TOKEN || !/^[A-Za-z0-9_-]+$/.test(token)) {
     throw erroLinkTvInvalido();
   }
   const bytes = Buffer.from(token, "base64url");
-  if (bytes.length <= 29 || bytes[0] !== 1 || bytes.toString("base64url") !== token) throw erroLinkTvInvalido();
-  const decipher = createDecipheriv("aes-256-gcm", chaveToken(), bytes.subarray(1, 13));
-  decipher.setAAD(Buffer.from(DOMINIO, "utf8"));
+  const versao = bytes[0];
+  if (bytes.length <= 29 || (versao !== 1 && versao !== 2) || bytes.toString("base64url") !== token) throw erroLinkTvInvalido();
+  const decipher = createDecipheriv("aes-256-gcm", chaveToken(versao), bytes.subarray(1, 13));
+  decipher.setAAD(Buffer.from(DOMINIOS[versao], "utf8"));
   decipher.setAuthTag(bytes.subarray(13, 29));
   const texto = Buffer.concat([decipher.update(bytes.subarray(29)), decipher.final()]).toString("utf8");
   const payload = payloadSchema.parse(JSON.parse(texto));
-  if (!Number.isSafeInteger(agora) || payload.issuedAt > agora || payload.expiresAt <= agora
+  if (payload.v !== versao || !Number.isSafeInteger(agora) || payload.issuedAt > agora || payload.expiresAt <= agora
     || payload.expiresAt - payload.issuedAt !== VALIDADE_MS) throw erroLinkTvInvalido();
   return payload;
 }
@@ -118,9 +125,16 @@ async function autorizarHospital(usuario: UsuarioHospital, hospitalId: number): 
   hospitalSchema.parse(hospitalId);
   await exigirAcessoFabrica(usuario);
   await exigirHospitalProprietario(usuario, hospitalId, "visualizar");
-  const ids = await resolverHospitaisAutorizados(usuario, hospitalId, "visualizar");
+  const ids = hospitaisSchema.parse(await resolverHospitaisAutorizados(usuario, hospitalId, "visualizar"));
   // Mesmo um resolver defeituoso não pode ampliar o token para central/todos/outro hospital.
   if (ids.length !== 1 || ids[0] !== hospitalId) throw erroLinkTvInvalido();
+}
+
+async function autorizarTodos(usuario: UsuarioHospital): Promise<number[]> {
+  await exigirAcessoFabrica(usuario);
+  // IDs ATIVOS/autorizados atuais, derivados no servidor. Validar sem coerção,
+  // deduplicação ou remoção silenciosa de central caso o provider viole o contrato.
+  return hospitaisSchema.parse(await resolverHospitaisAutorizados(usuario, undefined, "visualizar"));
 }
 
 export async function emitirLinkPainelTvPublico(
@@ -132,11 +146,15 @@ export async function emitirLinkPainelTvPublico(
   }
   try {
     const validado = emitirLinkPainelTvSchema.parse(input);
-    const chave = chaveToken();
-    await autorizarHospital({ id: usuario.id, role: "admin" }, validado.hospitalEstabelecimentoId);
+    const todos = "escopo" in validado;
+    const chave = chaveToken(todos ? 2 : 1);
+    const emissor = { id: usuario.id, role: "admin" };
+    if (todos) await autorizarTodos(emissor);
+    else await autorizarHospital(emissor, validado.hospitalEstabelecimentoId);
     const issuedAt = Date.now();
     const payload = payloadSchema.parse({
-      v: 1, issuerId: usuario.id, hospitalId: validado.hospitalEstabelecimentoId,
+      ...(todos ? { v: 2, escopo: "todos" } : { v: 1, hospitalId: validado.hospitalEstabelecimentoId }),
+      issuerId: usuario.id,
       competencia: validado.competencia, issuedAt, expiresAt: issuedAt + VALIDADE_MS,
       nonce: randomBytes(16).toString("base64url"),
     });
@@ -209,15 +227,33 @@ export async function consultarIndicadoresPainelTvPublico(input: z.infer<typeof 
     // Leitura mínima de identidade: não selecionar nomes/e-mails/passwords do emissor.
     const issuer = unica(await db.execute(sql`SELECT id, role FROM users WHERE id = ${payload.issuerId} LIMIT 1`));
     if (issuer.id !== payload.issuerId || issuer.role !== "admin") throw erroLinkTvInvalido();
-    await autorizarHospital({ id: payload.issuerId, role: "admin" }, payload.hospitalId);
-    const hospital = unica(await db.execute(sql`SELECT nome FROM estabelecimentos
-      WHERE id = ${payload.hospitalId} AND ativo = 'sim' LIMIT 1`));
-    if (typeof hospital.nome !== "string" || !hospital.nome.trim() || hospital.nome.length > 255) throw erroLinkTvInvalido();
+    const emissor = { id: payload.issuerId, role: "admin" };
+    let hospitalNome: string;
+    let filtroHospital: SQL;
+    let filtroMeta: SQL;
+    if (payload.v === 2) {
+      const ids = await autorizarTodos(emissor);
+      const parametros = sql.join(ids.map(id => sql`${id}`), sql`, `);
+      filtroHospital = sql`fc.hospital_estabelecimento_id IN (${parametros})`;
+      // Relatórios autenticados permitem ao admin metas globais NULL. Central é
+      // acesso ao workspace, não hospital/meta global; não ampliar para esse ID.
+      // A consulta separada inclui cada meta específica/global uma única vez.
+      filtroMeta = sql`(m.hospital_estabelecimento_id IN (${parametros}) OR m.hospital_estabelecimento_id IS NULL)`;
+      hospitalNome = "Todos os Hospitais";
+    } else {
+      await autorizarHospital(emissor, payload.hospitalId);
+      const hospital = unica(await db.execute(sql`SELECT nome FROM estabelecimentos
+        WHERE id = ${payload.hospitalId} AND ativo = 'sim' LIMIT 1`));
+      if (typeof hospital.nome !== "string" || !hospital.nome.trim() || hospital.nome.length > 255) throw erroLinkTvInvalido();
+      hospitalNome = hospital.nome;
+      filtroHospital = sql`fc.hospital_estabelecimento_id = ${payload.hospitalId}`;
+      filtroMeta = sql`m.hospital_estabelecimento_id = ${payload.hospitalId}`;
+    }
 
     const periodo = intervaloCompetencia(payload.competencia);
     const recebidoValido = dataValida(sql`fc.data_recebimento_safatle`);
     const altaValida = dataValida(sql`fc.data_alta`);
-    const filtro = sql`fc.hospital_estabelecimento_id = ${payload.hospitalId}
+    const filtro = sql`${filtroHospital}
       AND fc.data_recebimento_safatle >= ${periodo.inicio}
       AND fc.data_recebimento_safatle <= ${periodo.fim}`;
     // Sem join com metas/histórico: cada conta contribui exatamente uma vez.
@@ -252,7 +288,7 @@ export async function consultarIndicadoresPainelTvPublico(input: z.infer<typeof 
       COALESCE(SUM(m.meta_quantidade_contas), 0) AS metaContas,
       COALESCE(SUM(m.meta_valor_faturado), 0) AS metaValor
       FROM fabrica_metas m
-      WHERE m.hospital_estabelecimento_id = ${payload.hospitalId} AND m.competencia = ${payload.competencia}`));
+      WHERE ${filtroMeta} AND m.competencia = ${payload.competencia}`));
     const mapa = new Map<string, Linha>();
     for (const grupo of grupos) {
       if (typeof grupo.id !== "string" || !SETORES.some(setor => setor.id === grupo.id) || mapa.has(grupo.id)) throw erroLinkTvInvalido();
@@ -273,7 +309,7 @@ export async function consultarIndicadoresPainelTvPublico(input: z.infer<typeof 
     const updatedAt = Date.now();
     if (updatedAt >= payload.expiresAt) throw erroLinkTvInvalido();
     return indicadoresSchema.parse({
-      hospitalNome: hospital.nome, competencia: payload.competencia, updatedAt, expiresAt: payload.expiresAt,
+      hospitalNome, competencia: payload.competencia, updatedAt, expiresAt: payload.expiresAt,
       totalContas: numero(totais.totalContas, true), valorTotal: numero(totais.valorTotal),
       totalFaturadas: numero(totais.totalFaturadas, true), totalEnviadas: numero(totais.totalEnviadas, true),
       metaContas: numero(metas.metaContas, true), metaValor: numero(metas.metaValor),

@@ -312,11 +312,11 @@ export default function FabricaPainelTvModal({
             variant="outline"
             disabled={!escopoPublico}
             onClick={() => setLinkDialogOpen(true)}
-            title={escopoPublico ? "Compartilhar apenas indicadores agregados deste hospital" : "Selecione um hospital nos filtros dos relatórios"}
+            title={escopoPublico ? "Compartilhar apenas indicadores consolidados do escopo autorizado" : "Selecione um escopo e uma competência válidos nos filtros dos relatórios"}
             className="h-8 gap-1.5 bg-blue-950/60 border-blue-700 text-blue-200 hover:bg-blue-900/60 text-xs"
           >
             <Tv className="h-3.5 w-3.5" />
-            {escopoPublico ? "Link TV sem login" : "Selecione um hospital"}
+            Link TV sem login
           </Button>}
           <PainelTvLinkDialog
             open={linkDialogOpen && open}
