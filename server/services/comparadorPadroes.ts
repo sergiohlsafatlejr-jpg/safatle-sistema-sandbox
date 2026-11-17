@@ -715,11 +715,11 @@ async function compararItensComPadroesInterno({
       const { itemTabela, origemCodigo } = matchTabela;
       const valorTabela = Number(itemTabela.valor);
 
-      if (valorTabela > 0 && valorUnitario > 0) {
+      if (Number.isFinite(valorTabela) && valorTabela >= 0 && valorUnitario > 0) {
         const diffUnitario = Number((valorUnitario - valorTabela).toFixed(4));
         const absDiffUnitario = Math.abs(diffUnitario);
 
-        if (absDiffUnitario > TOLERANCIA_PRECO_TABELA + 1e-6) {
+        if (valorTabela === 0 || absDiffUnitario > TOLERANCIA_PRECO_TABELA + 1e-6) {
           const valorTotalCobrado = valorTotal > 0 ? valorTotal : valorUnitario * qtdEfetiva;
           const valorTotalEsperado = valorTabela * qtdEfetiva;
           const diffTotal = Number((valorTotalCobrado - valorTotalEsperado).toFixed(2));
@@ -730,17 +730,20 @@ async function compararItensComPadroesInterno({
                 ? `De-Para ${itemTabela.codigo}`
                 : `Cód. ${itemTabela.codigo}`;
 
-          if (diffUnitario > 0) {
-            const percentAcima = ((diffUnitario / valorTabela) * 100).toFixed(1);
+          if (diffUnitario > 0 || valorTabela === 0) {
+            // Zero vigente é preço válido; cobrança positiva diverge sem divisão por zero.
+            const comparacaoAcima = valorTabela === 0
+              ? "é uma cobrança positiva diante de preço contratado zero"
+              : `está ${((diffUnitario / valorTabela) * 100).toFixed(1)}% acima da Tabela de Preços`;
             const severidade =
-              diffUnitario / valorTabela > 0.2 || Math.abs(diffTotal) >= 100
+              valorTabela === 0 || diffUnitario / valorTabela > 0.2 || Math.abs(diffTotal) >= 100
                 ? "critico"
                 : "alerta";
 
             divergencias.push({
               tipo: "PRECO",
               severidade,
-              mensagem: `Valor unitário cobrado (R$ ${valorUnitario.toFixed(2)}) está ${percentAcima}% acima da Tabela de Preços (R$ ${valorTabela.toFixed(2)} | Dif. unit.: +R$ ${diffUnitario.toFixed(2)} | Dif. total: +R$ ${diffTotal.toFixed(2)}) [${origemLabel}]${setorItem ? ` [Setor: ${setorItem}]` : ""}`,
+              mensagem: `Valor unitário cobrado (R$ ${valorUnitario.toFixed(2)}) ${comparacaoAcima} (R$ ${valorTabela.toFixed(2)} | Dif. unit.: +R$ ${diffUnitario.toFixed(2)} | Dif. total: +R$ ${diffTotal.toFixed(2)}) [${origemLabel}]${setorItem ? ` [Setor: ${setorItem}]` : ""}`,
               campo: "valorUnitario",
               valorCobrado: valorUnitario.toFixed(2),
               valorEsperado: valorTabela.toFixed(2),

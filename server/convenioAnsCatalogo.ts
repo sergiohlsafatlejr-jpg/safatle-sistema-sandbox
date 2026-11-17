@@ -1,7 +1,7 @@
 /**
- * Catálogo canônico de Registro ANS -> nomes/aliases normalizados das principais operadoras.
- * Utilizado exclusivamente como fallback quando o cadastro do convênio ou credencial ainda
- * não possui `registro_ans` preenchido no banco.
+ * Catálogo descritivo de Registro ANS -> nomes/aliases normalizados.
+ * Marca/alias não comprova identidade: seleção de convênio exige ANS cadastral
+ * ou credencial confirmatória no escopo do hospital. Não usar como fallback de identidade.
  */
 export const MAPA_REGISTRO_ANS_OPERADORAS: Readonly<Record<string, readonly string[]>> = {
   "382876": ["UNIMED GOIANIA", "UNIMED"],

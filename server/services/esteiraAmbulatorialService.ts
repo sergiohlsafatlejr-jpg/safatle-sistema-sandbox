@@ -395,14 +395,14 @@ export async function validarGuiaAmbulatorial(
     })[0] : undefined;
     const precoContratado = precoSelecionado ? { ...precoSelecionado, valor: Number(precoSelecionado.valor) } : undefined;
 
-    if (precoContratado && precoContratado.valor > 0) {
+    if (precoContratado && Number.isFinite(precoContratado.valor) && precoContratado.valor >= 0) {
       const qtd = Number(proc.quantidade) || 1;
       const vuXml =
         Number(proc.valorUnitario) ||
         (Number(proc.valorTotal) ? Number(proc.valorTotal) / qtd : 0);
       const diffUnitario = Math.abs(vuXml - precoContratado.valor);
 
-      if (vuXml > 0 && diffUnitario > 0.05) {
+      if (vuXml > 0 && (precoContratado.valor === 0 || diffUnitario > 0.05)) {
         const impacto = Math.abs((vuXml - precoContratado.valor) * qtd);
         codigosComErroPrecoTabela.add(codBruto);
         codigosComErroPrecoTabela.add(codNorm);

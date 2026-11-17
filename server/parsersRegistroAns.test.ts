@@ -38,4 +38,27 @@ describe("parsers - fallback registroANS e cabecalhoConsulta", () => {
     expect(result.procedimentos[0].registroANS).toBe("382876");
     expect(result.procedimentos[0].guiaNumero).toBe("CONS-600");
   });
+
+  it.each([false, true])("preserva e rejeita ANS conflitante mesmo em guia sem itens (%s)", async semItens => {
+    const xml = `<mensagemTISS><cabecalho><destino><registroANS>777777</registroANS></destino></cabecalho>
+      <prestadorParaOperadora><loteGuias><guiasTISS><guiaConsulta>
+        <cabecalhoConsulta><registroANS>888888</registroANS><numeroGuiaPrestador>SYN</numeroGuiaPrestador></cabecalhoConsulta>
+        ${semItens ? "" : "<dadosAtendimento><procedimento><codigoProcedimento>10101012</codigoProcedimento><valorProcedimento>20.00</valorProcedimento></procedimento></dadosAtendimento>"}
+      </guiaConsulta></guiasTISS></loteGuias></prestadorParaOperadora></mensagemTISS>`;
+    const result = await parseXML(xml);
+    expect(result.success).toBe(false);
+    expect(result.registrosANS).toEqual(["777777", "888888"]);
+    expect(result.rawData).toBeDefined();
+    expect(result.error).toBe("O XML contém registros ANS conflitantes no cabeçalho ou nas guias.");
+    expect(result.procedimentos).toHaveLength(semItens ? 0 : 1);
+  });
+
+  it("não confunde representação equivalente de ANS com conflito", async () => {
+    const result = await parseXML(`<mensagemTISS><cabecalho><registroANS>005711</registroANS></cabecalho>
+      <prestadorParaOperadora><loteGuias><guiasTISS><guiaConsulta>
+        <cabecalhoConsulta><registroANS>5711</registroANS></cabecalhoConsulta>
+      </guiaConsulta></guiasTISS></loteGuias></prestadorParaOperadora></mensagemTISS>`);
+    expect(result.success).toBe(true);
+    expect(result.registrosANS).toEqual(["005711", "5711"]);
+  });
 });

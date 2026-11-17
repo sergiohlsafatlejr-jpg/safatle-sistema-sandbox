@@ -47,6 +47,9 @@ import {
   convenios,
   credenciaisPortais,
   fabricaContas,
+  contasConvenioItens,
+  contasConvenioResumo,
+  faturamentoTiss,
   itensRegraNegocio,
   regrasNegocio,
   tabelasPreco,
@@ -207,32 +210,27 @@ describe("Esteira Ambulatorial — Detecção automática de convênio por Regis
     scope.autorizarLoteHospitalar.mockResolvedValue(undefined);
   });
 
-  it("identifica Unimed automaticamente pelo ANS 382876 mesmo quando registro_ans está nulo no cadastro", async () => {
-    criarMockDb([
+  it("recusa alias genérico sem ANS cadastral ou credencial confirmatória", async () => {
+    const db = criarMockDb([
       { id: 1, nome: "Unimed", codigo: "001", registroAns: null, estabelecimentoId: null, ativo: "sim" },
       { id: 30001, nome: "Ipasgo ", codigo: "002", registroAns: null, estabelecimentoId: null, ativo: "sim" },
       { id: 60003, nome: "Bradesco", codigo: "005", registroAns: null, estabelecimentoId: null, ativo: "sim" },
       { id: 60007, nome: "Saude Caixa", codigo: "009", registroAns: null, estabelecimentoId: null, ativo: "sim" },
     ]);
 
-    const res = await caller().importarLoteAmbulatorialXml({
+    await expect(caller().importarLoteAmbulatorialXml({
       hospitalEstabelecimentoId: 4,
       convenioId: null,
       convenioNome: null,
-      nomeArquivo: "lote-unimed-382876.xml",
+      nomeArquivo: "lote-alias-sintetico.xml",
       conteudoBase64: Buffer.from(criarXmlSadt("382876"), "utf8").toString("base64"),
       enviarDiretoSeConforme: true,
-    });
-
-    expect(res.sucesso).toBe(true);
-    expect(res.convenioId).toBe(1);
-    expect(res.convenioNome).toBe("Unimed");
-    expect(res.numeroLote).toBe("62914");
-    expect(res.totalGuias).toBe(1);
+    })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(db.insert).not.toHaveBeenCalled();
   });
 
-  it("identifica operadora por expressão composta quando não há match exato de nome e registro_ans é nulo", async () => {
-    criarMockDb([
+  it("recusa expressão composta de marca sem identidade confirmatória", async () => {
+    const db = criarMockDb([
       {
         id: 21,
         nome: "Unimed Goiânia Cooperativa",
@@ -251,18 +249,15 @@ describe("Esteira Ambulatorial — Detecção automática de convênio por Regis
       },
     ]);
 
-    const res = await caller().importarLoteAmbulatorialXml({
+    await expect(caller().importarLoteAmbulatorialXml({
       hospitalEstabelecimentoId: 4,
       convenioId: null,
       convenioNome: null,
-      nomeArquivo: "lote-unimed-composta.xml",
+      nomeArquivo: "lote-expressao-sintetico.xml",
       conteudoBase64: Buffer.from(criarXmlSadt("382876"), "utf8").toString("base64"),
       enviarDiretoSeConforme: false,
-    });
-
-    expect(res.sucesso).toBe(true);
-    expect(res.convenioId).toBe(21);
-    expect(res.convenioNome).toBe("Unimed Goiânia Cooperativa");
+    })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(db.insert).not.toHaveBeenCalled();
   });
 
   it("identifica operadora pelo registroAns cadastrado em credenciais_portais quando convenios.registroAns é nulo", async () => {
@@ -298,8 +293,8 @@ describe("Esteira Ambulatorial — Detecção automática de convênio por Regis
 
   it("bloqueia quando há dois convênios elegíveis equivalentes sem desempate (falha fechada)", async () => {
     criarMockDb([
-      { id: 10, nome: "UNIMED ANAPOLIS", codigo: "010", registroAns: null, estabelecimentoId: 4, ativo: "sim" },
-      { id: 11, nome: "UNIMED CATALAO", codigo: "011", registroAns: null, estabelecimentoId: 4, ativo: "sim" },
+      { id: 10, nome: "OPERADORA SINTETICA A", codigo: "010", registroAns: "382876", estabelecimentoId: 4, ativo: "sim" },
+      { id: 11, nome: "OPERADORA SINTETICA B", codigo: "011", registroAns: "382876", estabelecimentoId: 4, ativo: "sim" },
     ]);
 
     await expect(
@@ -353,9 +348,9 @@ describe("Esteira Ambulatorial — Detecção automática de convênio por Regis
     ).rejects.toThrow(TRPCError);
   });
 
-  it("conclui validação ambulatorial quando tabelasPreco ainda não tem colunas opcionais procedimentoFonte/porte", async () => {
+  it("falha fechado para procedimentos quando a fonte de preço não está disponível", async () => {
     const db = criarMockDb(
-      [{ id: 1, nome: "Unimed", codigo: "001", registroAns: null, estabelecimentoId: null, ativo: "sim" }],
+      [{ id: 1, nome: "Unimed", codigo: "001", registroAns: "382876", estabelecimentoId: null, ativo: "sim" }],
       [],
       [
         {
@@ -395,23 +390,27 @@ describe("Esteira Ambulatorial — Detecção automática de convênio por Regis
       };
     }) as any;
 
-    const res = await caller().importarLoteAmbulatorialXml({
+    await expect(caller().importarLoteAmbulatorialXml({
       hospitalEstabelecimentoId: 4,
       convenioId: 1,
       convenioNome: "Unimed",
-      nomeArquivo: "lote-sem-0125.xml",
+      nomeArquivo: "lote-sem-fonte-sintetico.xml",
       conteudoBase64: Buffer.from(criarXmlSadt("382876"), "utf8").toString("base64"),
       enviarDiretoSeConforme: true,
+    })).rejects.toMatchObject({
+      code: "INTERNAL_SERVER_ERROR",
+      message: "Não foi possível concluir a validação ambulatorial. Nenhuma guia foi liberada.",
     });
-
-    expect(res.sucesso).toBe(true);
-    expect(res.guiasConformes).toBe(1);
-    expect(res.guiasDivergentes).toBe(0);
+    // Cofre/arquivo é fronteira simulada; nenhuma conta, item TISS ou liberação deve ser escrita.
+    for (const tabela of [fabricaContas, contasConvenioItens, contasConvenioResumo, faturamentoTiss]) {
+      expect(db.insert).not.toHaveBeenCalledWith(tabela);
+      expect(db.update).not.toHaveBeenCalledWith(tabela);
+    }
   });
 
   it("falha fechado quando tabelasPreco apresenta erro de coluna obrigatória ou de conexão", async () => {
     const db = criarMockDb([
-      { id: 1, nome: "Unimed", codigo: "001", registroAns: null, estabelecimentoId: null, ativo: "sim" },
+      { id: 1, nome: "Unimed", codigo: "001", registroAns: "382876", estabelecimentoId: null, ativo: "sim" },
     ]);
 
     const originalSelect = db.select;

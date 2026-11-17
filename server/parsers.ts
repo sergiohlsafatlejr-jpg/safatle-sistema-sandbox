@@ -1,5 +1,6 @@
 import * as xml2js from "xml2js";
 import * as XLSX from "xlsx";
+import { registrosAnsEquivalentes } from "./convenioAnsCatalogo";
 // pdf-parse will be dynamically imported due to ESM compatibility issues
 import { traduzirMotivoGlosa } from "../shared/glossaryGlosas";
 
@@ -34,6 +35,8 @@ export interface ParseResult {
   success: boolean;
   procedimentos: ParsedProcedimento[];
   rawData?: unknown;
+  /** Evidências ANS do documento, inclusive cabeçalho e guias; nunca perder conflitos pela precedência. */
+  registrosANS?: string[];
   error?: string;
 }
 
@@ -248,10 +251,14 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
       }
     }
     
+    const registrosANS = extractRegistrosAnsXml(result);
+    const conflitoAns = registrosANS.some(ans => !registrosAnsEquivalentes(ans, registrosANS[0]));
     return {
-      success: true,
+      success: !conflitoAns,
       procedimentos,
       rawData: result,
+      registrosANS,
+      ...(conflitoAns ? { error: "O XML contém registros ANS conflitantes no cabeçalho ou nas guias." } : {}),
     };
   } catch (error) {
     return {
@@ -865,6 +872,26 @@ function findKeyCaseInsensitive(
     if (stripXmlNamespace(k) === targetLower) return v;
   }
   return undefined;
+}
+
+/** Preserva todos os registros explícitos antes de qualquer fallback por guia/cabeçalho. */
+function extractRegistrosAnsXml(obj: unknown): string[] {
+  const registros: string[] = [];
+  function visitar(node: unknown): void {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) { node.forEach(visitar); return; }
+    for (const [chave, valor] of Object.entries(node as Record<string, unknown>)) {
+      if (chave === "$") continue;
+      if (stripXmlNamespace(chave) === "registroans") {
+        for (const item of Array.isArray(valor) ? valor : [valor]) {
+          const ans = getTextValue(item)?.trim();
+          if (ans && !registros.includes(ans)) registros.push(ans);
+        }
+      } else visitar(valor);
+    }
+  }
+  visitar(obj);
+  return registros;
 }
 
 function extractRegistroAnsHeader(obj: unknown): string | undefined {

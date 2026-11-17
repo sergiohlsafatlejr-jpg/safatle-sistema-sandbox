@@ -146,6 +146,47 @@ export function erroColunaOpcionalTabelaPrecoAusente(err: unknown): boolean {
   return false;
 }
 
+/** Retira somente a coluna opcional comprovadamente ausente, preservando os demais metadados. */
+async function consultarComMetadadosDisponiveis(
+  consultar: (campos: Record<string, any>) => Promise<any[]>,
+): Promise<LinhaTabelaPrecoConvenio[]> {
+  const campos: Record<string, any> = {
+    id: tabelasPreco.id, convenioId: tabelasPreco.convenioId,
+    estabelecimentoId: tabelasPreco.estabelecimentoId, tipo: tabelasPreco.tipo,
+    procedimentoFonte: tabelasPreco.procedimentoFonte, porte: tabelasPreco.porte,
+    codigo: tabelasPreco.codigo, nome: tabelasPreco.nome, valor: tabelasPreco.valor,
+    vigenciaInicio: tabelasPreco.vigenciaInicio, ativo: tabelasPreco.ativo,
+  };
+  for (;;) {
+    let rows: any[];
+    try {
+      rows = await consultar(campos);
+    } catch (err) {
+      let atual: unknown = err;
+      let ausente: string | undefined;
+      for (let i = 0; i < 4 && atual && typeof atual === "object"; i++) {
+        const e = atual as { message?: unknown; sqlMessage?: unknown; cause?: unknown };
+        const match = String(e.sqlMessage || e.message || "").match(/Unknown column ['`](?:[a-zA-Z_]+\.)?(procedimentoFonte|porte)['`]/i);
+        if (match && erroColunaOpcionalTabelaPrecoAusente(atual)) {
+          ausente = match[1].toLowerCase() === "porte" ? "porte" : "procedimentoFonte";
+          break;
+        }
+        atual = e.cause;
+      }
+      // Repetição da mesma ausência, coluna obrigatória e conexão nunca viram compatibilidade.
+      if (!ausente || !(ausente in campos)) throw err;
+      delete campos[ausente];
+      continue;
+    }
+    if (!Array.isArray(rows)) throw new Error("precos_indisponiveis");
+    if (!("procedimentoFonte" in campos) && rows.some(row => row.tipo === "procedimentos")) {
+      // Sem fonte não é possível distinguir preço unitário de porte: requer schema/integração próprios.
+      throw new Error("fonte_preco_procedimento_indisponivel");
+    }
+    return rows.map(row => ({ ...row, procedimentoFonte: row.procedimentoFonte ?? null, porte: row.porte ?? null }));
+  }
+}
+
 export async function consultarTabelaPrecosAtivaPorConvenio(
   db: any,
   params: { convenioId: number; estabelecimentoId: number },
@@ -153,53 +194,9 @@ export async function consultarTabelaPrecosAtivaPorConvenio(
   const condicao = and(
     eq(tabelasPreco.convenioId, params.convenioId),
     eq(tabelasPreco.ativo, "sim"),
-    or(
-      eq(tabelasPreco.estabelecimentoId, params.estabelecimentoId),
-      isNull(tabelasPreco.estabelecimentoId),
-    ),
+    or(eq(tabelasPreco.estabelecimentoId, params.estabelecimentoId), isNull(tabelasPreco.estabelecimentoId)),
   );
-  try {
-    const rows = await db
-      .select({
-        id: tabelasPreco.id,
-        convenioId: tabelasPreco.convenioId,
-        estabelecimentoId: tabelasPreco.estabelecimentoId,
-        tipo: tabelasPreco.tipo,
-        procedimentoFonte: tabelasPreco.procedimentoFonte,
-        codigo: tabelasPreco.codigo,
-        nome: tabelasPreco.nome,
-        valor: tabelasPreco.valor,
-        vigenciaInicio: tabelasPreco.vigenciaInicio,
-        ativo: tabelasPreco.ativo,
-        porte: tabelasPreco.porte,
-      })
-      .from(tabelasPreco)
-      .where(condicao);
-    if (!Array.isArray(rows)) throw new Error("precos_indisponiveis");
-    return rows;
-  } catch (err) {
-    if (!erroColunaOpcionalTabelaPrecoAusente(err)) throw err;
-    const rows = await db
-      .select({
-        id: tabelasPreco.id,
-        convenioId: tabelasPreco.convenioId,
-        estabelecimentoId: tabelasPreco.estabelecimentoId,
-        tipo: tabelasPreco.tipo,
-        codigo: tabelasPreco.codigo,
-        nome: tabelasPreco.nome,
-        valor: tabelasPreco.valor,
-        vigenciaInicio: tabelasPreco.vigenciaInicio,
-        ativo: tabelasPreco.ativo,
-      })
-      .from(tabelasPreco)
-      .where(condicao);
-    if (!Array.isArray(rows)) throw new Error("precos_indisponiveis");
-    return rows.map((row: any) => ({
-      ...row,
-      procedimentoFonte: row?.procedimentoFonte ?? null,
-      porte: row?.porte ?? null,
-    }));
-  }
+  return consultarComMetadadosDisponiveis(campos => db.select(campos).from(tabelasPreco).where(condicao));
 }
 
 export async function buscarPrecosAplicaveis(
@@ -231,38 +228,14 @@ export async function buscarPrecosAplicaveis(
     desc(tabelasPreco.vigenciaInicio),
     desc(tabelasPreco.id),
   ];
-  let precos: PrecoAplicavel[];
-  try {
-    precos = await db.select({
-      id: tabelasPreco.id,
-      convenioId: tabelasPreco.convenioId,
-      estabelecimentoId: tabelasPreco.estabelecimentoId,
-      codigo: tabelasPreco.codigo,
-      nome: tabelasPreco.nome,
-      valor: tabelasPreco.valor,
-      tipo: tabelasPreco.tipo,
-      procedimentoFonte: tabelasPreco.procedimentoFonte,
-      porte: tabelasPreco.porte,
-      vigenciaInicio: tabelasPreco.vigenciaInicio,
-      ativo: tabelasPreco.ativo,
-    }).from(tabelasPreco).innerJoin(convenios, eq(convenios.id, tabelasPreco.convenioId)).where(condicao).orderBy(...ordenacao);
-  } catch (err) {
-    if (!erroColunaOpcionalTabelaPrecoAusente(err)) throw err;
-    const baseRows = await db.select({
-      id: tabelasPreco.id,
-      convenioId: tabelasPreco.convenioId,
-      estabelecimentoId: tabelasPreco.estabelecimentoId,
-      codigo: tabelasPreco.codigo,
-      nome: tabelasPreco.nome,
-      valor: tabelasPreco.valor,
-      tipo: tabelasPreco.tipo,
-      vigenciaInicio: tabelasPreco.vigenciaInicio,
-      ativo: tabelasPreco.ativo,
-    }).from(tabelasPreco).innerJoin(convenios, eq(convenios.id, tabelasPreco.convenioId)).where(condicao).orderBy(...ordenacao);
-    precos = baseRows.map((row: any) => ({ ...row, procedimentoFonte: row?.procedimentoFonte ?? null, porte: row?.porte ?? null }));
-  }
+  const precos = await consultarComMetadadosDisponiveis(campos =>
+    db.select(campos).from(tabelasPreco).innerJoin(convenios, eq(convenios.id, tabelasPreco.convenioId)).where(condicao).orderBy(...ordenacao)
+  );
   // Nenhum LIMIT antes da seleção: versões repetidas não podem ocultar códigos.
-  return selecionarPrecosAplicaveis(precos, params);
+  return selecionarPrecosAplicaveis(precos.map(preco => {
+    const inicioIso = normalizarDataExecucao(preco.vigenciaInicio);
+    return { ...preco, vigenciaInicio: inicioIso ? new Date(`${inicioIso}T00:00:00.000Z`) : new Date(NaN) };
+  }), params);
 }
 
 export type ItemParaPreco = {
