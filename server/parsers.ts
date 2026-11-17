@@ -31,12 +31,23 @@ export interface ParsedProcedimento {
   codigoPrestadorOperadora?: string; // Código do prestador na operadora (CNPJ do hospital etc)
 }
 
+/** Cabeçalhos TISS independentes dos itens: guias vazias também participam do preflight. */
+export interface ParsedGuia {
+  guiaNumero?: string;
+  numeroGuiaOperadora?: string;
+  sequencialTransacao?: string;
+  registroANS?: string;
+  itensSemCodigo: number;
+}
+
 export interface ParseResult {
   success: boolean;
   procedimentos: ParsedProcedimento[];
   rawData?: unknown;
   /** Evidências ANS do documento, inclusive cabeçalho e guias; nunca perder conflitos pela precedência. */
   registrosANS?: string[];
+  /** Uma entrada por guia TISS descoberta, sem deduplicar nem criar itens artificiais. */
+  guias?: ParsedGuia[];
   error?: string;
 }
 
@@ -141,6 +152,7 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
     const result = await parser.parseStringPromise(xmlString);
     
     const procedimentos: ParsedProcedimento[] = [];
+    const guias: ParsedGuia[] = [];
     
     // Extrair número do lote e dados do prestador do cabeçalho TISS
     let numeroLote = extractNumeroLote(result);
@@ -208,11 +220,19 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
             const pacienteNome = extractPacienteNome(guia);
             const codigoPrestadorExecutante = extractCodigoPrestadorExecutante(guia);
             const { registroANS, senha, numeroGuiaOperadora } = extractDadosGuia(guia);
+            const metadadosGuia: ParsedGuia = {
+              guiaNumero,
+              numeroGuiaOperadora,
+              sequencialTransacao,
+              registroANS: registroANS || registroAnsHeader,
+              itensSemCodigo: 0,
+            };
+            guias.push(metadadosGuia);
             
             // Guia, sequencial, senha e identificação da operadora permanecem somente nos dados autorizados.
             
             // Extract procedimentos executados
-            const procedimentosExecutados = extractProcedimentosExecutados(guia);
+            const procedimentosExecutados = extractProcedimentosExecutados(guia, metadadosGuia);
             for (const proc of procedimentosExecutados) {
               procedimentos.push({
                 ...proc,
@@ -230,7 +250,7 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
             }
             
             // Extract outras despesas (servicosExecutados)
-            const outrasDespesas = extractOutrasDespesas(guia);
+            const outrasDespesas = extractOutrasDespesas(guia, metadadosGuia);
             for (const proc of outrasDespesas) {
               procedimentos.push({
                 ...proc,
@@ -258,6 +278,7 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
       procedimentos,
       rawData: result,
       registrosANS,
+      guias,
       ...(conflitoAns ? { error: "O XML contém registros ANS conflitantes no cabeçalho ou nas guias." } : {}),
     };
   } catch (error) {
@@ -1008,7 +1029,7 @@ function extractProfissionalDaGuia(record: Record<string, unknown>): {
   };
 }
 
-function extractProcedimentosExecutados(guia: unknown): ParsedProcedimento[] {
+function extractProcedimentosExecutados(guia: unknown, controle?: Pick<ParsedGuia, "itensSemCodigo">): ParsedProcedimento[] {
   if (!guia || typeof guia !== "object") return [];
   const recordGuia = guia as Record<string, unknown>;
   const profGuia = extractProfissionalDaGuia(recordGuia);
@@ -1044,6 +1065,7 @@ function extractProcedimentosExecutados(guia: unknown): ParsedProcedimento[] {
         },
       ];
     }
+    if (controle && dadosAtend["procedimento"] !== undefined) controle.itensSemCodigo++;
   }
   if (!guia || typeof guia !== "object") return [];
   
@@ -1056,7 +1078,7 @@ function extractProcedimentosExecutados(guia: unknown): ParsedProcedimento[] {
   
   // Get procedimentoExecutado items
   let items = container["procedimentoExecutado"];
-  if (!items) return [];
+  if (items === undefined || items === null) return [];
   
   // Ensure it's an array
   if (!Array.isArray(items)) {
@@ -1074,6 +1096,9 @@ function extractProcedimentosExecutados(guia: unknown): ParsedProcedimento[] {
       : null;
     if (proc) {
       procedimentos.push(proc);
+      if (controle && !proc.codigo.trim()) controle.itensSemCodigo++;
+    } else if (controle) {
+      controle.itensSemCodigo++;
     }
   }
   
@@ -1083,7 +1108,7 @@ function extractProcedimentosExecutados(guia: unknown): ParsedProcedimento[] {
 /**
  * Extract outras despesas (servicosExecutados) from guia
  */
-function extractOutrasDespesas(guia: unknown): ParsedProcedimento[] {
+function extractOutrasDespesas(guia: unknown, controle?: Pick<ParsedGuia, "itensSemCodigo">): ParsedProcedimento[] {
   if (!guia || typeof guia !== "object") return [];
   
   const record = guia as Record<string, unknown>;
@@ -1112,11 +1137,16 @@ function extractOutrasDespesas(guia: unknown): ParsedProcedimento[] {
     
     // Get servicosExecutados
     const servicos = despesaRecord["servicosExecutados"];
-    if (!servicos) continue;
+    if (servicos === undefined || servicos === null) continue;
     
-    const proc = extractServicoFromNode(servicos, codigoDespesa);
-    if (proc) {
-      procedimentos.push(proc);
+    for (const servico of Array.isArray(servicos) ? servicos : [servicos]) {
+      const proc = extractServicoFromNode(servico, codigoDespesa);
+      if (proc) {
+        procedimentos.push(proc);
+        if (controle && !proc.codigo.trim()) controle.itensSemCodigo++;
+      } else if (controle) {
+        controle.itensSemCodigo++;
+      }
     }
   }
   

@@ -42,6 +42,7 @@ vi.mock("./services/comparadorPadroes", async (original) => ({
 }));
 
 import { getDb, getConvenioById, verificarPermissaoEstabelecimento } from "./db";
+import { salvarXmlImportacaoProtegido } from "./xmlImportacaoLoteVault";
 import { fabricaFaturamentoRouter } from "./routers/fabricaFaturamentoRouter";
 import {
   convenios,
@@ -208,6 +209,45 @@ describe("Esteira Ambulatorial — Detecção automática de convênio por Regis
     scope.exigirHospitalProprietario.mockResolvedValue(undefined);
     scope.resolverHospitaisAutorizados.mockResolvedValue([4]);
     scope.autorizarLoteHospitalar.mockResolvedValue(undefined);
+  });
+
+  const guiaDocumental = (numero: string, conteudo = "", ans = "777777") => `<guiaConsulta>
+    <cabecalhoConsulta><registroANS>${ans}</registroANS><numeroGuiaPrestador>${numero}</numeroGuiaPrestador></cabecalhoConsulta>
+    ${conteudo}</guiaConsulta>`;
+  const itemDocumental = "<dadosAtendimento><procedimento><codigoProcedimento>10101012</codigoProcedimento><valorProcedimento>1</valorProcedimento></procedimento></dadosAtendimento>";
+  const loteDocumental = (guias: string) => `<mensagemTISS><prestadorParaOperadora><loteGuias><numeroLote>SYN</numeroLote><guiasTISS>${guias}</guiasTISS></loteGuias></prestadorParaOperadora></mensagemTISS>`;
+  const importarDocumental = (xml: string) => caller().importarLoteAmbulatorialXml({
+    hospitalEstabelecimentoId: 4, convenioId: 77, nomeArquivo: "sintetico.xml",
+    conteudoBase64: Buffer.from(xml).toString("base64"), enviarDiretoSeConforme: true,
+  });
+
+  it("vincula ANS de guia sem itens antes de qualquer escrita mesmo com convênio autorizado divergente", async () => {
+    const db = criarMockDb([{ id: 77, nome: "OPERADORA SINTETICA", registroAns: "888888", estabelecimentoId: 4, ativo: "sim" }]);
+    const xml = loteDocumental(guiaDocumental("SYN1", itemDocumental, "") + guiaDocumental("SYN2"));
+    await expect(importarDocumental(xml)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.update).not.toHaveBeenCalled();
+    expect(salvarXmlImportacaoProtegido).not.toHaveBeenCalled();
+  });
+
+  it.each(["vazia", "sem-codigo", "com-item"])("rejeita globalmente header inválido em guia %s antes de escrita ou cofre", async tipo => {
+    const db = criarMockDb([{ id: 77, nome: "OPERADORA SINTETICA", registroAns: "777777", estabelecimentoId: 4, ativo: "sim" }]);
+    const conteudo = tipo === "vazia" ? "" : tipo === "sem-codigo"
+      ? "<dadosAtendimento><procedimento><valorProcedimento>1</valorProcedimento></procedimento></dadosAtendimento>" : itemDocumental;
+    const xml = loteDocumental(guiaDocumental("SYN1", itemDocumental) + guiaDocumental("X".repeat(21), conteudo));
+    await expect(importarDocumental(xml)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.update).not.toHaveBeenCalled();
+    expect(salvarXmlImportacaoProtegido).not.toHaveBeenCalled();
+  });
+
+  it("não descarta item sem código em guia de header válido", async () => {
+    const db = criarMockDb([{ id: 77, nome: "OPERADORA SINTETICA", registroAns: "777777", estabelecimentoId: 4, ativo: "sim" }]);
+    const xml = loteDocumental(guiaDocumental("SYN1", itemDocumental) + guiaDocumental("SYN2", "<dadosAtendimento><procedimento/></dadosAtendimento>"));
+    await expect(importarDocumental(xml)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.update).not.toHaveBeenCalled();
+    expect(salvarXmlImportacaoProtegido).not.toHaveBeenCalled();
   });
 
   it("recusa alias genérico sem ANS cadastral ou credencial confirmatória", async () => {

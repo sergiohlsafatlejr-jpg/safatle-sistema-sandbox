@@ -61,4 +61,34 @@ describe("parsers - fallback registroANS e cabecalhoConsulta", () => {
     expect(result.success).toBe(true);
     expect(result.registrosANS).toEqual(["005711", "5711"]);
   });
+
+  it("preserva todos os cabeçalhos sem fabricar item para guia vazia ou sem código", async () => {
+    const guia = (numero: string, item = "") => `<guiaConsulta><cabecalhoConsulta>
+      <numeroGuiaPrestador>${numero}</numeroGuiaPrestador><registroANS>777777</registroANS>
+      </cabecalhoConsulta>${item}</guiaConsulta>`;
+    const result = await parseXML(`<mensagemTISS><prestadorParaOperadora><loteGuias><guiasTISS>
+      ${guia("SYN1", "<dadosAtendimento><procedimento><codigoProcedimento>10101012</codigoProcedimento></procedimento></dadosAtendimento>")}
+      ${guia("X".repeat(21))}
+      ${guia("SYN3", "<dadosAtendimento><procedimento><valorProcedimento>1</valorProcedimento></procedimento></dadosAtendimento>")}
+      ${guia("SYN3")}
+      </guiasTISS></loteGuias></prestadorParaOperadora></mensagemTISS>`);
+    expect(result.success).toBe(true);
+    expect(result.procedimentos).toHaveLength(1);
+    expect(result.registrosANS).toEqual(["777777"]);
+    expect(result.guias?.map(g => g.guiaNumero)).toEqual(["SYN1", "X".repeat(21), "SYN3", "SYN3"]);
+    expect(result.guias?.map(g => g.itensSemCodigo)).toEqual([0, 0, 1, 0]);
+    expect(result.guias?.every(g => g.registroANS === "777777")).toBe(true);
+  });
+
+  it("preserva multiplicidade de procedimentos e serviços e sinaliza nó sem código", async () => {
+    const procedimento = "<procedimentoExecutado><procedimento><codigoProcedimento>40304361</codigoProcedimento></procedimento></procedimentoExecutado>";
+    const servico = "<servicosExecutados><procedimento><codigoProcedimento>SYN-TAXA</codigoProcedimento></procedimento></servicosExecutados>";
+    const result = await parseXML(`<mensagemTISS><prestadorParaOperadora><loteGuias><guiasTISS>
+      <guiaSP-SADT><cabecalhoGuia><numeroGuiaPrestador>SYN1</numeroGuiaPrestador></cabecalhoGuia>
+      <procedimentosExecutados>${procedimento.repeat(2)}<procedimentoExecutado/></procedimentosExecutados>
+      <outrasDespesas><despesa><codigoDespesa>7</codigoDespesa>${servico.repeat(2)}<servicosExecutados/></despesa></outrasDespesas>
+      </guiaSP-SADT></guiasTISS></loteGuias></prestadorParaOperadora></mensagemTISS>`);
+    expect(result.procedimentos.map(p => p.codigo)).toEqual(["40304361", "40304361", "SYN-TAXA", "SYN-TAXA"]);
+    expect(result.guias).toEqual([expect.objectContaining({ guiaNumero: "SYN1", itensSemCodigo: 2 })]);
+  });
 });

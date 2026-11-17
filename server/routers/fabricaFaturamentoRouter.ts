@@ -3055,6 +3055,20 @@ export const fabricaFaturamentoRouter = router({
         });
       }
 
+      // O preflight é documental: cabeçalhos sem itens não podem desaparecer no mapa de procedimentos.
+      for (const [indice, guia] of (parseResult.guias || []).entries()) {
+        const numeroGuia = String(
+          guia.guiaNumero || guia.numeroGuiaOperadora || guia.sequencialTransacao || `GUIA-${indice + 1}`
+        ).trim();
+        exigirNumeroAmbulatorial(numeroGuia, "Nº da guia");
+        if (guia.itensSemCodigo > 0) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "O XML contém item sem código extraível. Corrija os itens antes de importar o lote." });
+        }
+      }
+      if (parseResult.procedimentos.some(p => !String(p.codigo || "").trim())) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "O XML contém item sem código extraível. Corrija os itens antes de importar o lote." });
+      }
+
       const executarNoBanco = async (db: any) => {
         const hospitalEstabId = input.hospitalEstabelecimentoId;
         const todosProcs = parseResult.procedimentos;
@@ -3065,8 +3079,9 @@ export const fabricaFaturamentoRouter = router({
           await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, hospitalEstabId, "editar", db);
         }
         const registrosAnsDistintos: string[] = [];
-        for (const p of todosProcs) {
-          const rAns = String(p.registroANS || "").trim();
+        // registrosANS inclui a identidade explícita de guias sem procedimentos.
+        for (const registro of [...(parseResult.registrosANS || []), ...todosProcs.map(p => p.registroANS)]) {
+          const rAns = String(registro || "").trim();
           if (!rAns) continue;
           if (!registrosAnsDistintos.some((existente) => registrosAnsEquivalentes(existente, rAns))) {
             registrosAnsDistintos.push(rAns);
