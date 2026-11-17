@@ -140,7 +140,7 @@ export function resolverScriptPythonRpa(
   if (!PADRAO_NOME_SCRIPT.test(limpo)) {
     throw new ErroPythonBridgeRpa(
       "SCRIPT_INVALIDO",
-      `Nome de script Python RPA inválido: "${limpo}".`
+      "Nome de script Python RPA inválido."
     );
   }
   const raizScripts = resolverDiretorioScriptsPythonRpa(cwd);
@@ -186,7 +186,7 @@ export function resolverExecutavelPythonRpa(
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
       throw new ErroPythonBridgeRpa(
         "PYTHON_INDISPONIVEL",
-        `Executável Python configurado em RPA_PYTHON_PATH não foi encontrado: ${resolved}`
+        "Executável Python configurado em RPA_PYTHON_PATH não foi encontrado."
       );
     }
     return resolved;
@@ -248,6 +248,9 @@ export function montarAmbienteSeguroPython(
 export function validarDiretorioTemporarioRpa(outputDir: string): string {
   const tmpRoot = fs.realpathSync(path.resolve(os.tmpdir()));
   const candidato = path.resolve(String(outputDir ?? ""));
+  if (path.dirname(candidato) !== tmpRoot) {
+    throw new ErroPythonBridgeRpa("DIRETORIO_INVALIDO", "Diretório de saída fora da raiz temporária isolada.");
+  }
   if (!fs.existsSync(candidato)) {
     fs.mkdirSync(candidato, { mode: 0o700 });
   }
@@ -298,7 +301,7 @@ function resolverListaArquivosSaida(outputDirReal: string, nomes: unknown): { no
     if (!nome || path.basename(nome) !== nome || !PADRAO_NOME_ARQUIVO_SEGURO.test(nome)) {
       throw new ErroPythonBridgeRpa(
         "SAIDA_INVALIDA",
-        `Worker Python retornou nome de arquivo inválido ou fora do namespace: "${nome}".`
+        "Worker Python retornou nome de arquivo inválido ou fora do namespace."
       );
     }
     const caminho = path.resolve(outputDirReal, nome);
@@ -310,7 +313,7 @@ function resolverListaArquivosSaida(outputDirReal: string, nomes: unknown): { no
     ) {
       throw new ErroPythonBridgeRpa(
         "SAIDA_INVALIDA",
-        `Arquivo reportado pelo worker Python não é regular ou escapou do namespace: "${nome}".`
+        "Arquivo reportado pelo worker Python não é regular ou escapou do namespace."
       );
     }
     nomesValidados.push(nome);
@@ -327,7 +330,7 @@ function coletarSegredosPayload(
   const add = (val: unknown) => {
     if (typeof val !== "string") return;
     const s = val.trim();
-    if (s.length >= 3 && !lista.includes(s)) lista.push(s);
+    if (s.length >= 1 && !lista.includes(s)) lista.push(s);
     const digitos = s.replace(/\D/g, "");
     if (digitos.length >= 6 && !lista.includes(digitos)) lista.push(digitos);
   };
@@ -354,7 +357,7 @@ function mascararSegredosTexto(
         ? segredos
         : [];
   for (const segredo of lista) {
-    if (typeof segredo === "string" && segredo.length >= 3) {
+    if (typeof segredo === "string" && segredo.length >= 1) {
       out = out.split(segredo).join("***");
     }
   }
@@ -368,28 +371,8 @@ export function sanitizarTextoErroWorkerRpa(
   texto: string,
   segredos: readonly (string | null | undefined)[] = []
 ): string {
-  let out = String(texto ?? "").trim();
-  if (!out) return "";
-  if (out.includes("Traceback (most recent call last):")) {
-    const linhas = out
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    out = linhas[linhas.length - 1] ?? "Falha interna no worker RPA.";
-  }
-  if (out.includes("Call log:")) {
-    out = out.split("Call log:")[0].trim();
-  }
-  out = mascararSegredosTexto(out, segredos);
-  out = out.replace(/[A-Za-z]:\\[^\s'"]+/g, "[caminho-local]");
-  out = out.replace(/\/(?:tmp|var|home|Users|app|root|etc)\/[^\s'"]+/g, "[caminho-local]");
-  out = out.replace(/(https?:\/\/[^\s?#]+)\?[^\s'"]+/g, "$1?[params-ocultados]");
-  out = out.replace(/\b\d{11,14}\b/g, (dig) => `${dig.slice(0, 2)}***${dig.slice(-2)}`);
-  out = out.replace(/\s+/g, " ").trim();
-  if (out.length > 240) {
-    out = `${out.slice(0, 237).trimEnd()}...`;
-  }
-  return out;
+  // Substituições não cobrem segredos incidentais nem conteúdo autenticado.
+  return "Falha na execução do worker RPA.";
 }
 
 /**
@@ -423,6 +406,10 @@ export function extrairResultadoStdoutPython(
   const inicioIdx = bruto.lastIndexOf(RESULT_BEGIN);
   const fimIdx = bruto.lastIndexOf(RESULT_END);
 
+  if ((inicioIdx !== -1 && bruto.indexOf(RESULT_BEGIN) !== inicioIdx) ||
+      (fimIdx !== -1 && bruto.indexOf(RESULT_END) !== fimIdx)) {
+    throw new ErroPythonBridgeRpa("SAIDA_INVALIDA", "Múltiplos envelopes RPA não são autorizados.");
+  }
   let jsonTexto = "";
   if (inicioIdx !== -1 && fimIdx > inicioIdx) {
     jsonTexto = bruto.slice(inicioIdx + RESULT_BEGIN.length, fimIdx).trim();
@@ -444,6 +431,20 @@ export function extrairResultadoStdoutPython(
       "Envelope JSON emitido pelo worker Python está malformado."
     );
   }
+  const objeto = (v: unknown): v is Record<string, unknown> =>
+    v !== null && typeof v === "object" && !Array.isArray(v);
+  const invalidar = (): never => {
+    throw new ErroPythonBridgeRpa("SAIDA_INVALIDA", "Contrato de envelope RPA inválido.");
+  };
+  if (!objeto(parsed) || typeof parsed.ok !== "boolean" || typeof parsed.mensagem !== "string" ||
+      !Array.isArray(parsed.arquivos) || !parsed.arquivos.every(v => typeof v === "string") ||
+      !Array.isArray(parsed.evidencias) || !parsed.evidencias.every(v => typeof v === "string") ||
+      !Array.isArray(parsed.itens) || !parsed.itens.every(objeto) || !objeto(parsed.metricas)) invalidar();
+  const statuses = ["sucesso", "sem_dados", "erro", "login_falhou", "captcha"];
+  if (!statuses.includes(String(parsed.status)) ||
+      parsed.ok !== (parsed.status === "sucesso" || parsed.status === "sem_dados") ||
+      (parsed.status === "sem_dados" && (parsed.arquivos as unknown[]).length > 0)) invalidar();
+  if (parsed.correlationId !== undefined && typeof parsed.correlationId !== "string") invalidar();
 
   const correlationRecebido =
     typeof parsed.correlationId === "string" && parsed.correlationId.trim()
@@ -459,39 +460,48 @@ export function extrairResultadoStdoutPython(
   }
 
   const arquivos = resolverListaArquivosSaida(outputDirReal, parsed.arquivos);
-  const evidencias = resolverListaArquivosSaida(outputDirReal, parsed.evidencias);
-  const statusValido =
-    parsed.status === "sucesso" ||
-    parsed.status === "login_falhou" ||
-    parsed.status === "captcha" ||
-    parsed.status === "sem_dados" ||
-    parsed.status === "erro"
-      ? parsed.status
-      : parsed.ok
-        ? "sucesso"
-        : "erro";
-
-  const mensagemLimpa =
-    typeof parsed.mensagem === "string"
-      ? statusValido === "erro" || !parsed.ok
-        ? sanitizarTextoErroWorkerRpa(parsed.mensagem, segredosErro)
-        : parsed.mensagem
-      : "";
+  const statusValido = parsed.status as ResultadoWorkerPythonRpa["status"];
+  const mensagens = {
+    sucesso: "Execução RPA concluída.", sem_dados: "Nenhum arquivo disponível.",
+    erro: "Falha na execução do worker RPA.", captcha: "Desafio de autenticação exigido.",
+    login_falhou: "Autenticação não concluída.",
+  };
+  const metricas: Record<string, number> = {};
+  const chavesMetricas = ["protocolosConsultados", "comRecurso", "semRecurso", "semXmlResposta",
+    "arquivosBaixados", "erros", "codigosProcessados", "protocolosEncontrados", "operadorasConsultadas"];
+  for (const k of chavesMetricas) {
+    const v = (parsed.metricas as Record<string, unknown>)[k];
+    if (v !== undefined) {
+      if (!Number.isSafeInteger(v) || (v as number) < 0 || (v as number) > 1_000_000) invalidar();
+      metricas[k] = v as number;
+    }
+  }
+  if (metricas.erros > 0 && parsed.ok) invalidar();
+  // Manifesto interno mínimo para correlação; nunca encaminhado ao handler público.
+  const itens: Array<Record<string, unknown>> = [];
+  for (const item of parsed.itens as Array<Record<string, unknown>>) {
+    if (!item.arquivoXml) continue;
+    const minimo: Record<string, unknown> = {};
+    for (const k of ["arquivoXml", "protocoloPagamento", "protocoloRecurso", "revisao", "sha256"]) {
+      const v = item[k];
+      if (typeof v !== "string" || !/^[A-Za-z0-9._-]{1,255}$/.test(v)) invalidar();
+      minimo[k] = v;
+    }
+    if (!arquivos.nomes.includes(minimo.arquivoXml as string) || !/^[a-f0-9]{64}$/.test(minimo.sha256 as string)) invalidar();
+    itens.push(minimo);
+  }
 
   return {
     ...(correlationRecebido ? { correlationId: correlationRecebido } : {}),
-    ok: Boolean(parsed.ok),
+    ok: parsed.ok as boolean,
     status: statusValido,
-    mensagem: mensagemLimpa,
+    mensagem: mensagens[statusValido],
     arquivos: arquivos.nomes,
     arquivosCaminhos: arquivos.caminhos,
-    evidencias: evidencias.nomes,
-    evidenciasCaminhos: evidencias.caminhos,
-    itens: Array.isArray(parsed.itens) ? (parsed.itens as Array<Record<string, unknown>>) : [],
-    metricas:
-      parsed.metricas && typeof parsed.metricas === "object" && !Array.isArray(parsed.metricas)
-        ? (parsed.metricas as Record<string, unknown>)
-        : {},
+    evidencias: [],
+    evidenciasCaminhos: [],
+    itens,
+    metricas,
   };
 }
 
@@ -549,7 +559,7 @@ export async function executarWorkerPythonRpa(
       child = spawn(pythonExec, [scriptPath], {
         cwd: path.dirname(scriptPath),
         shell: false,
-        detached: false,
+        detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
         env: montarAmbienteSeguroPython(),
       });
@@ -564,7 +574,6 @@ export async function executarWorkerPythonRpa(
     }
 
     const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let falha: ErroPythonBridgeRpa | undefined;
@@ -575,7 +584,11 @@ export async function executarWorkerPythonRpa(
     const encerrarFilho = () => {
       if (encerrado) return;
       try {
-        child.kill("SIGKILL");
+        if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+          process.kill(-child.pid, "SIGKILL");
+        } else {
+          child.kill("SIGKILL");
+        }
       } catch {
         // Processo já finalizado.
       }
@@ -630,6 +643,7 @@ export async function executarWorkerPythonRpa(
     }
 
     opcoes.signal?.addEventListener("abort", onAbort, { once: true });
+    if (opcoes.signal?.aborted) onAbort();
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (falha) return;
@@ -648,11 +662,10 @@ export async function executarWorkerPythonRpa(
 
     child.stderr?.on("data", (chunk: Buffer) => {
       if (falha) return;
-      if (stderrBytes < maxStderrBytes) {
-        const restante = maxStderrBytes - stderrBytes;
-        stderrChunks.push(chunk.subarray(0, restante));
-      }
       stderrBytes += chunk.length;
+      if (stderrBytes > maxStderrBytes) {
+        abortar(new ErroPythonBridgeRpa("LIMITE_SAIDA", "Saída diagnóstica excedeu o limite permitido."));
+      }
     });
 
     child.stdin?.on("error", () => {
@@ -680,31 +693,23 @@ export async function executarWorkerPythonRpa(
     });
 
     child.once("close", (code) => {
+      encerrarFilho();
       encerrado = true;
       limparRecursos();
       if (settled) return;
       settled = true;
 
-      const stderrSafe = mascararSegredosTexto(
-        Buffer.concat(stderrChunks).toString("utf8").trim(),
-        segredosPayload
-      );
-      if (stderrSafe) {
-        const linhas = stderrSafe.split(/\r?\n/).slice(-12).join(" | ");
-        logger.info({
-          message: `[PythonBridge:${opcoes.scriptName}] stderr: ${linhas}`,
-        });
-      }
-
       if (falha) {
         reject(falha);
         return;
       }
+      if (opcoes.signal?.aborted || code !== 0) {
+        reject(new ErroPythonBridgeRpa(opcoes.signal?.aborted ? "TEMPO_ESGOTADO" : "EXECUCAO_FALHOU",
+          "Worker Python não concluiu uma execução utilizável."));
+        return;
+      }
 
-      const stdoutTexto = mascararSegredosTexto(
-        Buffer.concat(stdoutChunks).toString("utf8"),
-        senhasPayload
-      );
+      const stdoutTexto = Buffer.concat(stdoutChunks).toString("utf8");
 
       try {
         const resultado = extrairResultadoStdoutPython(
@@ -734,7 +739,7 @@ export async function executarWorkerPythonRpa(
     // Transfere payload exclusivamente em memória pela entrada padrão e fecha stdin em seguida.
     try {
       const jsonPayload = JSON.stringify(payloadFinal);
-      child.stdin?.end(jsonPayload, "utf8");
+      if (!falha) child.stdin?.end(jsonPayload, "utf8");
     } catch {
       abortar(
         new ErroPythonBridgeRpa("EXECUCAO_FALHOU", "Falha ao transmitir payload para worker Python.")

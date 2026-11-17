@@ -9,6 +9,9 @@ Regras de seguranca e isolamento:
 from __future__ import annotations
 
 import datetime
+import asyncio
+import http.client
+import ssl
 import ipaddress
 import json
 import logging
@@ -18,6 +21,7 @@ import re
 import socket
 import stat
 import sys
+import threading
 from typing import Any, Callable, Iterable
 from urllib.parse import urljoin, urlparse
 import zipfile
@@ -45,9 +49,82 @@ def configurar_logger(nome: str) -> logging.Logger:
     log.propagate = False
     if not log.handlers:
         handler = logging.StreamHandler(sys.stderr)
-        handler.setFormatter(logging.Formatter("%(asctime)s [%(name)s] [%(levelname)s] %(message)s"))
+        class FormatoMinimo(logging.Formatter):
+            def format(self, record: Any) -> str:
+                return "RPA_EVENTO_" + record.levelname
+        handler.setFormatter(FormatoMinimo())
         log.addHandler(handler)
     return log
+
+
+class OrcamentoDownload:
+    """Orcamento bruto cumulativo, cobrado antes de armazenar cada chunk."""
+    def __init__(self, limite: int = 64 * 1024 * 1024) -> None:
+        self.restante = limite
+        self._lock = threading.Lock()
+
+    def consumir(self, quantidade: int) -> None:
+        with self._lock:
+            if quantidade > self.restante:
+                raise ValueError("Orcamento bruto do job excedido.")
+            self.restante -= quantidade
+
+
+def requisicao_https_confinada(url: str, hosts: Iterable[str], *, metodo: str = "GET",
+                              headers: dict[str, str] | None = None, corpo: bytes | None = None,
+                              limite: int = 16 * 1024 * 1024,
+                              orcamento: OrcamentoDownload | None = None) -> tuple[int, dict[str, str], bytes]:
+    """Sem proxy/redirect implicito: conecta APENAS ao IP publico validado, TLS/SNI do host original."""
+    ips: list[str] = []
+    def resolver(host: str) -> list[str]:
+        ips.extend(_resolver_ips_dns_padrao(host))
+        return ips
+    validar_url_destino_portal(url, hosts, resolver_dns=resolver)
+    parsed = urlparse(url)
+    class ConexaoPresa(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            raw = socket.create_connection((ips[0], 443), timeout=self.timeout)
+            try:
+                self.sock = self._context.wrap_socket(raw, server_hostname=parsed.hostname)
+            except BaseException:
+                raw.close()
+                raise
+    conn = ConexaoPresa(parsed.hostname, 443, timeout=30, context=ssl.create_default_context())
+    try:
+        if corpo and len(corpo) > limite:
+            raise ValueError("Requisicao excede limite bruto.")
+        seguros = {k: v for k, v in (headers or {}).items()
+                   if k.lower() not in ("host", "connection", "content-length", "accept-encoding", "proxy-authorization")}
+        seguros["Accept-Encoding"] = "identity"
+        conn.request(metodo, parsed.path or "/" if not parsed.query else (parsed.path or "/") + "?" + parsed.query,
+                     body=corpo, headers=seguros)
+        resposta = conn.getresponse()
+        tamanho = resposta.getheader("Content-Length")
+        if tamanho is not None and (not tamanho.isdigit() or int(tamanho) > limite):
+            raise ValueError("Resposta excede limite bruto.")
+        if resposta.getheader("Content-Encoding", "identity").lower() not in ("identity", ""):
+            raise ValueError("Codificacao comprimida nao autorizada.")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resposta.read(min(65536, limite - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limite:
+                raise ValueError("Resposta excede limite bruto.")
+            if orcamento:
+                orcamento.consumir(len(chunk))
+            chunks.append(chunk)
+        cabecalhos: dict[str, str] = {}
+        for k, v in resposta.getheaders():
+            chave = k.lower()
+            if chave in ("transfer-encoding", "content-length", "connection"):
+                continue
+            cabecalhos[chave] = cabecalhos[chave] + "\n" + v if chave in cabecalhos else v
+        return resposta.status, cabecalhos, b"".join(chunks)
+    finally:
+        conn.close()
 
 
 def ler_payload_stdin() -> dict[str, Any]:
@@ -225,6 +302,8 @@ def validar_url_destino_portal(
     parsed = urlparse(bruto)
     if parsed.scheme.lower() != "https":
         raise ValueError("Politica RPA exige esquema HTTPS para navegacao e downloads.")
+    if parsed.port not in (None, 443):
+        raise ValueError("Porta nao autorizada na politica RPA.")
     if parsed.username or parsed.password:
         raise ValueError("URL com credenciais embutidas (userinfo) e proibida.")
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
@@ -276,57 +355,53 @@ def validar_url_download_ou_blob(
 
 
 async def configurar_politica_navegacao_contexto(context: Any, hosts_permitidos: Iterable[str]) -> None:
-    """Instala interceptador de rede no BrowserContext bloqueando SSRF e navegacoes/fetch off-allowlist."""
+    """Todas as requisicoes usam transporte preso ao IP; Chromium nunca conecta ao destino."""
     permitidos = tuple(hosts_permitidos)
+    orcamento = OrcamentoDownload()
+    context._rpa_orcamento = orcamento
+    context._rpa_downloads = asyncio.Queue()
 
     async def _interceptar(route: Any) -> None:
         req = route.request
         url = str(getattr(req, "url", "") or "")
-        lower = url.lower()
-        resource_type = str(getattr(req, "resource_type", "") or "").lower()
-
-        if lower.startswith(("about:", "data:", "blob:")):
-            if lower.startswith("blob:"):
-                try:
-                    validar_url_download_ou_blob(url, permitidos, verificar_dns=False)
-                except Exception:
-                    await route.abort("blockedbyclient")
-                    return
-            await route.continue_()
-            return
-
-        parsed = urlparse(url)
-        scheme = parsed.scheme.lower()
-        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-        if scheme != "https" or not hostname or parsed.username or parsed.password:
-            await route.abort("blockedbyclient")
-            return
         try:
-            ipaddress.ip_address(hostname.strip("[]"))
-            await route.abort("blockedbyclient")
-            return
-        except ValueError:
-            pass
-        if hostname in ("localhost", "localhost.localdomain") or hostname.endswith(
-            (".local", ".internal", ".localhost", ".arpa", ".home")
-        ):
-            await route.abort("blockedbyclient")
-            return
-
-        is_nav = False
-        try:
-            is_nav = bool(req.is_navigation_request())
-        except Exception:
-            is_nav = False
-        if is_nav or resource_type in ("document", "frame", "iframe", "xhr", "fetch", "eventsource", "websocket"):
-            try:
-                validar_url_destino_portal(url, permitidos, verificar_dns=True)
-            except Exception:
-                await route.abort("blockedbyclient")
+            validar_url_destino_portal(url, permitidos)
+            status, headers, body = await asyncio.to_thread(
+                requisicao_https_confinada, url, permitidos,
+                metodo=req.method, headers=await req.all_headers(),
+                corpo=req.post_data_buffer, orcamento=orcamento,
+            )
+            if status in (301, 302, 303, 307, 308):
+                validar_url_destino_portal(urljoin(url, headers.get("location", "")), permitidos)
+            if "attachment" in headers.get("content-disposition", "").lower():
+                if status != 200:
+                    raise ValueError("Download falhou.")
+                nome = "download.zip" if zipfile.is_zipfile(__import__("io").BytesIO(body)) else "download.xml"
+                context._rpa_downloads.put_nowait(("limitado", (nome, body)))
+                await route.fulfill(status=204, body=b"")
                 return
-        await route.continue_()
+            await route.fulfill(status=status, headers=headers, body=body)
+        except Exception:
+            await route.abort("blockedbyclient")
 
     await context.route("**/*", _interceptar)
+    async def fechar_websocket(ws: Any) -> None:
+        await ws.close()
+    await context.route_web_socket("**/*", fechar_websocket)
+
+
+async def validar_formulario_efetivo(page: Any, campo: Any, submitter: Any,
+                                    hosts: Iterable[str]) -> None:
+    """Lê form owner e override do submitter após waits/cookies e antes de cada efeito."""
+    validar_contexto_antes_de_credenciais(page, hosts)
+    info = await campo.evaluate("el => el.form ? ({action: el.form.action, id: el.form.id}) : null")
+    botao = await submitter.evaluate("el => el.form ? ({action: el.hasAttribute('formaction') ? el.formAction : el.form.action, id: el.form.id}) : null")
+    if not isinstance(info, dict) or not isinstance(botao, dict) or not info.get("id") or info.get("id") != botao.get("id"):
+        raise ValueError("Formulario efetivo de autenticacao nao comprovado.")
+    for acao in (info.get("action"), botao.get("action")):
+        if not isinstance(acao, str) or not acao:
+            raise ValueError("Destino efetivo de autenticacao ausente.")
+        validar_contexto_antes_de_credenciais(page, hosts, form_action=acao)
 
 
 def validar_contexto_antes_de_credenciais(
@@ -361,33 +436,28 @@ def extrair_correlacao_payload(payload: dict[str, Any]) -> str | None:
 
 
 def anexar_correlacao(resposta: dict[str, Any], correlation_id: str | None) -> dict[str, Any]:
+    mensagens = {
+        "sucesso": "Execucao RPA concluida.", "sem_dados": "Nenhum arquivo disponivel.",
+        "erro": "Falha na execucao do worker RPA.", "captcha": "Desafio de autenticacao exigido.",
+        "login_falhou": "Autenticacao nao concluida.",
+    }
+    resposta["mensagem"] = mensagens.get(resposta.get("status"), mensagens["erro"])
+    resposta["evidencias"] = []
+    chaves_manifesto = ("arquivoXml", "protocoloPagamento", "protocoloRecurso", "revisao", "sha256")
+    resposta["itens"] = [{k: item[k] for k in chaves_manifesto if k in item}
+                         for item in resposta.get("itens", []) if item.get("arquivoXml")]
+    chaves_metricas = ("protocolosConsultados", "comRecurso", "semRecurso", "semXmlResposta", "arquivosBaixados",
+                      "erros", "codigosProcessados", "protocolosEncontrados", "operadorasConsultadas")
+    resposta["metricas"] = {k: v for k, v in resposta.get("metricas", {}).items()
+                            if k in chaves_metricas and type(v) is int and 0 <= v <= 1_000_000}
     if correlation_id:
         resposta["correlationId"] = correlation_id
     return resposta
 
 
 def sanitizar_mensagem_erro(err: Any, segredos: Iterable[Any] = ()) -> str:
-    """Remove stack traces, caminhos locais, tokens em URL e segredos de mensagens devolvidas pelo worker."""
-    texto = str(err or "").strip()
-    if not texto:
-        return "Falha na execucao do worker RPA."
-    if "Traceback (most recent call last):" in texto:
-        linhas = [l.strip() for l in texto.splitlines() if l.strip()]
-        texto = linhas[-1] if linhas else "Falha interna no worker RPA."
-    if "Call log:" in texto:
-        texto = texto.split("Call log:", 1)[0].strip()
-    texto = re.sub(r"\s+", " ", texto).strip()
-    for segredo in segredos:
-        s = str(segredo or "").strip()
-        if len(s) >= 3:
-            texto = texto.replace(s, "***")
-    texto = re.sub(r"[A-Za-z]:\\[^\s\x27\x22]+", "[caminho-local]", texto)
-    texto = re.sub(r"/(?:tmp|var|home|Users|app|root|etc)/[^\s\x27\x22]+", "[caminho-local]", texto)
-    texto = re.sub(r"(https?://[^\s?#]+)\?[^\s\x27\x22]+", r"\1?[params-ocultados]", texto)
-    texto = re.sub(r"\b\d{11,14}\b", lambda m: mascarar_segredo(m.group(0)), texto)
-    if len(texto) > 240:
-        texto = texto[:237].rstrip() + "..."
-    return texto or "Falha na execucao do worker RPA."
+    """Erro externo nunca é diagnóstico público (inclusive segredos incidentais/curtos)."""
+    return "Falha na execucao do worker RPA."
 
 
 def extrair_zip_seguro(
@@ -401,6 +471,9 @@ def extrair_zip_seguro(
     max_ratio: int = MAX_ZIP_RATIO,
 ) -> list[Path]:
     """Extrai arquivos regulares de um .zip para pasta_destino bloqueando ZipSlip, symlinks e ZipBomb."""
+    if caminho_zip.stat().st_size > MAX_DOWNLOAD_BYTES:
+        caminho_zip.unlink()
+        raise ValueError("Download excede o limite bruto permitido.")
     if not zipfile.is_zipfile(caminho_zip):
         ext_simples = caminho_zip.suffix.lower()
         if ext_simples not in extensoes_permitidas:
@@ -491,18 +564,8 @@ def extrair_zip_seguro(
 
 
 async def salvar_evidencia(page: Any, pasta_destino: Path, prefixo: str) -> str | None:
-    """Salva screenshot PNG diagnostico dentro de pasta_destino e retorna o nome do arquivo."""
-    try:
-        if page is None:
-            return None
-        nome = sanitizar_nome_arquivo(
-            f"evidencia_{prefixo}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-        )
-        destino = caminho_unico(pasta_destino, nome)
-        await page.screenshot(path=str(destino), full_page=True)
-        return destino.name
-    except Exception:
-        return None
+    """Screenshot autenticada desabilitada: redigir uma página inteira não é comprovável."""
+    return None
 
 
 def interpretar_competencia(competencia: str | None) -> tuple[str, str]:
@@ -564,9 +627,12 @@ def resolver_headless(payload: dict[str, Any]) -> bool:
 async def iniciar_browser_playwright(playwright_obj: Any, headless: bool) -> Any:
     """Inicia Chromium/Edge no Windows ou Chromium padrao no Linux."""
     canal = os.getenv("BROWSER_CHANNEL", "msedge" if os.name == "nt" else "").strip() or None
+    args = ["--host-resolver-rules=MAP * ~NOTFOUND", "--disable-quic", "--disable-background-networking",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
+    proxy = {"server": "http://127.0.0.1:9", "bypass": "<-loopback>"}
     if canal:
         try:
-            return await playwright_obj.chromium.launch(headless=headless, channel=canal)
+            return await playwright_obj.chromium.launch(headless=headless, channel=canal, args=args, proxy=proxy)
         except Exception:
             pass
-    return await playwright_obj.chromium.launch(headless=headless)
+    return await playwright_obj.chromium.launch(headless=headless, args=args, proxy=proxy)

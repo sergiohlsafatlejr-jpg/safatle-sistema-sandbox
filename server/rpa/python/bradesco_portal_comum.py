@@ -32,7 +32,7 @@ class CapturadorDownloads:
     ) -> None:
         self.context = context
         self.hosts_permitidos = hosts_permitidos or rpa_runtime.resolver_hosts_permitidos("BRADESCO")
-        self.fila: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        self.fila: asyncio.Queue[tuple[str, Any]] = context._rpa_downloads
         page.on("download", self._on_download)
         context.on("page", self._on_page)
 
@@ -55,19 +55,20 @@ class CapturadorDownloads:
         if tipo == "popup":
             try:
                 tipo2, obj2 = await self.proximo(6.0)
-                if tipo2 == "download":
+                if tipo2 in ("download", "limitado"):
+                    await obj.close()
                     tipo, obj = tipo2, obj2
             except asyncio.TimeoutError:
                 pass
 
         if tipo == "download":
-            url_dl = str(getattr(obj, "url", "") or "").strip()
-            if url_dl:
-                rpa_runtime.validar_url_download_ou_blob(url_dl, self.hosts_permitidos, verificar_dns=True)
-            nome_orig = rpa_runtime.sanitizar_nome_arquivo(obj.suggested_filename or f"{prefixo}.xml")
+            await obj.cancel()
+            raise ValueError("Download nativo sem transporte limitado recusado.")
+        if tipo == "limitado":
+            nome_orig = rpa_runtime.sanitizar_nome_arquivo(obj[0] or f"{prefixo}.xml")
             nome_alvo = nome_orig if nome_orig.startswith(f"{prefixo}__") else f"{prefixo}__{nome_orig}"
             caminho = rpa_runtime.caminho_unico(destino, nome_alvo)
-            await obj.save_as(str(caminho))
+            caminho.write_bytes(obj[1])
             return rpa_runtime.extrair_zip_seguro(caminho, destino, prefixo)
 
         popup = obj
@@ -81,10 +82,15 @@ class CapturadorDownloads:
             )
             resposta = None
             for _ in range(rpa_runtime.MAX_REDIRECT_HOPS + 1):
-                resposta = await self.context.request.get(url_atual, timeout=60000, max_redirects=0)
-                if resposta.status in (301, 302, 303, 307, 308):
-                    headers = getattr(resposta, "headers", None) or {}
-                    loc = headers.get("location") or headers.get("Location") or ""
+                cookies = await self.context.cookies([url_atual])
+                resposta = await asyncio.to_thread(
+                    rpa_runtime.requisicao_https_confinada, url_atual, self.hosts_permitidos,
+                    headers={"Cookie": "; ".join(c["name"] + "=" + c["value"] for c in cookies)},
+                    orcamento=self.context._rpa_orcamento,
+                )
+                status, headers, conteudo = resposta
+                if status in (301, 302, 303, 307, 308):
+                    loc = headers.get("location") or ""
                     if not loc:
                         raise RuntimeError("Redirect de download sem cabecalho Location.")
                     url_atual = rpa_runtime.validar_url_destino_portal(
@@ -95,15 +101,8 @@ class CapturadorDownloads:
             else:
                 raise RuntimeError("Numero maximo de redirects excedido ao baixar XML no Bradesco.")
 
-            if resposta is None or resposta.status < 200 or resposta.status >= 300:
-                raise RuntimeError(
-                    f"Download de demonstrativo falhou com status HTTP {getattr(resposta, 'status', 'desconhecido')}."
-                )
-            url_final = str(getattr(resposta, "url", "") or url_atual)
-            rpa_runtime.validar_url_destino_portal(url_final, self.hosts_permitidos, verificar_dns=True)
-            conteudo = await resposta.body()
-            if len(conteudo) > rpa_runtime.MAX_DOWNLOAD_BYTES:
-                raise ValueError("Conteudo baixado no popup excede o limite maximo permitido.")
+            if resposta is None or status < 200 or status >= 300:
+                raise RuntimeError("Download de demonstrativo falhou.")
         finally:
             try:
                 await popup.close()
@@ -217,12 +216,15 @@ async def fazer_login(
         await page.locator("#pj").click(force=True)
     await page.wait_for_timeout(400)
 
-    rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts)
-    await digitar(page, page.locator("#cpfRefPJ"), cpf)
-    await digitar(page, page.locator("#cnpjRef"), cnpj)
-    rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts)
+    submitter = page.locator("#btLoginReferenciado")
+    for seletor, texto in (("#cpfRefPJ", cpf), ("#cnpjRef", cnpj)):
+        campo = page.locator(seletor)
+        await rpa_runtime.validar_formulario_efetivo(page, campo, submitter, hosts)
+        await campo.fill(texto)
+    await rpa_runtime.validar_formulario_efetivo(page, page.locator("#senhaRef"), submitter, hosts)
     await page.locator("#senhaRef").fill(senha)
-    await page.locator("#btLoginReferenciado").click()
+    await rpa_runtime.validar_formulario_efetivo(page, page.locator("#senhaRef"), submitter, hosts)
+    await submitter.click()
 
     fim = time.monotonic() + 40
     while time.monotonic() < fim:
@@ -306,25 +308,11 @@ async def clicar_menu_faturamento(
 
 
 def resolver_codigos_solicitados(cred: dict[str, Any], extras: dict[str, Any], params: dict[str, Any]) -> list[str]:
-    """Combina codigos referenciados vindos de parametros da execucao ou credenciais."""
-    codigos: list[str] = []
-    for fonte in (
-        params.get("codigosReferenciados"),
-        extras.get("codigosReferenciados"),
-        extras.get("codigoReferenciado"),
-        cred.get("codigoPrestadorOperadora"),
-    ):
-        if isinstance(fonte, list):
-            for c in fonte:
-                s = str(c or "").strip()
-                if s and s not in codigos:
-                    codigos.append(s)
-        elif fonte:
-            for parte in re.split(r"[;,\s]+", str(fonte)):
-                s = parte.strip()
-                if s and s not in codigos:
-                    codigos.append(s)
-    return codigos
+    """Extras e parametros nao sao fonte de identidade nem podem ampliar o recorte."""
+    canonico = str(cred.get("codigoPrestadorOperadora") or "").strip()
+    if not re.fullmatch(r"[0-9]+", canonico) or not canonico.lstrip("0"):
+        raise ValueError("Codigo canonico do prestador obrigatorio.")
+    return [canonico]
 
 
 async def iniciar_browser_playwright(playwright_obj: Any, headless: bool) -> Any:

@@ -142,7 +142,7 @@ describe("pythonBridge segurança e isolamento", () => {
     dirsTemp.push(outDir);
     expect(() =>
       extrairResultadoStdoutPython(
-        '__RPA_RESULT_BEGIN__\n{"ok":true,"status":"sucesso","arquivos":["../../etc/passwd"]}\n__RPA_RESULT_END__',
+        '__RPA_RESULT_BEGIN__\n{"ok":true,"status":"sucesso","arquivos":["../../etc/passwd"],"mensagem":"synthetic","evidencias":[],"itens":[],"metricas":{}}\n__RPA_RESULT_END__',
         outDir
       )
     ).toThrow(/inválido|namespace/i);
@@ -181,6 +181,8 @@ describe("pythonBridge segurança e isolamento", () => {
         "arq = rpa_runtime.resolver_caminho_seguro(out, 'retorno_teste.xml')",
         "arq.write_text('<ok/>', encoding='utf-8')",
         "log.info('processado com segredo mascarado')",
+        "assert 'RPA_COFRE_SECRET_KEY' not in os.environ and len(sys.argv) == 1",
+        "assert payload['credenciais']['login'] == 'usuario_teste'",
         "rpa_runtime.emitir_resultado({",
         "  'ok': True,",
         "  'status': 'sucesso',",
@@ -215,8 +217,9 @@ describe("pythonBridge segurança e isolamento", () => {
     expect(res.status).toBe("sucesso");
     expect(res.arquivos).toEqual(["retorno_teste.xml"]);
     expect(fs.readFileSync(res.arquivosCaminhos[0], "utf8")).toBe("<ok/>");
-    expect(res.itens[0]).toEqual({ temCofreEnv: false, argvLen: 1 });
-    expect(res.metricas).toEqual({ loginRecebido: "usuario_teste" });
+    expect(res.itens).toEqual([]);
+    expect(res.metricas).toEqual({});
+    expect(JSON.stringify(res)).not.toContain("usuario_teste");
   });
 
   it("rejeita correlationId divergente, cancela via AbortSignal e sanitiza mensagens de erro", async () => {
@@ -288,7 +291,7 @@ describe("pythonBridge segurança e isolamento", () => {
     const outDir = criarDiretorioTemporarioPythonRpa("teste_sanit");
     dirsTemp.push(outDir);
     const parsedErr = extrairResultadoStdoutPython(
-      '__RPA_RESULT_BEGIN__\n{"correlationId":"cid-1","ok":false,"status":"erro","mensagem":"Erro Traceback em C:\\\\Users\\\\app\\\\secret.txt https://portal.bradescosaude.com.br/dl?token=xyz CPF 11122233344 senha123"}\n__RPA_RESULT_END__',
+      '__RPA_RESULT_BEGIN__\n{"correlationId":"cid-1","ok":false,"status":"erro","mensagem":"Erro Traceback em C:\\\\Users\\\\app\\\\secret.txt https://portal.bradescosaude.com.br/dl?token=xyz CPF 11122233344 senha123","arquivos":[],"evidencias":[],"itens":[],"metricas":{}}\n__RPA_RESULT_END__',
       outDir,
       "cid-1",
       ["senha123", "11122233344"]
@@ -296,8 +299,7 @@ describe("pythonBridge segurança e isolamento", () => {
     expect(parsedErr.mensagem).not.toContain("token=xyz");
     expect(parsedErr.mensagem).not.toContain("11122233344");
     expect(parsedErr.mensagem).not.toContain("senha123");
-    expect(parsedErr.mensagem).toContain("[caminho-local]");
-    expect(parsedErr.mensagem).toContain("[params-ocultados]");
+    expect(parsedErr.mensagem).toBe("Falha na execução do worker RPA.");
   });
 
   it("rpa_runtime.py bloqueia ZipSlip, symlinks, extensao invalida, ZipBomb, SSRF e frames externos antes de credenciais", async () => {
@@ -384,6 +386,6 @@ describe("pythonBridge segurança e isolamento", () => {
     });
     dirsTemp.push(res.outputDir);
     expect(res.ok).toBe(true);
-    expect(res.metricas).toEqual({ verificacoes: 6 });
+    expect(res.metricas).toEqual({});
   });
 });

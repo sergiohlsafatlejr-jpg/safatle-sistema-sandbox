@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { and, desc, eq, isNotNull } from "drizzle-orm";
@@ -13,6 +13,8 @@ import type { RetornoOrigem } from "../../shared/retornosRecursos";
 import { logger } from "../_core/logger";
 import { getDb } from "../db";
 import { retornosImportar, retornosPrever } from "../retornosRecursosService";
+import { parseRetornoRecursoTissXml } from "../retornosRecursosParser";
+import { RETORNO_XML_MAX_BYTES } from "../../shared/retornosRecursos";
 import { obterSenhaParaRobo, validarUrlPortalConvenio } from "./cofreCredenciais";
 import {
   criarDiretorioTemporarioPythonRpa,
@@ -192,15 +194,27 @@ async function descobrirProtocolosCassiDoBanco(
 async function lerPrimeiraEvidenciaBase64(
   evidenciasCaminhos: readonly string[]
 ): Promise<string | undefined> {
-  const primeiro = evidenciasCaminhos.find((arq) => /\.png$/i.test(arq));
-  if (!primeiro) return undefined;
+  // Nunca materializar ou devolver screenshot autenticada.
+  return undefined;
+}
+
+async function lerXmlLimitado(caminho: string, signal?: AbortSignal): Promise<Buffer> {
+  const handle = await fs.promises.open(caminho, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
-    const stat = await fs.promises.stat(primeiro);
-    if (!stat.isFile() || stat.size > 1_500_000) return undefined;
-    const bytes = await fs.promises.readFile(primeiro);
-    return `data:image/png;base64,${bytes.toString("base64")}`;
-  } catch {
-    return undefined;
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > RETORNO_XML_MAX_BYTES) throw new Error("Limite XML excedido.");
+    const bytes = Buffer.alloc(RETORNO_XML_MAX_BYTES + 1);
+    let total = 0;
+    while (total < bytes.length) {
+      if (signal?.aborted) throw new Error("Execução RPA cancelada.");
+      const lido = await handle.read(bytes, total, bytes.length - total, null);
+      if (lido.bytesRead === 0) break;
+      total += lido.bytesRead;
+    }
+    if (total > RETORNO_XML_MAX_BYTES) throw new Error("Limite XML excedido.");
+    return bytes.subarray(0, total);
+  } finally {
+    await handle.close();
   }
 }
 
@@ -222,6 +236,10 @@ export async function executarBuscaRetornoRecursoRpa(
   deps: DependenciasRetornoRecursoRpa = DEPENDENCIAS_PADRAO,
   signal?: AbortSignal
 ): Promise<ResultadoBuscaRetornoRecursoRpa> {
+  const verificarCancelamento = () => {
+    if (signal?.aborted) throw new TRPCError({ code: "TIMEOUT", message: "Execução RPA cancelada." });
+  };
+  verificarCancelamento();
   if (
     !Number.isSafeInteger(input.estabelecimentoId) ||
     input.estabelecimentoId <= 0 ||
@@ -385,6 +403,13 @@ export async function executarBuscaRetornoRecursoRpa(
         "Bradesco exige o código do prestador (referenciado) configurado na credencial.",
     });
   }
+  if (!credencialRow?.codigoPrestadorOperadora?.trim() ||
+      !String(credencialRow.registroAns || convenio.registroAns || "").trim()) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Identidade canônica do prestador/ANS obrigatória para retorno RPA." });
+  }
+  if (credencialRow.registroAns && convenio.registroAns && credencialRow.registroAns !== convenio.registroAns) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Identidade ANS da credencial divergente do convênio." });
+  }
 
   const urlValidada = validarUrlPortalConvenio(
     input.url?.trim() || credencialRow?.urlLogin || URL_PADRAO_PORTAL[portal],
@@ -438,6 +463,7 @@ export async function executarBuscaRetornoRecursoRpa(
   ];
 
   try {
+    verificarCancelamento();
     const resultadoPython = await deps.executarWorkerPythonRpa({
       scriptName,
       timeoutMs: 8 * 60_000,
@@ -477,21 +503,21 @@ export async function executarBuscaRetornoRecursoRpa(
       },
     });
 
-    const screenshotBase64 = await lerPrimeiraEvidenciaBase64(
-      resultadoPython.evidenciasCaminhos
-    );
-
-    const mensagemPythonSegura = resultadoPython.ok
-      ? resultadoPython.mensagem
-      : sanitizarTextoErroWorkerRpa(resultadoPython.mensagem, segredosCredencial);
+    verificarCancelamento();
+    const utilizavel = resultadoPython.ok === true &&
+      (resultadoPython.status === "sucesso" || resultadoPython.status === "sem_dados") &&
+      !(Number(resultadoPython.metricas.erros) > 0) &&
+      !(resultadoPython.status === "sem_dados" && resultadoPython.arquivosCaminhos.length > 0);
+    const mensagemPythonSegura = utilizavel ? "Execução RPA concluída." : "Falha na execução do worker RPA.";
 
     if (credencialRow) {
+      verificarCancelamento();
       await db
         .update(credenciaisPortais)
         .set({
           ultimoAcesso: new Date(),
-          statusAcesso: resultadoPython.ok ? "sucesso" : "erro",
-          mensagemErro: resultadoPython.ok
+          statusAcesso: utilizavel ? "sucesso" : "erro",
+          mensagemErro: utilizavel
             ? null
             : (mensagemPythonSegura || `Falha no portal ${portal}.`).slice(0, 1000),
         })
@@ -503,10 +529,11 @@ export async function executarBuscaRetornoRecursoRpa(
         );
     }
 
-    if (!resultadoPython.ok) {
+    verificarCancelamento();
+    if (!utilizavel) {
       return {
         correlationId,
-        status: resultadoPython.status,
+        status: resultadoPython.status === "captcha" || resultadoPython.status === "login_falhou" ? resultadoPython.status : "erro",
         portal,
         mensagem:
           mensagemPythonSegura ||
@@ -518,8 +545,7 @@ export async function executarBuscaRetornoRecursoRpa(
         errosImportacao: 0,
         configuracaoPendente: false,
         resultadosArquivo: [],
-        itensPortal: resultadoPython.itens,
-        ...(screenshotBase64 ? { screenshotBase64 } : {}),
+        itensPortal: [],
       };
     }
 
@@ -530,13 +556,17 @@ export async function executarBuscaRetornoRecursoRpa(
     let configuracaoPendente = false;
 
     for (const caminhoBruto of resultadoPython.arquivosCaminhos) {
+      verificarCancelamento();
       const caminhoSeguro = path.resolve(caminhoBruto);
       const relativo = path.relative(outputDirReal, caminhoSeguro);
       if (
         relativo.startsWith("..") ||
         path.isAbsolute(relativo) ||
-        !/\.xml$/i.test(caminhoSeguro)
+        path.dirname(caminhoSeguro) !== outputDirReal ||
+        !/\.xml$/i.test(caminhoSeguro) ||
+        fs.realpathSync(caminhoSeguro) !== caminhoSeguro || !fs.lstatSync(caminhoSeguro).isFile()
       ) {
+        errosImportacao++;
         continue;
       }
 
@@ -559,9 +589,31 @@ export async function executarBuscaRetornoRecursoRpa(
         }
       }
       try {
-        const buffer = await fs.promises.readFile(caminhoSeguro);
+        const stat = await fs.promises.stat(caminhoSeguro);
+        verificarCancelamento();
+        if (stat.size > RETORNO_XML_MAX_BYTES) throw new Error("Limite XML excedido.");
+        const buffer = await lerXmlLimitado(caminhoSeguro, signal);
+        verificarCancelamento();
+        if (buffer.length > RETORNO_XML_MAX_BYTES) throw new Error("Limite XML excedido.");
+        const documento = parseRetornoRecursoTissXml(buffer);
+        const identidadeValida = (doc: typeof documento) =>
+          doc.registroAns === String(credencialRow?.registroAns || convenio.registroAns || "").trim() &&
+          doc.codigoPrestador === String(credencialRow?.codigoPrestadorOperadora || "").trim();
+        if (!identidadeValida(documento)) throw new Error("Identidade documental divergente.");
+        if (portal === "CASSI") {
+          const manifestos = resultadoPython.itens.filter(item => item.arquivoXml === nomeArquivo);
+          if (manifestos.length !== 1) throw new Error("Manifesto ausente ou ambiguo.");
+          const manifesto = manifestos[0];
+          if (!protocolosConsulta.includes(String(manifesto.protocoloPagamento)) ||
+              manifesto.protocoloRecurso !== documento.protocoloRecurso ||
+              manifesto.revisao !== documento.protocoloRecurso ||
+              manifesto.sha256 !== createHash("sha256").update(buffer).digest("hex")) {
+            throw new Error("Correlacao semantica divergente.");
+          }
+        }
         const conteudoBase64 = buffer.toString("base64");
 
+        verificarCancelamento();
         const previa = await deps.retornosPrever(
           {
             estabelecimentoId: input.estabelecimentoId,
@@ -571,6 +623,13 @@ export async function executarBuscaRetornoRecursoRpa(
           userId
         );
 
+        verificarCancelamento();
+        if (previa.documento.protocoloRecurso !== documento.protocoloRecurso ||
+            previa.documento.codigoPrestador !== documento.codigoPrestador ||
+            previa.documento.registroAns !== documento.registroAns ||
+            previa.documento.numeroLote !== documento.numeroLote) {
+          throw new Error("Previa documental divergente.");
+        }
         if (previa.jaImportado) {
           jaImportados++;
           resultadosArquivo.push({
@@ -597,6 +656,13 @@ export async function executarBuscaRetornoRecursoRpa(
           continue;
         }
 
+        verificarCancelamento();
+        // O importador vigente não recebe signal/deadline. Não iniciar escrita que
+        // possa sobreviver ao cancelamento HTTP; integração cooperativa é pendente.
+        if (signal) {
+          configuracaoPendente = true;
+          continue;
+        }
         const importado = await deps.retornosImportar(
           {
             estabelecimentoId: input.estabelecimentoId,
@@ -613,6 +679,7 @@ export async function executarBuscaRetornoRecursoRpa(
           userId
         );
 
+        verificarCancelamento();
         importados++;
         resultadosArquivo.push({
           arquivo: nomeArquivo,
@@ -623,6 +690,7 @@ export async function executarBuscaRetornoRecursoRpa(
           totalItens: previa.totalItens,
         });
       } catch (errArq: unknown) {
+        verificarCancelamento();
         errosImportacao++;
         const msgBruta =
           errArq instanceof Error ? errArq.message : "Erro ao importar XML.";
@@ -630,7 +698,7 @@ export async function executarBuscaRetornoRecursoRpa(
           sanitizarTextoErroWorkerRpa(msgBruta, segredosCredencial) ||
           "Erro ao importar XML.";
         logger.warn({
-          message: `[RetornoRecursoRpa] Falha ao importar ${nomeArquivo}: ${msg}`,
+          message: "[RetornoRecursoRpa] XML recusado na importação.",
         });
         resultadosArquivo.push({
           arquivo: nomeArquivo,
@@ -642,7 +710,7 @@ export async function executarBuscaRetornoRecursoRpa(
 
     const arquivosBaixados = resultadoPython.arquivosCaminhos.length;
     const statusFinal: ResultadoBuscaRetornoRecursoRpa["status"] =
-      importados > 0
+      errosImportacao > 0 ? "erro" : importados > 0
         ? "sucesso"
         : jaImportados > 0
           ? "ja_importado"
@@ -653,10 +721,13 @@ export async function executarBuscaRetornoRecursoRpa(
               : "erro";
 
     const mensagemFinal =
-      arquivosBaixados === 0
-        ? resultadoPython.mensagem
+      configuracaoPendente && signal
+        ? "Importação cancelável indisponível; nenhum novo XML foi importado."
+        : arquivosBaixados === 0
+        ? "Nenhum arquivo disponível."
         : `${portal}: ${arquivosBaixados} XML(s) baixado(s), ${importados} importado(s) para /retornos-recursos, ${jaImportados} já existente(s)${errosImportacao > 0 ? `, ${errosImportacao} erro(s)` : ""}${configuracaoPendente ? " (armazenamento de retornos pendente)" : ""}.`;
 
+    verificarCancelamento();
     return {
       correlationId,
       status: statusFinal,
@@ -668,9 +739,8 @@ export async function executarBuscaRetornoRecursoRpa(
       jaImportados,
       errosImportacao,
       configuracaoPendente,
-      resultadosArquivo,
-      itensPortal: resultadoPython.itens,
-      ...(screenshotBase64 ? { screenshotBase64 } : {}),
+      resultadosArquivo: [],
+      itensPortal: [],
     };
   } finally {
     deps.limparDiretorioJobPythonRpa(outputDirReal);

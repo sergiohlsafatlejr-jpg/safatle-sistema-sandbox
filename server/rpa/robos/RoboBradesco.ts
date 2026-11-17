@@ -26,6 +26,10 @@ export class RoboBradesco extends RoboBase {
       signal?: AbortSignal;
     }
   ) {
+    const verificarCancelamento = () => {
+      if (parametros?.signal?.aborted) throw new Error("Execução RPA cancelada.");
+    };
+    verificarCancelamento();
     const scope = this.criarScopeImportacaoRpa(credenciais);
     const downloadPath = this.criarDiretorioDownloadRpa(scope);
 
@@ -69,7 +73,10 @@ export class RoboBradesco extends RoboBase {
         },
       });
 
-      if (!resultadoPython.ok) {
+      verificarCancelamento();
+      if (resultadoPython.ok !== true ||
+          !["sucesso", "sem_dados"].includes(resultadoPython.status) ||
+          Number(resultadoPython.metricas.erros) > 0) {
         const msgSegura = sanitizarTextoErroWorkerRpa(resultadoPython.mensagem, [
           credenciais.senha,
           credenciais.login,
@@ -82,8 +89,16 @@ export class RoboBradesco extends RoboBase {
       let arquivosImportados = 0;
       let registrosTotais = 0;
       let ignorados = 0;
+      let errosImportacao = 0;
 
       for (const nomeArquivo of resultadoPython.arquivos) {
+        verificarCancelamento();
+        // processarArquivoRpa não é cooperativo: não iniciar efeitos que possam
+        // continuar após abort. Liberar somente com integração própria autorizada.
+        if (parametros?.signal) {
+          errosImportacao++;
+          continue;
+        }
         const caminhoSeguro = this.resolverArquivoDownloadRpa(downloadPath, nomeArquivo);
         const importacao = await processarArquivoRpa(
           caminhoSeguro,
@@ -91,6 +106,7 @@ export class RoboBradesco extends RoboBase {
           scope,
           parametros?.competencia
         );
+        verificarCancelamento();
         if (importacao.success) {
           if ("skipped" in importacao && importacao.skipped) {
             ignorados++;
@@ -99,22 +115,25 @@ export class RoboBradesco extends RoboBase {
             registrosTotais += Number(importacao.registros || 0);
           }
         } else {
+          errosImportacao++;
           logger.warn({
-            message: `[${this.nome}] XML ${nomeArquivo} recusado na importação: ${importacao.error}`,
+            message: "[BradescoRpa] XML recusado na importação.",
           });
         }
       }
 
+      verificarCancelamento();
       return {
-        status: "sucesso",
+        status: errosImportacao > 0 ? "erro" : resultadoPython.arquivos.length === 0 ? "sem_dados" : "sucesso",
         mensagem:
-          resultadoPython.arquivos.length === 0
-            ? resultadoPython.mensagem
+          parametros?.signal && errosImportacao > 0
+            ? "Importação cancelável indisponível; nenhum novo XML foi importado."
+            : resultadoPython.arquivos.length === 0
+            ? "Nenhum arquivo disponível."
             : `Bradesco: ${resultadoPython.arquivos.length} XML(s) baixado(s), ${arquivosImportados} importado(s) (${registrosTotais} registros), ${ignorados} já existente(s).`,
         arquivosBaixados: resultadoPython.arquivos.length,
         arquivosImportados,
         registrosImportados: registrosTotais,
-        pastaDownload: downloadPath,
       };
     } finally {
       limparDiretorioJobPythonRpa(downloadPath);

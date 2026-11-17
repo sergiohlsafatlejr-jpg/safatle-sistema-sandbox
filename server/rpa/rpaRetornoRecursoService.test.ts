@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { parseRetornoRecursoTissXml } from "../retornosRecursosParser";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -110,7 +112,7 @@ describe("RoboBradesco", () => {
         senha: "segredo",
         parametrosExtras: { cpf: "11122233344" },
       })
-    ).rejects.toThrow("Senha incorreta");
+    ).rejects.toThrow("Falha na execução do worker RPA.");
 
     const ultimaPasta = String(
       vi.mocked(executarWorkerPythonRpa).mock.calls.at(-1)?.[0]?.payload?.outputDir ?? ""
@@ -118,7 +120,32 @@ describe("RoboBradesco", () => {
     expect(ultimaPasta).toBeTruthy();
     expect(fs.existsSync(ultimaPasta)).toBe(false);
   });
+
+  it("não inicia importador não cooperativo em chamada cancelável, mesmo antes do abort", async () => {
+    const signal = new AbortController().signal;
+    vi.mocked(executarWorkerPythonRpa).mockResolvedValueOnce({
+      ok: true, status: "sucesso", mensagem: "synthetic", arquivos: ["qa.xml"],
+      arquivosCaminhos: [], evidencias: [], evidenciasCaminhos: [], itens: [], metricas: {}, outputDir: "",
+    });
+    const chamadasAntes = vi.mocked(processarArquivoRpa).mock.calls.length;
+    const resultado = await new RoboBradesco().executar({
+      estabelecimentoId: 10, convenioId: 20, registroAns: "005711", codigoPrestadorOperadora: "111",
+      url: "https://wwws.bradescosaude.com.br/", login: "synthetic-login", senha: "synthetic-password",
+      parametrosExtras: { cpf: "123456" },
+    }, { signal });
+    expect(resultado.status).toBe("erro");
+    expect(resultado.arquivosImportados).toBe(0);
+    expect(vi.mocked(processarArquivoRpa).mock.calls.length).toBe(chamadasAntes);
+  });
 });
+
+
+function xmlSintetico(protocolo: string): Buffer {
+  return Buffer.from(`<mensagemTISS><cabecalho><identificacaoTransacao><tipoTransacao>RESPOSTA_RECURSO_GLOSA</tipoTransacao><dataRegistroTransacao>2026-02-02</dataRegistroTransacao></identificacaoTransacao><Padrao>4.01.00</Padrao></cabecalho><operadoraParaPrestador><respostaRecursoGlosa><reciboGlosa><registroANS>346659</registroANS><codigoPrestador>111</codigoPrestador><numeroLote>QA-L</numeroLote><numeroProtocolo>${protocolo}</numeroProtocolo><numeroGuiaRecGlosaPrestador>QA-P</numeroGuiaRecGlosaPrestador><numeroGuiaRecGlosaOperadora>QA-O</numeroGuiaRecGlosaOperadora><nomeOperadora>Sintetica</nomeOperadora><objetoRecurso>2</objetoRecurso><dataRecurso>2026-02-01</dataRecurso><opcaoRecurso><recursoGuia><respostaGuiaItens><numeroGuiaPrestador>QA-GP</numeroGuiaPrestador><numeroGuiaOperadora>QA-GO</numeroGuiaOperadora><procRecurso><codigoTabela>22</codigoTabela><codigoProcedimento>QA-1</codigoProcedimento></procRecurso><codGlosa>QA</codGlosa><valorRecursado>0.00</valorRecursado><valorAcatadado>0.00</valorAcatadado><justificativaPrestador>Sintetica</justificativaPrestador><justificativaOperadora>Sintetica</justificativaOperadora></respostaGuiaItens></recursoGuia></opcaoRecurso></reciboGlosa></respostaRecursoGlosa></operadoraParaPrestador></mensagemTISS>`);
+}
+function manifestoSintetico(arquivoXml: string, protocoloPagamento: string, protocoloRecurso: string, bytes: Buffer) {
+  return { arquivoXml, protocoloPagamento, protocoloRecurso, revisao: protocoloRecurso, sha256: createHash("sha256").update(bytes).digest("hex") };
+}
 
 function criarDbRetornoMock(opcoes: {
   convenio?: Record<string, unknown> | null;
@@ -256,8 +283,10 @@ describe("rpaRetornoRecursoService", () => {
     const pastaJob = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_test_"));
     const xmlNovo = path.join(pastaJob, "777__recurso_1.xml");
     const xmlDup = path.join(pastaJob, "888__recurso_2.xml");
-    fs.writeFileSync(xmlNovo, "<mensagemTISS>novo</mensagemTISS>");
-    fs.writeFileSync(xmlDup, "<mensagemTISS>dup</mensagemTISS>");
+    const bytesNovo = xmlSintetico("1");
+    const bytesDup = xmlSintetico("2");
+    fs.writeFileSync(xmlNovo, bytesNovo);
+    fs.writeFileSync(xmlDup, bytesDup);
 
     const mock = criarDbRetornoMock({
       convenio: {
@@ -272,7 +301,7 @@ describe("rpaRetornoRecursoService", () => {
         id: 11,
         convenioId: 2,
         estabelecimentoId: 10,
-        codigoPrestadorOperadora: null,
+        codigoPrestadorOperadora: "111",
         registroAns: "346659",
         login: "12345678000199",
         senha: "enc",
@@ -286,7 +315,7 @@ describe("rpaRetornoRecursoService", () => {
     const retornosPrever = vi
       .fn()
       .mockResolvedValueOnce({
-        documento: { protocoloRecurso: "REC-777", numeroLote: "L-7" },
+        documento: parseRetornoRecursoTissXml(bytesNovo),
         totalItens: 2,
         contagens: { sugerido: 2, ambiguo: 0, sem_vinculo: 0, divergente: 0 },
         tokenPrevia: "token-valido-min-20-chars-12345",
@@ -294,7 +323,7 @@ describe("rpaRetornoRecursoService", () => {
         armazenamentoPronto: true,
       })
       .mockResolvedValueOnce({
-        documento: { protocoloRecurso: "REC-888", numeroLote: "L-8" },
+        documento: parseRetornoRecursoTissXml(bytesDup),
         totalItens: 1,
         contagens: { sugerido: 1, ambiguo: 0, sem_vinculo: 0, divergente: 0 },
         tokenPrevia: "token-dup-20-chars",
@@ -317,7 +346,7 @@ describe("rpaRetornoRecursoService", () => {
       arquivosCaminhos: [xmlNovo, xmlDup],
       evidencias: [],
       evidenciasCaminhos: [],
-      itens: [{ protocoloPagamento: "777", statusConsulta: "xml_baixado" }],
+      itens: [manifestoSintetico("777__recurso_1.xml", "777", "1", bytesNovo), manifestoSintetico("888__recurso_2.xml", "888", "2", bytesDup)],
       metricas: { arquivosBaixados: 2 },
       outputDir: pastaJob,
     });
@@ -357,22 +386,14 @@ describe("rpaRetornoRecursoService", () => {
     expect(res.importados).toBe(1);
     expect(res.jaImportados).toBe(1);
     expect(res.arquivosBaixados).toBe(2);
-    expect(res.resultadosArquivo[0]).toMatchObject({
-      arquivo: "777__recurso_1.xml",
-      status: "importado",
-      importacaoId: 101,
-    });
-    expect(res.resultadosArquivo[1]).toMatchObject({
-      arquivo: "888__recurso_2.xml",
-      status: "ja_importado",
-      importacaoId: 90,
-    });
+    expect(res.resultadosArquivo).toEqual([]);
+    expect(res.itensPortal).toEqual([]);
     expect(mock.updates[0]?.statusAcesso).toBe("sucesso");
     expect(limparMock).toHaveBeenCalledWith(pastaJob);
     expect(fs.existsSync(pastaJob)).toBe(false);
   });
 
-  it("retorna status captcha com evidencia PNG e limpa diretório temporário", async () => {
+  it("retorna status captcha sem materializar evidencia autenticada e limpa diretório temporário", async () => {
     const pastaJob = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_cap_"));
     const pngPath = path.join(pastaJob, "evidencia_captcha.png");
     fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
@@ -431,7 +452,7 @@ describe("rpaRetornoRecursoService", () => {
     );
 
     expect(res.status).toBe("captcha");
-    expect(res.screenshotBase64).toMatch(/^data:image\/png;base64,/);
+    expect(res.screenshotBase64).toBeUndefined();
     expect(mock.updates[0]?.statusAcesso).toBe("erro");
     expect(fs.existsSync(pastaJob)).toBe(false);
   });
@@ -500,6 +521,7 @@ describe("rpaRetornoRecursoService", () => {
         id: 40,
         convenioId: 2,
         estabelecimentoId: 10,
+        codigoPrestadorOperadora: "111",
         registroAns: "346659",
         login: "12345678000199",
         senha: "enc",
@@ -550,10 +572,8 @@ describe("rpaRetornoRecursoService", () => {
     );
     expect(retornosPrever).not.toHaveBeenCalled();
     expect(res.errosImportacao).toBe(1);
-    expect(res.resultadosArquivo[0]).toMatchObject({
-      arquivo: "999999__recurso_1.xml",
-      status: "erro",
-    });
+    expect(res.resultadosArquivo).toEqual([]);
+    expect(res.status).toBe("erro");
 
     const pastaErr = fs.mkdtempSync(path.join(os.tmpdir(), "rpa_ret_san_err_"));
     const executarErroMock = vi.fn().mockResolvedValueOnce({
@@ -582,6 +602,7 @@ describe("rpaRetornoRecursoService", () => {
         id: 40,
         convenioId: 2,
         estabelecimentoId: 10,
+        codigoPrestadorOperadora: "111",
         registroAns: "346659",
         login: "12345678000199",
         senha: "enc",

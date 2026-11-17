@@ -121,10 +121,7 @@ async def listar_codigos_referenciados(frame: Any) -> list[str]:
 
 
 async def extrair_estado_frame(frame: Any) -> dict[str, Any]:
-    try:
-        return await frame.evaluate(JS_EXTRAIR_ESTADO_FRAME)
-    except Exception:
-        return {"msg": "", "pag_atual": 1, "total_paginas": 0, "linhas": []}
+    return await frame.evaluate(JS_EXTRAIR_ESTADO_FRAME)
 
 
 async def aguardar_transicao_frame(page: Any, timeout_s: float = 30.0) -> Any:
@@ -187,22 +184,24 @@ async def pesquisar_recurso(
 
     fr_novo = await aguardar_transicao_frame(page, 30.0)
     if fr_novo is None:
-        return None, {"msg": "Frame indisponivel", "pag_atual": 1, "total_paginas": 0, "linhas": []}
+        raise RuntimeError("Pesquisa sem frame de resposta.")
     estado = await extrair_estado_frame(fr_novo)
+    if not estado.get("linhas") and not re.search(r"nenhum registro|n.o foram encontrados", str(estado.get("msg") or ""), re.I):
+        raise RuntimeError("Pesquisa sem resposta conclusiva.")
     return fr_novo, estado
 
 
 async def ir_para_pagina_recurso(page: Any, frame: Any, numero_pagina: int) -> tuple[Any, dict[str, Any]]:
     sel = frame.locator("select[name='paginador.pagina']")
     if await sel.count() == 0:
-        return frame, {"msg": "", "pag_atual": numero_pagina, "total_paginas": 0, "linhas": []}
+        raise RuntimeError("Seletor de paginacao indisponivel.")
 
     await frame.evaluate("() => { window.__robo_aguardando = true; }")
     await sel.select_option(value=str(numero_pagina))
 
     fr_novo = await aguardar_transicao_frame(page, 30.0)
     if fr_novo is None:
-        return None, {"msg": "", "pag_atual": numero_pagina, "total_paginas": 0, "linhas": []}
+        raise RuntimeError("Paginacao sem resposta.")
     estado = await extrair_estado_frame(fr_novo)
     return fr_novo, estado
 
@@ -329,7 +328,8 @@ async def executar() -> dict[str, Any]:
     async with async_playwright() as p:
         browser = await iniciar_browser_playwright(p, headless)
         context = await browser.new_context(
-            accept_downloads=True,
+            accept_downloads=False,
+            service_workers="block",
             viewport={"width": 1366, "height": 768},
             locale="pt-BR",
         )
@@ -408,6 +408,8 @@ async def executar() -> dict[str, Any]:
                         continue
 
                     if fr_res is None or not estado["linhas"]:
+                        if fr_res is None:
+                            total_erros += 1
                         continue
 
                     total_paginas = estado["total_paginas"] or 1
@@ -419,6 +421,7 @@ async def executar() -> dict[str, Any]:
                         if pagina > 1:
                             fr_res, estado = await ir_para_pagina_recurso(page, fr_res, pagina)
                             if fr_res is None or not estado["linhas"]:
+                                total_erros += 1
                                 break
 
                         linhas = estado["linhas"]
@@ -458,9 +461,9 @@ async def executar() -> dict[str, Any]:
                                 if ev:
                                     evidencias.append(ev)
 
-            status_final = "sucesso" if arquivos_baixados else "sem_dados"
+            status_final = "erro" if total_erros else ("sucesso" if arquivos_baixados else "sem_dados")
             return rpa_runtime.anexar_correlacao({
-                "ok": True,
+                "ok": total_erros == 0,
                 "status": status_final,
                 "mensagem": (
                     f"Bradesco Recursos concluido: {len(arquivos_baixados)} XML(s) baixado(s) no periodo {data_ini} a {data_fim}."

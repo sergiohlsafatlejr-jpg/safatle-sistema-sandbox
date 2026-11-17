@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 from pathlib import Path
 import re
 from typing import Any
+import xml.etree.ElementTree as ET
 
 from playwright.async_api import async_playwright
 
@@ -68,7 +70,21 @@ JS_EXPORTAR_XML = """async ([endpoint, numero, dtPag]) => {
       }).toString()
     });
     if (!r.ok) return {ok: false, status: r.status};
-    const u = new Uint8Array(await r.arrayBuffer());
+    const max = 16 * 1024 * 1024;
+    const declared = r.headers.get('content-length');
+    if (declared && (!/^[0-9]+$/.test(declared) || Number(declared) > max)) return {ok:false};
+    if (!r.body) return {ok:false};
+    const reader = r.body.getReader();
+    const chunks = []; let total = 0;
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > max) { await reader.cancel(); return {ok:false}; }
+      chunks.push(value);
+    }
+    const u = new Uint8Array(total); let offset = 0;
+    for (const chunk of chunks) { u.set(chunk, offset); offset += chunk.byteLength; }
     let bin = '';
     for (let i = 0; i < u.length; i += 0x8000) {
       bin += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
@@ -152,9 +168,9 @@ async def fazer_login(
 
     cpf_input = page.locator("#cpfCnpj")
     await cpf_input.wait_for(state="visible", timeout=20000)
-    rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts)
-    await cpf_input.fill("")
-    await cpf_input.press_sequentially(cnpj, delay=30)
+    await rpa_runtime.validar_formulario_efetivo(page, cpf_input, page.locator("#btnAutenticar"), hosts)
+    await cpf_input.fill(cnpj)
+    await rpa_runtime.validar_formulario_efetivo(page, cpf_input, page.locator("#btnAutenticar"), hosts)
     await page.locator("#btnAutenticar").click()
 
     senha_input = page.locator("#senha")
@@ -166,9 +182,9 @@ async def fazer_login(
             raise ErroCassiLogin("captcha", f"Captcha exigido na etapa de CNPJ CASSI. {msg}".strip())
         raise ErroCassiLogin("login_falhou", f"CNPJ nao autenticado na CASSI. {msg}".strip())
 
-    rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts)
-    await senha_input.fill("")
-    await senha_input.press_sequentially(senha, delay=30)
+    await rpa_runtime.validar_formulario_efetivo(page, senha_input, page.locator("#btnEntrar"), hosts)
+    await senha_input.fill(senha)
+    await rpa_runtime.validar_formulario_efetivo(page, senha_input, page.locator("#btnEntrar"), hosts)
     await page.locator("#btnEntrar").click()
 
     try:
@@ -221,13 +237,34 @@ async def consultar_protocolo(
     return res or {"ok": False, "motivo": "resposta_vazia"}
 
 
-def validar_xml_cassi_bytes(dados: bytes) -> bool:
+def validar_xml_cassi_bytes(dados: bytes, protocolo_recurso: str = "", revisao: str = "",
+                           prestador: str = "", registro_ans: str = "") -> bool:
     if not dados or len(dados) > rpa_runtime.MAX_DOWNLOAD_BYTES:
         return False
-    cabecalho = dados.lstrip()[:1024].lower()
-    if cabecalho.startswith((b"<html", b"<!doctype html")) or b"<!entity" in cabecalho or b"<!doctype" in cabecalho:
+    if b"<!entity" in dados.lower() or b"<!doctype" in dados.lower():
         return False
-    return bool(dados.lstrip().startswith(b"<?xml") or b"mensagemTISS" in dados)
+    try:
+        raiz = ET.fromstring(dados)
+        for el in raiz.iter():
+            el.tag = el.tag.split("}")[-1]
+        if raiz.tag != "mensagemTISS":
+            return False
+        recibos = raiz.findall("./operadoraParaPrestador/respostaRecursoGlosa/reciboGlosa")
+        if len(recibos) != 1 or raiz.findtext("./cabecalho/identificacaoTransacao/tipoTransacao") != "RESPOSTA_RECURSO_GLOSA":
+            return False
+        if raiz.findtext("./cabecalho/Padrao") not in ("4.01.00", "4.03.00"):
+            return False
+        recibo = recibos[0]
+        def unico(tag: str) -> str:
+            elementos = recibo.findall(tag)
+            return (elementos[0].text or "").strip() if len(elementos) == 1 else ""
+        # O numeroProtocolo TISS identifica o recurso/revisao, nao o protocolo de pagamento.
+        numero = unico("numeroProtocolo")
+        return bool(protocolo_recurso and revisao and protocolo_recurso == revisao == numero
+                    and prestador and unico("codigoPrestador") == prestador
+                    and registro_ans and unico("registroANS") == registro_ans)
+    except (ET.ParseError, ValueError):
+        return False
 
 
 async def exportar_xml_recurso(
@@ -242,8 +279,10 @@ async def exportar_xml_recurso(
         rpa_runtime.validar_contexto_antes_de_credenciais(page, hosts, form_action=endpoint_export)
         res = await page.evaluate(JS_EXPORTAR_XML, ["DemonstrativoRecursoGlosa", revisao, dt_pag])
         if res and res.get("ok") and res.get("b64"):
-            dados = base64.b64decode(res["b64"])
-            if validar_xml_cassi_bytes(dados):
+            if not isinstance(res["b64"], str) or len(res["b64"]) > 4 * ((rpa_runtime.MAX_DOWNLOAD_BYTES + 2) // 3):
+                raise ValueError("Resposta codificada excede limite bruto.")
+            dados = base64.b64decode(res["b64"], validate=True)
+            if len(dados) <= rpa_runtime.MAX_DOWNLOAD_BYTES:
                 return dados
         await page.wait_for_timeout(900)
     return None
@@ -338,7 +377,8 @@ async def executar() -> dict[str, Any]:
     async with async_playwright() as p:
         browser = await rpa_runtime.iniciar_browser_playwright(p, headless)
         context = await browser.new_context(
-            accept_downloads=True,
+            accept_downloads=False,
+            service_workers="block",
             viewport={"width": 1366, "height": 768},
             locale="pt-BR",
         )
@@ -377,7 +417,7 @@ async def executar() -> dict[str, Any]:
                 for r in rows:
                     proto_ret = rpa_runtime.somente_digitos(r.get("protocolo_pagamento")).lstrip("0")
                     proto_req = rpa_runtime.somente_digitos(proto).lstrip("0")
-                    if proto_ret and proto_req and proto_ret != proto_req:
+                    if not proto_ret or not proto_req or proto_ret != proto_req:
                         erros += 1
                         itens_info.append(
                             {
@@ -419,6 +459,11 @@ async def executar() -> dict[str, Any]:
                         )
                         continue
 
+                    if not validar_xml_cassi_bytes(dados, proto_rec, revisao,
+                                                   str(cred.get("codigoPrestadorOperadora") or "").strip(),
+                                                   str(cred.get("registroAns") or "").strip()):
+                        erros += 1
+                        continue
                     proto_seg = rpa_runtime.sanitizar_nome_arquivo(proto, "proto")
                     rec_seg = rpa_runtime.sanitizar_nome_arquivo(proto_rec or revisao, "rec")
                     nome_xml = f"{proto_seg}__recurso_{rec_seg}.xml"
@@ -429,6 +474,8 @@ async def executar() -> dict[str, Any]:
                         {
                             "protocoloPagamento": proto,
                             "protocoloRecurso": proto_rec,
+                            "revisao": revisao,
+                            "sha256": hashlib.sha256(dados).hexdigest(),
                             "situacao": situacao,
                             "vlrRecursado": r.get("vlr_recursado", ""),
                             "vlrAcatado": r.get("vlr_acatado", ""),
@@ -439,9 +486,9 @@ async def executar() -> dict[str, Any]:
 
                 await page.wait_for_timeout(200)
 
-            status_final = "sucesso" if arquivos_baixados else "sem_dados"
+            status_final = "erro" if erros else ("sucesso" if arquivos_baixados else "sem_dados")
             return rpa_runtime.anexar_correlacao({
-                "ok": True,
+                "ok": erros == 0,
                 "status": status_final,
                 "mensagem": (
                     f"CASSI Recursos concluido: {len(arquivos_baixados)} XML(s) de resposta baixado(s) em {len(protocolos)} protocolo(s)."

@@ -107,10 +107,7 @@ async def selecionar_codigo(frame: Any, codigo: str) -> bool:
 
 
 async def extrair_linhas(frame: Any) -> list[dict[str, Any]]:
-    try:
-        return await frame.evaluate(JS_EXTRAIR_LINHAS)
-    except Exception:
-        return []
+    return await frame.evaluate(JS_EXTRAIR_LINHAS)
 
 
 async def achar_frame_lista(page: Any, timeout_ms: int = 5000) -> tuple[Any, list[dict[str, Any]]]:
@@ -145,7 +142,7 @@ async def pesquisar_periodo(
         if linhas:
             return fr, linhas
         if dialogos:
-            return None, []
+            raise RuntimeError("Pesquisa interrompida por mensagem do portal.")
         for f in page.frames:
             try:
                 txt = await f.locator("body").inner_text(timeout=1200)
@@ -153,7 +150,7 @@ async def pesquisar_periodo(
                 continue
             if re.search(r"nenhum (registro|protocolo|item)|n.o (foram|foi) encontrad|sem registros", txt, re.I):
                 return None, []
-    return None, []
+    raise RuntimeError("Pesquisa sem resposta conclusiva.")
 
 
 async def ler_total_itens(frame: Any) -> int | None:
@@ -266,7 +263,8 @@ async def executar() -> dict[str, Any]:
         browser = await iniciar_browser_playwright(p, headless)
 
         context = await browser.new_context(
-            accept_downloads=True,
+            accept_downloads=False,
+            service_workers="block",
             viewport={"width": 1366, "height": 768},
             locale="pt-BR",
         )
@@ -370,6 +368,8 @@ async def executar() -> dict[str, Any]:
                         break
                     fr_lista, _ = await achar_frame_lista(page, 5000)
                     if fr_lista is None or not await ir_para_pagina(page, fr_lista, pagina + 1):
+                        if total_paginas and pagina < total_paginas:
+                            total_erros += 1
                         break
                     pagina += 1
                     fr_lista, linhas = await achar_frame_lista(page, 5000)
@@ -382,9 +382,9 @@ async def executar() -> dict[str, Any]:
                     except Exception:
                         pass
 
-            status_final = "sucesso" if arquivos_baixados else "sem_dados"
+            status_final = "erro" if total_erros else ("sucesso" if arquivos_baixados else "sem_dados")
             return rpa_runtime.anexar_correlacao({
-                "ok": True,
+                "ok": total_erros == 0,
                 "status": status_final,
                 "mensagem": (
                     f"Bradesco concluido: {len(arquivos_baixados)} XML(s) baixado(s) no periodo {data_ini} a {data_fim}."
