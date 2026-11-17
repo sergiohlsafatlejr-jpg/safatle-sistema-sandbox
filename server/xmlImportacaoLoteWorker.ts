@@ -594,6 +594,7 @@ async function analisarContasMaterializadasDoLote(
         if (
           err instanceof Error &&
           (err.message === "LOTE_LEASE_PERDIDO" ||
+            err.message === "LOTE_PUBLICACAO_ACK_INCERTO" ||
             err.message === "LOTE_PROCESSAMENTO_CANCELADO")
         ) {
           throw err;
@@ -605,6 +606,7 @@ async function analisarContasMaterializadasDoLote(
     if (
       err instanceof Error &&
       (err.message === "LOTE_LEASE_PERDIDO" ||
+        err.message === "LOTE_PUBLICACAO_ACK_INCERTO" ||
         err.message === "LOTE_PROCESSAMENTO_CANCELADO")
     ) {
       throw err;
@@ -1035,6 +1037,8 @@ export async function drenarFilaLotesXmlImportacao(options?: {
       } catch (error) {
         const leasePerdido =
           error instanceof Error && error.message === "LOTE_LEASE_PERDIDO";
+        const ackIncerto =
+          error instanceof Error && error.message === "LOTE_PUBLICACAO_ACK_INCERTO";
         const cancelado =
           signal.aborted ||
           (error instanceof Error &&
@@ -1051,7 +1055,9 @@ export async function drenarFilaLotesXmlImportacao(options?: {
         });
         // O fencing impede que um claimant vencido agende ou altere o lote do novo
         // worker. As fases já confirmadas são preservadas; não há atomicidade global do lote.
-        if (lote && !leasePerdido) {
+        // ACK incerto: não liberar claim nem repetir nesta drenagem. A retomada
+        // após expirar o lease requer reconciliação autorizada, não retry cego.
+        if (lote && !leasePerdido && !ackIncerto) {
           await reagendarLote(
             lote,
             cancelado
@@ -1062,7 +1068,7 @@ export async function drenarFilaLotesXmlImportacao(options?: {
               : "O processamento aguarda uma nova janela autorizada."
           ).catch(() => undefined);
         }
-        if (cancelado) break;
+        if (cancelado || ackIncerto) break;
         if (!lote) {
           if (tentativasSemExito >= MAX_CLAIM_FAILURES) break;
           // Delay limitado de aquisição, cancelável, sem agendamento persistente.

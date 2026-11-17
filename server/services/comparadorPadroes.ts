@@ -1480,13 +1480,13 @@ export async function executarComparacaoESalvar(
     banco?: NonNullable<Awaited<ReturnType<typeof getDb>>>;
   },
 ): Promise<ResultadoComparacao> {
-  const db = opcoes?.banco ?? await getDb();
-  if (!db) throw new Error("Database não disponível");
-
   const assertSignal = () => {
     if (opcoes?.signal?.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
   };
   assertSignal();
+  const db = opcoes?.banco ?? await getDb();
+  assertSignal();
+  if (!db) throw new Error("Database não disponível");
   if (opcoes?.loteClaim && (!opcoes.escopoContextoMedico ||
       !Number.isSafeInteger(opcoes.loteClaim.id) || opcoes.loteClaim.id <= 0 || !opcoes.loteClaim.claimToken)) {
     throw new Error("LOTE_CLAIM_INVALIDO");
@@ -1670,7 +1670,18 @@ export async function executarComparacaoESalvar(
     await validarOwnership();
   };
   if (opcoes?.loteClaim) {
-    await db.transaction(tx => persistir(tx as unknown as typeof db));
+    let callbackProntoParaCommit = false;
+    try {
+      await db.transaction(async tx => {
+        await persistir(tx as unknown as typeof db);
+        callbackProntoParaCommit = true;
+      });
+    } catch (error) {
+      // Após o callback validado, o driver pode ter enviado COMMIT sem ACK.
+      // Não presumir rollback nem permitir que o worker trate como falha auxiliar.
+      if (callbackProntoParaCommit) throw new Error("LOTE_PUBLICACAO_ACK_INCERTO");
+      throw error;
+    }
   } else {
     await persistir(db);
   }
