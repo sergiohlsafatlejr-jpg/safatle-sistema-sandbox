@@ -16,6 +16,7 @@ import { resolverSnapshotLeituraBanco, negarMutacaoBancoSemEscopo, filtroItemBan
 import { logger } from "../_core/logger";
 import { compararContaComPadroes, resolverConvenioIdParaConta } from "../services/comparadorPadroes";
 import { agruparResumosContaXml } from "../contasConvenioResumoUtils";
+import { enriquecerItensContaComContrato } from "../cobrancaContratualItensConta";
 import { criarServicoContaContextoMedicoParaUsuario } from "../contaContextoMedicoDrizzle";
 import { exigirAcessoEstabelecimento, exigirConvenioDoEstabelecimento } from "../recursoGlosaPermissions";
 import {
@@ -462,6 +463,7 @@ export const contasConvenioRouter = router({
       numeroLote: z.string().optional(),
       arquivoId: z.number().optional(),
       competencia: z.string().regex(/^\d{4}\/\d{2}$/).optional(),
+      incluirComparativoContratual: z.boolean().optional(),
     }))
     .query(async ({ input, ctx }) => {
       await exigirHospitalProprietario(ctx.user, input.estabelecimentoId, "visualizar");
@@ -469,6 +471,11 @@ export const contasConvenioRouter = router({
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB error" });
       const bank = input.origem === "XML" && !input.fabricaContaId && !input.resumoId ? null : await resolverSnapshotLeituraBanco(db, ctx.user, input);
       if (bank && (input.arquivoId || (input.numeroLote && input.numeroLote !== bank.snapshot.numeroLote))) throw new TRPCError({ code: "CONFLICT", message: "Filtro não corresponde ao snapshot bancário vigente." });
+      if (input.incluirComparativoContratual && (input.origem !== "XML" || bank || input.fabricaContaId || input.resumoId)) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "O aviso contratual exige origem XML explícita e não altera snapshots bancários." });
+      }
+      const comContrato = async <T extends Parameters<typeof enriquecerItensContaComContrato>[2][number]>(itens: T[]) =>
+        input.incluirComparativoContratual ? enriquecerItensContaComContrato(db, input.estabelecimentoId, itens) : itens;
 
 
       const conditions: any[] = [
@@ -606,7 +613,7 @@ export const contasConvenioRouter = router({
         }
 
         return {
-          items: itemsIsolados,
+          items: await comContrato(itemsIsolados),
           resumoPorTipo: Array.from(porTipoMap.values()).map((e) => ({
             tipoItem: e.tipoItem,
             totalItens: e.totalItens,
@@ -627,7 +634,7 @@ export const contasConvenioRouter = router({
 
       return {
         snapshot: bank?.snapshot ?? null,
-        items: allItems,
+        items: await comContrato(allItems),
         resumoPorTipo: resumoPorTipoDb,
         resumoGeral: totalGeralDb[0] || { totalItens: 0, valorTotal: "0", totalDivergentes: 0, totalConformes: 0, totalPendentes: 0 },
         loteIsoladoAutomaticamente: false,
