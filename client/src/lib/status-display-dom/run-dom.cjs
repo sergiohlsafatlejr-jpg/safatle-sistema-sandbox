@@ -136,7 +136,7 @@ fs.mkdirSync(OUT, { recursive: true });
       await fresh(); const s = await snap(); await expand('GUIA-NAO'); const detail = await snap();
       return [s.raw === baseline.raw && detail.raw === baseline.raw && JSON.stringify(s.kpis) === JSON.stringify(baseline.kpis) &&
         JSON.stringify(s.groups.map(g => g.money)) === JSON.stringify(baseline.groups.map(g => g.money)) &&
-        s.kpis.join('|') === 'Glosa Inicial\nR$ 800,00|Recurso\nR$ 250,00|Refaturamento\nR$ 0,00|Aceite\nR$ 120,00|Não trabalhado\nR$ 430,00|Glosa acatada\nPaga pelo convênio\nIndisponível|Saldo aberto\nR$ 430,00' &&
+        s.kpis.join('|') === 'Glosa Inicial\nR$ 800,00|Recurso\nR$ 250,00|Refaturamento\nR$ 0,00|Aceite\nR$ 120,00|Não trabalhado\nR$ 430,00|Glosa acatada\nPagamento ao hospital\nIndisponível|Saldo aberto\nR$ 430,00' &&
         s.groups.every(g => g.money.join('|') === 'R$ 240,00|R$ 40,00|R$ 200,00|R$ 75,00|R$ 25,00') && noWrites(detail), { before: baseline, after: detail }];
     });
     const visualExpected = s => {
