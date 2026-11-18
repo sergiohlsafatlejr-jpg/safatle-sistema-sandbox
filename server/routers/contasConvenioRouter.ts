@@ -74,7 +74,7 @@ export const contasConvenioRouter = router({
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB não disponível" });
       // Busca é preview read-only. Materialização financeira ocorre somente na esteira, sob lock e versão.
-      const remote = await lerContaFabricaBanco(db, input.estabelecimentoId, input.numeroConta);
+      const remote = await lerContaFabricaBanco(db, input.estabelecimentoId, input.numeroConta, ctx.user);
       const collection = await prepararColecaoBanco(db, input.estabelecimentoId, input.numeroConta, remote.dados);
       if (!collection.encontrada) return { sucesso: false, mensagem: "Conta não encontrada na origem hospitalar.", totalItens: 0, conta: null };
       const h = collection.cabecalho;

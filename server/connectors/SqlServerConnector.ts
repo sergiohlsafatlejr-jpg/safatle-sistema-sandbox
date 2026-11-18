@@ -1,6 +1,7 @@
 import sql from "mssql";
 import { logger } from "../_core/logger";
 import { assertReadOnlyAccountQuery, compilePositionalQuery } from "./sqlQuerySafety";
+import { classifyRemoteAccountError, RemoteAccountConnectorError, type RemoteAccountDiagnosticDetails } from "./remoteAccountDiagnostic";
 
 export interface SqlServerConnectorConfig {
   host: string;
@@ -14,12 +15,25 @@ export interface SqlServerConnectorConfig {
 export class SqlServerConnector {
   private pool: sql.ConnectionPool | null = null;
   private config: SqlServerConnectorConfig;
+  private diagnosticoBuscaConta: RemoteAccountDiagnosticDetails | null = null;
 
   constructor(config: SqlServerConnectorConfig) {
     this.config = config;
   }
 
+  getDiagnosticoBuscaConta(): RemoteAccountDiagnosticDetails | null {
+    return this.diagnosticoBuscaConta;
+  }
+
+  private diagnosticar(error: unknown, phase: "connect" | "query" | "cleanup"): RemoteAccountConnectorError {
+    this.diagnosticoBuscaConta = classifyRemoteAccountError(error, {
+      phase, tlsMode: this.config.ssl ? "enabled" : "disabled", driver: "sqlserver",
+    });
+    return new RemoteAccountConnectorError(this.diagnosticoBuscaConta);
+  }
+
   async conectar(): Promise<boolean> {
+    this.diagnosticoBuscaConta = null;
     try {
       this.pool = new sql.ConnectionPool({
         user: this.config.user,
@@ -37,7 +51,8 @@ export class SqlServerConnector {
       await this.pool.connect();
       logger.info({ message: "Conexão SQL Server estabelecida com sucesso" });
       return true;
-    } catch {
+    } catch (error) {
+      this.diagnosticar(error, "connect");
       logger.error({ message: "Erro ao conectar ao SQL Server" });
       return false;
     }
@@ -49,9 +64,9 @@ export class SqlServerConnector {
     if (pool) {
       try {
         await pool.close();
-      } catch {
+      } catch (error) {
         logger.error({ message: "Erro ao desconectar do SQL Server" });
-        throw new Error("Falha ao desconectar do SQL Server.");
+        throw this.diagnosticar(error, "cleanup");
       }
     }
   }
@@ -59,10 +74,14 @@ export class SqlServerConnector {
   /** SQL Server has no equivalent session READ ONLY flag: restricted DB grants remain mandatory. */
   async executarQuerySomenteLeitura(query: string, params: unknown[]): Promise<any[]> {
     assertReadOnlyAccountQuery(query, params);
-    return this.executarQuery(query, params);
+    return this.executarConsulta(query, params, true);
   }
 
   async executarQuery(query: string, params: unknown[] = []): Promise<any[]> {
+    return this.executarConsulta(query, params, false);
+  }
+
+  private async executarConsulta(query: string, params: unknown[], diagnostico: boolean): Promise<any[]> {
     if (!this.pool) throw new Error("Conexão não estabelecida");
     const compiled = compilePositionalQuery(query, params, "sqlserver");
     try {
@@ -80,8 +99,9 @@ export class SqlServerConnector {
       });
       const result = await request.query(compiled.sql);
       return result.recordset || [];
-    } catch {
+    } catch (error) {
       logger.error({ message: "Erro ao executar query no SQL Server" });
+      if (diagnostico) throw this.diagnosticar(error, "query");
       throw new Error("Falha ao executar consulta no SQL Server.");
     }
   }

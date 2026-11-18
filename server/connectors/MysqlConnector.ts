@@ -1,6 +1,7 @@
 import mysql from "mysql2/promise";
 import { logger } from "../_core/logger";
 import { compilePositionalQuery, compileReadOnlyAccountQuery } from "./sqlQuerySafety";
+import { classifyRemoteAccountError, RemoteAccountConnectorError, type RemoteAccountDiagnosticDetails } from "./remoteAccountDiagnostic";
 
 export interface MysqlConnectorConfig {
   host: string;
@@ -14,12 +15,25 @@ export interface MysqlConnectorConfig {
 export class MysqlConnector {
   private connection: mysql.Connection | null = null;
   private config: MysqlConnectorConfig;
+  private diagnosticoBuscaConta: RemoteAccountDiagnosticDetails | null = null;
 
   constructor(config: MysqlConnectorConfig) {
     this.config = config;
   }
 
+  getDiagnosticoBuscaConta(): RemoteAccountDiagnosticDetails | null {
+    return this.diagnosticoBuscaConta;
+  }
+
+  private diagnosticar(error: unknown, phase: "connect" | "query" | "cleanup"): RemoteAccountConnectorError {
+    this.diagnosticoBuscaConta = classifyRemoteAccountError(error, {
+      phase, tlsMode: this.config.ssl ? "enabled" : "disabled", driver: "mysql",
+    });
+    return new RemoteAccountConnectorError(this.diagnosticoBuscaConta);
+  }
+
   async conectar(): Promise<boolean> {
+    this.diagnosticoBuscaConta = null;
     try {
       this.connection = await mysql.createConnection({
         host: this.config.host,
@@ -36,7 +50,8 @@ export class MysqlConnector {
       });
       logger.info({ message: "Conexão MySQL estabelecida com sucesso" });
       return true;
-    } catch {
+    } catch (error) {
+      this.diagnosticar(error, "connect");
       // Driver messages can contain credentials, SQL or data. Do not forward them.
       logger.error({ message: "Erro ao conectar ao MySQL" });
       return false;
@@ -49,9 +64,9 @@ export class MysqlConnector {
     if (connection) {
       try {
         await connection.end();
-      } catch {
+      } catch (error) {
         logger.error({ message: "Erro ao desconectar do MySQL" });
-        throw new Error("Falha ao desconectar do MySQL.");
+        throw this.diagnosticar(error, "cleanup");
       }
     }
   }
@@ -61,23 +76,30 @@ export class MysqlConnector {
     const compiled = compileReadOnlyAccountQuery(query, params, "mysql");
     if (!this.connection) throw new Error("Conexão não estabelecida");
     const connection = this.connection;
+    let principal: RemoteAccountConnectorError | null = null;
+    let resultRows: any[] = [];
     try {
       await connection.query("START TRANSACTION READ ONLY");
       const [rows] = await connection.execute(compiled.sql, compiled.values);
-      return Array.isArray(rows) ? rows : [rows];
-    } catch {
+      resultRows = Array.isArray(rows) ? rows : [rows];
+    } catch (error) {
       logger.error({ message: "Falha na consulta MySQL somente leitura" });
-      throw new Error("Falha ao executar consulta MySQL somente leitura.");
+      principal = this.diagnosticar(error, "query");
     } finally {
       try {
         await connection.rollback();
-      } catch {
+      } catch (error) {
+        if (!principal) principal = this.diagnosticar(error, "cleanup");
         this.connection = null;
-        connection.destroy();
+        try { connection.destroy(); } catch { /* preserve rollback diagnostic; never forward raw cleanup errors */ }
         logger.error({ message: "Falha ao encerrar transação MySQL somente leitura" });
-        throw new Error("Falha ao encerrar consulta MySQL somente leitura.");
       }
     }
+    if (principal) {
+      this.diagnosticoBuscaConta = principal.diagnostic;
+      throw principal;
+    }
+    return resultRows;
   }
 
   async executarQuery(query: string, params: unknown[] = []): Promise<any[]> {

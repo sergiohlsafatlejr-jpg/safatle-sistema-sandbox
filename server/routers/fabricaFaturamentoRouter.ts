@@ -695,7 +695,7 @@ function mapearTipoAtendimentoFabrica(raw: any): (typeof fabricaTipoAtendimentoE
 async function executarBuscaContaBancoHospitalFabrica(params: {
   db: any; usuario: UsuarioHospital; hospitalEstabelecimentoId: number; numeroContaInput: string;
 }) {
-  const remote = await lerContaFabricaBanco(params.db, params.hospitalEstabelecimentoId, params.numeroContaInput);
+  const remote = await lerContaFabricaBanco(params.db, params.hospitalEstabelecimentoId, params.numeroContaInput, params.usuario);
   const colecao = await prepararColecaoBanco(params.db, params.hospitalEstabelecimentoId, params.numeroContaInput.trim(), remote.dados);
   if (!colecao.encontrada) return { encontrada: false as const, mensagem: "Conta não encontrada na origem hospitalar.", ...remote, colecao };
   return { encontrada: true as const, fonteDados: remote.fonteDados, configSource: remote.configSource, colecao,

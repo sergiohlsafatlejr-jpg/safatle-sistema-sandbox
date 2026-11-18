@@ -421,3 +421,31 @@ describe("Recepção manual — sincronização somente por opção explícita",
     expect(m.remote).not.toHaveBeenCalled();
   });
 });
+
+// PR176: exercita os routers reais, não apenas a presença textual do parâmetro.
+describe("PR176 — routers Banco preservam identidade e falham sem efeitos", () => {
+  it.each(["fabrica", "contas"] as const)("%s transmite admin autenticado para diagnóstico no proprietário", async endpoint => {
+    const { users } = await import("../drizzle/schema");
+    const { RemoteAccountConnectorError } = await import("./connectors/remoteAccountDiagnostic");
+    const f = fixture();
+    f.state.set(users, [{ id: user.id, role: "admin" }]);
+    f.state.set(permissoesEstabelecimento, [{ userId: user.id, estabelecimentoId: 20, podeGerenciar: "sim" }]);
+    m.remote.mockRejectedValue(new RemoteAccountConnectorError({ category: "QUERY_ERROR", sqlState: "42601", tlsMode: "disabled" }));
+    const ctx = { user: { ...user, role: "admin" }, req: {}, res: {} } as any;
+    const operation = endpoint === "fabrica"
+      ? fabricaFaturamentoRouter.createCaller(ctx).buscarContaNoBancoHospital({ hospitalEstabelecimentoId: 20, numeroConta: "CONTA-A" })
+      : contasConvenioRouter.createCaller(ctx).buscarConta({ estabelecimentoId: 20, numeroConta: "CONTA-A" });
+    await expect(operation).rejects.toMatchObject({ code: "PRECONDITION_FAILED", diagnostic: { category: "QUERY_ERROR", sqlState: "42601" } });
+    expect(f.writes).toHaveLength(0); expect(f.account.valorFaturadoFinal).toBe("40.00"); expect(f.summaries).toHaveLength(1);
+    expect(m.compare).not.toHaveBeenCalled(); expect(m.disconnect).toHaveBeenCalledOnce();
+  });
+  it.each(["fabrica", "contas"] as const)("%s não revela diagnóstico para operador com gerenciar", async endpoint => {
+    const { RemoteAccountConnectorError } = await import("./connectors/remoteAccountDiagnostic");
+    const f = fixture(); f.state.set(permissoesEstabelecimento, [{ userId: user.id, estabelecimentoId: 20, podeVisualizar: "sim", podeEditar: "sim", podeGerenciar: "sim" }]);
+    m.remote.mockRejectedValue(new RemoteAccountConnectorError({ category: "PG_HBA_REJECTED", sourceIp: "192.0.2.17", tlsMode: "disabled" }));
+    const operation = endpoint === "fabrica" ? search() : details().buscarConta({ estabelecimentoId: 20, numeroConta: "CONTA-A" });
+    await expect(operation).rejects.toMatchObject({ code: "PRECONDITION_FAILED", diagnostic: null,
+      message: "A leitura do hospital não foi concluída. Nenhum cache ou snapshot anterior foi aplicado." });
+    expect(f.writes).toHaveLength(0); expect(m.compare).not.toHaveBeenCalled();
+  });
+});
