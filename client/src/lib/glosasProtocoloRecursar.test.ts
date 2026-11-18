@@ -49,6 +49,13 @@ describe("recursar aceite da equipe, não estornar pagamento", () => {
   it("estado legado sem_recurso permite aceite não pago", () => {
     expect(isItemRecursavelDemonstrativo({ ...base, recursoStatus: "sem_recurso" })).toBe(true);
   });
+  it("recurso_criado sem vínculo permite reverter somente a decisão de aceite não paga", () => {
+    expect(idsRecursaveisDemonstrativo([{ ...base, glosaAceita: false, recursoStatus: "recurso_criado" }])).toEqual([11]);
+    expect(idsRecursaveisDemonstrativo([{ ...base, recursoStatus: "recurso_criado", recursoId: 123 }])).toEqual([]);
+  });
+  it.each(["", "recurso_enviado", "recurso_deferido", "recurso_indeferido", "desconhecido"])("não autoriza estado fora do contrato: %s", recursoStatus => {
+    expect(isItemRecursavelDemonstrativo({ ...base, recursoStatus })).toBe(false);
+  });
   it("duplicata conflitante não autoriza a PK", () => {
     expect(idsRecursaveisDemonstrativo([base, { ...base, glosaAcatadaSituacao: "conflito" }])).toEqual([]);
   });

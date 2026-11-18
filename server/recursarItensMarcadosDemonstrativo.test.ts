@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { TRPCError } from "@trpc/server";
+import { format } from "mysql2";
 const permissions = vi.hoisted(() => ({ hospital: vi.fn(), convenio: vi.fn() }));
 vi.mock("./recursoGlosaPermissions", () => ({ exigirAcessoEstabelecimento: permissions.hospital, exigirConvenioDoEstabelecimento: permissions.convenio }));
 import { recursarItensMarcadosDemonstrativo as recursar, recursarItensMarcadosDemonstrativoSchema } from "./recursarItensMarcadosDemonstrativo";
@@ -68,6 +69,22 @@ describe("recursar marcados: fonte demonstrativo e confirmação transacional", 
     for (const k of ["valor_pago", "data_pagamento", "protocolo", "justificativa_recurso", "classificacao_motivo", "historico", "orientacao", "recurso_status"]) expect(b.state[0][k as keyof typeof original]).toEqual(original[k as keyof typeof original]);
     expect(b.queries.every(q => !/faturamento_tiss|recebimentos_excel|INSERT|DELETE|auditLog/.test(q.sql))).toBe(true);
     expect(b.queries.filter(q => /SELECT/.test(q.sql)).every(q => /FOR UPDATE/.test(q.sql))).toBe(true);
+  });
+  it("mysql2.query substitui apenas os placeholders reais, sem corromper literais REGEXP", async () => {
+    const b = banco();
+    await recursar(b.db, input);
+    const provas = b.queries.filter(q => q.sql.includes("go_ac"));
+    expect(provas.length).toBeGreaterThanOrEqual(2);
+    for (const q of b.queries) {
+      expect(q.sql.match(/\?/g) ?? []).toHaveLength(q.params.length);
+      const wire = format(q.sql, q.params);
+      expect(wire).not.toContain("?");
+      if (q.sql.includes("go_ac")) {
+        expect(wire).toContain("'^[0-9]{1,8}([.][0-9]{1,2}){0,1}$'");
+        expect(wire).toContain("[0-9]{0,1}[.][0-9]{3}[.][0-9]{3}");
+        expect(wire).toContain("'00012'");
+      }
+    }
   });
   it("seleção mista deduplica IDs e contabiliza ignorados com precedência paga/vinculada", async () => {
     const b = banco([row(11), row(12, { glosa_aceita: 0, classificacao_glosa: "auto_aceitar" }), row(13, { glosa_aceita: 0, classificacao_glosa: "pendente" }), row(14, { glosaAcatadaSituacao: "paga", glosaAcatadaValor: "1.00", glosaAcatadaFonte: "orientacao_legada" }), row(15, { recurso_id: 123 })]);

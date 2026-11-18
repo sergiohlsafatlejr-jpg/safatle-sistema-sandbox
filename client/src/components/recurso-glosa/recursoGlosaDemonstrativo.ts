@@ -152,7 +152,7 @@ export function isItemRecursavelDemonstrativo(row: RecursarItemDemonstrativo): b
   const pagamento = detalheGlosaAcatadaExibicao(row);
   return Number.isSafeInteger(row.id) && row.id > 0 && row.fonte === "demo" &&
     !row.somenteLeitura && isItemAceitoDemonstrativo(row) && row.recursoId === null &&
-    (row.recursoStatus == null || row.recursoStatus === "" || row.recursoStatus === "sem_recurso") &&
+    (row.recursoStatus == null || row.recursoStatus === "sem_recurso" || row.recursoStatus === "recurso_criado") &&
     pagamento.disponivel && !pagamento.paga && row.glosaAcatadaSituacao === "sem_comprovacao";
 }
 

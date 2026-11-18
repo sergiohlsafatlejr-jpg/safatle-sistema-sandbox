@@ -5,7 +5,9 @@ import Decimal from "decimal.js";
  * hífen, underscore; ou "Orizon " com um espaço ASCII e 1–30 dígitos ASCII.
  * Formatos monetários compartilham o mesmo regex TS/SQL; limite DECIMAL(10,2).
  */
-const DINHEIRO_BR = "(0|[1-9][0-9]{0,7}|[1-9][0-9]{0,2}[.][0-9]{3}|[1-9][0-9]?[.][0-9]{3}[.][0-9]{3}),[0-9]{2}";
+// mysql2.query substitui '?' também dentro de literais REGEXP. {0,1} é
+// equivalente e mantém apenas os placeholders reais da transação Drizzle.
+const DINHEIRO_BR = "(0|[1-9][0-9]{0,7}|[1-9][0-9]{0,2}[.][0-9]{3}|[1-9][0-9]{0,1}[.][0-9]{3}[.][0-9]{3}),[0-9]{2}";
 export const ORIENTACAO_P1_REGEX = `^LIMPEZA – Recurso ACATADO TOTAL pelo [^()\r\n]{1,255} [(]prot[.] (Orizon [0-9]{1,30}|[A-Za-z0-9_./-]{1,50})[)] em [0-9]{2}/[0-9]{2}/[0-9]{4}: R[$] ${DINHEIRO_BR} recuperado[.] Glosa resolvida – baixar do pendente[.]$`;
 export const ORIENTACAO_P2_REGEX = `^Recurso acatado – R[$] ${DINHEIRO_BR} recuperado[.]$`;
 export const ORIENTACAO_WRAPPER = "\nOrientação: ";

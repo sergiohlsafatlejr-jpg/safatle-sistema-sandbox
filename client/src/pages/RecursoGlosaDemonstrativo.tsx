@@ -724,12 +724,27 @@ export default function RecursoGlosaDemonstrativo() {
   const tokenRecursarVigente = useRef(tokenRecursar);
   tokenRecursarVigente.current = tokenRecursar;
   const recursarEmCurso = useRef(false);
+  const invalidarCachesRecursarOrigem = (input: RecursarItensMarcadosDemonstrativoInput) => {
+    // Uma conclusão tardia ainda altera o banco da origem. A-B-A não pode
+    // reapresentar um cache anterior ao COMMIT como se estivesse atualizado.
+    const escopo = { estabelecimentoId: input.estabelecimentoId,
+      ...(input.convenioId !== undefined ? { convenioId: input.convenioId } : {}) };
+    void Promise.all([
+      utils.faturamentoUnificado.itensGlosadosDemonstrativo.invalidate(escopo),
+      utils.faturamentoUnificado.itensGlosadosDetalheGuiaDemonstrativo.invalidate(escopo),
+      utils.faturamentoUnificado.itensGlosadosDetalhePorItemDemonstrativo.invalidate(escopo),
+      utils.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.invalidate(escopo),
+    ]).catch(() => {});
+  };
   const recursarItensMutation = useMutation({
     retry: false,
     mutationFn: ({ input }: { input: RecursarItensMarcadosDemonstrativoInput; token: string }) =>
       clienteRecursar.faturamentoUnificado.recursarItensMarcadosDemonstrativo.mutate(input),
     onSuccess: (res, origem) => {
-      if (tokenRecursarVigente.current !== origem.token || !renderVigente()) return;
+      if (tokenRecursarVigente.current !== origem.token || !renderVigente()) {
+        invalidarCachesRecursarOrigem(origem.input);
+        return;
+      }
       if (res.aplicados > 0) toast.success(`${res.aplicados} item(ns) retornado(s) para A recursar.`);
       else toast.info("Nenhum item foi alterado; o servidor revalidou a elegibilidade e o recorte.");
       const ignorados = Object.values(res.ignorados).reduce((total, qtd) => total + qtd, 0);
@@ -743,7 +758,11 @@ export default function RecursoGlosaDemonstrativo() {
       else void refetchDetalheMotivo();
     },
     onError: (_err, origem) => {
-      if (tokenRecursarVigente.current !== origem.token || !renderVigente()) return;
+      if (tokenRecursarVigente.current !== origem.token || !renderVigente()) {
+        // COMMIT incerto exige releitura da origem, nunca retry da mutação.
+        invalidarCachesRecursarOrigem(origem.input);
+        return;
+      }
       toast.error("Não foi possível confirmar a operação. O resultado pode ser incerto; atualize o detalhe e confira os itens antes de tentar novamente. Não houve repetição automática.");
       setSelectedDetalheIds(new Set());
       setRecursarConfirmacao(null);

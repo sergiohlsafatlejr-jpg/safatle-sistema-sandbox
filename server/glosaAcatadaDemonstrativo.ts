@@ -49,7 +49,7 @@ export function sqlGlosaAcatadaDemonstrativo() {
       WHEN EXISTS (SELECT 1 FROM demonstrativo d_ac_outro
         WHERE d_ac_outro.recurso_id = d.recurso_id AND d_ac_outro.id <> d.id) THEN 'vinculo_ambiguo'
       WHEN rg_ac.valorRecebido IS NOT NULL AND
-        CAST(rg_ac.valorRecebido AS CHAR) NOT REGEXP '^[0-9]{1,8}([.][0-9]{1,2})?$' THEN 'registro_invalido'
+        CAST(rg_ac.valorRecebido AS CHAR) NOT REGEXP '^[0-9]{1,8}([.][0-9]{1,2}){0,1}$' THEN 'registro_invalido'
       WHEN rg_ac.dataPagamento IS NOT NULL AND
         (DATE(rg_ac.dataPagamento) IS NULL OR YEAR(rg_ac.dataPagamento) < 1000
           OR MONTH(rg_ac.dataPagamento) < 1 OR DAY(rg_ac.dataPagamento) < 1
