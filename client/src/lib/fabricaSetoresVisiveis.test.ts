@@ -130,6 +130,8 @@ describe("Issue155: seleção direta da URL nunca concede setor", () => {
       expect(resolverAbaFabrica(acesso(["faturamento"]), aba)).toBe("esteira");
     }
     expect(resolverAbaFabrica(acesso(["recepcao"]), "recepcao")).toBe("recepcao");
+    expect(resolverAbaFabrica(acesso(["faturamento"]), "reuniao")).toBe("reuniao");
+    expect(resolverAbaFabrica(acesso([]), "reuniao")).toBe("esteira");
     const relatorios = resolverAcessoFabrica(aux(["faturamento"], false, false, true), "success");
     expect(resolverAbaFabrica(relatorios, "relatorios")).toBe("relatorios");
   });

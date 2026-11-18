@@ -448,4 +448,77 @@ describe("PR176 — routers Banco preservam identidade e falham sem efeitos", ()
       message: "A leitura do hospital não foi concluída. Nenhum cache ou snapshot anterior foi aplicado." });
     expect(f.writes).toHaveLength(0); expect(m.compare).not.toHaveBeenCalled();
   });
+
+  it("fluxo Recepção por atendimento sem numconta → Setor 2 vincula conta gerada no ERP e importa itens", async () => {
+    const f = fixture({ noAccount: true });
+    m.remote.mockResolvedValueOnce([{
+      numconta: null, numatend: "3267455", guiacobra: "GUIA-URO-1", pacientenome: "Paciente sintético",
+      nomeconv: "Convênio sintético", codconv: "SYN", dataint: "2026-10-27", datasai: "2026-11-02", tipoatend: "I",
+      vl_unitario: "0", quantidade: null, vl_faturado: "0",
+    }]);
+    const preview = await caller().buscarContaNoBancoHospital({ hospitalEstabelecimentoId: 20, numeroConta: "3267455" });
+    expect(preview.encontrada).toBe(true);
+    if (!preview.encontrada) throw new Error("expected encontrada");
+    expect(preview.somenteAtendimento).toBe(true);
+    expect(preview.cabecalho.numeroContaHospital).toBeNull();
+    expect(preview.cabecalho.numeroAtendimento).toBe("3267455");
+
+    const cadastro = await caller().cadastrarContaRecepcao({
+      hospitalEstabelecimentoId: 20,
+      convenioId: preview.cabecalho.convenioId,
+      convenioNome: preview.cabecalho.convenioNome,
+      numeroContaHospital: null,
+      numeroAtendimento: preview.cabecalho.numeroAtendimento,
+      numeroGuia: preview.cabecalho.numeroGuia,
+      nomePaciente: preview.cabecalho.nomePaciente,
+      tipoAtendimento: preview.cabecalho.tipoAtendimento,
+      dataEntrada: "2026-10-27",
+      dataAlta: "2026-11-02",
+      dataRecebimentoSafatle: "2026-11-16",
+      encaminharDiretoFaturamento: true,
+    });
+    expect(cadastro.sucesso).toBe(true);
+    const contaCriada = f.state.get(fabricaContas)![0];
+    expect(contaCriada.numeroContaHospital).toBeNull();
+    expect(contaCriada.setorAtual).toBe("faturamento");
+    contaCriada.totalItensXml = 0;
+    contaCriada.contaConvenioResumoId = null;
+
+    const v0 = versaoContaBanco(contaCriada);
+    await expect(caller().sincronizarContaDoBancoNaEsteira({
+      fabricaContaId: contaCriada.id,
+      expectedVersion: v0,
+    })).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+
+    m.remote.mockResolvedValueOnce([{
+      ...row,
+      numconta: "147320",
+      numatend: "3267455",
+      guiacobra: "GUIA-URO-REAL",
+      competencia: "2026-11",
+    }]);
+    const syncRes = await caller().sincronizarContaDoBancoNaEsteira({
+      fabricaContaId: contaCriada.id,
+      numeroContaOverride: "147320",
+      expectedVersion: v0,
+      idempotencyKey: "bind-initial-urologico",
+    });
+    expect(syncRes.sucesso).toBe(true);
+    expect(syncRes.numeroConta).toBe("147320");
+    expect(contaCriada.numeroContaHospital).toBe("147320");
+    expect(contaCriada.totalItensXml).toBe(1);
+
+    const replay = await caller().sincronizarContaDoBancoNaEsteira({
+      fabricaContaId: contaCriada.id,
+      numeroContaOverride: "147320",
+      expectedVersion: v0,
+      idempotencyKey: "bind-initial-urologico",
+    });
+    expect(replay.replay).toBe(true);
+    await expect(caller().sincronizarContaDoBancoNaEsteira({
+      fabricaContaId: contaCriada.id,
+      numeroContaOverride: "999999",
+      expectedVersion: versaoContaBanco(contaCriada),
+    })).rejects.toMatchObject({ code: "CONFLICT" });
+  });
 });

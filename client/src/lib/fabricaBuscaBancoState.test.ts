@@ -97,6 +97,27 @@ describe("Issue168: identidade volátil das buscas da Recepção", () => {
     expect(retorno).not.toMatch(/res\.valor|res\.itens|res\.comparativo|setLocation/);
   });
 
+  it("recepção prioriza atendimento antes da guia na busca e não fabrica numeroContaHospital com numeroGuia", () => {
+    const buscaRecepcao = page.slice(
+      page.indexOf("const handleBuscarContaNoBancoRecepcao"),
+      page.indexOf("buscarContaBancoRecepcaoMutation.mutate", page.indexOf("const handleBuscarContaNoBancoRecepcao"))
+    );
+    expect(buscaRecepcao).toContain("(recNumeroContaHospital || recNumeroAtendimento || recNumeroGuia).trim()");
+
+    const handler = page.slice(page.indexOf("const handleCadastrarRecepcao"), page.indexOf("const fileToBase64"));
+    expect(handler).toContain("numeroContaHospital: recNumeroContaHospital.trim() || null");
+    expect(handler).not.toContain("recNumeroContaHospital || recNumeroGuia");
+  });
+
+  it("setor de faturamento abre vínculo quando falta conta e envia numeroContaOverride na sincronização", () => {
+    const inicio = page.indexOf("const sincronizarContaBanco =");
+    const fim = page.indexOf("const handleBuscarContaNoBancoRecepcao", inicio);
+    const sync = page.slice(inicio, fim);
+    expect(sync).toContain("abrirModalVincularContaBanco(conta)");
+    expect(sync).toContain("numeroContaOverride: contaVinculada ? undefined : contaAlvo");
+    expect(page).toContain("sincronizarContaBanco(contaAlvoVinculoBanco, numeroContaVinculoInput.trim())");
+  });
+
   it("controle não persiste dados no navegador", () => {
     const helper = readFileSync(new URL("./fabricaBuscaBancoState.ts", import.meta.url), "utf8");
     expect(helper).not.toMatch(/sessionStorage|localStorage|indexedDB|fetch\(/);

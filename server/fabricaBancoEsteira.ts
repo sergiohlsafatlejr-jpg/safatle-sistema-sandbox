@@ -4,7 +4,7 @@ import { fabricaContas, fabricaHistoricoFluxo, contasConvenioResumo, estabelecim
 import { exigirHospitalProprietario, type UsuarioHospital } from "./hospitalScope";
 import { exigirSetoresLoteColaborador, exigirSetorColaborador } from "./fabricaPerfilColaborador";
 import { exigirConvenioDoEstabelecimento } from "./recursoGlosaPermissions";
-import { exigirEstadoBanco, exigirIdentidadeContaBanco, exigirUmaLinhaBanco, hashBanco, inserirSnapshotBanco, versaoContaBanco, type ColecaoBanco } from "./fabricaBancoSnapshot";
+import { exigirEstadoBanco, exigirIdentidadeContaBanco, exigirIdentidadeVinculoInicialBanco, exigirUmaLinhaBanco, hashBanco, inserirSnapshotBanco, versaoContaBanco, type ColecaoBanco } from "./fabricaBancoSnapshot";
 const now = () => new Date().toISOString().slice(0, 19).replace("T", " ");
 function exigirConvenioCanonicoAtivoBanco(convenio: any, hospitalId: number) {
   if (convenio.estabelecimentoId !== null && Number(convenio.estabelecimentoId) !== Number(hospitalId)) {
@@ -12,11 +12,12 @@ function exigirConvenioCanonicoAtivoBanco(convenio: any, hospitalId: number) {
   }
   if (convenio.ativo !== "sim") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Convênio canônico inativo; operação bancária recusada." });
 }
-export async function autorizarContaBanco(tx: any, usuario: UsuarioHospital, conta: any) {
+export async function autorizarContaBanco(tx: any, usuario: UsuarioHospital, conta: any, convenioIdFallback?: number | null) {
   await exigirHospitalProprietario(usuario, Number(conta.hospitalEstabelecimentoId), "editar", tx);
   await exigirSetoresLoteColaborador(tx, usuario, [conta]);
-  if (!conta.convenioId) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Defina o convênio canônico do hospital antes de sincronizar." });
-  const convenio = await exigirConvenioDoEstabelecimento(usuario.id, Number(conta.convenioId), Number(conta.hospitalEstabelecimentoId), "editar", tx);
+  const convenioAlvoId = conta.convenioId ?? convenioIdFallback ?? null;
+  if (!convenioAlvoId) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Defina o convênio canônico do hospital antes de sincronizar." });
+  const convenio = await exigirConvenioDoEstabelecimento(usuario.id, Number(convenioAlvoId), Number(conta.hospitalEstabelecimentoId), "editar", tx);
   exigirConvenioCanonicoAtivoBanco(convenio, conta.hospitalEstabelecimentoId);
   const summaries = conta.contaConvenioResumoId ? await tx.select().from(contasConvenioResumo).where(eq(contasConvenioResumo.id, conta.contaConvenioResumoId)).for("update") : [];
   if (conta.contaConvenioResumoId && (summaries.length !== 1 || Number(summaries[0].estabelecimentoId) !== Number(conta.hospitalEstabelecimentoId)
@@ -27,9 +28,10 @@ export async function autorizarContaBanco(tx: any, usuario: UsuarioHospital, con
   return summaries[0] || null;
 }
 export async function atualizarContaBanco(tx: any, conta: any, updates: any) {
-  // Além do lock, CAS em estado, versão e referência ativa. Nunca trocar identidade.
+  // Além do lock, CAS em estado, versão e referência ativa. Nunca trocar identidade já definida.
   exigirUmaLinhaBanco(await tx.update(fabricaContas).set(updates).where(and(
     eq(fabricaContas.id, conta.id), eq(fabricaContas.hospitalEstabelecimentoId, conta.hospitalEstabelecimentoId),
+    sql`${fabricaContas.numeroContaHospital} <=> ${conta.numeroContaHospital ?? null}`,
     eq(fabricaContas.setorAtual, conta.setorAtual), eq(fabricaContas.statusSetor, conta.statusSetor),
     sql`${fabricaContas.contaConvenioResumoId} <=> ${conta.contaConvenioResumoId ?? null}`,
     sql`${fabricaContas.arquivoXmlFinalId} <=> ${conta.arquivoXmlFinalId ?? null}`,
@@ -39,9 +41,9 @@ export async function atualizarContaBanco(tx: any, conta: any, updates: any) {
 }
 function marker(row: any): any { try { const v = JSON.parse(row.observacao); return v.issue168Banco === 1 ? v : null; } catch { return null; } }
 type PedidoReplayBanco = {
-  usuario: UsuarioHospital; contaId: number; expectedVersion: string; idempotencyKey?: string; avancar: boolean;
+  usuario: UsuarioHospital; contaId: number; expectedVersion: string; idempotencyKey?: string; avancar: boolean; numeroContaOverride?: string | null;
 };
-const pedidoHash = (p: PedidoReplayBanco) => hashBanco([p.contaId, p.usuario.id, p.expectedVersion, p.avancar]);
+const pedidoHash = (p: PedidoReplayBanco) => hashBanco([p.contaId, p.usuario.id, p.expectedVersion, p.avancar, p.numeroContaOverride?.trim() || null]);
 async function reconciliarTentativaBanco(tx: any, conta: any, params: PedidoReplayBanco, key: string, operation?: string) {
   // Mantém hospital e convênio atuais. O marker só pode provar uma tentativa
   // confirmada do mesmo operador, nunca autoriza uma nova operação no destino.
@@ -89,11 +91,11 @@ export async function tentarReplayEsteiraBanco(params: PedidoReplayBanco & { db:
 }
 export async function sincronizarEsteiraBanco(params: {
   db: any; usuario: UsuarioHospital; usuarioNome: string; contaId: number; expectedVersion: string; expectedSnapshotHash?: string; idempotencyKey?: string;
-  avancar: boolean; colecao: ColecaoBanco;
+  avancar: boolean; colecao: ColecaoBanco; numeroContaOverride?: string | null;
 }) {
   const { db, usuario, colecao } = params;
   if (typeof db.transaction !== "function") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Transação local obrigatória indisponível." });
-  const operation = hashBanco([params.contaId, usuario.id, params.expectedVersion, colecao.hash, params.avancar]);
+  const operation = hashBanco([params.contaId, usuario.id, params.expectedVersion, colecao.hash, params.avancar, params.numeroContaOverride?.trim() || null]);
   const key = hashBanco([usuario.id, params.idempotencyKey || operation]);
   return db.transaction(async (tx: any) => {
     const hospitals = await tx.select().from(estabelecimentos).where(eq(estabelecimentos.id, colecao.hospitalId)).for("update");
@@ -101,20 +103,46 @@ export async function sincronizarEsteiraBanco(params: {
     const rows = await tx.select().from(fabricaContas).where(eq(fabricaContas.id, params.contaId)).for("update");
     if (rows.length !== 1) throw new TRPCError({ code: "NOT_FOUND", message: "Conta não encontrada." });
     const conta = rows[0];
+    const vinculoInicial = !conta.numeroContaHospital && !conta.contaConvenioResumoId && !conta.arquivoXmlFaturamentoId && !conta.arquivoXmlFinalId;
     const mesmaConta = await tx.select().from(fabricaContas).where(and(eq(fabricaContas.hospitalEstabelecimentoId, colecao.hospitalId), eq(fabricaContas.numeroContaHospital, colecao.numeroConta))).for("update");
-    if (mesmaConta.length !== 1 || Number(mesmaConta[0].id) !== Number(conta.id)) throw new TRPCError({ code: "CONFLICT", message: "Há mais de um cadastro para a conta hospitalar. Revise a identidade antes de sincronizar." });
     const replay = await reconciliarTentativaBanco(tx, conta, params, key, operation);
     if (replay) return replay;
-    const anterior = await autorizarContaBanco(tx, usuario, conta);
-    if (params.expectedSnapshotHash && params.expectedSnapshotHash !== hashBanco(anterior)) throw new TRPCError({ code: "CONFLICT", message: "O snapshot ativo foi alterado durante a leitura hospitalar." });
-    exigirIdentidadeContaBanco(conta, colecao);
+    let anterior: any = null;
+    if (vinculoInicial) {
+      if (mesmaConta.length > 0) throw new TRPCError({ code: "CONFLICT", message: "Esta conta hospitalar já está vinculada a outro cadastro na esteira." });
+      if (!colecao.encontrada || !colecao.numeroConta) {
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "A conta hospitalar real deve existir na origem antes de vincular." });
+      }
+      anterior = await autorizarContaBanco(tx, usuario, conta, colecao.cabecalho?.convenioId ?? null);
+      if (params.expectedSnapshotHash && params.expectedSnapshotHash !== hashBanco(anterior)) throw new TRPCError({ code: "CONFLICT", message: "O snapshot ativo foi alterado durante a leitura hospitalar." });
+      exigirIdentidadeVinculoInicialBanco(conta, colecao);
+    } else {
+      if (mesmaConta.length !== 1 || Number(mesmaConta[0].id) !== Number(conta.id)) throw new TRPCError({ code: "CONFLICT", message: "Há mais de um cadastro para a conta hospitalar. Revise a identidade antes de sincronizar." });
+      anterior = await autorizarContaBanco(tx, usuario, conta);
+      if (params.expectedSnapshotHash && params.expectedSnapshotHash !== hashBanco(anterior)) throw new TRPCError({ code: "CONFLICT", message: "O snapshot ativo foi alterado durante a leitura hospitalar." });
+      exigirIdentidadeContaBanco(conta, colecao);
+    }
     if (params.expectedVersion !== versaoContaBanco(conta)) throw new TRPCError({ code: "CONFLICT", message: "A conta mudou desde a visualização. Atualize a esteira antes de sincronizar." });
-    const info = await inserirSnapshotBanco(tx, colecao, usuario.id, conta);
+    const info = await inserirSnapshotBanco(tx, colecao, usuario.id, {
+      ...conta,
+      convenioId: conta.convenioId || colecao.cabecalho?.convenioId,
+      convenioNome: conta.convenioNome || colecao.cabecalho?.convenioNome,
+      numeroContaHospital: conta.numeroContaHospital || colecao.numeroConta,
+    });
     const avancou = params.avancar && info.possuiItensBaixados && ["recepcao", "faturamento"].includes(conta.setorAtual);
     const updates: any = { contaConvenioResumoId: info.contaConvenioResumoId, valorFaturadoFinal: colecao.valorTotal,
       valorFaturadoInicial: conta.contaConvenioResumoId ? conta.valorFaturadoInicial : colecao.valorTotal,
       totalItensXml: info.totalItens, statusAuditoriaRegras: info.statusAuditoriaRegras,
       totalDivergenciasRegras: info.totalDivergenciasRegras, scoreRiscoAuditoria: info.scoreRiscoAuditoria };
+    if (vinculoInicial && colecao.encontrada) {
+      updates.numeroContaHospital = colecao.numeroConta;
+      if (!conta.numeroAtendimento && colecao.cabecalho?.numeroAtendimento) updates.numeroAtendimento = colecao.cabecalho.numeroAtendimento;
+      if (!conta.numeroGuia && colecao.cabecalho?.numeroGuia) updates.numeroGuia = colecao.cabecalho.numeroGuia;
+      if (!conta.convenioId && colecao.cabecalho?.convenioId) {
+        updates.convenioId = colecao.cabecalho.convenioId;
+        updates.convenioNome = colecao.cabecalho.convenioNome;
+      }
+    }
     if (avancou) Object.assign(updates, { setorAtual: "auditoria_interna", statusSetor: "fila", entradaSetorAtualEm: now(), responsavelAtualId: null, responsavelAtualNome: null,
       faturistaId: conta.faturistaId || usuario.id, faturistaNome: conta.faturistaNome || params.usuarioNome });
     await atualizarContaBanco(tx, conta, updates);
@@ -123,7 +151,7 @@ export async function sincronizarEsteiraBanco(params: {
     const comparativo = anterior ? { hadPreviousData: true, valorAnterior: Number(anterior.valorTotal), valorNovo: info.valorTotal,
       diferencaValor: info.valorTotal - Number(anterior.valorTotal), totalItensAnterior: Number(anterior.totalItens), totalItensNovo: info.totalItens,
       itensAdicionados: Math.max(0, info.totalItens - Number(anterior.totalItens)), itensRemovidos: Math.max(0, Number(anterior.totalItens) - info.totalItens) } : null;
-    const result = { sucesso: true, fabricaContaId: conta.id, numeroConta: conta.numeroContaHospital, fonteDados: "BANCO_REMOTO" as const,
+    const result = { sucesso: true, fabricaContaId: conta.id, numeroConta: persistida.numeroContaHospital, fonteDados: "BANCO_REMOTO" as const,
       ...info, comparativo, expectedVersion: versaoContaBanco(persistida), avancouParaAuditoriaInterna: avancou, encontradaNaOrigem: colecao.encontrada,
       mensagem: colecao.encontrada ? "Snapshot bancário sincronizado atomicamente." : "Ausência confirmada na origem: valor ativo zerado e auditoria pendente; histórico preservado." };
     const [snapshotConfirmado] = await tx.select().from(contasConvenioResumo).where(eq(contasConvenioResumo.id, info.contaConvenioResumoId));

@@ -571,6 +571,57 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
             valorMovimentado: String(loteOrig.valorTotal || "0.00"),
             observacao: `Enviado automaticamente via Robô RPA (${primeiro.convenioNome}). Protocolo: ${resLote.protocolo}`,
           });
+          // Se for Lote SADT com múltiplas guias na Limpeza compartilhando o mesmo lote/convênio/hospital,
+          // replica o protocolo único para todas as demais guias SADT do lote em limpeza_prontuario
+          if (loteOrig.numeroLote && String(loteOrig.numeroLote).trim()) {
+            const irmasSadt = await db
+              .select()
+              .from(fabricaContas)
+              .where(
+                and(
+                  eq(fabricaContas.hospitalEstabelecimentoId, estabId),
+                  eq(fabricaContas.convenioId, convId),
+                  eq(fabricaContas.tipoAtendimento, "ambulatorio_sadt"),
+                  eq(fabricaContas.setorAtual, "limpeza_prontuario"),
+                  eq(fabricaContas.numeroLote, String(loteOrig.numeroLote).trim())
+                )
+              );
+            for (const irma of irmasSadt || []) {
+              if (Number(irma.id) === Number(loteOrig.fabricaContaId)) continue;
+              await db
+                .update(fabricaContas)
+                .set({
+                  setorAtual: "enviado_convenio",
+                  statusSetor: "concluido",
+                  protocoloEnvioConvenio: resLote.protocolo,
+                  metodoEnvioConvenio: "rpa_portal",
+                  dataEnvioConvenio: nowStr,
+                })
+                .where(
+                  and(
+                    eq(fabricaContas.id, Number(irma.id)),
+                    eq(fabricaContas.hospitalEstabelecimentoId, estabId),
+                    eq(fabricaContas.setorAtual, "limpeza_prontuario")
+                  )
+                );
+              await db.insert(fabricaHistoricoFluxo).values({
+                fabricaContaId: Number(irma.id),
+                hospitalEstabelecimentoId: estabId,
+                setorOrigem: "limpeza_prontuario",
+                setorDestino: "enviado_convenio",
+                acao: "enviado_convenio",
+                usuarioId: opcoes.usuarioIdExecutor || null,
+                usuarioNome: opcoes.usuarioNomeExecutor || "Robô RPA",
+                dataEntradaSetor: nowStr,
+                dataSaidaSetor: nowStr,
+                duracaoSegundos: 0,
+                valorMovimentado: String(
+                  irma.valorFaturadoFinal || irma.valorFaturadoInicial || "0.00"
+                ),
+                observacao: `Lote SADT #${loteOrig.numeroLote} enviado automaticamente via Robô RPA (${primeiro.convenioNome}). Protocolo único: ${resLote.protocolo}`,
+              });
+            }
+          }
         } catch (errFab: any) {
           logger.warn({
             message: `[RPA Envio] Aviso ao atualizar fabrica_contas #${loteOrig.fabricaContaId}: ${errFab.message}`,

@@ -38,6 +38,20 @@ export function somarDiasCivis(iso: string, dias: number): string {
   return date.toISOString().slice(0, 10);
 }
 
+/** Soma meses civis preservando o dia; ajusta para o último dia do mês destino quando não existir (ex.: 31/01 -> 28/02). */
+export function somarMesesCivis(iso: string, meses: number): string {
+  const normalizada = valorDataCivil(iso);
+  if (!normalizada) throw new Error(`Data civil inválida: ${iso}`);
+  if (!Number.isInteger(meses)) throw new Error(`Quantidade de meses inválida: ${meses}`);
+  const [ano, mes, dia] = normalizada.split("-").map(Number);
+  const totalMeses = ano * 12 + (mes - 1) + meses;
+  const novoAno = Math.floor(totalMeses / 12);
+  const novoMes = ((totalMeses % 12) + 12) % 12 + 1;
+  const ultimoDia = new Date(Date.UTC(novoAno, novoMes, 0)).getUTCDate();
+  const novoDia = Math.min(dia, ultimoDia);
+  return `${String(novoAno).padStart(4, "0")}-${String(novoMes).padStart(2, "0")}-${String(novoDia).padStart(2, "0")}`;
+}
+
 export function hojeCivilBrasil(now = new Date()): string {
   const partes = new Intl.DateTimeFormat("pt-BR", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(now);
   const valores = Object.fromEntries(partes.map(parte => [parte.type, parte.value]));
