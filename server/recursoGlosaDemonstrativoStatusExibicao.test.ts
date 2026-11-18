@@ -28,14 +28,18 @@ const legacyResumo = {
   totalItens: "7", totalGuias: "2", totalValorFaturado: "170.50", totalValorPago: "70.25",
   totalValorGlosa: "100.25", totalValorRecurso: "35.75", totalValorAceite: "14.50",
   totalValorNaoTrabalhado: "50.00", totalItensAnalisados: "3",
+  totalValorGlosaAcatada: "0.00", totalItensGlosaAcatada: "0",
+  totalItensAcatamentoSemComprovacao: "7", totalItensAcatamentoAmbiguo: "0", totalItensAcatamentoInvalido: "0",
 };
 const expectedResumo = {
   totalItens: 7, totalGuias: 2, totalValorFaturado: 170.5, totalValorPago: 70.25,
   totalValorGlosa: 100.25, totalValorRecurso: 35.75, totalValorAceite: 14.5,
   totalValorNaoTrabalhado: 50, totalItensAnalisados: 3, percentualAnalise: 42.86,
+  totalValorGlosaAcatada: "0.00", totalItensGlosaAcatada: 0,
+  totalItensAcatamentoSemComprovacao: 7, totalItensAcatamentoAmbiguo: 0, totalItensAcatamentoInvalido: 0,
 };
 function legacyItem(agrupamento: Agrupamento, statusRecurso: string) {
-  const common = { convenio: "Convênio sintético", itensGlosados: "7", valorFaturado: "170.50", valorPago: "70.25", valorGlosa: "100.25" };
+  const common = { glosaAcatadaValor: "0.00", qtdGlosasAcatadas: 0, convenio: "Convênio sintético", itensGlosados: "7", valorFaturado: "170.50", valorPago: "70.25", valorGlosa: "100.25" };
   if (agrupamento === "guia") return { ...common, guia: "G-1", paciente: "Fixture sintética", protocolo: "P-1", lote: "L-1", carteirinha: "C-1", valorRecursado: "65.50", valorGlosaAceita: "14.50", statusRecurso };
   if (agrupamento === "item") return { ...common, codigo: "4030", descricao: "Item sintético", tipo: "Procedimento", justificativasPreenchidas: null };
   return { ...common, codigoGlosa: "100", motivoGlosa: "Motivo sintético", justificativasPreenchidas: null };
@@ -88,7 +92,7 @@ function installFixture(agrupamento: Agrupamento, decisions: (string | null)[], 
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.getDb.mockResolvedValue({ execute: mocks.execute });
-  mocks.execute.mockResolvedValue([[]]);
+  mocks.execute.mockImplementation(async q => sqlText(q).includes("as totalItens,") ? [[{ totalItens: 0, totalValorGlosaAcatada: "0.00", totalItensGlosaAcatada: 0, totalItensAcatamentoSemComprovacao: 0, totalItensAcatamentoAmbiguo: 0, totalItensAcatamentoInvalido: 0 }]] : [[]]);
 });
 afterEach(() => {
   for (const text of queries()) expect(text.trim()).toMatch(/^SELECT\b/);

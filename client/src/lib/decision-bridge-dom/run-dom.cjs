@@ -71,7 +71,7 @@ fs.mkdirSync(OUT, { recursive: true });
       });
       // Adaptação intencional: Não marcado -> Aceita (decisão) / valor potencial 0;
       // valor e flag originais da fixture continuam inalterados, nunca persistidos.
-      return [cells.length === 1 && cells[0].includes('Glosa aceita (Não)') && cells[0].includes('Motivo Não sintético') && cells[0].includes('13/11/2026') && s.text.includes('Decisão da análise (Não)') && visual.value === 'R$ 0,00' && visual.badge === 'Aceita' && !visual.clickable && s.text.includes('DEFESA ANTIGA preservada') && s.text.includes('podem divergir') && noWrites(s), { cells, visual, snapshot: s }];
+      return [cells.length === 1 && cells[0].includes('Não recorrer (Não)') && cells[0].includes('Motivo Não sintético') && cells[0].includes('13/11/2026') && s.text.includes('Decisão da análise (Não)') && visual.value === 'R$ 0,00' && visual.badge === 'Não recorrer' && !visual.clickable && s.text.includes('DEFESA ANTIGA preservada') && s.text.includes('podem divergir') && noWrites(s), { cells, visual, snapshot: s }];
     });
     for (const [tab, name] of [['Por Item','itensGlosadosDetalhePorItemDemonstrativo'], ['Por Motivo','itensGlosadosDetalhePorMotivoDemonstrativo']]) {
       await test(`query_filter_${name}`, async () => {

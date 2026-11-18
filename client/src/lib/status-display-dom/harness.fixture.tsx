@@ -49,7 +49,7 @@ const api = {
   resolveLate() { state.delayDetails = false; pending.splice(0).forEach(p => p.resolve()); },
   snapshot() {
     const list = document.querySelector('[role=tabpanel][data-state=active] table');
-    const groupRows = list ? [...list.tBodies[0].children].filter(n => n.children.length === 15) : [];
+    const groupRows = list ? [...list.tBodies[0].children].filter(n => n.children.length === 16) : [];
     const kpi = [...document.querySelectorAll('p')].find(n => n.textContent === 'Glosa Inicial')?.closest('.grid');
     return { instance, text: document.getElementById('root').innerText, calls: JSON.parse(JSON.stringify(calls)),
       queries: JSON.parse(JSON.stringify(queries)), pending: pending.length, raw: raw(), commits: [...commits],

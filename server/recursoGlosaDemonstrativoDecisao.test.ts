@@ -15,6 +15,11 @@ import {
 
 function sqlText(query: any): string { return query.queryChunks[0].value[0]; }
 const queries = () => mocks.execute.mock.calls.map(([q]) => sqlText(q));
+const pagamentoSemComprovacao = { glosaAcatadaValor: "0.00", glosaAcatadaSituacao: "sem_comprovacao" };
+const resumoPagamentoSemComprovacao = (totalItens: number) => ({
+  totalValorGlosaAcatada: "0.00", totalItensGlosaAcatada: 0,
+  totalItensAcatamentoSemComprovacao: totalItens, totalItensAcatamentoAmbiguo: 0, totalItensAcatamentoInvalido: 0,
+});
 const scope = { estabelecimentoId: 7, convenioId: 8, competencias: ["2026-02", "2026-03"], datasPagto: ["2026-02-03", "2026-03-04"] };
 const details = [
   { name: "guia", run: (extra: any) => itensGlosadosDetalheGuiaDemonstrativo({ ...scope, guia: "G-1", ...extra }) },
@@ -33,7 +38,7 @@ const classificationFields = [
 
 // Avaliador sintético dos predicados emitidos, não um banco/validação física de SQL.
 const fixtures = ["recursar", "aceitar", null, "auto_recursar", "auto_aceitar", "recursar"].map((decision, i) => ({
-  id: i + 11, estabelecimentoId: 7, convenioId: 8, pagamento: "2026-02-03", guia: "G-1", codigo: "4030",
+  ...pagamentoSemComprovacao, id: i + 11, estabelecimentoId: 7, convenioId: 8, pagamento: "2026-02-03", guia: "G-1", codigo: "4030",
   codigoGlosa: "100", protocolo: `P-${i}`, lote: `L-${i}`, classificacaoGlosa: decision,
   classificacaoMotivo: `Orientação ${i}`, motivoAceite: decision === "aceitar" ? "Motivo registrado" : null,
   dataAceite: decision === "aceitar" ? "2026-11-13" : null,
@@ -64,12 +69,12 @@ function syntheticExecute(q: unknown) {
   const totalValorAceite = rows.reduce((acc, r) => acc + (r.glosaAceita ? Number(r.valorGlosa) : 0), 0);
   const totalValorNaoTrabalhado = rows.reduce((acc, r) => acc + (r.glosaAceita ? 0 : Number(r.valorGlosa)), 0);
   const totalItensAnalisados = rows.filter(r => r.glosaAceita === 1).length;
-  if (text.includes("as totalItens,")) return [[{ totalItens: rows.length, totalGuias: rows.length ? 1 : 0,
+  if (text.includes("as totalItens,")) return [[{ ...resumoPagamentoSemComprovacao(rows.length), totalItens: rows.length, totalGuias: rows.length ? 1 : 0,
     totalValorFaturado: rows.length * 20, totalValorPago: rows.length * 10, totalValorGlosa: rows.length * 10,
     totalValorRecurso: 0, totalValorAceite, totalValorNaoTrabalhado, totalItensAnalisados }]];
   if (text.startsWith("SELECT COUNT(DISTINCT")) return [[{ total: rows.length ? 1 : 0 }]];
   if (text.includes("GROUP BY u.guia")) return [[{
-    guia: "G-1", itensGlosados: rows.length, valorGlosa: rows.length * 10,
+    glosaAcatadaValor: "0.00", qtdGlosasAcatadas: 0, guia: "G-1", itensGlosados: rows.length, valorGlosa: rows.length * 10,
     valorRecursado: totalValorNaoTrabalhado, valorGlosaAceita: totalValorAceite,
     statusRecurso: totalItensAnalisados === 0 ? "Pendente" : totalItensAnalisados === rows.length ? "Finalizado" : "Iniciado",
   }]];
@@ -79,7 +84,7 @@ function syntheticExecute(q: unknown) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.getDb.mockResolvedValue({ execute: mocks.execute });
-  mocks.execute.mockResolvedValue([[]]);
+  mocks.execute.mockImplementation(async q => sqlText(q).includes("as totalItens,") ? [[{ totalItens: 0, ...resumoPagamentoSemComprovacao(0) }]] : [[]]);
 });
 afterEach(() => {
   for (const text of queries()) expect(text.trim()).toMatch(/^SELECT\b/);
@@ -134,7 +139,15 @@ describe("predicado coeso em lista/COUNT/KPIs e três detalhes", () => {
       expect(queries()).toHaveLength(1);
       for (const [column, alias] of classificationFields) expect(queries()[0]).toContain(`d.${column} as ${alias}`);
       expect(queries()[0]).toContain("d.id, 'demo' as fonte");
-      expect(queries()[0]).not.toMatch(/\b(DISTINCT|MAX\(|recursosGlosa|faturamento_tiss|recebimentos_excel)\b/);
+      expect(queries()[0]).not.toMatch(/\b(DISTINCT|MAX\(|faturamento_tiss|recebimentos_excel)\b/);
+      // Recebimento manual: o novo JOIN legítimo deve seguir somente PK + identidade.
+      expect(queries()[0].match(/LEFT JOIN recursosGlosa/g)).toHaveLength(1);
+      expect(queries()[0]).toContain("LEFT JOIN recursosGlosa rg_ac ON rg_ac.id = d.recurso_id");
+      expect(queries()[0]).toContain("rg_ac.guiaNumero = d.numero_guia AND rg_ac.codigoProcedimento = d.codigo_item");
+      expect(queries()[0]).toContain("rg_ac.estabelecimentoId = d.estabelecimentoId AND rg_ac.convenioId = d.convenio_id");
+      expect(queries()[0]).toContain("WHEN rg_ac.status = 'cancelado' THEN 'sem_comprovacao'");
+      expect(queries()[0]).toContain("d_ac_outro.recurso_id = d.recurso_id AND d_ac_outro.id <> d.id");
+      expect(queries()[0]).not.toMatch(/GROUP BY|MIN\(|JOIN demonstrativo d_ac_outro/);
       for (const r of rows) {
         const ehAceite = r.classificacaoGlosa === "aceitar" || r.classificacaoGlosa === "auto_aceitar";
         expect(r).toMatchObject({
@@ -205,8 +218,8 @@ describe("multiplicidade e fallback", () => {
   });
   it("sem parâmetro preserva fallback legado sem espalhar os quatro campos sobre itens de envio", async () => {
     mocks.execute.mockResolvedValueOnce([[{ ...fixtures[0], id: 100, codigo: null }]])
-      .mockResolvedValueOnce([[{ id: 100, codigo: "A", valorFaturado: "4", valorPago: "0", valorGlosa: "4", valorRecurso: "4" },
-        { id: 100, codigo: "B", valorFaturado: "6", valorPago: "0", valorGlosa: "6", valorRecurso: "6" }]]);
+      .mockResolvedValueOnce([[{ id: 701, fonte: "envio-informativo", codigo: "A", valorFaturado: "4", valorPago: "0", valorGlosa: "4", valorRecurso: "4" },
+        { id: 702, fonte: "envio-informativo", codigo: "B", valorFaturado: "6", valorPago: "0", valorGlosa: "6", valorRecurso: "6" }]]);
     const rows = await itensGlosadosDetalheGuiaDemonstrativo({ estabelecimentoId: 7, guia: "G-1" });
     expect(rows).toHaveLength(2);
     expect(queries()[1]).toContain("FROM faturamento_tiss ft");
