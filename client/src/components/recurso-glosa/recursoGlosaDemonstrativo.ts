@@ -1,3 +1,5 @@
+import { detalheGlosaAcatadaExibicao } from "@/lib/glosaAcatadaExibicao";
+
 export interface RecursoGlosaDetailRow {
   id: number;
   codigoGlosa?: string | null;
@@ -16,6 +18,7 @@ export interface DemonstrativoScopeInput {
   competencias: string[];
   datasPagto: string[];
   convenioId?: number;
+  protocolo?: string;
   decisao?: "todos" | "recursar" | "aceita" | "pendente";
 }
 
@@ -34,6 +37,7 @@ export function criarEscopoDemonstrativo({
   competencias,
   datasPagto,
   convenioId,
+  protocolo,
   decisao,
 }: DemonstrativoScopeInput): string {
   return JSON.stringify({
@@ -41,6 +45,8 @@ export function criarEscopoDemonstrativo({
     competencias: normalizarSelecao(competencias).sort(),
     datasPagto: normalizarSelecao(datasPagto).sort(),
     convenioId: convenioId ?? null,
+    // Protocolo é texto exato da coluna estruturada; não aparar nem converter.
+    ...(protocolo !== undefined && protocolo !== "" ? { protocolo } : {}),
     ...(decisao && decisao !== "todos" ? { decisao } : {}),
   });
 }
@@ -122,6 +128,56 @@ export function isItemAceitoDemonstrativo(row: {
   const aceiteOperacional = row.glosaAceita === true || row.glosaAceita === 1 || row.glosaAceita === "1";
   const aceiteDecisao = row.classificacaoGlosa === "aceitar" || row.classificacaoGlosa === "auto_aceitar";
   return aceiteOperacional || aceiteDecisao;
+}
+
+/** demonstrativo.protocolo legado é VARCHAR(50); string vazia = sem filtro. */
+export const MAX_PROTOCOLO_DEMONSTRATIVO = 50;
+export const MAX_RECURSAR_MARCADOS_DEMONSTRATIVO = 500;
+
+export interface RecursarItemDemonstrativo {
+  id: number;
+  fonte?: unknown;
+  somenteLeitura?: unknown;
+  glosaAceita?: unknown;
+  classificacaoGlosa?: unknown;
+  recursoId?: unknown;
+  recursoStatus?: unknown;
+  glosaAcatadaSituacao?: unknown;
+  glosaAcatadaValor?: unknown;
+  glosaAcatadaManualValor?: unknown;
+}
+
+/** A ausência do contrato de pagamento não é prova de que o item não foi pago. */
+export function isItemRecursavelDemonstrativo(row: RecursarItemDemonstrativo): boolean {
+  const pagamento = detalheGlosaAcatadaExibicao(row);
+  return Number.isSafeInteger(row.id) && row.id > 0 && row.fonte === "demo" &&
+    !row.somenteLeitura && isItemAceitoDemonstrativo(row) && row.recursoId === null &&
+    (row.recursoStatus == null || row.recursoStatus === "" || row.recursoStatus === "sem_recurso") &&
+    pagamento.disponivel && !pagamento.paga && row.glosaAcatadaSituacao === "sem_comprovacao";
+}
+
+export function idsRecursaveisDemonstrativo(rows: RecursarItemDemonstrativo[]): number[] {
+  // Duplicatas conflitantes nunca podem autorizar a mesma PK por outra linha.
+  const bloqueados = new Set(rows.filter(row => !isItemRecursavelDemonstrativo(row)).map(row => row.id));
+  return [...new Set(rows.filter(row => isItemRecursavelDemonstrativo(row) && !bloqueados.has(row.id)).map(row => row.id))];
+}
+
+export interface RecursarItensMarcadosDemonstrativoInput {
+  estabelecimentoId: number;
+  convenioId?: number;
+  competencias?: string[];
+  datasPagto?: string[];
+  protocolo?: string;
+  recebimentoIds: number[];
+  guia?: string;
+  item?: string;
+  codigoGlosa?: string;
+}
+
+export interface RecursarItensMarcadosDemonstrativoOutput {
+  success: true;
+  aplicados: number;
+  ignorados: { foraDoRecorte: number; naoAceitos: number; pagosOuConflito: number; vinculados: number };
 }
 
 export function extrairCodigoGlosaNumerico(
