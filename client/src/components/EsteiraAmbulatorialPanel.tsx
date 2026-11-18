@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc";
+import { montarLinkItensAmbulatoriais } from "@/lib/ambulatorialItensNavegacao";
 import { toast } from "sonner";
 import { useLocation } from "wouter";
 import { CobrancaContratualResumoAviso } from "@/components/contas/CobrancaContratualResumoAviso";
@@ -972,6 +973,7 @@ export default function EsteiraAmbulatorialPanel({
                     const isPendente = g.statusAuditoriaRegras === "pendente";
                     const isEnviado = g.setorAtual === "enviado_convenio";
                     const checked = guiasSelecionadas.includes(g.id);
+                    const linkItens = montarLinkItensAmbulatoriais(g);
 
                     return (
                       <TableRow
@@ -1121,23 +1123,19 @@ export default function EsteiraAmbulatorialPanel({
 
                         <TableCell className="text-right">
                           <div className="flex items-center justify-end gap-1.5">
-                            {g.numeroGuia && (
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-7 px-2 text-xs gap-1"
-                                onClick={() =>
-                                  setLocation(
-                                    `/conta-convenio/${encodeURIComponent(
-                                      g.numeroGuia
-                                    )}?estabelecimentoId=${g.hospitalEstabelecimentoId}&origem=XML`
-                                  )
-                                }
-                              >
-                                <Eye className="h-3.5 w-3.5" />
-                                Itens
-                              </Button>
-                            )}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-xs gap-1"
+                              disabled={!linkItens}
+                              title={linkItens ? "Abrir itens deste XML" : "Identidade da guia indisponível. Atualize a listagem."}
+                              onClick={() => {
+                                if (linkItens) setLocation(linkItens);
+                              }}
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              Itens
+                            </Button>
 
                             {guiasDivergentesVisiveis.some((guia: any) => guia.id === g.id) && (
                               <Button
