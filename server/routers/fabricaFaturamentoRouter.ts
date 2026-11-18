@@ -4,6 +4,7 @@ import { TRPCError } from "@trpc/server";
 import { randomBytes } from "node:crypto";
 import { normalizarDataExecucao } from "../contratosPrecoAplicavel";
 import { getDb, verificarPermissaoEstabelecimento } from "../db";
+import { enriquecerResumoAmbulatorial } from "../cobrancaContratualResumoAmbulatorial";
 import { exigirConvenioDoEstabelecimento } from "../recursoGlosaPermissions";
 import {
   autorizarLoteHospitalar,
@@ -1266,6 +1267,7 @@ export const fabricaFaturamentoRouter = router({
           arquivoXmlFinalId: z.number().int().positive().optional(),
           statusAuditoriaRegras: z.enum(["pendente", "conforme", "divergente", "revisado"]).optional(),
           apenasComDivergencia: z.boolean().optional(),
+          incluirComparativoContratual: z.boolean().optional(),
           page: z.number().default(1),
           pageSize: z.number().default(30),
         })
@@ -1421,7 +1423,8 @@ export const fabricaFaturamentoRouter = router({
       const total = Number(((countResult as any)[0] || [])[0]?.total || 0);
 
       return {
-        contas,
+        contas: input?.incluirComparativoContratual && input.tipoAtendimento === "ambulatorio_sadt"
+          ? await enriquecerResumoAmbulatorial(db, contas) : contas,
         total,
         page,
         pageSize,

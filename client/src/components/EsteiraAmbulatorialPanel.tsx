@@ -31,6 +31,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc";
 import { toast } from "sonner";
 import { useLocation } from "wouter";
+import { CobrancaContratualResumoAviso } from "@/components/contas/CobrancaContratualResumoAviso";
 import {
   Upload,
   CheckCircle2,
@@ -125,6 +126,12 @@ export default function EsteiraAmbulatorialPanel({
   const [buscaGuia, setBuscaGuia] = useState<string>("");
   const [guiasSelecionadas, setGuiasSelecionadas] = useState<number[]>([]);
 
+  const chaveAvisoContratual = JSON.stringify([hospitalFiltroGlobal, convenioFiltroGlobal,
+    identidadeLoteSelecionado, loteSelecionado, filtroConformidade, buscaGuia]);
+  const [avisoContratual, setAvisoContratual] = useState<{ chave: string; ativo: boolean } | null>(null);
+  const leituraAvisoContratual = avisoContratual?.chave === chaveAvisoContratual && avisoContratual.ativo;
+  useEffect(() => { setAvisoContratual(null); }, [chaveAvisoContratual]);
+
   useEffect(() => {
     setLoteSelecionado("todos");
     setIdentidadeLoteSelecionado(null);
@@ -164,6 +171,8 @@ export default function EsteiraAmbulatorialPanel({
     data: guiasData,
     isLoading: loadingGuias,
     refetch: refetchGuias,
+    isFetching: consultandoGuias,
+    isError: erroGuias,
   } = trpc.fabricaFaturamento.listarContas.useQuery({
     tipoAtendimento: "ambulatorio_sadt",
     hospitalEstabelecimentoId: identidadeLoteSelecionado?.hospitalEstabelecimentoId ?? hospitalQueryId,
@@ -184,6 +193,7 @@ export default function EsteiraAmbulatorialPanel({
               : undefined,
     apenasComDivergencia: filtroConformidade === "divergentes" ? true : undefined,
     search: buscaGuia.trim() || undefined,
+    incluirComparativoContratual: leituraAvisoContratual ? true : undefined,
     page: 1,
     pageSize: 300,
   });
@@ -901,6 +911,21 @@ export default function EsteiraAmbulatorialPanel({
         </CardHeader>
 
         <CardContent>
+          <label className="mb-3 flex flex-wrap items-center gap-2 text-xs font-semibold">
+            Modo de leitura da listagem
+            <select className="rounded border bg-background p-2 text-foreground"
+              value={leituraAvisoContratual ? "aviso_contratual" : "xml_puro"}
+              onChange={event => setAvisoContratual({ chave: chaveAvisoContratual, ativo: event.target.value === "aviso_contratual" })}>
+              <option value="xml_puro">XML puro (sem comparativo)</option>
+              <option value="aviso_contratual">XML x Contrato (apenas aviso)</option>
+            </select>
+          </label>
+          {leituraAvisoContratual && <p className="mb-3 text-xs text-muted-foreground">
+            Aviso somente leitura, por guia e snapshot XML vigente; não retém, justifica, libera nem altera as regras da esteira.
+          </p>}
+          {leituraAvisoContratual && erroGuias && <p role="status" className="mb-3 text-xs">
+            Comparativo indisponível. Nenhuma ausência de divergência pode ser inferida.
+          </p>}
           {loadingGuias ? (
             <div className="py-8 text-center text-sm text-muted-foreground">
               Carregando guias ambulatoriais...
@@ -1054,6 +1079,8 @@ export default function EsteiraAmbulatorialPanel({
                               100% Conforme Regras
                             </Badge>
                           )}
+                          {leituraAvisoContratual && <CobrancaContratualResumoAviso
+                            resumo={erroGuias ? undefined : g.avisoContratual} carregando={consultandoGuias} />}
                         </TableCell>
 
                         <TableCell>

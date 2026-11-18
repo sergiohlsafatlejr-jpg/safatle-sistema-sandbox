@@ -1,43 +1,68 @@
 # Reconciliação da PR #186 — aviso XML x Contrato
 
-## Revisões e escopo
+## Referências e limite desta complementação
 
-Base imutável: `e3d6c94efaddc70d54fea0ac16b04fe2eb37bcc2`. Origem: `github/pr186-reconcile-six`, SHA `19db520b6eff571ccf15e49a193dadf8959f3a74`. Merge-base entre origem e base: `5199039b09948e22a1f3ba3b280e036f57670fbf`. Branch local: `reconcile/pr186-main-20261118`.
+Base: `e3d6c94efaddc70d54fea0ac16b04fe2eb37bcc2`. Origem: `github/pr186-reconcile-six`, SHA `19db520b6eff571ccf15e49a193dadf8959f3a74`. Merge-base: `5199039b09948e22a1f3ba3b280e036f57670fbf`. Branch exclusiva: `reconcile/pr186-main-20261118`; worktree `/home/ubuntu/safatle-reconcile-six-pr186`.
 
-Foi analisado `git diff merge-base(origem,base)..origem`: dez arquivos, 480 adições e quatro remoções. Não houve cherry-pick, reaplicação integral da branch antiga, push, merge, edição/fechamento de PR ou Publish.
+A primeira reconciliação (`dc1352d0fc05b4a30c22df7dcf3e8481e01900cc`) portou somente o aviso por item. Esta complementação trata exclusivamente a omissão do agregado na listagem ambulatorial; não integra PR #200 ou outras PRs e não é auditoria ampla. Sem cherry-pick integral, push, merge, gh, publicação ou execução de serviços reais.
 
-## Evidência de atendimento parcial na base
+## Correção da justificativa anterior
 
-A base já tem o comparador decimal somente leitura em `server/faturamentoDossieIssue182.ts` (commit antecedente `feb2470`). Ele preserva dados publicados, usa preço aplicável à data de execução individual, mantém zeros válidos e retorna falha contratual sanitizada. O teste `server/faturamentoDossieIssue182.test.ts` exercita o consumidor real `itensPorGuia`, precedência hospital/global, datas individuais, TUSS, duplicados, centavos e falhas.
+SELECT parametrizado e somente leitura **no código** é permitido. A frase anterior de que SQL estava imutável e vedava o badge foi incorreta e fica substituída por esta análise funcional.
 
-Faltava a ligação desse aviso à leitura XML de `contasConvenio.listarItens` e à tela `ContaConvenioDetalhes`. Na base o endpoint não aceita `incluirComparativoContratual` e retorna itens sem esses campos; a tela não solicita nem mostra o aviso contratual. O serviço ambulatorial já faz auditoria de preços e retém divergências; isso é regra histórica distinta do novo aviso e permanece intacto.
+O SQL original agregava `fabrica_erros_conta` por conta/hospital, `tipo_erro = 'preco_divergente'`, `corrigido = 'nao'` e impacto positivo. Não vinculava os registros ao `arquivo_xml_final_id`/`conta_convenio_resumo_id` vigente, nem distinguia a camada contratual de outros erros de preço. Contava auditoria persistida, excluía diferenças de impacto zero e tratava falha como zero. Não prova cobrança contratual do XML atual e não deve ser apresentado como prova de ausência de divergência, de retenção atual ou de perda financeira.
 
-## Delta útil mínimo portado
+Na base atual, os campos físicos necessários já existem: `fabrica_contas` aponta o arquivo e resumo; `contas_convenio_resumo` contém origem/hospital/convênio/conta/lote/arquivo/competência; `contas_convenio_itens` contém o mesmo recorte, data individual, quantidade e `valorTotal`. Não foi criado ou alterado schema, índice, migration ou dado persistido.
 
-- Adaptador `server/cobrancaContratualItensConta.ts`: usa exclusivamente `valorTotal` XML como total cobrado, chama o comparador existente e anexa apenas seus cinco campos. Não publica o campo temporário `valorFaturado`; mantém alinhamento por índice e preserva status, divergências, quantidade, data e preços originais.
-- `listarItens`: opt-in opcional `incluirComparativoContratual`. Ausente/false mantém resposta legada e não consulta preços. True exige origem XML explícita sem referência bancária; mantém guardas hospitalares/snapshots e todos os filtros originais. O enriquecimento acontece depois do isolamento automático do lote mais recente, quando aplicável. Nenhuma consulta SQL foi criada ou alterada.
-- Painel `CobrancaContratualAviso` montado só na tela XML explícita: padrão **XML puro (sem comparativo)**. O usuário pode selecionar **XML x Contrato (apenas aviso)**. A consulta extra é somente leitura e habilitada apenas nesse modo. Mudar hospital/conta/lote/arquivo/competência remonta o componente e descarta o opt-in anterior. Desligar o aviso oculta resultados; erro de consulta não mostra tabela antiga nem causa bruta. Campos ausentes ficam neutros, não viram zero/conformidade.
+## Entregas por módulo — não confundir cobertura
 
-## Sobreposição #186 / #200 e partes não portadas
+### ContaConvenioDetalhes / itens (primeira rodada, preservada)
 
-O reducer deve preservar o modo explícito: XML puro não solicita nem exibe comparativo; aviso contratual é opt-in e não participa de transições, retenções ou justificativas. Não foi alterado `EsteiraAmbulatorialPanel.tsx` nem `fabricaFaturamentoRouter.ts`, evitando conflito direto com a PR #200.
+`contasConvenio.listarItens` aceita opt-in `incluirComparativoContratual`; ausente/false mantém a resposta legada e não lê preços. O adaptador usa exclusivamente `valorTotal` XML autoritativo e o comparador decimal/temporal já existente. A tela XML explícita monta `CobrancaContratualAviso`, default **XML puro (sem comparativo)**, com **XML x Contrato (apenas aviso)** sob seleção do usuário. Identidade alterada remonta o aviso. Não foi alterado nesta complementação.
 
-A agregação original do badge da listagem ambulatorial dependia de novo SQL sobre erros persistidos, misturando aviso de leitura com auditoria histórica. Não foi portada porque SQL está imutável e a interpretação de erros persistidos não garante que o aviso reflita a cobrança XML do recorte atual. Também não foram alteradas as descrições persistíveis de `esteiraAmbulatorialService.ts`: seria reescrever o texto de auditoria histórica, desnecessário ao aviso. O aviso por item e seu sentido ficam na tela de leitura, não no estado financeiro. Uma agregação nova na listagem exigiria escopo próprio.
+### EsteiraAmbulatorialPanel / listagem (omissão agora completada)
 
-Os helpers/resumos originais de UI não foram duplicados. Sua redação atribuía ausência de preço a contrato necessariamente vigente e usava verde para ausência de comparação; a entrega exibe estados neutros e distingue preço/contrato não elegível, base insuficiente e indisponibilidade, sem alegar perda financeira comprovada.
+`fabricaFaturamento.listarContas` enriquece somente com opt-in true e tipo explícito `ambulatorio_sadt`, depois da paginação e das guardas hospitalares/setoriais originais. Default ausente/false não acrescenta campos ou leituras de XML/preço. A listagem tem toggle próprio **XML puro (sem comparativo)** por padrão; habilitar o aviso mostra resumo por guia, independentemente do badge persistido de regras. Troca de hospital/convênio/lote/XML/competência/filtro/busca descarta o opt-in, já na renderização do novo recorte. Durante refetch o agregado anterior não aparece; falha API oculta valores em cache e mostra mensagem neutra.
 
-## Testes e limites
+O helper `cobrancaContratualResumoAmbulatorial.ts` utiliza exclusivamente SELECT parametrizado, sem lock, transação ou escrita. Exige identidade física única do snapshot apontado e competência válida; confirma uma única conta vigente da identidade e a versão `updatedAt` antes e depois da leitura. Seleciona itens pela origem XML/hospital/convênio/conta/lote/arquivo/competência exatos. Confere quantidade de registros, IDs únicos e soma decimal `valorTotal` contra o cabeçalho; faltantes/inconsistências não viram zero. Vínculo inexistente/ambíguo/stale não é contornado por arquivo "mais recente", nome, erro histórico, schema alternativo ou convênio inferido.
 
-Ambiente dos testes: `env -i`, Node 22.23.4, `DATABASE_URL=` vazio, `JWT_SECRET` sintético, `NODE_OPTIONS=--require=/home/ubuntu/reports/issue168/network-guard.cjs`; dependências existentes via symlink autorizado, sem instalação.
+Reutiliza o adaptador e comparador temporal decimal sem modificá-los. Conta itens acima/abaixo/na tolerância de R$ 0,05, preserva duplicados legítimos por ID e zeros válidos, soma diferenças acima/abaixo separadamente com Decimal e não cancela sentidos opostos. Sem preço/base vira comparação parcial; erro de leitura vira indisponibilidade com contagens/valores desconhecidos, não zeros. Snapshot zero autoritativo é mostrado como **0 itens, sem comparação**, não conforme. Diferenças monetárias não são chamadas de perda comprovada nem ajuste financeiro.
 
-Comando focado: `pnpm exec vitest run server/cobrancaContratualItensConta.test.ts server/faturamentoDossieIssue182.test.ts server/services/issue161PrecoTemporal.test.ts server/issue168FabricaBancoRouter.test.ts --maxWorkers=1 --minWorkers=1`.
+### Esteira / ações, importação e auditoria persistida (não entregues por este delta)
 
-Resultado: quatro arquivos, 199 testes aprovados (11 novos da PR186, 21 do dossiê, 36 de temporalidade e 131 de snapshots/routers bancários). Os novos casos chamam o router real e o seletor/comparador reais com banco em memória; não são somente regex. Comprovam opt-in, retorno legado, total XML autoritativo, filtros hospital/conta/lote/arquivo/competência, isolamento automático, ausência de escritas, negação hospital/central/anônimo, origem ambígua/bancária, falha sanitizada, TUSS, datas individuais, duplicados e zero.
+Não foram modificadas retenções, justificativas, liberações, seleções, transições, motor de regras, severidades, preços, descrições históricas ou executores. Os botões e badges persistidos continuam com comportamento anterior. O agregado não determina decisão automática. A listagem não ganhou total global de lotes nem auditoria completa de todas as páginas; calcula apenas guias da página autorizada sob opt-in.
 
-Chromium `/usr/bin/chromium`: cinco cenários aprovados em harness privado do componente real com cliente tRPC real e **todas** as requisições interceptadas, dados fictícios, nenhum servidor/backend iniciado. Verificados XML puro sem consulta, opt-in com estados distintos, desligamento, descarte por troca de identidade e falha API genérica sem erro React. Não equivale a teste integral da página em ambiente publicado. Transformação esbuild restrita ao harness/componente, não build completo. `git diff --check` aprovado. Build/tsc completos não executados: gates sequenciais pertencem ao parent/reducer.
+## Allowlist da complementação
 
-Uma primeira execução encontrou um erro na fixture de central: o middleware negava permissão antes da guarda de hospital. A fixture foi corrigida para conceder acesso central e assim comprovar a segunda guarda, mantendo a expectativa `BAD_REQUEST`, zero leituras e zero escritas; nenhuma assertion de produto foi relaxada.
+1. `server/cobrancaContratualResumoAmbulatorial.ts`
+2. `server/cobrancaContratualResumoAmbulatorial.test.ts`
+3. `server/routers/fabricaFaturamentoRouter.ts`
+4. `client/src/components/contas/CobrancaContratualResumoAviso.tsx`
+5. `client/src/components/EsteiraAmbulatorialPanel.tsx`
+6. `docs/releases/reconcile-pr186.md`
 
-Nenhum banco real, ERP, SMTP, Inter, RPA, WhatsApp, IA ou storage real foi operado. `.env`, segredos e logs de usuários não foram consultados. Schema/Drizzle/SQL/migrações, ledger/executores, package/lockfile/Dockerfile, LLM global, autenticação/contexto/SDK, workers/crons e configuração permaneceram imutáveis. O WebDev preservado não foi operado.
+As mudanças no painel/router são só pontos de montagem, input opcional e enriquecimento do retorno. O parent deverá resolver sua sobreposição de arquivos com #200 na integração sequencial, preservando ambos os modos default-off e sem deixar o aviso participar de retenções/decisões. Nenhuma worktree do agente de #200 foi lida ou operada.
 
-Evidências privadas em `/home/ubuntu/private/reconcile-six-20261118/pr186/`; resultado sanitizado em `/home/ubuntu/reports/reconcile-six-20261118/pr186/RESULTADO.md`. Merge/Publish aguardam avaliação do reducer, gates sequenciais e autorização de Sergio para os novos SHAs.
+## Validação offline
+
+`env -i`; Node **22.23.4**, pnpm **10.4.1** existentes; `DATABASE_URL=` vazio; `JWT_SECRET` sintético; `NODE_OPTIONS=--require=/home/ubuntu/reports/issue168/network-guard.cjs`; dependências existentes via symlink preservado, sem instalação. Vitest com `--maxWorkers=1 --minWorkers=1 --no-cache`:
+
+```sh
+pnpm exec vitest run \
+  server/cobrancaContratualItensConta.test.ts \
+  server/faturamentoDossieIssue182.test.ts \
+  server/services/issue161PrecoTemporal.test.ts \
+  server/issue168FabricaBancoRouter.test.ts \
+  server/cobrancaContratualResumoAmbulatorial.test.ts \
+  --maxWorkers=1 --minWorkers=1 --no-cache
+```
+
+**226/226**: os 199 anteriores reexecutados, mais 27 novas regressões com router/helper/comparador/seletor reais e fixtures em memória. Cobrem default-off, escopo exato, isolamento página/hospital/setor, ausência de escrita, identidade/ponteiro ambíguos/stale, mudança de versão durante leitura, vazio autoritativo versus perda de itens, soma inconsistente, SELECT/preço com falha sanitizada, sem preço, decimal/datas individuais/TUSS/duplicados/zero e preservação das regras.
+
+Chromium `/usr/bin/chromium`: **6/6** cenários novos no componente real **completo** `EsteiraAmbulatorialPanel` e cliente tRPC real; todas as requisições interceptadas, sem backend. Verificados default-off, estados acima/abaixo/zero/ambiguidade/parcial/erro, independência dos controles de seleção/mutations, desligamento, descarte ao trocar hospital e erro após sucesso sem ressuscitar agregado em cache. Também reexecutados **5/5** cenários anteriores do aviso de itens. Captura sintética inspecionada; harness sem CSS global do produto, portanto não é validação de layout/Tailwind ou aplicação publicada.
+
+Transformações esbuild apenas dos harnesses/componentes, não build completo. `git diff --check` aprovado. Build/tsc completos, carga/performance e gates de integração ficam para o parent; não foram medidos em banco real. Leitura serial por guia evita fan-out descontrolado, mas opt-in numa página grande pode exigir avaliação de latência pelo integrador. Não há garantia transacional entre SELECTs: alterações observadas de ponteiro/versão descartam o agregado; nenhuma decisão financeira depende dele.
+
+## Preservação e evidências
+
+Drizzle, `.sql`, migrations/scripts, ledger/executores, package/lockfile, Docker, LLM global, auth/contexto/SDK, workers/crons/secrets permaneceram imutáveis. Nenhum `.env`, segredo ou log de usuário lido. Zero DB/DDL real, ERP, IA, storage, RPA ou demais serviços reais. WebDev e worktree combinada não foram operados. Evidências privadas: `/home/ubuntu/private/reconcile-six-20261118/pr186/`; relatório final sanitizado: `/home/ubuntu/reports/reconcile-six-20261118/pr186/RESULTADO.md`. Commit somente local e focado; integração reservada ao parent.
