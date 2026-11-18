@@ -51,7 +51,9 @@ function assertProofSql(text: string) {
   expect(text).toContain("WHEN d.recurso_id IS NULL THEN 'sem_comprovacao'");
   expect(text).toContain("WHEN rg_ac.status = 'cancelado' THEN 'sem_comprovacao'");
   expect(text).toContain("rg_ac.valorRecebido > 0 AND rg_ac.dataPagamento IS NOT NULL THEN 'paga'");
-  expect(text).toContain("'^[0-9]{1,8}([.][0-9]{1,2})?$'");
+  // {0,1} mantém a mesma validação monetária sem introduzir um falso bind
+  // no transporte mysql2.query. As guardas de valor/status/escopo são iguais.
+  expect(text).toContain("'^[0-9]{1,8}([.][0-9]{1,2}){0,1}$'");
   expect(text).toContain("DAY(rg_ac.dataPagamento) > DAY(LAST_DAY(rg_ac.dataPagamento))");
   const exists = [...text.matchAll(/EXISTS \(SELECT 1 FROM demonstrativo d_ac_outro\s+WHERE ([^)]+)\)/g)];
   // Novas colunas de fonte/data/confirmação repetem o mesmo CASE; nenhuma
