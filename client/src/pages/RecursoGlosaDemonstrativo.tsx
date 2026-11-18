@@ -36,7 +36,6 @@ import {
   MAX_PROTOCOLO_DEMONSTRATIVO,
   MAX_RECURSAR_MARCADOS_DEMONSTRATIVO,
   type RecursarItensMarcadosDemonstrativoInput,
-  type RecursarItensMarcadosDemonstrativoOutput,
   mesmaSelecao,
   normalizarSelecao,
   reconciliarSelecao,
@@ -108,13 +107,7 @@ export default function RecursoGlosaDemonstrativo() {
   const [aceiteAutoAplicarDemais, setAceiteAutoAplicarDemais] = useState(false);
   const [recursarConfirmacao, setRecursarConfirmacao] = useState<{ token: string; ids: number[] } | null>(null);
   const utils = trpc.useUtils();
-  // Contrato restrito temporário durante trabalho em branches separadas. Não
-  // amplia os tipos de outras procedures nem cria API paralela/retry automático.
-  const clienteRecursar = utils.client as unknown as {
-    faturamentoUnificado: { recursarItensMarcadosDemonstrativo: {
-      mutate(input: RecursarItensMarcadosDemonstrativoInput): Promise<RecursarItensMarcadosDemonstrativoOutput>;
-    } };
-  };
+  const clienteRecursar = utils.client;
   const { data: motivosGlosaDb } = trpc.motivosGlosa.list.useQuery();
 
   const convenioIdNumero = convenioId !== "todos" ? Number(convenioId) : undefined;
