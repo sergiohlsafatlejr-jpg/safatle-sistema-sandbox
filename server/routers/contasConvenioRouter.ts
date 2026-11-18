@@ -16,7 +16,7 @@ import { resolverSnapshotLeituraBanco, negarMutacaoBancoSemEscopo, filtroItemBan
 import { logger } from "../_core/logger";
 import { compararContaComPadroes, resolverConvenioIdParaConta } from "../services/comparadorPadroes";
 import { agruparResumosContaXml } from "../contasConvenioResumoUtils";
-import { enriquecerItensContaComContrato } from "../cobrancaContratualItensConta";
+import { enriquecerItensXmlAtuaisComContrato } from "../cobrancaContratualItensConta";
 import { criarServicoContaContextoMedicoParaUsuario } from "../contaContextoMedicoDrizzle";
 import { exigirAcessoEstabelecimento, exigirConvenioDoEstabelecimento } from "../recursoGlosaPermissions";
 import {
@@ -474,8 +474,8 @@ export const contasConvenioRouter = router({
       if (input.incluirComparativoContratual && (input.origem !== "XML" || bank || input.fabricaContaId || input.resumoId)) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "O aviso contratual exige origem XML explícita e não altera snapshots bancários." });
       }
-      const comContrato = async <T extends Parameters<typeof enriquecerItensContaComContrato>[2][number]>(itens: T[]) =>
-        input.incluirComparativoContratual ? enriquecerItensContaComContrato(db, input.estabelecimentoId, itens) : itens;
+      const comContrato = async (itens: Array<typeof contasConvenioItens.$inferSelect>) =>
+        input.incluirComparativoContratual ? enriquecerItensXmlAtuaisComContrato(db, input.estabelecimentoId, itens) : itens;
 
 
       const conditions: any[] = [

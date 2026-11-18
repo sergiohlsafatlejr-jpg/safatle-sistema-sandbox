@@ -1,20 +1,9 @@
 import Decimal from "decimal.js";
-import { and, eq, sql } from "drizzle-orm";
-import { contasConvenioItens, contasConvenioResumo, fabricaContas } from "../drizzle/schema";
 import type { BancoContratosPreco } from "./contratosPrecoAplicavel";
 import { enriquecerItensContaComContrato } from "./cobrancaContratualItensConta";
+import { lerXmlCanonicoParaContrato, type ContaXmlCanonico } from "./cobrancaContratualXmlCanonico";
 
-export type ContaAvisoAmbulatorial = {
-  id: number;
-  hospitalEstabelecimentoId: number;
-  convenioId: number | null;
-  numeroGuia: string | null;
-  numeroLote: string | null;
-  tipoAtendimento: string | null;
-  arquivoXmlFinalId: unknown;
-  contaConvenioResumoId: unknown;
-  updatedAt: string | null;
-};
+export type ContaAvisoAmbulatorial = ContaXmlCanonico;
 export type ResumoAvisoAmbulatorial = {
   status: "disponivel" | "parcial" | "indeterminado" | "indisponivel";
   totalItens: number | null;
@@ -30,78 +19,17 @@ function vazio(status: ResumoAvisoAmbulatorial["status"]): ResumoAvisoAmbulatori
   return { status, totalItens: null, acima: null, abaixo: null, conformes: null, semBase: null,
     indisponiveis: null, diferencaAcima: null, diferencaAbaixo: null };
 }
-function positivo(valor: unknown): boolean {
-  return Number.isSafeInteger(Number(valor)) && Number(valor) > 0;
-}
-function decimal(valor: unknown): Decimal | undefined {
-  if ((typeof valor !== "string" && typeof valor !== "number") || String(valor).trim() === "") return;
-  try { const d = new Decimal(valor); return d.isFinite() && !d.isNegative() ? d : undefined; } catch { return; }
-}
-function instante(valor: unknown): string | undefined {
-  if (!(valor instanceof Date) && typeof valor !== "string") return;
-  const d = new Date(valor);
-  return Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
-}
 
 /** Aviso efêmero: nenhuma escrita, retenção, justificativa ou decisão de auditoria. */
 export async function resumirContratoAmbulatorial(
   db: BancoContratosPreco,
   conta: ContaAvisoAmbulatorial,
 ): Promise<ResumoAvisoAmbulatorial> {
-  if (conta.tipoAtendimento !== "ambulatorio_sadt" || !positivo(conta.id)
-    || !positivo(conta.hospitalEstabelecimentoId) || conta.hospitalEstabelecimentoId === 2160001
-    || !positivo(conta.convenioId) || !positivo(conta.arquivoXmlFinalId) || !positivo(conta.contaConvenioResumoId)
-    || !conta.numeroGuia || !conta.numeroLote || !instante(conta.updatedAt)) return vazio("indeterminado");
+  if (conta.tipoAtendimento !== "ambulatorio_sadt") return vazio("indeterminado");
   try {
-    // Não selecionar apenas pelo ID: duplicidade da identidade física também é ambígua.
-    const snapshots = await db.select().from(contasConvenioResumo).where(and(
-      eq(contasConvenioResumo.origem, "XML"),
-      eq(contasConvenioResumo.estabelecimentoId, conta.hospitalEstabelecimentoId),
-      eq(contasConvenioResumo.convenioId, conta.convenioId!),
-      eq(contasConvenioResumo.numeroConta, conta.numeroGuia),
-      eq(contasConvenioResumo.numeroLote, conta.numeroLote),
-      eq(contasConvenioResumo.arquivoHospitalId, Number(conta.arquivoXmlFinalId)),
-    ));
-    if (snapshots.length !== 1) return vazio("indeterminado");
-    const snapshot = snapshots[0];
-    if (Number(snapshot.id) !== Number(conta.contaConvenioResumoId)
-      || !/^\d{4}\/(0[1-9]|1[0-2])$/.test(snapshot.competencia ?? "")) return vazio("indeterminado");
-    const competencia = snapshot.competencia!;
-    const condicaoAtual = and(
-      eq(fabricaContas.tipoAtendimento, "ambulatorio_sadt"),
-      eq(fabricaContas.hospitalEstabelecimentoId, conta.hospitalEstabelecimentoId),
-      eq(fabricaContas.convenioId, conta.convenioId!),
-      eq(fabricaContas.numeroGuia, conta.numeroGuia), eq(fabricaContas.numeroLote, conta.numeroLote),
-      sql`EXISTS (SELECT 1 FROM ${contasConvenioResumo} vigente
-        WHERE vigente.id = ${fabricaContas.contaConvenioResumoId} AND vigente.origem = 'XML'
-          AND vigente.estabelecimentoId = ${fabricaContas.hospitalEstabelecimentoId}
-          AND vigente.convenioId = ${fabricaContas.convenioId}
-          AND vigente.numeroConta = ${fabricaContas.numeroGuia} AND vigente.numeroLote = ${fabricaContas.numeroLote}
-          AND vigente.arquivoHospitalId = ${fabricaContas.arquivoXmlFinalId}
-          AND vigente.competencia = ${competencia})`,
-    );
-    const versaoVigente = async () => {
-      const atuais = await db.select({ id: fabricaContas.id, arquivoXmlFinalId: fabricaContas.arquivoXmlFinalId,
-        contaConvenioResumoId: fabricaContas.contaConvenioResumoId, updatedAt: fabricaContas.updatedAt })
-        .from(fabricaContas).where(condicaoAtual);
-      return atuais.length === 1 && Number(atuais[0].id) === conta.id
-        && Number(atuais[0].arquivoXmlFinalId) === Number(conta.arquivoXmlFinalId)
-        && Number(atuais[0].contaConvenioResumoId) === Number(conta.contaConvenioResumoId)
-        && instante(atuais[0].updatedAt) === instante(conta.updatedAt);
-    };
-    if (!await versaoVigente()) return vazio("indeterminado");
-    const itens = await db.select().from(contasConvenioItens).where(and(
-      eq(contasConvenioItens.origem, "XML"), eq(contasConvenioItens.estabelecimentoId, conta.hospitalEstabelecimentoId),
-      eq(contasConvenioItens.convenioId, conta.convenioId!), eq(contasConvenioItens.numeroConta, conta.numeroGuia),
-      eq(contasConvenioItens.numeroLote, conta.numeroLote), eq(contasConvenioItens.arquivoId, Number(conta.arquivoXmlFinalId)),
-      eq(contasConvenioItens.competencia, competencia),
-    ));
-    // Vazio não vira zero conforme se o cabeçalho informa itens perdidos/incompletos.
-    const totalXml = decimal(snapshot.valorTotal);
-    const totais = itens.map(item => decimal(item.valorTotal));
-    if (!Number.isSafeInteger(snapshot.totalItens) || snapshot.totalItens !== itens.length || !totalXml
-      || totais.some(total => !total) || new Set(itens.map(item => item.id)).size !== itens.length
-      || !totais.reduce((soma, total) => soma.plus(total!), new Decimal(0)).eq(totalXml)) return vazio("indeterminado");
+    const canonico = await lerXmlCanonicoParaContrato(db, conta);
+    if (!canonico) return vazio("indeterminado");
+    const { itens, versaoVigente } = canonico;
     const enriquecidos = await enriquecerItensContaComContrato(db, conta.hospitalEstabelecimentoId, itens);
     // Não publicar um agregado de uma versão que mudou durante a leitura dos preços.
     if (!await versaoVigente()) return vazio("indeterminado");

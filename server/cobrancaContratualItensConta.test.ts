@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { getTableColumns, type SQL } from "drizzle-orm";
-import { contasConvenioItens, contasConvenioResumo, tabelasPreco } from "../drizzle/schema";
+import { contasConvenioItens, contasConvenioResumo, fabricaContas, tabelasPreco } from "../drizzle/schema";
 const m = vi.hoisted(() => ({ getDb: vi.fn(), permission: vi.fn() }));
 vi.mock("./db", () => ({ getDb: m.getDb, verificarPermissaoEstabelecimento: m.permission }));
 vi.mock("./contaContextoMedicoDrizzle", () => ({ criarServicoContaContextoMedicoParaUsuario: vi.fn() }));
@@ -23,6 +23,13 @@ function item(extra = {}) {
 function fixture(options: { itens?: ReturnType<typeof item>[]; falha?: boolean } = {}) {
   const original = options.itens ?? [item()];
   const queries: { table: unknown; sql: string; params: unknown[] }[] = [];
+  const contaAtual = { id: 91, hospitalEstabelecimentoId: 10, convenioId: 20, numeroGuia: "SYN-CONTA", numeroLote: "SYN-LOTE",
+    tipoAtendimento: "ambulatorio_sadt", arquivoXmlFinalId: 8, contaConvenioResumoId: 90, updatedAt: "2026-11-02T12:00:00.000Z" };
+  const itensAtuais = original.filter(row => row.origem === "XML" && row.estabelecimentoId === 10 && row.convenioId === 20
+    && row.numeroConta === "SYN-CONTA" && row.numeroLote === "SYN-LOTE" && row.arquivoId === 8 && row.competencia === "2026/02");
+  const snapshotAtual = { id: 90, origem: "XML", estabelecimentoId: 10, convenioId: 20, numeroConta: "SYN-CONTA", numeroLote: "SYN-LOTE",
+    arquivoHospitalId: 8, competencia: "2026/02", totalItens: itensAtuais.length,
+    valorTotal: itensAtuais.reduce((soma, row) => soma + Number(row.valorTotal), 0).toFixed(2) };
   const price = (id: number, valor: string, date: string, extra = {}) => ({ id, estabelecimentoId: 10, convenioId: 20, codigo: "SYN-X", nome: "Sintético", valor,
     tipo: "procedimentos", procedimentoFonte: "dados_completo", ativo: "sim", porte: null, vigenciaInicio: new Date(date), ...extra });
   const db = {
@@ -37,7 +44,15 @@ function fixture(options: { itens?: ReturnType<typeof item>[]; falha?: boolean }
             price(1, "100.00", "2026-01-01"), price(2, "200.00", "2026-03-01"),
             price(3, "999.00", "2026-01-01", { estabelecimentoId: 99 }),
           ])).then(resolve, reject);
-          if (table === contasConvenioResumo) return Promise.resolve([]).then(resolve, reject);
+          if (table === fabricaContas || table === contasConvenioResumo) {
+            const rows = table === fabricaContas ? [contaAtual] : [snapshotAtual];
+            const columns = Object.fromEntries(Object.entries(getTableColumns(table)).map(([k, v]) => [v.name, k]));
+            const pairs = [...query.sql.matchAll(/`[^`]+`\.`([^`]+)`\s*=\s*\?/g)].map(match => {
+              const index = (query.sql.slice(0, match.index).match(/\?/g) ?? []).length;
+              return [columns[match[1]], query.params[index]] as const;
+            });
+            return Promise.resolve(rows.filter(row => pairs.every(([key, value]) => (row as any)[key] === value))).then(resolve, reject);
+          }
           if (projection) return Promise.resolve([]).then(resolve, reject);
           const columns = Object.fromEntries(Object.entries(getTableColumns(contasConvenioItens)).map(([k, v]) => [v.name, k]));
           const pairs = [...query.sql.matchAll(/`[^`]+`\.`([^`]+)`\s*=\s*\?/g)].map(match => {

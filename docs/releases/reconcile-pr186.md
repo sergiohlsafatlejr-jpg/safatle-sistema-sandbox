@@ -66,3 +66,25 @@ Transformações esbuild apenas dos harnesses/componentes, não build completo. 
 ## Preservação e evidências
 
 Drizzle, `.sql`, migrations/scripts, ledger/executores, package/lockfile, Docker, LLM global, auth/contexto/SDK, workers/crons/secrets permaneceram imutáveis. Nenhum `.env`, segredo ou log de usuário lido. Zero DB/DDL real, ERP, IA, storage, RPA ou demais serviços reais. WebDev e worktree combinada não foram operados. Evidências privadas: `/home/ubuntu/private/reconcile-six-20261118/pr186/`; relatório final sanitizado: `/home/ubuntu/reports/reconcile-six-20261118/pr186/RESULTADO.md`. Commit somente local e focado; integração reservada ao parent.
+
+## Acabamento contratual — P2-01 e dois diagnósticos TypeScript
+
+Base exclusiva desta correção: `d2b396bac663cb0311823b01d6ef1efceffd6cf2`; branch `reconcile/seis-acabamento-contratual-20261118`, worktree `/home/ubuntu/safatle-reconcile-six-fix-contratual`. A revisão independente demonstrou que o aviso por item ainda aceitava XML histórico/sem resumo autoritativo. A descrição histórica acima não deve ser tomada como prova de canonicidade desse caminho antes deste acabamento.
+
+O opt-in de `contasConvenio.listarItens` agora usa `enriquecerItensXmlAtuaisComContrato`: exige uma única conta da identidade hospital/convênio/guia/lote, ponteiros válidos e timestamp de versão; recusa itens históricos ou misturados. A guarda já existente do agregado foi extraída para `cobrancaContratualXmlCanonico.ts`, compartilhada sem mudar as regras do agregado. Confere resumo XML único, competência, conta/ponteiros/versão, quantidade, IDs únicos e soma decimal dos itens completos. Um filtro por tipo pode ser subconjunto, mas seus campos financeiros/identidade devem coincidir com os itens canônicos. Reconfere versão e ponteiros depois dos preços e antes de publicar o aviso. Identidade ausente, stale ou ambígua retorna `indeterminado`, com valores contratuais nulos; falha de SELECT retorna indisponibilidade sanitizada, nunca comparação disponível.
+
+A leitura XML legada, incluindo isolamento automático por maior arquivo, continua intacta; não vira autorização de comparação. Opt-in ausente/false não consulta conta/resumo/preços nem acrescenta campos. Sem escrita, retenção, preço persistido, fundamentação ou mudança de auditoria. P2-02/importação pura/zero pertence a outro acabamento e não foi corrigido por este delta.
+
+Os diagnósticos TS2532 e TS18048 da soma XML foram eliminados por validação explícita de cada total em `Decimal[]` e `reduce<Decimal>` com valor inicial seguro. Total inválido/ausente é recusado, zero é preservado; não foi acrescentado non-null assertion/cast para encobrir falha financeira. Timestamp `Date` do Drizzle e string da listagem são suportados com validação; atendimento é validado explicitamente antes do SELECT.
+
+### Allowlist deste acabamento
+
+`server/cobrancaContratualItensConta.ts`, `server/cobrancaContratualResumoAmbulatorial.ts`, `server/cobrancaContratualXmlCanonico.ts`, `server/routers/contasConvenioRouter.ts`, `server/cobrancaContratualItensConta.test.ts`, `server/cobrancaContratualXmlCanonico.test.ts` e este documento. A fixture legada recebeu somente tabelas/SELECTs autoritativos; todo seu bloco de 11 testes/assertions permanece byte a byte idêntico à base. Os 27 testes do agregado não foram editados.
+
+### Provas focadas e limites
+
+Cópia privada das provas originais, alterando somente caminhos: `/home/ubuntu/private/reconcile-six-20261118/acabamento-contratual/`. Prova válida antes da correção: **0/2 aprovadas, 2/2 falhas nas assertions de segurança, exit 1**; depois: **2/2 aprovadas, exit 0**, reconfirmada na fonte final. A primeira tentativa da cópia falhou na resolução de dependências, com zero testes; foi preservada e não contada como prova vermelha. Resolvida apenas com symlink privado para as dependências existentes. Hash e conteúdo das provas originais preservados.
+
+Validação final focada: **14 arquivos / 513 testes aprovados / zero falhas ou ignorados**, incluindo **38** regressões canônicas versionadas (duas assertions originais e 36 controles), os **11** legados e **27** do agregado. Inclui comparador/seletor, router contratual, hospital/setor e diagnósticos. `env -i`, Node **22.23.4**, pnpm **10.4.1** cacheado, `DATABASE_URL=` vazio, JWT sintético, HOME/TMPDIR/envDir privados, guarda de rede obrigatória e Vitest com uma worker/sem cache.
+
+`tsc --noEmit --incremental false` foi limitado às entradas dos três módulos contratuais: **zero diagnósticos nesses módulos**, incluindo ausência de TS2532/TS18048. Exit **2** por 16 diagnósticos de dependências transitivas fora do escopo; não representa TypeScript global aprovado nem nova contagem da baseline. Sem build/gates globais, backend ou serviços reais. `git diff --check` aprovado; demais arquivos protegidos e worktrees preservados. SELECTs não oferecem snapshot transacional: mudanças observadas são descartadas, mas concorrência/latência/driver reais não foram homologados. Relatório sanitizado: `/home/ubuntu/reports/reconcile-six-20261118/acabamento/CONTRATUAL.md`. Integração e gates finais continuam reservados ao parent, sem push/merge/Publish.
