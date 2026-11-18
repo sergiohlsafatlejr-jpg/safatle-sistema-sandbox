@@ -3267,7 +3267,16 @@ export const fabricaFaturamentoRouter = router({
           procsGuia.forEach((p, idx) => {
             const qtd = Number(p.quantidade) || 1;
             const vu = Number(p.valorUnitario) || 0;
-            const vt = Number(p.valorTotal) || qtd * vu;
+            // Zero é total XML autoritativo em ambos os modos; só ausência permite o produto legado.
+            const totalXml = p.valorTotal;
+            const totalAusente = totalXml === undefined || totalXml === null;
+            const vt = totalAusente ? qtd * vu : Number(totalXml);
+            if (!Number.isFinite(vt) || (!totalAusente && (
+              (typeof totalXml !== "number" && typeof totalXml !== "string") ||
+              (typeof totalXml === "string" && !String(totalXml).trim())
+            ))) {
+              throw new TRPCError({ code: "BAD_REQUEST", message: "O XML contém total de item inválido. Corrija os valores antes de importar o lote." });
+            }
             valorTotalGuia += vt;
 
             const tipoItemPadronizado = mapTipoDespesaParaTipoItemFabrica(p.tipoDespesa);
