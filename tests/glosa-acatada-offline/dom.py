@@ -38,7 +38,7 @@ with sync_playwright() as p:
     def detail(id): return page.locator(f'[data-detalhe-id="{id}"] [data-glosa-acatada-detalhe]')
     fresh()
     assert kpi() == 'R$ 1.234,56'
-    assert page.locator('[data-glosa-acatada-kpi]').get_by_text('Paga pelo convênio', exact=True).count() == 1
+    assert page.locator('[data-glosa-acatada-kpi]').get_by_text('Pagamento ao hospital', exact=True).count() == 1
     assert page.locator('[data-saldo-classificacao]').inner_text() == 'R$ 4000,00'
     assert page.get_by_text('Rec. Recebido', exact=True).count() == 0
     passed('cifra_decimal_real_substitui_placeholder_sem_subtrair_pagamento_duas_vezes')

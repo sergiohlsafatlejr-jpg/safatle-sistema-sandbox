@@ -1,4 +1,4 @@
-export const GLOSA_ACATADA_COBERTURA = "Somente recebimentos comprovados com vínculo direto e único ao recurso, no mesmo hospital, convênio, guia e código. Sem comprovação, vínculos ambíguos e registros inválidos ficam fora do total; não há rateio de recursos compartilhados. Decisão, deferimento, textos e datas de aceite não comprovam pagamento.";
+export const GLOSA_ACATADA_COBERTURA = "Inclui recebimentos registrados com vínculo direto e único ao recurso, no mesmo hospital, convênio, guia e código, e recuperações informadas na orientação somente nos padrões legados reconhecidos pelo servidor: P1 Recurso ACATADO TOTAL ... R$ <valor> recuperado e P2 Recurso acatado – R$ <valor> recuperado. A orientação é origem textual confirmada de pagamento ao hospital, não conciliação bancária nem extrato. Sem confirmação, vínculos ambíguos, registros inválidos e fontes conflitantes ficam fora do total; não há rateio de recursos compartilhados. A parcela manual diagnóstica não é somada ao valor combinado. Decisão, deferimento, textos fora desses padrões e datas de aceite não comprovam pagamento.";
 
 type Registro = Record<string, unknown>;
 const registro = (valor: unknown): Registro => valor && typeof valor === "object" ? valor as Registro : {};
@@ -19,7 +19,7 @@ export function formatarGlosaAcatada(valor: unknown): string {
 const contagem = (valor: unknown): number | undefined =>
   typeof valor === "number" && Number.isSafeInteger(valor) && valor >= 0 ? valor : undefined;
 
-/** Não soma aprovação/recurso/aceite; usa apenas o contrato explícito do resumo. */
+/** Não soma aprovação/recurso/aceite/manual diagnóstico; usa o resumo explícito. */
 export function resumoGlosaAcatadaExibicao(valor: unknown) {
   const r = registro(valor);
   const centavos = centavosGlosaAcatada(r.totalValorGlosaAcatada);
@@ -27,9 +27,13 @@ export function resumoGlosaAcatadaExibicao(valor: unknown) {
   const semComprovacao = contagem(r.totalItensAcatamentoSemComprovacao);
   const ambiguos = contagem(r.totalItensAcatamentoAmbiguo);
   const invalidos = contagem(r.totalItensAcatamentoInvalido);
+  const conflitoPresente = r.totalItensAcatamentoConflito !== undefined;
+  const conflitos = contagem(r.totalItensAcatamentoConflito);
   const disponivel = centavos !== undefined && pagos !== undefined && semComprovacao !== undefined &&
-    ambiguos !== undefined && invalidos !== undefined && (centavos > 0n ? pagos > 0 : pagos === 0);
-  return { disponivel, valor: disponivel ? formatarGlosaAcatada(r.totalValorGlosaAcatada) : "Indisponível", pagos, semComprovacao, ambiguos, invalidos };
+    ambiguos !== undefined && invalidos !== undefined && (!conflitoPresente || conflitos !== undefined) &&
+    (centavos > 0n ? pagos > 0 : pagos === 0);
+  return { disponivel, valor: disponivel ? formatarGlosaAcatada(r.totalValorGlosaAcatada) : "Indisponível", pagos, semComprovacao, ambiguos, invalidos,
+    ...(conflitoPresente ? { conflitos } : {}) };
 }
 
 export function grupoGlosaAcatadaExibicao(valor: unknown) {
@@ -47,17 +51,35 @@ function centavosGlosaOriginal(valor: unknown): bigint | undefined {
   return BigInt(inteiro) * 100n + BigInt(fracao.padEnd(2, "0"));
 }
 
-/** A situação paga vem da prova no servidor, nunca de flags, textos ou datas de aceite. */
+/** Data civil textual P1, sem fuso e sem recorrer às datas da análise/manual. */
+function dataTextualExibicao(valor: unknown): string | undefined {
+  if (typeof valor !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(valor)) return undefined;
+  const [ano, mes, dia] = valor.split("-").map(Number);
+  if (ano < 1000 || mes < 1 || mes > 12 || dia < 1) return undefined;
+  const bissexto = ano % 4 === 0 && (ano % 100 !== 0 || ano % 400 === 0);
+  const dias = [31, bissexto ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (dia > dias[mes - 1]) return undefined;
+  return `${valor.slice(8, 10)}/${valor.slice(5, 7)}/${valor.slice(0, 4)}`;
+}
+
+/** Situação e valor vêm do servidor. Não interpreta orientação, flags ou datas de aceite. */
 export function detalheGlosaAcatadaExibicao(valor: unknown) {
   const r = registro(valor);
   const centavos = centavosGlosaAcatada(r.glosaAcatadaValor);
   const situacao = r.glosaAcatadaSituacao;
-  const paga = situacao === "paga" && centavos !== undefined && centavos > 0n;
+  const pagoValido = situacao === "paga" && centavos !== undefined && centavos > 0n;
+  // Parcela diagnóstica opcional: validar se presente, nunca somar nem substituir.
+  const manualInvalido = r.glosaAcatadaManualValor !== undefined && centavosGlosaAcatada(r.glosaAcatadaManualValor) === undefined;
+  const ausente = centavos === undefined || !["paga", "sem_comprovacao", "vinculo_ambiguo", "registro_invalido", "conflito"].includes(String(situacao)) ||
+    (situacao === "paga" && !pagoValido) || (!pagoValido && centavos !== 0n) || manualInvalido;
+  const paga = !ausente && pagoValido;
   const glosa = centavosGlosaOriginal(r.valorGlosa);
   const parcial = paga && glosa !== undefined && centavos < glosa;
-  const ausente = centavos === undefined || !["paga", "sem_comprovacao", "vinculo_ambiguo", "registro_invalido"].includes(String(situacao)) ||
-    (situacao === "paga" && !paga) || (!paga && centavos !== 0n);
-  const observacao = ausente ? "Pagamento indisponível" : paga ? (parcial ? "Pagamento parcial da glosa" : "Pagamento comprovado") :
-    situacao === "vinculo_ambiguo" ? "Vínculo ambíguo — fora do total" : situacao === "registro_invalido" ? "Registro inválido — fora do total" : "Sem comprovação de pagamento";
-  return { paga, parcial, disponivel: !ausente, valor: ausente ? "Indisponível" : formatarGlosaAcatada(r.glosaAcatadaValor), observacao };
+  // Origem omitida/nula/desconhecida mantém compatibilidade sem inventar nota ou recebimento.
+  const origem = paga ? r.glosaAcatadaFonte === "orientacao_legada" ? "Recuperação informada na orientação" :
+    r.glosaAcatadaFonte === "recebimento_manual" ? "Recebimento manual registrado" : undefined : undefined;
+  const dataTextual = paga && r.glosaAcatadaFonte === "orientacao_legada" ? dataTextualExibicao(r.glosaAcatadaDataTextual) : undefined;
+  const observacao = ausente ? "Pagamento indisponível" : paga ? (parcial ? "Pagamento parcial da glosa" : "Pagamento informado pelo servidor") :
+    situacao === "conflito" ? "Fontes conflitantes — fora do total" : situacao === "vinculo_ambiguo" ? "Vínculo ambíguo — fora do total" : situacao === "registro_invalido" ? "Registro inválido — fora do total" : "Sem comprovação de pagamento";
+  return { paga, parcial, disponivel: !ausente, valor: ausente ? "Indisponível" : formatarGlosaAcatada(r.glosaAcatadaValor), observacao, origem, dataTextual };
 }

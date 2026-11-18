@@ -25,6 +25,7 @@ import {
   type DecisaoDemonstrativo,
   idPositivoDemonstrativoSchema,
   montarRecorteRecursoGlosaDemonstrativoSql,
+  montarRecorteRecursoGlosaDemonstrativoVinculadoSql,
   normalizarRecorteRecursoGlosaDemonstrativo,
   pageDemonstrativoSchema,
   pageSizeDemonstrativoSchema,
@@ -5141,6 +5142,7 @@ export async function itensGlosadosDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  protocolo?: RecursoGlosaDemonstrativoRecorteInput['protocolo'];
   agrupamento: 'guia' | 'item' | 'motivo';
   busca?: string;
   page?: number;
@@ -5351,6 +5353,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  protocolo?: RecursoGlosaDemonstrativoRecorteInput['protocolo'];
   decisaoAnalise?: DecisaoAnaliseDemonstrativo;
   decisao?: DecisaoDemonstrativo;
 }) {
@@ -5425,7 +5428,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   // buscar os itens detalhados do XML de envio (faturamento_tiss) para exibir
   const hasOnlySummaryItems = results.length > 0 && results.every((r: any) => !r.codigo || r.codigo === '' || r.codigo === null);
   // Uma PK de resumo não representa várias decisões dos itens do envio.
-  if (!filtroDecisao && !filtroApresentacao && hasOnlySummaryItems) {
+  if (recorte.protocolo === undefined && !filtroDecisao && !filtroApresentacao && hasOnlySummaryItems) {
     // Buscar itens do envio para essa guia
     const guiaEscaped = guia.replace(/'/g, "''");
     const [envioRows] = await db.execute(sql.raw(`
@@ -5495,6 +5498,7 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  protocolo?: RecursoGlosaDemonstrativoRecorteInput['protocolo'];
   decisaoAnalise?: DecisaoAnaliseDemonstrativo;
   decisao?: DecisaoDemonstrativo;
 }) {
@@ -5573,6 +5577,7 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  protocolo?: RecursoGlosaDemonstrativoRecorteInput['protocolo'];
   decisaoAnalise?: DecisaoAnaliseDemonstrativo;
   decisao?: DecisaoDemonstrativo;
 }) {
@@ -6051,6 +6056,7 @@ export async function replicarJustificativasDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput['convenioId'];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput['dataPagto'];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput['datasPagto'];
+  protocolo?: RecursoGlosaDemonstrativoRecorteInput['protocolo'];
   recebimentoIds?: RecursoGlosaDemonstrativoRecorteInput['recebimentoIds'];
   item?: string;
   codigoGlosa?: string;
@@ -6549,6 +6555,7 @@ export async function exportarPlanilhaRecursoDemonstrativo(params: {
   convenioId?: RecursoGlosaDemonstrativoRecorteInput["convenioId"];
   dataPagto?: RecursoGlosaDemonstrativoRecorteInput["dataPagto"];
   datasPagto?: RecursoGlosaDemonstrativoRecorteInput["datasPagto"];
+  protocolo?: RecursoGlosaDemonstrativoRecorteInput["protocolo"];
   busca?: string;
   apenasRecursados?: boolean;
   decisao?: DecisaoDemonstrativo;
@@ -6558,14 +6565,7 @@ export async function exportarPlanilhaRecursoDemonstrativo(params: {
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
 
-  const condicoes = [sql`d.estabelecimentoId = ${recorte.estabelecimentoId}`, sql`d.valor_glosa > 0`];
-  if (recorte.convenioId !== undefined) condicoes.push(sql`d.convenio_id = ${recorte.convenioId}`);
-  if (recorte.competencias?.length) {
-    condicoes.push(sql`DATE_FORMAT(d.data_pagamento, '%Y-%m') IN (${sql.join(recorte.competencias.map(v => sql`${v}`), sql`, `)})`);
-  }
-  if (recorte.datasPagto?.length) {
-    condicoes.push(sql`DATE_FORMAT(d.data_pagamento, '%Y-%m-%d') IN (${sql.join(recorte.datasPagto.map(v => sql`${v}`), sql`, `)})`);
-  }
+  const condicoes = [montarRecorteRecursoGlosaDemonstrativoVinculadoSql("d", recorte), sql`d.valor_glosa > 0`];
   if (params.busca && params.busca.trim() !== "") {
     const busca = `%${params.busca.trim()}%`;
     condicoes.push(sql`(d.numero_guia LIKE ${busca} OR d.nome_beneficiario LIKE ${busca} OR d.codigo_item LIKE ${busca} OR d.descricao_item LIKE ${busca} OR d.protocolo LIKE ${busca})`);
