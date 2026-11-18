@@ -33,17 +33,27 @@ Sobreposição textual com PRs #186/#200: uma linha no helper Banco de `server/r
 
 ## Validação offline desta reconciliação
 
+### Primeira regressão de produto na conclusão
+
+Sobre o commit parcial local `1f3d246541bebe656f72125b5fcf6bf7c48fa18f`, a regressão já não commitada `PostgreSQL failed handshake probe discards checkout before ending pool and preserves primary failure` foi mantida integralmente. O vermelho foi reproduzido: checkout PostgreSQL obtido, `SELECT 1` rejeitado com `ETIMEDOUT`, mas zero chamadas a `client.release(true)` antes de `pool.end()`. O teste também injeta `ECONNRESET` no descarte para exigir preservação do diagnóstico primário. A rodada anterior de 506 testes não cobria esse caso.
+
+A correção mínima retém o `pg.PoolClient` fora do bloco `try`, limpa a referência depois da liberação bem-sucedida e, na falha, tenta `release(true)` antes de `pool.end()`. Uma exceção do descarte não substitui o diagnóstico da conexão nem impede a tentativa de encerrar o pool. Não foram alterados binds, TLS/CA, timeouts, políticas ou guards. O mesmo teste passou depois da correção; seu arquivo manteve SHA-256 `b51a2d8fdd1bc478529976cdb25502e897adcd4eee2e95050bda409a2123f498` do início ao fim desta conclusão.
+
+**Limite real do cleanup:** no caso regressivo, há uma única tentativa de descarte e uma única tentativa de encerramento, nessa ordem, sem retries. Isso limita a quantidade de tentativas, **não o tempo de `pool.end()`**, que continua aguardado sem um novo deadline. Se `release(true)` lançar, fica provada a tentativa e a preservação do erro, não o descarte efetivo de um socket real. A prova usa transportes mockados; não valida comportamento de pool/servidor PostgreSQL real.
+
+### Resultado final das seis suítes
+
 | Suíte | Testes aprovados |
 |---|---:|
-| `server/remoteAccountConnectorDiagnostic.test.ts` | 135 |
+| `server/remoteAccountConnectorDiagnostic.test.ts` | 136 |
 | `server/remoteAccountReadDiagnostic.test.ts` | 29 |
 | `server/connectorNativeBindings.test.ts` | 38 |
 | `server/issue168FabricaBancoRouter.test.ts` | 135 |
 | `server/sqlQuerySafety.test.ts` | 157 |
 | `server/easyvision.test.ts` | 12 |
-| **Total** | **506 em 6 arquivos** |
+| **Total** | **507 em 6 arquivos** |
 
-Comando: `pnpm exec vitest run` com as seis suítes acima, `--maxWorkers=1 --minWorkers=1 --no-cache`. Ambiente via `env -i`, `DATABASE_URL` vazia, `JWT_SECRET` sintético e `NODE_OPTIONS=--require=/home/ubuntu/reports/issue168/network-guard.cjs`. Node `v22.23.4`, pnpm `10.4.1` já instalado no cache de ferramentas (PATH explícito). O pnpm default tentou resolver versão na rede; o guard bloqueou. Foi selecionado o executável 10.4.1 previamente existente, sem instalar ou substituir dependências. `--no-cache` evita escrita de cache no `node_modules` compartilhado.
+Comando final: `node /home/ubuntu/.local/share/pnpm/.tools/pnpm/10.4.1/node_modules/pnpm/bin/pnpm.cjs exec vitest run` com as seis suítes acima, `--maxWorkers=1 --minWorkers=1 --no-cache`. Ambiente via `env -i`, `HOME=/home/ubuntu`, `PATH=/home/ubuntu/.nvm/versions/node/v22.13.0/bin:/usr/bin:/bin`, `DATABASE_URL` vazia, `JWT_SECRET` sintético e `NODE_OPTIONS=--require=/home/ubuntu/reports/issue168/network-guard.cjs`. Versões efetivas: Node `v22.23.4`, pnpm `10.4.1`, Vitest `2.1.9`. A conclusão invocou diretamente o pnpm 10.4.1 previamente existente, sem instalar ou substituir dependências. `--no-cache` evita escrita de cache no `node_modules` compartilhado. Rodada final em `2026-11-18T00:59:33Z`: seis arquivos e 507 testes aprovados, código de saída 0, duração informada 6,63 s. A regressão isolada passou com 1 aprovado e 135 ignorados, código 0; antes da correção teve 1 falha e 135 ignorados, código 1. Logs privados: `vitest-handshake-red-completion.log`, `vitest-handshake-green-completion.log` e `vitest-six-green-completion.log` no diretório de evidências abaixo, com códigos registrados em arquivos `.exit` correspondentes.
 
 As provas usam conectores reais com transportes mockados, fixtures Drizzle em memória, dois callers reais e adapter tRPC `fetchRequestHandler` em memória. **Zero listener/backend iniciado**, zero banco/ERP/storage/IA reais. A primeira rodada identificou dois defeitos de fixture (reset do construtor mockado e operador sem `podeVisualizar`); corrigiram-se as fixtures, sem mudar produto ou relaxar assertions para verde.
 

@@ -80,6 +80,7 @@ export class EasyVisionConnector {
   async conectar(): Promise<boolean> {
     this.ultimoErro = null;
     this.diagnosticoBuscaConta = null;
+    let client: pg.PoolClient | null = null;
     try {
       this.pool = new Pool({
         host: this.config.host,
@@ -96,9 +97,10 @@ export class EasyVisionConnector {
       });
 
       // Testa a conexão
-      const client = await this.pool.connect();
+      client = await this.pool.connect();
       await client.query("SELECT 1");
       client.release();
+      client = null;
 
       logger.info({
         message: "Conexão EASYVISION estabelecida com sucesso",
@@ -111,6 +113,13 @@ export class EasyVisionConnector {
       logger.error({
         message: "Erro ao conectar ao EASYVISION",
       });
+      if (client) {
+        try {
+          client.release(true);
+        } catch {
+          // Uma única tentativa de descarte; preservar a falha original.
+        }
+      }
       if (this.pool) {
         try {
           await this.pool.end();

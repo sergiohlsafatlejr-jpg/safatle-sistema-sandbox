@@ -485,6 +485,18 @@ describe("checkout and rollback diagnostic preservation", () => {
     if (remote instanceof EasyVisionConnector) expect(remote.getUltimoErro()).not.toContain("192.0.2.17");
     assertSafe(logs());
   });
+  it("PostgreSQL failed handshake probe discards checkout before ending pool and preserves primary failure", async () => {
+    const remote = connector("postgresql");
+    mocks.pgQuery.mockRejectedValueOnce(rawError("ETIMEDOUT"));
+    mocks.pgRelease.mockImplementationOnce(() => { throw rawError("ECONNRESET"); });
+    expect(await remote.conectar()).toBe(false);
+    expect(mocks.pgRelease).toHaveBeenCalledWith(true);
+    expect(mocks.pgRelease).toHaveBeenCalledOnce();
+    expect(mocks.pgEnd).toHaveBeenCalledOnce();
+    expect(mocks.pgRelease.mock.invocationCallOrder[0]).toBeLessThan(mocks.pgEnd.mock.invocationCallOrder[0]);
+    expect(remote.getDiagnosticoBuscaConta()).toEqual({ category: "TIMEOUT", networkCode: "ETIMEDOUT", tlsMode: "enabled" });
+    assertSafe(logs());
+  });
   it("Oracle optional Thick Mode initialization never logs raw errors", async () => {
     mocks.oracleInit.mockImplementationOnce(() => { throw rawError(); });
     const remote = connector("oracle"); expect(await remote.conectar()).toBe(true);
