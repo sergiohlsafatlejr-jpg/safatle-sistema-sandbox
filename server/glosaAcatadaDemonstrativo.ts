@@ -1,14 +1,19 @@
 import Decimal from "decimal.js";
+import { dataCivilOrientacao, sqlGlosaAcatadaOrientacaoJoin } from "./glosaAcatadaOrientacao";
 
-/** Glosa acatada nesta tela significa recebimento MANUAL, não aprovação/aceite. */
-export type GlosaAcatadaSituacao = "paga" | "sem_comprovacao" | "vinculo_ambiguo" | "registro_invalido";
+/** Recebimento manual ou orientação legada confirmada; nunca aprovação/aceite. */
+export type GlosaAcatadaSituacao = "paga" | "sem_comprovacao" | "vinculo_ambiguo" | "registro_invalido" | "conflito";
 export type CamposGlosaAcatada = {
   glosaAcatadaValor: string;
   glosaAcatadaSituacao: GlosaAcatadaSituacao;
+  glosaAcatadaFonte?: "recebimento_manual" | "orientacao_legada" | null;
+  glosaAcatadaDataTextual?: string | null;
+  /** Parcela PR210 elegível antes da exclusão combinada por conflito. Não somar. */
+  glosaAcatadaManualValor?: string;
 };
 
 const Moeda = Decimal.clone({ precision: 64 });
-const SITUACOES: readonly GlosaAcatadaSituacao[] = ["paga", "sem_comprovacao", "vinculo_ambiguo", "registro_invalido"];
+const SITUACOES: readonly GlosaAcatadaSituacao[] = ["paga", "sem_comprovacao", "vinculo_ambiguo", "registro_invalido", "conflito"];
 
 /** Catálogo legado não tem unique(codigo). Não multiplicar itens/pagamentos
  * por descrições repetidas; código ambíguo fica sem descrição, sem desempate.
@@ -24,14 +29,16 @@ export const MOTIVOS_GLOSA_ACATADA_1A1_SQL = `(SELECT m_ac.codigo, m_ac.descrica
  * demonstrativos ligados ao mesmo recurso, inclusive outras importações,
  * competências, convênios/hospitais e linhas sem glosa: sem alocação por item,
  * qualquer segunda referência bloqueia o recebimento inteiro. Não usa MIN/rateio.
- * Não varre recursos sem vínculo no recorte nem consulta notas textuais.
+ * Não varre recursos sem vínculo; a nota só é da própria linha atual.
  * Alias fixos internos; não recebe texto/identificadores do navegador.
  */
 export function sqlGlosaAcatadaDemonstrativo() {
   const join = `LEFT JOIN recursosGlosa rg_ac ON rg_ac.id = d.recurso_id
       AND rg_ac.guiaNumero = d.numero_guia AND rg_ac.codigoProcedimento = d.codigo_item
-      AND rg_ac.estabelecimentoId = d.estabelecimentoId AND rg_ac.convenioId = d.convenio_id`;
-  const situacao = `CASE
+      AND rg_ac.estabelecimentoId = d.estabelecimentoId AND rg_ac.convenioId = d.convenio_id
+    ${sqlGlosaAcatadaOrientacaoJoin()}`;
+  // Contrato manual PR210 intocado, inclusive valor/data e ordem das guardas.
+  const manual = `CASE
       WHEN d.recurso_id IS NULL THEN 'sem_comprovacao'
       WHEN rg_ac.id IS NULL
         OR NULLIF(TRIM(d.numero_guia), '') IS NULL
@@ -51,11 +58,31 @@ export function sqlGlosaAcatadaDemonstrativo() {
       WHEN rg_ac.valorRecebido > 0 AND rg_ac.dataPagamento IS NOT NULL THEN 'paga'
       ELSE 'sem_comprovacao'
     END`;
+  // A nota não contém identidade de evento compatível com o writer manual.
+  // Mesmo valor/data iguais NÃO reconciliam dois eventos: excluir e identificar.
+  const situacao = `CASE
+      WHEN d.recurso_id IS NOT NULL AND ((${manual}) IN ('registro_invalido', 'vinculo_ambiguo')
+        OR rg_ac.status = 'cancelado') THEN (${manual})
+      WHEN go_ac.estado_nota = 'conflito' THEN 'conflito'
+      WHEN go_ac.estado_nota = 'valida' AND rg_ac.status = 'indeferido' THEN 'conflito'
+      WHEN go_ac.estado_nota = 'valida' AND
+        (rg_ac.valorRecebido > 0 OR rg_ac.dataPagamento IS NOT NULL) THEN 'conflito'
+      WHEN go_ac.estado_nota = 'invalida' THEN 'registro_invalido'
+      WHEN go_ac.estado_nota = 'ambigua' THEN 'vinculo_ambiguo'
+      WHEN go_ac.estado_nota = 'valida' THEN 'paga'
+      ELSE (${manual}) END`;
+  const fonte = `CASE WHEN (${situacao}) <> 'paga' THEN NULL
+      WHEN go_ac.estado_nota = 'valida' THEN 'orientacao_legada' ELSE 'recebimento_manual' END`;
   return {
     join,
     colunas: `${situacao} as glosaAcatadaSituacao,
-      CAST(CASE WHEN (${situacao}) = 'paga' THEN rg_ac.valorRecebido
-        ELSE CAST(0 AS DECIMAL(10,2)) END AS CHAR) as glosaAcatadaValor`,
+      CAST(CASE WHEN (${situacao}) = 'paga' THEN CASE WHEN go_ac.estado_nota = 'valida'
+          THEN go_ac.valor_nota ELSE rg_ac.valorRecebido END
+        ELSE CAST(0 AS DECIMAL(10,2)) END AS CHAR) as glosaAcatadaValor,
+      ${fonte} as glosaAcatadaFonte,
+      CASE WHEN (${fonte}) = 'orientacao_legada' THEN go_ac.data_nota ELSE NULL END as glosaAcatadaDataTextual,
+      CAST(CASE WHEN (${manual}) = 'paga' THEN rg_ac.valorRecebido
+        ELSE CAST(0 AS DECIMAL(10,2)) END AS CHAR) as glosaAcatadaManualValor`,
   };
 }
 
@@ -66,7 +93,8 @@ export const SQL_GLOSA_ACATADA_RESUMO = `CAST(COALESCE(SUM(CAST(u.glosaAcatadaVa
       COALESCE(SUM(CASE WHEN u.glosaAcatadaSituacao = 'paga' THEN 1 ELSE 0 END), 0) as totalItensGlosaAcatada,
       COALESCE(SUM(CASE WHEN u.glosaAcatadaSituacao = 'sem_comprovacao' THEN 1 ELSE 0 END), 0) as totalItensAcatamentoSemComprovacao,
       COALESCE(SUM(CASE WHEN u.glosaAcatadaSituacao = 'vinculo_ambiguo' THEN 1 ELSE 0 END), 0) as totalItensAcatamentoAmbiguo,
-      COALESCE(SUM(CASE WHEN u.glosaAcatadaSituacao = 'registro_invalido' THEN 1 ELSE 0 END), 0) as totalItensAcatamentoInvalido`;
+      COALESCE(SUM(CASE WHEN u.glosaAcatadaSituacao = 'registro_invalido' THEN 1 ELSE 0 END), 0) as totalItensAcatamentoInvalido,
+      COALESCE(SUM(CASE WHEN u.glosaAcatadaSituacao = 'conflito' THEN 1 ELSE 0 END), 0) as totalItensAcatamentoConflito`;
 
 function falhaContrato(): never {
   throw new Error("Comprovação de glosa acatada indisponível: contrato de leitura inválido");
@@ -99,7 +127,23 @@ export function camposGlosaAcatada(linha: unknown): CamposGlosaAcatada {
   const valor = moedaCanonica(r.glosaAcatadaValor);
   const numero = new Moeda(valor);
   if (r.glosaAcatadaSituacao === "paga" ? !numero.gt(0) || numero.gt("99999999.99") : !numero.isZero()) return falhaContrato();
-  return { glosaAcatadaValor: valor, glosaAcatadaSituacao: r.glosaAcatadaSituacao as GlosaAcatadaSituacao };
+  const result: CamposGlosaAcatada = { glosaAcatadaValor: valor, glosaAcatadaSituacao: r.glosaAcatadaSituacao as GlosaAcatadaSituacao };
+  // Opcionais para compatibilidade de fixtures/consumidores PR210, nunca fallback financeiro.
+  if (r.glosaAcatadaFonte !== undefined) {
+    if (![null, "recebimento_manual", "orientacao_legada"].includes(r.glosaAcatadaFonte as any)
+      || (r.glosaAcatadaSituacao === "paga") !== (r.glosaAcatadaFonte !== null)) return falhaContrato();
+    result.glosaAcatadaFonte = r.glosaAcatadaFonte as CamposGlosaAcatada["glosaAcatadaFonte"];
+  }
+  if (r.glosaAcatadaDataTextual !== undefined) {
+    if (r.glosaAcatadaDataTextual !== null && (typeof r.glosaAcatadaDataTextual !== "string"
+      || !dataCivilOrientacao(r.glosaAcatadaDataTextual) || r.glosaAcatadaFonte !== "orientacao_legada")) return falhaContrato();
+    result.glosaAcatadaDataTextual = r.glosaAcatadaDataTextual as string | null;
+  }
+  if (r.glosaAcatadaManualValor !== undefined) {
+    result.glosaAcatadaManualValor = moedaCanonica(r.glosaAcatadaManualValor);
+    if (new Moeda(result.glosaAcatadaManualValor).gt("99999999.99")) return falhaContrato();
+  }
+  return result;
 }
 
 export function linhasGlosaAcatada(linhas: unknown): Record<string, unknown>[] {
@@ -127,14 +171,16 @@ export function resumoGlosaAcatada(linhas: unknown) {
     totalItensAcatamentoAmbiguo: contagem(r.totalItensAcatamentoAmbiguo),
     totalItensAcatamentoInvalido: contagem(r.totalItensAcatamentoInvalido),
   };
+  const conflito = r.totalItensAcatamentoConflito === undefined ? 0 : contagem(r.totalItensAcatamentoConflito);
   const cobertura = BigInt(result.totalItensGlosaAcatada) + BigInt(result.totalItensAcatamentoSemComprovacao)
-    + BigInt(result.totalItensAcatamentoAmbiguo) + BigInt(result.totalItensAcatamentoInvalido);
+    + BigInt(result.totalItensAcatamentoAmbiguo) + BigInt(result.totalItensAcatamentoInvalido) + BigInt(conflito);
   if (cobertura !== BigInt(contagem(r.totalItens))) return falhaContrato();
   if (new Moeda(result.totalValorGlosaAcatada).gt(0) !== (result.totalItensGlosaAcatada > 0)) return falhaContrato();
-  return result;
+  return r.totalItensAcatamentoConflito === undefined ? result : { ...result, totalItensAcatamentoConflito: conflito };
 }
 
 /** O XML do envio é apresentação sintética, nunca item de recuperação. */
 export const GLOSA_ACATADA_SINTETICA: Readonly<CamposGlosaAcatada> = {
   glosaAcatadaValor: "0.00", glosaAcatadaSituacao: "sem_comprovacao",
+  glosaAcatadaFonte: null, glosaAcatadaDataTextual: null, glosaAcatadaManualValor: "0.00",
 };

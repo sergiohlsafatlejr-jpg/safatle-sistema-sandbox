@@ -790,7 +790,7 @@ export default function RecursoGlosaDemonstrativo() {
       </div>
 
       <div className="text-xs text-muted-foreground">
-        <p>Itens marcados como aceitos (manual, automático ou pela decisão da análise) representam <strong>não recorrer</strong>: têm o valor somado em <strong>Aceite</strong> e <strong>Vlr Aceita</strong>, mas isso não significa dinheiro pago. Você pode marcar itens específicos para Aceite Automático ou clicar em <strong>Voltar p/ recurso</strong> a qualquer momento. <strong>Glosa acatada</strong> significa pagamento comprovado pelo convênio, separado da decisão da análise.</p>
+        <p>Itens marcados como aceitos (manual, automático ou pela decisão da análise) representam <strong>não recorrer</strong>: têm o valor somado em <strong>Aceite</strong> e <strong>Vlr Aceita</strong>, mas isso não significa dinheiro pago. Você pode marcar itens específicos para Aceite Automático ou clicar em <strong>Voltar p/ recurso</strong> a qualquer momento. <strong>Glosa acatada</strong> significa pagamento ao hospital informado pelo servidor, inclusive recuperação na orientação legada reconhecida, separado da decisão da análise. O item pago é marcado como <strong>Recurso acatado</strong>; sua origem não comprova conciliação bancária.</p>
       </div>
 
       {/* Filtros */}
@@ -1048,7 +1048,7 @@ export default function RecursoGlosaDemonstrativo() {
       <div className="space-y-1 text-xs text-muted-foreground" data-cobertura-glosa-acatada>
         <p>{GLOSA_ACATADA_COBERTURA}</p>
         <p>O cabeçalho acompanha o recorte vigente de hospital, convênio, competências, datas e busca; a decisão operacional filtra a tabela, não os KPIs. O motivo interno restringe somente o detalhe.</p>
-        {glosaAcatadaResumo.disponivel && <p>{glosaAcatadaResumo.pagos} item(ns) com pagamento comprovado · {glosaAcatadaResumo.semComprovacao} sem comprovação · {glosaAcatadaResumo.ambiguos} com vínculo ambíguo · {glosaAcatadaResumo.invalidos} inválido(s).</p>}
+        {glosaAcatadaResumo.disponivel && <p>{glosaAcatadaResumo.pagos} item(ns) com pagamento informado · {glosaAcatadaResumo.semComprovacao} sem comprovação · {glosaAcatadaResumo.ambiguos} com vínculo ambíguo · {glosaAcatadaResumo.invalidos} inválido(s){glosaAcatadaResumo.conflitos !== undefined && <> · {glosaAcatadaResumo.conflitos} com fontes conflitantes — fora do total</>}.</p>}
       </div>
 
       {listaComErro && <p role="alert" className="text-sm text-destructive">Não foi possível carregar o recorte atual. Os pagamentos anteriores não são exibidos.</p>}
@@ -1083,7 +1083,7 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-right">Valor Glosa</th>
                       <th className="p-2 text-right">Vlr Recursado</th>
                       <th className="p-2 text-right">Vlr Aceita</th>
-                      <th className="p-2 text-right" title="Pagamento comprovado da glosa, separado do valor pago original">Glosa acatada</th>
+                      <th className="p-2 text-right" title="Pagamento da glosa informado pelo servidor, separado do valor pago original">Glosa acatada</th>
                       <th className="p-2 text-left">Status da decisão</th>
                       <th className="p-2 text-left">Andamento operacional</th>
                     </tr>
@@ -1157,7 +1157,7 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-right">Valor Faturado</th>
                       <th className="p-2 text-right">Valor Pago</th>
                       <th className="p-2 text-right">Valor Glosa</th>
-                      <th className="p-2 text-right" title="Pagamento comprovado da glosa, separado do valor pago original">Glosa acatada</th>
+                      <th className="p-2 text-right" title="Pagamento da glosa informado pelo servidor, separado do valor pago original">Glosa acatada</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1232,7 +1232,7 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-right">Valor Faturado</th>
                       <th className="p-2 text-right">Valor Pago</th>
                       <th className="p-2 text-right">Valor Glosa</th>
-                      <th className="p-2 text-right" title="Pagamento comprovado da glosa, separado do valor pago original">Glosa acatada</th>
+                      <th className="p-2 text-right" title="Pagamento da glosa informado pelo servidor, separado do valor pago original">Glosa acatada</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1399,7 +1399,7 @@ export default function RecursoGlosaDemonstrativo() {
   function renderGlosaAcatadaCabecalho() {
     return <div className="rounded-md border border-green-200 bg-green-50 p-2 text-center dark:border-green-800 dark:bg-green-950/30" data-glosa-acatada-kpi>
       <p className="mb-1 text-xs font-bold text-green-800 dark:text-green-300">Glosa acatada</p>
-      <p className="text-[10px] text-green-700 dark:text-green-300">Paga pelo convênio</p>
+      <p className="text-[10px] text-green-700 dark:text-green-300">Pagamento ao hospital</p>
       <p className="text-sm font-bold text-green-700 dark:text-green-300" data-glosa-acatada-valor>{glosaAcatadaResumo.valor}</p>
     </div>;
   }
@@ -1654,7 +1654,7 @@ export default function RecursoGlosaDemonstrativo() {
               <th className="p-2 text-right">Faturado</th>
               <th className="p-2 text-right">Pago</th>
               <th className="p-2 text-right">Glosa</th>
-              <th className="p-2 text-right" title="Pagamento comprovado da glosa pelo convênio">Glosa acatada<span className="block text-[10px] font-normal">Paga pelo convênio</span></th>
+              <th className="p-2 text-right" title="Pagamento ao hospital informado pelo servidor; origem indicada no item">Glosa acatada<span className="block text-[10px] font-normal">Pagamento ao hospital</span></th>
               <th className="p-2 text-right" title="Valor total da tabela vigente na data histórica de execução">Contratado</th>
               <th className="p-2 text-left">Contrato</th>
               <th className="p-2 text-left">Cód. Glosa</th>
@@ -1695,8 +1695,10 @@ export default function RecursoGlosaDemonstrativo() {
                 <td className="p-2 text-right text-red-600">{formatCurrency(row.valorGlosa)}</td>
                 <td className="p-2 text-right" data-glosa-acatada-detalhe>
                   <span className={pagamento.paga ? 'font-semibold text-green-700' : 'text-muted-foreground'}>{pagamento.valor}</span>
-                  {pagamento.paga && <Badge variant="outline" className="mt-1 border-green-300 bg-green-50 text-green-800" data-glosa-acatada-badge>Glosa acatada</Badge>}
+                  {pagamento.paga && <Badge variant="outline" className="mt-1 border-green-300 bg-green-50 text-green-800" data-glosa-acatada-badge>Recurso acatado</Badge>}
                   <p className="mt-1 text-[10px] text-muted-foreground">{pagamento.observacao}</p>
+                  {pagamento.origem && <p className="mt-1 text-[10px] text-muted-foreground" data-glosa-acatada-origem>{pagamento.origem}</p>}
+                  {pagamento.dataTextual && <p className="mt-1 text-[10px] text-muted-foreground" data-glosa-acatada-data>Data informada na orientação: {pagamento.dataTextual}</p>}
                 </td>
                 {renderCelulasContrato(row, acoesBloqueadas)}
                 <td className="p-2 font-mono" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.textoFormatado || ""}>{row.codigoGlosa || '-'}</td>

@@ -45,19 +45,24 @@ afterEach(() => {
 });
 
 function assertProofSql(text: string) {
-  const { join } = sqlGlosaAcatadaDemonstrativo();
+  const { join, colunas } = sqlGlosaAcatadaDemonstrativo();
   expect(text).toContain(join);
+  expect(text).toContain(colunas);
   expect(text).toContain("WHEN d.recurso_id IS NULL THEN 'sem_comprovacao'");
   expect(text).toContain("WHEN rg_ac.status = 'cancelado' THEN 'sem_comprovacao'");
   expect(text).toContain("rg_ac.valorRecebido > 0 AND rg_ac.dataPagamento IS NOT NULL THEN 'paga'");
   expect(text).toContain("'^[0-9]{1,8}([.][0-9]{1,2})?$'");
   expect(text).toContain("DAY(rg_ac.dataPagamento) > DAY(LAST_DAY(rg_ac.dataPagamento))");
   const exists = [...text.matchAll(/EXISTS \(SELECT 1 FROM demonstrativo d_ac_outro\s+WHERE ([^)]+)\)/g)];
-  expect(exists).toHaveLength(2);
+  // Novas colunas de fonte/data/confirmação repetem o mesmo CASE; nenhuma
+  // cópia pode perder a guarda global original, nem restringi-la ao recorte.
+  expect(exists).toHaveLength(13);
   for (const match of exists) expect(match[1]).toBe("d_ac_outro.recurso_id = d.recurso_id AND d_ac_outro.id <> d.id");
   expect(text).not.toMatch(/MIN\(|\/\s*COUNT/);
   const paymentSql = sqlGlosaAcatadaDemonstrativo().colunas;
-  expect(paymentSql).not.toMatch(/valorRecuperado|valor_pago|valor_glosa|classificacao_glosa|glosa_aceita|motivo|justificativa|respostaConvenio/);
+  expect(paymentSql).not.toMatch(/valorRecuperado|valor_pago|classificacao_glosa|glosa_aceita|justificativa|respostaConvenio/);
+  expect(paymentSql).toContain("go_ac.estado_nota = 'valida'");
+  expect(text).toContain("dn.classificacao_motivo");
 }
 
 describe("SELECTs de pagamento e recorte", () => {
