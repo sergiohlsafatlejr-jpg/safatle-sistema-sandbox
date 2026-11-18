@@ -82,7 +82,9 @@ const dataValida = (iso: string) => `(${iso} REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}
  * Reimportações são excluídas INTEGRALMENTE: sem escolher PK, MAX ou somar notas.
  */
 export function sqlGlosaAcatadaOrientacaoJoin(): string {
-  const wrapper = `CONCAT(CHAR(10), 'Orientação: ')`;
+  // CHAR(10) torna CONCAT binário no TiDB: CHAR_LENGTH contaria 15 bytes,
+  // não os 13 caracteres do delimitador, truncando os dois primeiros da cauda.
+  const wrapper = literal(ORIENTACAO_WRAPPER);
   const p1 = completo("n.nota", ORIENTACAO_P1_REGEX);
   const p2 = completo("n.nota", ORIENTACAO_P2_REGEX);
   const tail = completo("n.cauda", ORIENTACAO_P2_REGEX);
