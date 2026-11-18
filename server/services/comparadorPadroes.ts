@@ -11,6 +11,7 @@ import {
   avaliarContextoMedicoInformativo,
   type ResultadoContextoMedicoNaComparacao,
 } from "./comparadorContextoMedicoInformativo";
+import { logErroValidacaoAmbulatorialSeguro } from "./esteiraErrorDiagnostico";
 
 export const TOLERANCIA_PRECO_TABELA = 0.02;
 
@@ -491,6 +492,7 @@ export async function compararItensComPadroes(
     return await compararItensComPadroesInterno(params);
   } catch (erro) {
     if (erro instanceof TRPCError && erro.code === "PRECONDITION_FAILED") throw erro;
+    logErroValidacaoAmbulatorialSeguro("comparar_itens_padroes", erro, { hospitalEstabId: params.estabelecimentoId });
     throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível concluir a comparação da conta." });
   }
 }

@@ -3027,6 +3027,7 @@ export const fabricaFaturamentoRouter = router({
         nomeArquivo: z.string().min(1, "Informe o nome do arquivo XML"),
         conteudoBase64: z.string().min(1, "Selecione o arquivo XML do lote ambulatorial"),
         numeroLoteManual: z.string().trim().max(20, "Nº do lote deve ter no máximo 20 caracteres.").optional().nullable(),
+        entradaPuraSemComparativos: z.boolean().default(false),
         enviarDiretoSeConforme: z.boolean().default(true),
         exigirSenhaSadt: z.boolean().default(false),
         metodoEnvioConvenio: z
@@ -3178,6 +3179,12 @@ export const fabricaFaturamentoRouter = router({
             throw new TRPCError({ code: "CONFLICT", message: "Há mais de uma conta para a identidade ambulatorial selecionada." });
           }
           exigirEstadoAmbulatorial(row, "reimportar");
+          // XML puro não substitui auditoria/decisão anterior por um resultado não avaliado.
+          if (input.entradaPuraSemComparativos && (row.setorAtual !== "faturamento" || row.statusAuditoriaRegras !== "pendente"
+            || row.statusSetor !== "fila" || Number(row.totalDivergenciasRegras) !== 0
+            || row.protocoloEnvioConvenio || row.dataEnvioConvenio)) {
+            throw new TRPCError({ code: "CONFLICT", message: "Entrada XML puro não pode substituir uma guia já auditada ou movimentada. Preserve a decisão anterior e utilize a revisão explícita." });
+          }
           existentesMap.set(String(row.numeroGuia), row);
         }
         await autorizarContasAmbulatoriais(db, usuario, [...existentesMap.values()]);
@@ -3194,12 +3201,15 @@ export const fabricaFaturamentoRouter = router({
           dataReferencia: dataRefBase,
         });
 
-        const contextoRegras = await carregarContextoRegrasConvenioAmbulatorial(db, {
-          hospitalEstabId,
-          convenioId: convenioIdFinal,
-          convenioNome: convenioNomeFinal,
-          exigirSenhaSadt: input.exigirSenhaSadt,
-        });
+        const modoPuroSemComparativos = input.entradaPuraSemComparativos === true;
+        const contextoRegras = modoPuroSemComparativos
+          ? null
+          : await carregarContextoRegrasConvenioAmbulatorial(db, {
+              hospitalEstabId,
+              convenioId: convenioIdFinal,
+              convenioNome: convenioNomeFinal,
+              exigirSenhaSadt: input.exigirSenhaSadt,
+            });
 
         const lotePossuiGuiasComSenha = Array.from(mapaGuias.values()).some((procs) =>
           procs.some((p) => Boolean(p.senha && String(p.senha).trim().length > 0))
@@ -3219,7 +3229,16 @@ export const fabricaFaturamentoRouter = router({
           valorTotalGuia: number;
           qtdItensGuia: number;
           contaConvenioResumoId: number;
-          validacao: Awaited<ReturnType<typeof validarGuiaAmbulatorial>>;
+          validacao:
+            | Awaited<ReturnType<typeof validarGuiaAmbulatorial>>
+            | {
+                statusAuditoriaRegras: "pendente";
+                totalDivergencias: 0;
+                scoreRisco: 0;
+                erros: [];
+                divergenciasPadrao: [];
+                resumoMotivoRetorno: null;
+              };
         }
 
         const guiasProcessadas: GuiaProcessadaInterna[] = [];
@@ -3320,18 +3339,35 @@ export const fabricaFaturamentoRouter = router({
 
           valorTotalLote += valorTotalGuia;
 
-          const validacao = await validarGuiaAmbulatorial(db, contextoRegras, {
-            numeroGuia,
-            nomePaciente,
-            carteiraBeneficiario: carteira,
-            senhaAutorizacao: senha,
-            numeroGuiaOperadora: guiaOperadora,
-            procedimentos: procsGuia,
-            itensPadronizados: itensPadronizadosGuia,
-            lotePossuiGuiasComSenha,
-          });
+          const validacao: GuiaProcessadaInterna["validacao"] = modoPuroSemComparativos
+            ? {
+                statusAuditoriaRegras: "pendente",
+                totalDivergencias: 0,
+                scoreRisco: 0,
+                erros: [],
+                divergenciasPadrao: [],
+                resumoMotivoRetorno: null,
+              }
+            : await validarGuiaAmbulatorial(db, contextoRegras!, {
+                numeroGuia,
+                nomePaciente,
+                carteiraBeneficiario: carteira,
+                senhaAutorizacao: senha,
+                numeroGuiaOperadora: guiaOperadora,
+                procedimentos: procsGuia,
+                itensPadronizados: itensPadronizadosGuia,
+                lotePossuiGuiasComSenha,
+              });
 
-          if (!Number.isSafeInteger(validacao.totalDivergencias) || validacao.totalDivergencias < 0
+          if (modoPuroSemComparativos) {
+            if (
+              validacao.statusAuditoriaRegras !== "pendente" ||
+              validacao.totalDivergencias !== 0 ||
+              validacao.erros.length !== 0
+            ) {
+              throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Validação ambulatorial incompleta. Nenhuma guia foi liberada." });
+            }
+          } else if (!Number.isSafeInteger(validacao.totalDivergencias) || validacao.totalDivergencias < 0
             || (validacao.statusAuditoriaRegras === "conforme" && (validacao.totalDivergencias !== 0 || validacao.erros.length !== 0))
             || (validacao.statusAuditoriaRegras === "divergente" && validacao.totalDivergencias === 0)
             || !["conforme", "divergente"].includes(validacao.statusAuditoriaRegras)) {
@@ -3420,8 +3456,15 @@ export const fabricaFaturamentoRouter = router({
         const guiasConformes = guiasProcessadas.filter(
           (g) => g.validacao.statusAuditoriaRegras === "conforme"
         );
-        const lote100Conforme = guiasConformes.length === guiasProcessadas.length;
-        const enviadoDiretoConvenio = lote100Conforme && input.enviarDiretoSeConforme;
+        const guiasPendentes = guiasProcessadas.filter(
+          (g) => g.validacao.statusAuditoriaRegras === "pendente"
+        );
+        const lote100Conforme =
+          !modoPuroSemComparativos &&
+          guiasConformes.length === guiasProcessadas.length &&
+          guiasProcessadas.length > 0;
+        const enviadoDiretoConvenio =
+          !modoPuroSemComparativos && lote100Conforme && input.enviarDiretoSeConforme;
 
         const now = new Date();
         const nowStr = toMysqlDateTime(now);
@@ -3437,13 +3480,16 @@ export const fabricaFaturamentoRouter = router({
         for (const g of guiasProcessadas) {
           const existente = existentesMap.get(g.numeroGuia);
           const isDivergente = g.validacao.statusAuditoriaRegras === "divergente";
+          const isPendente = g.validacao.statusAuditoriaRegras === "pendente";
 
           const setorAlvo = enviadoDiretoConvenio ? "enviado_convenio" : "faturamento";
           const statusSetorAlvo = enviadoDiretoConvenio
             ? "concluido"
             : isDivergente
               ? "devolvido_erro"
-              : "concluido";
+              : isPendente
+                ? "fila"
+                : "concluido";
 
           let contaId: number;
 
@@ -3482,7 +3528,7 @@ export const fabricaFaturamentoRouter = router({
               ultimoMotivoRetorno: g.validacao.resumoMotivoRetorno,
             });
 
-            await db
+            if (!modoPuroSemComparativos) await db
               .update(fabricaErrosConta)
               .set({ corrigido: "sim", dataCorrecao: nowStr })
               .where(
@@ -3530,7 +3576,9 @@ export const fabricaFaturamentoRouter = router({
               metodoEnvioConvenio: enviadoDiretoConvenio ? input.metodoEnvioConvenio : null,
               dataEnvioConvenio: enviadoDiretoConvenio ? nowStr : null,
               qtdRetrabalhos: isDivergente ? 1 : 0,
-              observacoes: `Lote XML Ambulatorial #${numeroLoteFinal} (${input.nomeArquivo})`,
+              observacoes: isPendente
+                ? `Lote XML Ambulatorial #${numeroLoteFinal} (${input.nomeArquivo}) — Entrada XML puro (sem comparativos)`
+                : `Lote XML Ambulatorial #${numeroLoteFinal} (${input.nomeArquivo})`,
               ultimoMotivoRetorno: g.validacao.resumoMotivoRetorno,
             });
             contaId = Number((insConta as any).insertId);
@@ -3569,7 +3617,9 @@ export const fabricaFaturamentoRouter = router({
             valorMovimentado: String(g.valorTotalGuia.toFixed(2)),
             observacao: isDivergente
               ? `Lote Ambulatorial #${numeroLoteFinal}: Guia retida com ${g.validacao.totalDivergencias} divergência(s) nas regras do convênio.`
-              : `Lote Ambulatorial #${numeroLoteFinal}: Guia validada 100% conforme nas regras do convênio.`,
+              : isPendente
+                ? `Lote Ambulatorial #${numeroLoteFinal}: Entrada XML puro no Faturamento (sem validação comparativa — aguardando tabelas/regras).`
+                : `Lote Ambulatorial #${numeroLoteFinal}: Guia validada 100% conforme nas regras do convênio.`,
           });
 
           if (enviadoDiretoConvenio) {
@@ -3596,9 +3646,11 @@ export const fabricaFaturamentoRouter = router({
           numeroLote: numeroLoteFinal,
           convenioId: convenioIdFinal,
           convenioNome: convenioNomeFinal,
+          entradaPuraSemComparativos: modoPuroSemComparativos,
           totalGuias: guiasProcessadas.length,
           guiasConformes: guiasConformes.length,
           guiasDivergentes: guiasDivergentes.length,
+          guiasPendentes: guiasPendentes.length,
           totalItens: todosTissValues.length,
           valorTotalLote: Number(valorTotalLote.toFixed(2)),
           totalCriadas,
@@ -3613,11 +3665,13 @@ export const fabricaFaturamentoRouter = router({
             resumoErro: g.validacao.resumoMotivoRetorno,
             erros: g.validacao.erros,
           })),
-          mensagem: enviadoDiretoConvenio
-            ? `Lote Ambulatorial #${numeroLoteFinal} importado e 100% CONFORME! Todas as ${guiasProcessadas.length} guia(s) (${todosTissValues.length} itens, R$ ${valorTotalLote.toFixed(2)}) foram enviadas direto para Envio ao Convênio!`
-            : guiasDivergentes.length > 0
-              ? `Lote Ambulatorial #${numeroLoteFinal} importado (${guiasProcessadas.length} guias, R$ ${valorTotalLote.toFixed(2)}): ${guiasConformes.length} guia(s) OK e ${guiasDivergentes.length} guia(s) retida(s) com divergência nas regras do convênio para correção ou justificativa.`
-              : `Lote Ambulatorial #${numeroLoteFinal} importado com sucesso (${guiasProcessadas.length} guias, 100% conformes) e pronto para envio ao convênio!`,
+          mensagem: modoPuroSemComparativos
+            ? `Lote Ambulatorial #${numeroLoteFinal} importado em modo XML puro (sem comparativos): ${guiasProcessadas.length} guia(s) (${todosTissValues.length} itens, R$ ${valorTotalLote.toFixed(2)}) registradas no Faturamento como Pendentes.`
+            : enviadoDiretoConvenio
+              ? `Lote Ambulatorial #${numeroLoteFinal} importado e 100% CONFORME! Todas as ${guiasProcessadas.length} guia(s) (${todosTissValues.length} itens, R$ ${valorTotalLote.toFixed(2)}) foram enviadas direto para Envio ao Convênio!`
+              : guiasDivergentes.length > 0
+                ? `Lote Ambulatorial #${numeroLoteFinal} importado (${guiasProcessadas.length} guias, R$ ${valorTotalLote.toFixed(2)}): ${guiasConformes.length} guia(s) OK e ${guiasDivergentes.length} guia(s) retida(s) com divergência nas regras do convênio para correção ou justificativa.`
+                : `Lote Ambulatorial #${numeroLoteFinal} importado com sucesso (${guiasProcessadas.length} guias, 100% conformes) e pronto para envio ao convênio!`,
         };
       };
 

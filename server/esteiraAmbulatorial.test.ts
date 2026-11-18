@@ -424,4 +424,104 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
       statusAuditoriaRegras: "divergente",
     });
   });
+
+  it("entrada XML puro sem comparativos importa lote SADT mesmo com tabelasPreco/regrasNegocio indisponíveis", async () => {
+    const insertedValues: any[] = [];
+    const insertMock = vi.fn(() => ({
+      values: vi.fn((vals: any) => {
+        insertedValues.push(vals);
+        return Promise.resolve([{ insertId: insertedValues.length * 10 }]);
+      }),
+    }));
+    const convenioUnimed = {
+      id: 55,
+      nome: "OPERADORA SINTETICA PR200",
+      codigo: "999999",
+      registroAns: "999999",
+      estabelecimentoId: 3,
+      ativo: "sim",
+    };
+    const selectMock = vi.fn(() => ({
+      from: (table: any) => {
+        if (table === tabelasPreco || table === regrasNegocio || table === itensRegraNegocio) {
+          throw Object.assign(new Error("Unknown column 'porte' in 'field list'"), { code: "ER_BAD_FIELD_ERROR", errno: 1054 });
+        }
+        const rows = table === fabricaContas ? [] : [convenioUnimed];
+        return Object.assign(Promise.resolve(rows), {
+          where: () => Object.assign(Promise.resolve(rows), { limit: async () => rows, for: async () => rows }),
+          limit: async () => rows,
+        });
+      },
+    }));
+    const db = {
+      select: selectMock,
+      insert: insertMock,
+      update: vi.fn(() => ({ set: vi.fn(() => ({ where: vi.fn().mockResolvedValue(undefined) })) })),
+      delete: vi.fn(() => ({ where: vi.fn() })),
+      execute: vi.fn().mockResolvedValue([[{ codigoPrestador: "PRESTADOR-FICTICIO" }]]),
+      transaction: vi.fn(async (cb: (tx: any) => Promise<unknown>) => cb(db)),
+    };
+    vi.mocked(getDb).mockResolvedValue(db as any);
+    vi.mocked(getConvenioById).mockResolvedValue(convenioUnimed as any);
+
+    const xmlSadtPuro = `<?xml version="1.0" encoding="ISO-8859-1"?>
+      <ans:mensagemTISS xmlns:ans="http://www.ans.gov.br/padroes/tiss/schemas">
+        <ans:prestadorParaOperadora>
+          <ans:loteGuias>
+            <ans:numeroLote>LOTE-PR200</ans:numeroLote>
+            <ans:guiasTISS>
+              <ans:guiaSP-SADT>
+                <ans:cabecalhoGuia>
+                  <ans:registroANS>999999</ans:registroANS>
+                  <ans:numeroGuiaPrestador>GUIA-PR200-FICTICIA</ans:numeroGuiaPrestador>
+                </ans:cabecalhoGuia>
+                <ans:dadosBeneficiario>
+                  <ans:numeroCarteira>CARTEIRA-FICTICIA</ans:numeroCarteira>
+                </ans:dadosBeneficiario>
+                <ans:procedimentosExecutados>
+                  <ans:procedimentoExecutado>
+                    <ans:dataExecucao>2026-11-05</ans:dataExecucao>
+                    <ans:procedimento>
+                      <ans:codigoTabela>22</ans:codigoTabela>
+                      <ans:codigoProcedimento>41001095</ans:codigoProcedimento>
+                      <ans:descricaoProcedimento>TOMOGRAFIA COMPUTADORIZADA</ans:descricaoProcedimento>
+                    </ans:procedimento>
+                    <ans:quantidadeExecutada>1</ans:quantidadeExecutada>
+                    <ans:valorUnitario>25.00</ans:valorUnitario>
+                    <ans:valorTotal>25.00</ans:valorTotal>
+                  </ans:procedimentoExecutado>
+                </ans:procedimentosExecutados>
+              </ans:guiaSP-SADT>
+            </ans:guiasTISS>
+          </ans:loteGuias>
+        </ans:prestadorParaOperadora>
+      </ans:mensagemTISS>`;
+
+    const res = await caller().importarLoteAmbulatorialXml({
+      hospitalEstabelecimentoId: 3,
+      nomeArquivo: "lote-puro-sadt.xml",
+      conteudoBase64: Buffer.from(xmlSadtPuro, "utf8").toString("base64"),
+      entradaPuraSemComparativos: true,
+      enviarDiretoSeConforme: true,
+    });
+
+    expect(res).toMatchObject({
+      sucesso: true,
+      numeroLote: "LOTE-PR200",
+      entradaPuraSemComparativos: true,
+      totalGuias: 1,
+      guiasConformes: 0,
+      guiasDivergentes: 0,
+      guiasPendentes: 1,
+      enviadoDiretoConvenio: false,
+    });
+    const contasCriadas = insertedValues.filter((v) => !Array.isArray(v) && v.tipoAtendimento === "ambulatorio_sadt");
+    expect(contasCriadas).toHaveLength(1);
+    expect(contasCriadas[0]).toMatchObject({
+      numeroGuia: "GUIA-PR200-FICTICIA",
+      setorAtual: "faturamento",
+      statusSetor: "fila",
+      statusAuditoriaRegras: "pendente",
+    });
+  });
 });

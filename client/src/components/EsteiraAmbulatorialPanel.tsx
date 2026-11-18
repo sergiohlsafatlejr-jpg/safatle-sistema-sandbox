@@ -100,6 +100,7 @@ export default function EsteiraAmbulatorialPanel({
   );
   const [impConvenioId, setImpConvenioId] = useState<string>("auto");
   const [impNumeroLoteManual, setImpNumeroLoteManual] = useState<string>("");
+  const [impEntradaPuraSemComparativos, setImpEntradaPuraSemComparativos] = useState<boolean>(false);
   const [impEnviarDireto, setImpEnviarDireto] = useState<boolean>(true);
   const [impExigirSenhaSadt, setImpExigirSenhaSadt] = useState<boolean>(false);
   const [impMetodoEnvio, setImpMetodoEnvio] = useState<
@@ -119,7 +120,7 @@ export default function EsteiraAmbulatorialPanel({
     arquivoXmlFinalId: number;
   } | null>(null);
   const [filtroConformidade, setFiltroConformidade] = useState<
-    "todas" | "divergentes" | "conformes" | "revisadas" | "enviadas"
+    "todas" | "pendentes" | "divergentes" | "conformes" | "revisadas" | "enviadas"
   >("todas");
   const [buscaGuia, setBuscaGuia] = useState<string>("");
   const [guiasSelecionadas, setGuiasSelecionadas] = useState<number[]>([]);
@@ -172,13 +173,15 @@ export default function EsteiraAmbulatorialPanel({
     arquivoXmlFinalId: identidadeLoteSelecionado?.arquivoXmlFinalId,
     setorAtual: filtroConformidade === "enviadas" ? "enviado_convenio" : undefined,
     statusAuditoriaRegras:
-      filtroConformidade === "divergentes"
-        ? "divergente"
-        : filtroConformidade === "conformes"
-          ? "conforme"
-          : filtroConformidade === "revisadas"
-            ? "revisado"
-            : undefined,
+      filtroConformidade === "pendentes"
+        ? "pendente"
+        : filtroConformidade === "divergentes"
+          ? "divergente"
+          : filtroConformidade === "conformes"
+            ? "conforme"
+            : filtroConformidade === "revisadas"
+              ? "revisado"
+              : undefined,
     apenasComDivergencia: filtroConformidade === "divergentes" ? true : undefined,
     search: buscaGuia.trim() || undefined,
     page: 1,
@@ -204,6 +207,9 @@ export default function EsteiraAmbulatorialPanel({
         if (res.guiasDivergentes > 0) {
           setFiltroConformidade("divergentes");
           toast.warning(res.mensagem);
+        } else if (res.entradaPuraSemComparativos || (res.guiasPendentes ?? 0) > 0) {
+          setFiltroConformidade("pendentes");
+          toast.success(res.mensagem);
         } else {
           setFiltroConformidade("todas");
           toast.success(res.mensagem);
@@ -275,8 +281,9 @@ export default function EsteiraAmbulatorialPanel({
       nomeArquivo: arquivoXmlLote.name,
       conteudoBase64: base64,
       numeroLoteManual: impNumeroLoteManual.trim() || null,
-      enviarDiretoSeConforme: impEnviarDireto,
-      exigirSenhaSadt: impExigirSenhaSadt,
+      entradaPuraSemComparativos: impEntradaPuraSemComparativos,
+      enviarDiretoSeConforme: impEntradaPuraSemComparativos ? false : impEnviarDireto,
+      exigirSenhaSadt: impEntradaPuraSemComparativos ? false : impExigirSenhaSadt,
       metodoEnvioConvenio: impMetodoEnvio,
       protocoloEnvio: impProtocoloManual.trim() || null,
     });
@@ -362,7 +369,7 @@ export default function EsteiraAmbulatorialPanel({
               </Badge>
             </div>
             <CardDescription>
-              Importe o arquivo XML com múltiplas guias ambulatoriais. O sistema cria cada guia como uma conta separada, valida <strong>Tabela de Preços</strong>, <strong>Gabaritos/Regras</strong> e <strong>Campos TISS</strong>, e se estiver 100% OK já envia direto para <strong>Enviado ao Convênio</strong>.
+              Importe o XML em modo de validação ou selecione explicitamente <strong>XML puro</strong>. XML puro registra guias <strong>Pendentes</strong>, sem comparativos e sem envio automático; mantém as verificações de documento, hospital, convênio e identidade. Para validar depois, reimporte em modo de validação.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -451,11 +458,26 @@ export default function EsteiraAmbulatorialPanel({
               </div>
 
               <div className="rounded-lg border p-3.5 bg-indigo-50/50 dark:bg-indigo-950/20 space-y-2.5">
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                  <label className="flex items-center gap-2 text-sm font-medium cursor-pointer">
+                <label className="flex items-start gap-2 text-sm font-medium cursor-pointer pb-2 border-b border-indigo-200/60 dark:border-indigo-800/50">
+                  <input
+                    type="checkbox"
+                    checked={impEntradaPuraSemComparativos}
+                    disabled={importarLoteMutation.isPending}
+                    onChange={(e) => setImpEntradaPuraSemComparativos(e.target.checked)}
+                    className="h-4 w-4 mt-0.5 rounded border-gray-300"
+                  />
+                  <span>
+                    <strong>Entrada XML puro (sem comparativos):</strong> Dar entrada das guias no Faturamento como{" "}
+                    <strong>Pendente</strong>, sem validar Tabela de Preços, Regras/Gabaritos ou Campos TISS e sem envio automático ao convênio
+                  </span>
+                </label>
+
+                <div className={`flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 ${impEntradaPuraSemComparativos ? "opacity-50" : ""}`}>
+                  <label className={`flex items-center gap-2 text-sm font-medium ${impEntradaPuraSemComparativos ? "cursor-not-allowed" : "cursor-pointer"}`}>
                     <input
                       type="checkbox"
-                      checked={impEnviarDireto}
+                      checked={!impEntradaPuraSemComparativos && impEnviarDireto}
+                      disabled={impEntradaPuraSemComparativos}
                       onChange={(e) => setImpEnviarDireto(e.target.checked)}
                       className="h-4 w-4 rounded border-gray-300"
                     />
@@ -464,10 +486,11 @@ export default function EsteiraAmbulatorialPanel({
                     </span>
                   </label>
 
-                  <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
+                  <label className={`flex items-center gap-2 text-xs text-muted-foreground ${impEntradaPuraSemComparativos ? "cursor-not-allowed" : "cursor-pointer"}`}>
                     <input
                       type="checkbox"
-                      checked={impExigirSenhaSadt}
+                      checked={!impEntradaPuraSemComparativos && impExigirSenhaSadt}
+                      disabled={impEntradaPuraSemComparativos}
                       onChange={(e) => setImpExigirSenhaSadt(e.target.checked)}
                       className="h-3.5 w-3.5 rounded border-gray-300"
                     />
@@ -484,8 +507,12 @@ export default function EsteiraAmbulatorialPanel({
                 >
                   <Upload className="h-4 w-4" />
                   {importarLoteMutation.isPending
-                    ? "Desmembrando Guias e Validando Regras..."
-                    : "Importar Lote XML e Validar Regras do Convênio"}
+                    ? impEntradaPuraSemComparativos
+                      ? "Desmembrando Guias do XML..."
+                      : "Desmembrando Guias e Validando Regras..."
+                    : impEntradaPuraSemComparativos
+                      ? "Importar XML Puro (Sem Comparativos)"
+                      : "Importar Lote XML e Validar Regras do Convênio"}
                 </Button>
               </div>
             </form>
@@ -500,7 +527,9 @@ export default function EsteiraAmbulatorialPanel({
               Motor de Regras Ambulatorial (3 Camadas)
             </CardTitle>
             <CardDescription>
-              Verificações executadas em cada guia do XML importado:
+              {impEntradaPuraSemComparativos
+                ? "XML puro selecionado: estas 3 camadas não serão executadas. Guias permanecem pendentes, sem liberação automática."
+                : "Verificações executadas em modo de validação (não no XML puro):"}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
@@ -543,9 +572,11 @@ export default function EsteiraAmbulatorialPanel({
             {ultimoResultadoImportacao && (
               <div
                 className={`p-3 rounded-lg border ${
-                  ultimoResultadoImportacao.guiasDivergentes > 0
-                    ? "bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200"
-                    : "bg-emerald-50 border-emerald-300 text-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200"
+                  ultimoResultadoImportacao.entradaPuraSemComparativos || (ultimoResultadoImportacao.guiasPendentes ?? 0) > 0
+                    ? "bg-slate-50 border-slate-300 text-slate-900 dark:bg-slate-900/40 dark:text-slate-200"
+                    : ultimoResultadoImportacao.guiasDivergentes > 0
+                      ? "bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200"
+                      : "bg-emerald-50 border-emerald-300 text-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200"
                 }`}
               >
                 <div className="font-bold text-xs flex items-center justify-between">
@@ -554,13 +585,21 @@ export default function EsteiraAmbulatorialPanel({
                 </div>
                 <div className="mt-1 text-[11px]">
                   Total: <strong>{ultimoResultadoImportacao.totalGuias} guias</strong> •{" "}
-                  <span className="text-emerald-700 font-semibold">
-                    {ultimoResultadoImportacao.guiasConformes} OK
-                  </span>{" "}
-                  •{" "}
-                  <span className="text-red-600 font-semibold">
-                    {ultimoResultadoImportacao.guiasDivergentes} c/ divergência
-                  </span>
+                  {ultimoResultadoImportacao.entradaPuraSemComparativos || (ultimoResultadoImportacao.guiasPendentes ?? 0) > 0 ? (
+                    <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                      {ultimoResultadoImportacao.guiasPendentes ?? ultimoResultadoImportacao.totalGuias} pendentes (XML puro)
+                    </span>
+                  ) : (
+                    <>
+                      <span className="text-emerald-700 font-semibold">
+                        {ultimoResultadoImportacao.guiasConformes} OK
+                      </span>{" "}
+                      •{" "}
+                      <span className="text-red-600 font-semibold">
+                        {ultimoResultadoImportacao.guiasDivergentes} c/ divergência
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             )}
@@ -649,7 +688,7 @@ export default function EsteiraAmbulatorialPanel({
                       );
                       setIdentidadeLoteSelecionado(selecionado ? null : identidade);
                       setGuiasSelecionadas([]);
-                      if (temErro) {
+                      if (lote.guiasDivergentes > 0) {
                         setFiltroConformidade("divergentes");
                       } else {
                         setFiltroConformidade("todas");
@@ -703,12 +742,16 @@ export default function EsteiraAmbulatorialPanel({
                       </span>
                       <span
                         className={
-                          temErro
+                          lote.guiasDivergentes > 0
                             ? "text-red-600 font-bold"
-                            : "text-muted-foreground"
+                            : temErro && !jaEnviado
+                              ? "text-amber-700 font-semibold"
+                              : "text-muted-foreground"
                         }
                       >
-                        ⚠ {lote.guiasDivergentes} divergentes
+                        {lote.guiasDivergentes === 0 && lote.guiasInelegiveis > 0 && !jaEnviado
+                          ? `${lote.guiasInelegiveis} inelegível(is) para envio`
+                          : `⚠ ${lote.guiasDivergentes} divergentes`}
                       </span>
                     </div>
 
@@ -767,6 +810,14 @@ export default function EsteiraAmbulatorialPanel({
                 className="h-8 text-xs"
               >
                 Todas ({guiasData?.total || 0})
+              </Button>
+              <Button
+                size="sm"
+                variant={filtroConformidade === "pendentes" ? "default" : "outline"}
+                onClick={() => setFiltroConformidade("pendentes")}
+                className="h-8 text-xs"
+              >
+                Pendentes
               </Button>
               <Button
                 size="sm"
@@ -893,6 +944,7 @@ export default function EsteiraAmbulatorialPanel({
                   {guias.map((g: any) => {
                     const isDivergente = g.statusAuditoriaRegras === "divergente";
                     const isRevisado = g.statusAuditoriaRegras === "revisado";
+                    const isPendente = g.statusAuditoriaRegras === "pendente";
                     const isEnviado = g.setorAtual === "enviado_convenio";
                     const checked = guiasSelecionadas.includes(g.id);
 
@@ -992,6 +1044,10 @@ export default function EsteiraAmbulatorialPanel({
                                 </p>
                               )}
                             </div>
+                          ) : isPendente ? (
+                            <Badge variant="outline" className="border-slate-400 text-slate-700 bg-slate-50 text-[10px]">
+                              Pendente — não validada
+                            </Badge>
                           ) : (
                             <Badge className="bg-emerald-100 text-emerald-800 border-emerald-300 text-[10px]">
                               <CheckCircle2 className="h-3 w-3 mr-1" />
@@ -1018,6 +1074,13 @@ export default function EsteiraAmbulatorialPanel({
                               className="border-red-400 text-red-700 bg-red-50 text-[10px]"
                             >
                               Retida no Faturamento (Erro)
+                            </Badge>
+                          ) : isPendente ? (
+                            <Badge
+                              variant="outline"
+                              className="border-amber-400 text-amber-800 bg-amber-50 text-[10px]"
+                            >
+                              Em Faturamento (Pendente)
                             </Badge>
                           ) : (
                             <Badge
