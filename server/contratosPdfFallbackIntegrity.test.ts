@@ -151,7 +151,7 @@ it("finalizador real persiste erro, nunca concluido/OCR, para PDF de 513 página
         if (result) published(result); row = { ...row, storageKey: key, status: result?.status ?? status }; return true;
       },
     },
-    storage: { put: async (k, b) => { objects.set(k, Buffer.from(b)); }, get: async k => Readable.from([objects.get(k)!]), putFile: async (_k, f) => { mounted = f; } },
+    storage: { put: async (k, b) => { objects.set(k, Buffer.from(b)); }, get: async k => Readable.from([objects.get(k)!]), putFile: async (k, f) => { mounted = f; objects.set(k, bytes); } },
     authorize: async () => ({ estabelecimentoId: 11 }), ready: async () => {}, processPdfFile: processContratosUploadPdfFile,
   };
   const api = createContratosUploadHandlers(deps); const actor = { id: 7 };

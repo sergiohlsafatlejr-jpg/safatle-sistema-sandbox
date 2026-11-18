@@ -27,6 +27,7 @@ function fixture() {
   const records = new Map<number, ContratosUploadRecord>();
   const manifests = new Map<number, ContratosUploadManifest>();
   const objects = new Map<string, Buffer>();
+  const finalParts = new Map<string, Buffer[]>();
   let sequence = 0;
   let clock = 100_000;
   let authorized = true;
@@ -52,12 +53,18 @@ function fixture() {
   let tempPath: string | undefined;
   const storage: ContratosUploadStorage = {
     put: vi.fn(async (key, bytes) => { objects.set(key, Buffer.from(bytes)); }),
-    get: vi.fn(async key => { const bytes = objects.get(key); if (!bytes) throw new Error("not durable"); return stream(bytes); }),
+    get: vi.fn(async key => {
+      const parts = finalParts.get(key);
+      if (parts) return Readable.from(parts);
+      const bytes = objects.get(key); if (!bytes) throw new Error("not durable"); return stream(bytes);
+    }),
     putFile: vi.fn(async (key, filePath) => {
       tempPath = filePath;
       const h = createHash("sha256"); let length = 0;
-      for await (const bytes of createReadStream(filePath, { highWaterMark: CHUNK })) { h.update(bytes); length += bytes.length; maxFileRead = Math.max(maxFileRead, bytes.length); }
-      // Store only digest/size for final PDF: no test Buffer of full PDF.
+      const parts: Buffer[] = [];
+      for await (const bytes of createReadStream(filePath, { highWaterMark: CHUNK })) { h.update(bytes); length += bytes.length; maxFileRead = Math.max(maxFileRead, bytes.length); parts.push(bytes); }
+      // Synthetic store exposes actual readback in bounded chunks, no concat.
+      finalParts.set(key, parts);
       objects.set(key, Buffer.from(JSON.stringify({ sha256: h.digest("hex"), length })));
     }),
   };
@@ -399,6 +406,107 @@ describe("adapter 0141 real com DB mockado: reserva transacional e CAS", () => {
   });
 });
 
+describe("PR153: readback obrigatório antes de ACK/CAS", () => {
+  it("ACK de manifesto ausente/corrompido não cria reserva durável", async () => {
+    for (const corruption of ["missing", "changed"] as const) {
+      const f = fixture();
+      vi.mocked(f.deps.storage.put).mockImplementationOnce(async (key, bytes) => {
+        if (corruption === "changed") f.objects.set(key, Buffer.from(bytes).fill(0));
+      });
+      await expect(f.api().iniciar(actor, input())).rejects.toMatchObject({ status: 412 });
+      expect(f.deps.repository.reserve).not.toHaveBeenCalled();
+      expect(f.records.size).toBe(0);
+    }
+  });
+  it("ACK de bloco ausente/corrompido não marca índice e permite retransmissão", async () => {
+    for (const corruption of ["missing", "changed"] as const) {
+      const f = fixture(); const { sessionId } = await f.api().iniciar(actor, input());
+      vi.mocked(f.deps.storage.put).mockImplementationOnce(async key => {
+        if (corruption === "changed") f.objects.set(key, Buffer.alloc(pdf.length));
+      });
+      await expect(f.api().bloco(actor, sessionId, 0, stream(pdf), hash(pdf))).rejects.toMatchObject({ status: 412 });
+      expect(f.deps.repository.compareAndSwap).not.toHaveBeenCalled();
+      expect((await f.api().status(actor, sessionId)).uploadedIndices).toEqual([]);
+      await f.api().bloco(actor, sessionId, 0, stream(pdf), hash(pdf));
+      expect((await f.api().status(actor, sessionId)).uploadedIndices).toEqual([0]);
+    }
+  });
+  it("replay idêntico revalida bloco remoto em vez de repetir falso ACK", async () => {
+    const f = fixture(); const sessionId = await uploaded(f);
+    const key = [...f.objects.keys()].find(value => value.includes("/parts/"))!;
+    f.objects.set(key, Buffer.alloc(pdf.length));
+    const writes = vi.mocked(f.deps.repository.compareAndSwap).mock.calls.length;
+    await expect(f.api().bloco(actor, sessionId, 0, stream(pdf), hash(pdf))).rejects.toMatchObject({ status: 412 });
+    expect(vi.mocked(f.deps.repository.compareAndSwap).mock.calls).toHaveLength(writes);
+    expect(f.deps.processPdfFile).not.toHaveBeenCalled();
+  });
+  it("manifesto do marcador corrompido não substitui ponteiro anterior", async () => {
+    const f = fixture(); const { sessionId } = await f.api().iniciar(actor, input());
+    const oldKey = f.records.get(1)!.storageKey;
+    const put = vi.mocked(f.deps.storage.put).getMockImplementation()!;
+    vi.mocked(f.deps.storage.put).mockImplementationOnce(put).mockImplementationOnce(async key => {
+      f.objects.set(key, Buffer.from("{\"invalid\":true}"));
+    });
+    await expect(f.api().bloco(actor, sessionId, 0, stream(pdf), hash(pdf))).rejects.toMatchObject({ status: 412 });
+    expect(f.records.get(1)!.storageKey).toBe(oldKey);
+    expect(f.deps.repository.compareAndSwap).not.toHaveBeenCalled();
+    expect((await f.api().status(actor, sessionId)).uploadedIndices).toEqual([]);
+  });
+  it("ACK do PDF final sem bytes íntegros não processa nem publica concluído", async () => {
+    for (const corruption of ["missing", "changed", "oversized"] as const) {
+      const f = fixture(); const sessionId = await uploaded(f);
+      vi.mocked(f.deps.storage.putFile).mockImplementationOnce(async key => {
+        if (corruption !== "missing") f.objects.set(key, Buffer.alloc(pdf.length + (corruption === "oversized" ? 1 : 0)));
+      });
+      await expect(f.api().finalizar(actor, sessionId)).rejects.toMatchObject({ status: 412 });
+      expect(f.deps.processPdfFile).not.toHaveBeenCalled();
+      expect(f.records.get(1)?.status).toBe("erro");
+      expect(await f.api().status(actor, sessionId)).toMatchObject({ state: "erro", recoveryRequired: true });
+    }
+  });
+  it("readback de claim indisponível não inicia montagem ou processamento", async () => {
+    const f = fixture(); const sessionId = await uploaded(f);
+    const key = f.records.get(1)!.storageKey;
+    vi.mocked(f.deps.storage.put).mockImplementationOnce(async () => undefined);
+    await expect(f.api().finalizar(actor, sessionId)).rejects.toMatchObject({ status: 412 });
+    expect(f.records.get(1)!.storageKey).toBe(key);
+    expect(f.deps.storage.putFile).not.toHaveBeenCalled();
+    expect(f.deps.processPdfFile).not.toHaveBeenCalled();
+  });
+  it("cancelamento no readback final fecha stream antes de liberar PDF/slot", async () => {
+    const f = fixture(); const first = await uploaded(f);
+    const second = await uploaded(f, Buffer.concat([pdf, Buffer.from("second synthetic") ]));
+    const get = vi.mocked(f.deps.storage.get).getMockImplementation()!;
+    const started = deferred(); const canceled = deferred(); const closeGate = deferred();
+    const cancel = vi.fn(() => { canceled.resolve(); return closeGate.promise; });
+    const transport = vi.fn<typeof fetch>(async () => new globalThis.Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(pdf.subarray(0, 6)); }, cancel,
+    })));
+    const cloud = createContratosUploadCloudStorage({ put: async () => undefined, get: async () => ({ url: "https://synthetic.invalid/pdf" }), configuration: syntheticConfiguration, transport });
+    let remote: Readable | undefined;
+    vi.mocked(f.deps.storage.get).mockImplementation(async (key, opts) => {
+      if (key.includes("/pdf/")) { remote = await cloud.get(key, opts) as Readable; started.resolve(); return remote; }
+      return get(key, opts);
+    });
+    const client = new AbortController();
+    const rejected = expect(f.api().finalizar(actor, first, client.signal)).rejects.toMatchObject({ status: 410 });
+    await started.promise;
+    client.abort(); await canceled.promise;
+    try {
+      expect(transport.mock.calls[0][1]!.signal).toBe(vi.mocked(f.deps.storage.putFile).mock.calls[0][2]!.signal);
+      expect(remote!.destroyed).toBe(true); expect(remote!.closed).toBe(false);
+      expect(await fs.stat(f.tempPath!)).toBeDefined();
+      expect(f.deps.processPdfFile).not.toHaveBeenCalled();
+      await expect(f.api().finalizar(actor, second)).rejects.toMatchObject({ status: 429 });
+    } finally { closeGate.resolve(); await rejected; }
+    expect(remote!.closed).toBe(true); expect(cancel).toHaveBeenCalledOnce();
+    expect(f.records.get(1)?.status).toBe("erro");
+    await expect(fs.stat(f.tempPath!)).rejects.toMatchObject({ code: "ENOENT" });
+    vi.mocked(f.deps.storage.get).mockImplementation(get);
+    expect((await f.api().finalizar(actor, second)).processados).toBe(1);
+  });
+});
+
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   const promise = new Promise<T>(r => { resolve = r; });
@@ -563,7 +671,11 @@ describe("contratos upload: prazo cumulativo e recursos realmente encerrados", (
     const cloud = createContratosUploadCloudStorage({ put: async () => undefined, get: async () => ({ url: "https://synthetic.invalid" }), configuration: syntheticConfiguration,
       transport: vi.fn<typeof fetch>(async () => new globalThis.Response(new ReadableStream<Uint8Array>({ start(c) { c.enqueue(Buffer.from("synthetic-capability")); }, cancel }))),
     });
-    vi.mocked(f.deps.storage.putFile).mockImplementation(cloud.putFile);
+    const persistSynthetic = vi.mocked(f.deps.storage.putFile).getMockImplementation()!;
+    vi.mocked(f.deps.storage.putFile).mockImplementation(async (...args) => {
+      await cloud.putFile(...args);
+      await persistSynthetic(...args);
+    });
     const result = await f.api().finalizar(actor, first);
     expect(cancel).toHaveBeenCalledOnce(); expect(result.processados).toBe(1);
     expect(JSON.stringify(result)).not.toContain("synthetic-capability");
