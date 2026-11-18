@@ -28,6 +28,7 @@ import {
   PRAZO_FATURAMENTO_SAFATLE_HORAS,
   PRAZO_VENCIMENTO_GUIA_DIAS,
 } from "@/lib/fabricaPrazosAlertas";
+import { avaliarCicloFechamentoConta } from "@/lib/fabricaCicloFechamento";
 import { Database, Layers, Tv, Zap } from "lucide-react";
 import { podeAcessarSetorVisivelFabrica, resolverAcessoFabrica, resolverAbaFabrica, resolverSelecaoSetorFabrica } from "@/lib/fabricaSetoresVisiveis";
 import type { SetorConsultaFabrica } from "@shared/fabricaSetores";
@@ -95,6 +96,7 @@ import {
   Bot,
   Trash2,
   RefreshCw,
+  CalendarDays,
   Link2,
 } from "lucide-react";
 
@@ -223,9 +225,10 @@ export default function FabricaFaturamento() {
   const [statusFiltro, setStatusFiltro] = useState<string>("todos");
   const [faturistaFiltro, setFaturistaFiltro] = useState<string>("todos");
   const [filtroFilaRapida, setFiltroFilaRapida] = useState<
-    "todas" | "minhas" | "fila_geral" | "devolvidas" | "guia_vencida_25d" | "sla_60h_estourado"
+    "todas" | "minhas" | "fila_geral" | "devolvidas" | "guia_vencida_25d" | "sla_60h_estourado" | "fecha_3d" | "represadas_hospital" | "represadas_safatle"
   >("todas");
   const [buscaTexto, setBuscaTexto] = useState<string>("");
+  const [competenciaEsteiraFiltro, setCompetenciaEsteiraFiltro] = useState<string>("todas");
   const [selecionadas, setSelecionadas] = useState<number[]>([]);
 
   // Formulário 1 - Cadastro Inicial na Recepção de Contas
@@ -411,7 +414,7 @@ export default function FabricaFaturamento() {
 
   useEffect(() => {
     setFiltroLoteSadtLimpeza(null);
-  }, [setorSelecionado, hospitalFiltro, convenioFiltro]);
+  }, [setorSelecionado, hospitalFiltro, convenioFiltro, competenciaEsteiraFiltro]);
 
   // Sugestões de autocompletar pacientes recorrentes na Recepção
   const { data: sugestoesPacientes } = trpc.fabricaFaturamento.buscarPacientesSugestao.useQuery(
@@ -437,6 +440,8 @@ export default function FabricaFaturamento() {
     hospitalEstabelecimentoId:
       hospitalFiltro !== "todos" ? Number(hospitalFiltro) : undefined,
     convenioId: convenioFiltro !== "todos" ? Number(convenioFiltro) : undefined,
+    competenciaFaturamento:
+      competenciaEsteiraFiltro !== "todas" ? competenciaEsteiraFiltro : undefined,
   }, { enabled: podeConsultarSetores });
 
   const permissaoConsultaContas = { enabled: podeListarContas };
@@ -446,6 +451,8 @@ export default function FabricaFaturamento() {
     hospitalEstabelecimentoId:
       hospitalFiltro !== "todos" ? Number(hospitalFiltro) : undefined,
     convenioId: convenioFiltro !== "todos" ? Number(convenioFiltro) : undefined,
+    competenciaFaturamento:
+      competenciaEsteiraFiltro !== "todas" ? competenciaEsteiraFiltro : undefined,
     faturistaId: faturistaFiltro !== "todos" ? Number(faturistaFiltro) : undefined,
     search: buscaTexto || undefined,
     page: 1,
@@ -999,6 +1006,32 @@ export default function FabricaFaturamento() {
     );
     XLSX.utils.book_append_sheet(wb, wsSla, "Tempo_Entrega_SLA");
 
+    if (relatoriosData.fechamentoPorConvenio?.length) {
+      const wsFech = XLSX.utils.json_to_sheet(
+        relatoriosData.fechamentoPorConvenio.map((f: any) => ({
+          Hospital: f.hospitalNome,
+          Convênio: f.convenioNome,
+          "Regra de Fechamento": f.regraDescricao,
+          "Data(s) de Corte no Mês": f.datasCorteFormatadas,
+          "Total da Janela (Qtd)": f.totalJanelaQtd,
+          "Total da Janela (R$)": f.totalJanelaValor,
+          "Entregues na Janela (Qtd)": f.entreguesNaJanelaQtd,
+          "Entregues na Janela (R$)": f.entreguesNaJanelaValor,
+          "% Entrega na Janela": `${f.percentualEntregaJanela}%`,
+          "Em Aberto Vigente (Qtd)": f.emAbertoNoPrazoQtd,
+          "Perda Janela - Atraso Hospital Pós-Corte": f.perdaHospitalPosCorteQtd,
+          "Perda Janela - Atraso Hospital < SLA": f.perdaHospitalSlaCurtoQtd,
+          "Perda Janela - Total Hospital (Qtd)": f.perdaHospitalTotalQtd,
+          "Perda Janela - Total Hospital (R$)": f.perdaHospitalValor,
+          "Perda Janela - Atraso Safatle (Qtd)": f.perdaSafatleQtd,
+          "Perda Janela - Atraso Safatle (R$)": f.perdaSafatleValor,
+          "Roladas de Mês Anterior (Qtd)": f.roladasDeMesAnteriorQtd,
+          "Roladas de Mês Anterior (R$)": f.roladasDeMesAnteriorValor,
+        }))
+      );
+      XLSX.utils.book_append_sheet(wb, wsFech, "Fechamento_Convenios");
+    }
+
     XLSX.writeFile(wb, `Relatorios_Fabrica_Safatle_${competenciaRelatorio}.xlsx`);
     toast.success("Relatório Excel exportado com sucesso!");
   };
@@ -1029,6 +1062,23 @@ export default function FabricaFaturamento() {
         (c: any) => calcularAlertasPrazoContaFabrica(c).guiaVencida25Dias
       );
     }
+    if (filtroFilaRapida === "fecha_3d") {
+      return contasListaBruta.filter(
+        (c: any) =>
+          Boolean(c.fechamentoProximo3Dias) ||
+          calcularAlertasPrazoContaFabrica(c).fechamentoConvenioProximo3d
+      );
+    }
+    if (filtroFilaRapida === "represadas_hospital") {
+      return contasListaBruta.filter(
+        (c: any) => c.responsavelPerdaJanela === "hospital"
+      );
+    }
+    if (filtroFilaRapida === "represadas_safatle") {
+      return contasListaBruta.filter(
+        (c: any) => c.responsavelPerdaJanela === "safatle"
+      );
+    }
     if (filtroFilaRapida === "sla_60h_estourado") {
       return contasListaBruta.filter(
         (c: any) => calcularAlertasPrazoContaFabrica(c).prazoFaturamento60hEstourado
@@ -1044,9 +1094,17 @@ export default function FabricaFaturamento() {
     let sla60hEstourado = 0;
     let sla60hEmAtencao = 0;
     let sla60hNoPrazo = 0;
+    let fechaProximos3d = 0;
+    let represadasHospital = 0;
+    let represadasSafatle = 0;
 
     for (const c of contasListaBruta) {
       const a = calcularAlertasPrazoContaFabrica(c);
+      if (!a.guiaEntregueConvenio && (c.fechamentoProximo3Dias || a.fechamentoConvenioProximo3d)) {
+        fechaProximos3d++;
+      }
+      if (c.responsavelPerdaJanela === "hospital") represadasHospital++;
+      if (c.responsavelPerdaJanela === "safatle") represadasSafatle++;
       if (!a.guiaEntregueConvenio && a.possuiDataAlta) {
         if (a.guiaVencida25Dias) guiasVencidas25d++;
         else if (a.guiaEmAlertaPreventivo) guiasEmAtencao20a25d++;
@@ -1066,8 +1124,30 @@ export default function FabricaFaturamento() {
       sla60hEstourado,
       sla60hEmAtencao,
       sla60hNoPrazo,
+      fechaProximos3d,
+      represadasHospital,
+      represadasSafatle,
     };
   }, [contasListaBruta]);
+
+  const previewCicloRecepcao = useMemo(() => {
+    if (!recDataEntrada && !recDataAlta) return null;
+    const convSel =
+      recConvenioId && recConvenioId !== "nenhum"
+        ? listaConvenios.find((c: any) => String(c.id) === String(recConvenioId))
+        : null;
+    return {
+      convenioNome: convSel?.nome || null,
+      avaliacao: avaliarCicloFechamentoConta({
+        dataEntrada: recDataEntrada,
+        dataAlta: recDataAlta || null,
+        dataRecebimentoSafatle: recDataRecebimento || hojeStr,
+        setorAtual: "recepcao",
+        regraConvenio: convSel || null,
+        calendarioConvenio: convSel?.calendarioFechamento || null,
+      }),
+    };
+  }, [recConvenioId, recDataEntrada, recDataAlta, recDataRecebimento, listaConvenios, hojeStr]);
 
   if (!perfilValido) {
     return (
@@ -1702,6 +1782,58 @@ export default function FabricaFaturamento() {
                     </div>
                   </div>
 
+                  {previewCicloRecepcao && (
+                    <div
+                      className={`rounded-lg border px-4 py-3 text-xs space-y-1.5 ${
+                        previewCicloRecepcao.avaliacao.entregaHospitalAposCorteOrigem
+                          ? "bg-amber-50/90 border-amber-300 text-amber-950 dark:bg-amber-950/30 dark:text-amber-100"
+                          : previewCicloRecepcao.avaliacao.entregaHospitalComSlaCurto
+                            ? "bg-orange-50/80 border-orange-300 text-orange-950 dark:bg-orange-950/30 dark:text-orange-100"
+                            : "bg-indigo-50/70 border-indigo-200 text-indigo-950 dark:bg-indigo-950/30 dark:text-indigo-100"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold flex items-center gap-1.5">
+                          <CalendarDays className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
+                          Janela de Fechamento Alvo:{" "}
+                          <strong className="font-mono">
+                            {previewCicloRecepcao.avaliacao.competenciaFaturamento}
+                          </strong>
+                          {previewCicloRecepcao.avaliacao.janelaFechamento === 2
+                            ? " (2ª Quinzena)"
+                            : ""}{" "}
+                          • Corte em{" "}
+                          <strong>
+                            {previewCicloRecepcao.avaliacao.dataCorteConvenioFormatada}
+                          </strong>
+                        </span>
+                        <Badge variant="outline" className="text-[10px] bg-background">
+                          {previewCicloRecepcao.convenioNome
+                            ? `${previewCicloRecepcao.convenioNome} • ${previewCicloRecepcao.avaliacao.resumoRegraCurto}`
+                            : "Sem convênio selecionado (Mês Civil padrão)"}
+                        </Badge>
+                      </div>
+                      {previewCicloRecepcao.avaliacao.entregaHospitalAposCorteOrigem && (
+                        <div className="font-medium text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                          Atenção: Pela data da alta, esta conta pertencia à janela{" "}
+                          <strong>{previewCicloRecepcao.avaliacao.competenciaOrigem}</strong> (corte{" "}
+                          {previewCicloRecepcao.avaliacao.dataCorteOrigemFormatada}), mas o hospital entregou após o corte — será apurada como{" "}
+                          <strong>Perda de Janela por Atraso do Hospital</strong> e rolada para{" "}
+                          {previewCicloRecepcao.avaliacao.competenciaFaturamento}.
+                        </div>
+                      )}
+                      {!previewCicloRecepcao.avaliacao.entregaHospitalAposCorteOrigem &&
+                        previewCicloRecepcao.avaliacao.entregaHospitalComSlaCurto && (
+                          <div className="font-medium text-orange-800 dark:text-orange-200 flex items-center gap-1.5">
+                            <Clock className="h-3.5 w-3.5 shrink-0 text-orange-600" />
+                            Entrega Hospitalar em cima do corte (&lt;{" "}
+                            {previewCicloRecepcao.avaliacao.slaMinimoHospitalHoras}h antes de{" "}
+                            {previewCicloRecepcao.avaliacao.dataCorteOrigemFormatada}): prioridade máxima de envio hoje!
+                          </div>
+                        )}
+                    </div>
+                  )}
                   {infoDatasRecepcao && (
                     <div className="flex flex-wrap items-center gap-4 rounded-lg bg-muted/60 px-4 py-2.5 text-xs">
                       <span>
@@ -2169,6 +2301,101 @@ export default function FabricaFaturamento() {
               )}
 
               {/* Barra de Filtros */}
+              <div className="flex flex-wrap items-center gap-2 pt-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={filtroFilaRapida === "fecha_3d" ? "default" : "outline"}
+                  className={`h-7 text-xs gap-1 ${
+                    filtroFilaRapida !== "fecha_3d" && resumoPrazosSetor.fechaProximos3d > 0
+                      ? "border-indigo-400 text-indigo-800 bg-indigo-50/80 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:text-indigo-200"
+                      : ""
+                  }`}
+                  onClick={() =>
+                    setFiltroFilaRapida(
+                      filtroFilaRapida === "fecha_3d" ? "todas" : "fecha_3d"
+                    )
+                  }
+                >
+                  <CalendarDays className="h-3.5 w-3.5" />
+                  Fecha ≤ 3d no Convênio ({resumoPrazosSetor.fechaProximos3d})
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={filtroFilaRapida === "represadas_hospital" ? "default" : "outline"}
+                  className={`h-7 text-xs gap-1 ${
+                    filtroFilaRapida !== "represadas_hospital" &&
+                    resumoPrazosSetor.represadasHospital > 0
+                      ? "border-amber-400 text-amber-900 bg-amber-50/80 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-200"
+                      : ""
+                  }`}
+                  onClick={() =>
+                    setFiltroFilaRapida(
+                      filtroFilaRapida === "represadas_hospital"
+                        ? "todas"
+                        : "represadas_hospital"
+                    )
+                  }
+                >
+                  <Building2 className="h-3.5 w-3.5" />
+                  Perda Janela: Atraso Hospital ({resumoPrazosSetor.represadasHospital})
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={
+                    filtroFilaRapida === "represadas_safatle" ? "destructive" : "outline"
+                  }
+                  className={`h-7 text-xs gap-1 ${
+                    filtroFilaRapida !== "represadas_safatle" &&
+                    resumoPrazosSetor.represadasSafatle > 0
+                      ? "border-red-400 text-red-800 bg-red-50/80 hover:bg-red-100 dark:bg-red-950/40 dark:text-red-200"
+                      : ""
+                  }`}
+                  onClick={() =>
+                    setFiltroFilaRapida(
+                      filtroFilaRapida === "represadas_safatle"
+                        ? "todas"
+                        : "represadas_safatle"
+                    )
+                  }
+                >
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  Perda Janela: Atraso Safatle ({resumoPrazosSetor.represadasSafatle})
+                </Button>
+
+                <div className="ml-auto flex items-center gap-1.5">
+                  <Label className="text-xs text-muted-foreground whitespace-nowrap">
+                    Janela / Competência:
+                  </Label>
+                  <Input
+                    type="month"
+                    value={
+                      competenciaEsteiraFiltro === "todas"
+                        ? ""
+                        : competenciaEsteiraFiltro
+                    }
+                    onChange={(e) =>
+                      setCompetenciaEsteiraFiltro(e.target.value || "todas")
+                    }
+                    className="h-7 w-36 text-xs"
+                    title="Filtra a esteira pela competência de fechamento calculada pelo calendário de cada convênio"
+                  />
+                  {competenciaEsteiraFiltro !== "todas" && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setCompetenciaEsteiraFiltro("todas")}
+                    >
+                      Todas
+                    </Button>
+                  )}
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-3">
                 <div className="relative">
                   <Search className="h-4 w-4 absolute left-3 top-3 text-muted-foreground" />
@@ -2180,7 +2407,23 @@ export default function FabricaFaturamento() {
                   />
                 </div>
 
-                <Select value={hospitalFiltro} onValueChange={setHospitalFiltro}>
+                <Select
+                  value={hospitalFiltro}
+                  onValueChange={(val) => {
+                    setHospitalFiltro(val);
+                    if (val !== "todos" && convenioFiltro !== "todos") {
+                      const convAtual = listaConvenios.find(
+                        (c: any) => String(c.id) === convenioFiltro
+                      );
+                      if (
+                        convAtual?.estabelecimentoId &&
+                        Number(convAtual.estabelecimentoId) !== Number(val)
+                      ) {
+                        setConvenioFiltro("todos");
+                      }
+                    }
+                  }}
+                >
                   <SelectTrigger>
                     <SelectValue placeholder="Filtrar Hospital..." />
                   </SelectTrigger>
@@ -2202,11 +2445,26 @@ export default function FabricaFaturamento() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="todos">Todos os Convênios</SelectItem>
-                    {listaConvenios.map((c: any) => (
-                      <SelectItem key={c.id} value={String(c.id)}>
-                        {c.nome}
-                      </SelectItem>
-                    ))}
+                    {listaConvenios
+                      .filter(
+                        (c: any) =>
+                          hospitalFiltro === "todos" ||
+                          !c.estabelecimentoId ||
+                          Number(c.estabelecimentoId) === Number(hospitalFiltro)
+                      )
+                      .map((c: any) => {
+                        const hospitalNome =
+                          hospitalFiltro === "todos" && c.estabelecimentoId
+                            ? hospitais.find(
+                                (h: any) => Number(h.id) === Number(c.estabelecimentoId)
+                              )?.nome
+                            : null;
+                        return (
+                          <SelectItem key={c.id} value={String(c.id)}>
+                            {hospitalNome ? `${c.nome} · ${hospitalNome}` : c.nome}
+                          </SelectItem>
+                        );
+                      })}
                   </SelectContent>
                 </Select>
 
@@ -2244,7 +2502,7 @@ export default function FabricaFaturamento() {
                   convenios={listaConvenios}
                   hospitalFiltro={hospitalFiltro}
                   convenioFiltro={convenioFiltro}
-                  competenciaFiltro="todas"
+                  competenciaFiltro={competenciaEsteiraFiltro}
                   filtroLoteAtivo={filtroLoteSadtLimpeza}
                   onChangeFiltroLote={setFiltroLoteSadtLimpeza}
                   onRecarregarEsteira={recarregarTudo}
@@ -2496,6 +2754,60 @@ export default function FabricaFaturamento() {
                               </div>
                               <div className="text-xs text-muted-foreground">
                                 {conta.convenioNome}
+                                {conta.competenciaFaturamento && (
+                                  <div className="mt-1 space-y-1">
+                                    <Badge
+                                      variant="outline"
+                                      className={`text-[10px] py-0 font-normal ${
+                                        conta.fechamentoProximo3Dias
+                                          ? "bg-indigo-100 text-indigo-900 border-indigo-400 font-semibold dark:bg-indigo-950 dark:text-indigo-200"
+                                          : "bg-slate-50 text-slate-700 border-slate-300 dark:bg-slate-900 dark:text-slate-300"
+                                      }`}
+                                      title={conta.resumoRegraFechamento || ""}
+                                    >
+                                      <CalendarDays className="h-2.5 w-2.5 mr-1 inline" />
+                                      Janela {conta.competenciaFaturamento}
+                                      {conta.janelaFechamento === 2 ? " (2ªQ)" : ""} • Corte{" "}
+                                      {conta.dataCorteConvenioFormatada || "-"}
+                                      {typeof conta.diasRestantesCorteAtivo === "number" &&
+                                        !alertaPrazo.guiaEntregueConvenio && (
+                                          <span className="ml-1 font-semibold">
+                                            (
+                                            {conta.diasRestantesCorteAtivo === 0
+                                              ? "fecha hoje!"
+                                              : conta.diasRestantesCorteAtivo > 0
+                                                ? `${conta.diasRestantesCorteAtivo}d`
+                                                : `vencido`}
+                                            )
+                                          </span>
+                                        )}
+                                    </Badge>
+                                    {conta.perdeuJanelaOrigem && (
+                                      <div>
+                                        <Badge
+                                          variant={
+                                            conta.responsavelPerdaJanela === "safatle"
+                                              ? "destructive"
+                                              : "outline"
+                                          }
+                                          className={`text-[10px] py-0 ${
+                                            conta.responsavelPerdaJanela === "hospital"
+                                              ? "bg-amber-100 text-amber-900 border-amber-400 dark:bg-amber-950/50 dark:text-amber-200"
+                                              : ""
+                                          }`}
+                                        >
+                                          {conta.motivoRepresamentoJanela ===
+                                          "atraso_hospital_pos_corte"
+                                            ? `Perdeu ${conta.competenciaOrigem}: Hospital pós-corte`
+                                            : conta.motivoRepresamentoJanela ===
+                                                "atraso_hospital_sla_curto"
+                                              ? `Perdeu ${conta.competenciaOrigem}: Hospital <${conta.slaMinimoHospitalHoras || 60}h`
+                                              : `Perdeu ${conta.competenciaOrigem}: Atraso Safatle`}
+                                        </Badge>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             </TableCell>
 
@@ -3337,7 +3649,7 @@ export default function FabricaFaturamento() {
                 </div>
 
                 <Tabs value={abaRelatorio} onValueChange={setAbaRelatorio}>
-                  <TabsList className="grid grid-cols-2 md:grid-cols-4 w-full mb-6">
+                  <TabsList className="grid grid-cols-2 md:grid-cols-5 w-full mb-6">
                     <TabsTrigger value="producao" className="gap-1.5">
                       <UserCheck className="h-4 w-4" />
                       1. Produção por Funcionário
@@ -3353,6 +3665,10 @@ export default function FabricaFaturamento() {
                     <TabsTrigger value="sla" className="gap-1.5">
                       <Timer className="h-4 w-4" />
                       4. Tempo de Entrega (SLA)
+                    </TabsTrigger>
+                    <TabsTrigger value="fechamento" className="gap-1.5">
+                      <CalendarDays className="h-4 w-4" />
+                      5. Fechamento Convênios
                     </TabsTrigger>
                   </TabsList>
 
@@ -3693,6 +4009,196 @@ export default function FabricaFaturamento() {
                               </TableCell>
                             </TableRow>
                           ))
+                        )}
+                      </TableBody>
+                    </Table>
+                  </TabsContent>
+                  {/* SUB-ABA 5: FECHAMENTO POR CONVÊNIO (HOSPITAL X SAFATLE) */}
+                  <TabsContent value="fechamento" className="space-y-6">
+                    <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/25 p-4 text-xs space-y-1">
+                      <div className="font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
+                        <CalendarDays className="h-4 w-4 text-indigo-600" />
+                        Mensuração por Ciclo de Fechamento de cada Convênio vs. Responsabilidade de Perda de Janela
+                      </div>
+                      <p className="text-muted-foreground">
+                        Enquanto a aba <strong>Produção &amp; Metas</strong> mede o mês civil fechado (01 a 30/31) para produtividade interna, esta visão avalia cada conta contra a <strong>data real de corte do seu convênio</strong> (fixa ou calendário variável do mês), separando contas entregues no prazo, perdas de janela causadas por atraso de entrega do <strong>Hospital</strong> (entregue pós-corte ou com menos de 60h) e perdas de janela por atraso interno na <strong>Esteira Safatle</strong>.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+                      <div className="rounded-xl border p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
+                        <span className="text-[11px] text-muted-foreground block">
+                          Demanda da Janela ({competenciaRelatorio})
+                        </span>
+                        <div className="text-xl font-bold mt-1">
+                          {relatoriosData?.resumoFechamentoCiclo?.totalJanelaQtd || 0} contas
+                        </div>
+                        <div className="text-xs font-medium text-muted-foreground">
+                          {formatCurrency(
+                            relatoriosData?.resumoFechamentoCiclo?.totalJanelaValor
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl border p-3.5 bg-emerald-50/70 dark:bg-emerald-950/25 border-emerald-200">
+                        <span className="text-[11px] text-emerald-800 dark:text-emerald-300 font-medium block">
+                          Entregues Dentro do Corte
+                        </span>
+                        <div className="text-xl font-bold text-emerald-700 mt-1">
+                          {relatoriosData?.resumoFechamentoCiclo?.entreguesNaJanelaQtd || 0} contas
+                        </div>
+                        <div className="text-xs font-semibold text-emerald-700">
+                          {formatCurrency(
+                            relatoriosData?.resumoFechamentoCiclo?.entreguesNaJanelaValor
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl border p-3.5 bg-blue-50/60 dark:bg-blue-950/25 border-blue-200">
+                        <span className="text-[11px] text-blue-800 dark:text-blue-300 font-medium block">
+                          Em Aberto (Corte Vigente)
+                        </span>
+                        <div className="text-xl font-bold text-blue-700 mt-1">
+                          {relatoriosData?.resumoFechamentoCiclo?.emAbertoNoPrazoQtd || 0} contas
+                        </div>
+                        <div className="text-xs font-medium text-blue-700">
+                          {formatCurrency(
+                            relatoriosData?.resumoFechamentoCiclo?.emAbertoNoPrazoValor
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl border p-3.5 bg-amber-50/80 dark:bg-amber-950/30 border-amber-300">
+                        <span className="text-[11px] text-amber-900 dark:text-amber-200 font-semibold block">
+                          Perda Janela: Atraso Hospital
+                        </span>
+                        <div className="text-xl font-bold text-amber-800 dark:text-amber-300 mt-1">
+                          {relatoriosData?.resumoFechamentoCiclo?.perdaHospitalTotalQtd || 0} contas
+                        </div>
+                        <div className="text-xs font-semibold text-amber-800 dark:text-amber-300">
+                          {formatCurrency(
+                            relatoriosData?.resumoFechamentoCiclo?.perdaHospitalValor
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl border p-3.5 bg-red-50/80 dark:bg-red-950/30 border-red-300">
+                        <span className="text-[11px] text-red-900 dark:text-red-200 font-semibold block">
+                          Perda Janela: Atraso Safatle
+                        </span>
+                        <div className="text-xl font-bold text-red-700 dark:text-red-300 mt-1">
+                          {relatoriosData?.resumoFechamentoCiclo?.perdaSafatleQtd || 0} contas
+                        </div>
+                        <div className="text-xs font-semibold text-red-700 dark:text-red-300">
+                          {formatCurrency(
+                            relatoriosData?.resumoFechamentoCiclo?.perdaSafatleValor
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Hospital &amp; Convênio</TableHead>
+                          <TableHead>Regra / Data(s) Corte</TableHead>
+                          <TableHead className="text-center">Total Janela</TableHead>
+                          <TableHead className="text-center">Entregues no Corte</TableHead>
+                          <TableHead className="text-center">Em Aberto</TableHead>
+                          <TableHead className="text-center">
+                            Perda: Atraso Hospital
+                          </TableHead>
+                          <TableHead className="text-center">
+                            Perda: Atraso Safatle
+                          </TableHead>
+                          <TableHead className="text-center">
+                            Roladas de Mês Ant.
+                          </TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {(relatoriosData?.fechamentoPorConvenio || []).length === 0 ? (
+                          <TableRow>
+                            <TableCell
+                              colSpan={8}
+                              className="text-center py-8 text-muted-foreground"
+                            >
+                              Nenhuma conta associada às janelas de fechamento de {competenciaRelatorio}.
+                            </TableCell>
+                          </TableRow>
+                        ) : (
+                          relatoriosData?.fechamentoPorConvenio.map(
+                            (fc: any, idx: number) => (
+                              <TableRow key={idx}>
+                                <TableCell>
+                                  <div className="font-semibold">{fc.convenioNome}</div>
+                                  <div className="text-xs text-muted-foreground">
+                                    {fc.hospitalNome}
+                                  </div>
+                                </TableCell>
+                                <TableCell className="text-xs">
+                                  <div className="font-medium text-indigo-700 dark:text-indigo-300">
+                                    Corte: {fc.datasCorteFormatadas}
+                                  </div>
+                                  <div className="text-[11px] text-muted-foreground">
+                                    {fc.regraDescricao}
+                                  </div>
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  <div className="font-bold">{fc.totalJanelaQtd}</div>
+                                  <div className="text-[11px] text-muted-foreground">
+                                    {formatCurrency(fc.totalJanelaValor)}
+                                  </div>
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  <div className="font-bold text-emerald-700">
+                                    {fc.entreguesNaJanelaQtd} ({fc.percentualEntregaJanela}%)
+                                  </div>
+                                  <div className="text-[11px] text-emerald-700">
+                                    {formatCurrency(fc.entreguesNaJanelaValor)}
+                                  </div>
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  <div className="font-semibold text-blue-700">
+                                    {fc.emAbertoNoPrazoQtd}
+                                  </div>
+                                  <div className="text-[11px] text-muted-foreground">
+                                    {formatCurrency(fc.emAbertoNoPrazoValor)}
+                                  </div>
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  <div className="font-bold text-amber-800 dark:text-amber-300">
+                                    {fc.perdaHospitalTotalQtd}
+                                  </div>
+                                  <div className="text-[11px] text-muted-foreground">
+                                    {formatCurrency(fc.perdaHospitalValor)}
+                                    {fc.perdaHospitalTotalQtd > 0 && (
+                                      <span className="block text-[10px]">
+                                        ({fc.perdaHospitalPosCorteQtd} pós-corte •{" "}
+                                        {fc.perdaHospitalSlaCurtoQtd} &lt;60h)
+                                      </span>
+                                    )}
+                                  </div>
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  <div className="font-bold text-red-600">
+                                    {fc.perdaSafatleQtd}
+                                  </div>
+                                  <div className="text-[11px] text-red-600">
+                                    {formatCurrency(fc.perdaSafatleValor)}
+                                  </div>
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  <div className="font-medium">
+                                    {fc.roladasDeMesAnteriorQtd}
+                                  </div>
+                                  <div className="text-[11px] text-muted-foreground">
+                                    {formatCurrency(fc.roladasDeMesAnteriorValor)}
+                                  </div>
+                                </TableCell>
+                              </TableRow>
+                            )
+                          )
                         )}
                       </TableBody>
                     </Table>

@@ -12,6 +12,7 @@ import {
   InsertUser,
   users,
   convenios,
+  convenioCalendarioFechamento,
   arquivos,
   comparacoes,
   divergencias,
@@ -371,6 +372,102 @@ export async function updateConvenio(
   if (!db) throw new Error("Database not available");
 
   await db.update(convenios).set(data).where(eq(convenios.id, id));
+}
+
+export async function listarCalendarioFechamentoConvenio(
+  convenioId: number,
+  ano?: number
+) {
+  const db = await getDb();
+  if (!db) return [];
+  const conds = [eq(convenioCalendarioFechamento.convenioId, convenioId)];
+  if (ano && Number.isInteger(ano)) {
+    conds.push(like(convenioCalendarioFechamento.competencia, `${ano}-%`));
+  }
+  return db
+    .select()
+    .from(convenioCalendarioFechamento)
+    .where(and(...conds))
+    .orderBy(convenioCalendarioFechamento.competencia, convenioCalendarioFechamento.janela);
+}
+
+export async function salvarCalendarioFechamentoConvenio(params: {
+  convenioId: number;
+  estabelecimentoId: number | null;
+  usuarioId: number;
+  itens: Array<{
+    competencia: string;
+    janela?: number;
+    dataInicioPeriodo?: string | null;
+    dataFechamento: string;
+    observacao?: string | null;
+  }>;
+}) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const runUpsert = async (tx: any) => {
+    for (const item of params.itens) {
+      const janela = item.janela === 2 ? 2 : 1;
+      const comp = item.competencia.trim().slice(0, 7);
+      const dataFech = item.dataFechamento.trim().slice(0, 10);
+      const dataIni = item.dataInicioPeriodo ? item.dataInicioPeriodo.trim().slice(0, 10) : null;
+      const obs = item.observacao?.trim() || null;
+
+      const existente = await tx
+        .select({ id: convenioCalendarioFechamento.id })
+        .from(convenioCalendarioFechamento)
+        .where(
+          and(
+            eq(convenioCalendarioFechamento.convenioId, params.convenioId),
+            eq(convenioCalendarioFechamento.competencia, comp),
+            eq(convenioCalendarioFechamento.janela, janela)
+          )
+        )
+        .limit(1);
+
+      if (existente.length > 0) {
+        await tx
+          .update(convenioCalendarioFechamento)
+          .set({
+            estabelecimentoId: params.estabelecimentoId,
+            dataInicioPeriodo: dataIni,
+            dataFechamento: dataFech,
+            observacao: obs,
+            atualizadoPorId: params.usuarioId,
+          })
+          .where(eq(convenioCalendarioFechamento.id, existente[0].id));
+      } else {
+        await tx.insert(convenioCalendarioFechamento).values({
+          convenioId: params.convenioId,
+          estabelecimentoId: params.estabelecimentoId,
+          competencia: comp,
+          janela,
+          dataInicioPeriodo: dataIni,
+          dataFechamento: dataFech,
+          observacao: obs,
+          atualizadoPorId: params.usuarioId,
+        });
+      }
+    }
+    return { success: true };
+  };
+
+  return typeof db.transaction === "function" ? db.transaction(runUpsert) : runUpsert(db);
+}
+
+export async function excluirItemCalendarioFechamento(id: number, convenioId: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db
+    .delete(convenioCalendarioFechamento)
+    .where(
+      and(
+        eq(convenioCalendarioFechamento.id, id),
+        eq(convenioCalendarioFechamento.convenioId, convenioId)
+      )
+    );
+  return { success: true };
 }
 
 // ============ ARQUIVO FUNCTIONS ============

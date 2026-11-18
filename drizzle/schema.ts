@@ -92,6 +92,12 @@ export const convenios = mysqlTable("convenios", {
   registroAns: varchar("registro_ans", { length: 10 }), // Registro ANS da operadora
   estabelecimentoId: int("estabelecimentoId"), // Null = convênio disponível para todos os estabelecimentos
   prazoRecursoGlosa: int("prazoRecursoGlosa").default(30), // Prazo em dias para recurso de glosa
+  modoFechamento: mysqlEnum("modo_fechamento", ["mes_civil", "regra_fixa", "calendario_mensal"]).default("mes_civil").notNull(),
+  periodicidadeFechamento: mysqlEnum("periodicidade_fechamento", ["mensal", "quinzenal"]).default("mensal").notNull(),
+  diaFechamento1: int("dia_fechamento_1"),
+  diaFechamento2: int("dia_fechamento_2"),
+  slaMinimoHospitalHoras: int("sla_minimo_hospital_horas").default(60).notNull(),
+  prazoVencimentoGuiaDias: int("prazo_vencimento_guia_dias").default(25).notNull(),
   ativo: mysqlEnum("ativo", ["sim", "nao"]).default("sim").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
@@ -99,6 +105,40 @@ export const convenios = mysqlTable("convenios", {
 
 export type Convenio = typeof convenios.$inferSelect;
 export type InsertConvenio = typeof convenios.$inferInsert;
+
+/**
+ * Calendário Mensal Variável de Fechamento por Convênio (exceções de mês/feriado ou convênios com datas móveis)
+ */
+export const convenioCalendarioFechamento = mysqlTable(
+  "convenio_calendario_fechamento",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    convenioId: int("convenio_id").notNull(),
+    estabelecimentoId: int("estabelecimento_id"),
+    competencia: varchar("competencia", { length: 7 }).notNull(), // YYYY-MM
+    janela: int("janela").default(1).notNull(), // 1 (mensal / 1ª quinzena) ou 2 (2ª quinzena)
+    dataInicioPeriodo: date("data_inicio_periodo", { mode: "string" }),
+    dataFechamento: date("data_fechamento", { mode: "string" }).notNull(),
+    observacao: varchar("observacao", { length: 255 }),
+    atualizadoPorId: int("atualizado_por_id"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => ({
+    unicaJanelaIdx: uniqueIndex("uq_conv_cal_fechamento").on(
+      table.convenioId,
+      table.competencia,
+      table.janela
+    ),
+    convCompIdx: index("idx_conv_cal_comp").on(table.convenioId, table.competencia),
+    estabIdx: index("idx_conv_cal_estab").on(table.estabelecimentoId),
+  })
+);
+
+export type ConvenioCalendarioFechamento =
+  typeof convenioCalendarioFechamento.$inferSelect;
+export type InsertConvenioCalendarioFechamento =
+  typeof convenioCalendarioFechamento.$inferInsert;
 
 /**
  * Credenciais dos Portais de Convênios

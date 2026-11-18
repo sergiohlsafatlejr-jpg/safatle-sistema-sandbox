@@ -456,6 +456,13 @@
       "when": 1794400248375,
       "tag": "0146_painel_bi_personalizado",
       "breakpoints": true
+    },
+    {
+      "idx": 147,
+      "version": "5",
+      "when": 1795005130058,
+      "tag": "0147_ciclo_fechamento_convenios_esteira",
+      "breakpoints": true
     }
   ]
 }
