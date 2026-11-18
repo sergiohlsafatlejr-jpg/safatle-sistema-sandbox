@@ -5,9 +5,9 @@ import {
   tabelasPreco, padroesCobranca, padraoPrecoConvenio, padraoQuantidadeItem,
   padraoGlosaConvenio, vinculacaoCodigos, regrasNegocio, itensRegraNegocio,
 } from "../../drizzle/schema";
-const mocks = vi.hoisted(() => ({ getDb: vi.fn(), warn: vi.fn(), info: vi.fn() }));
+const mocks = vi.hoisted(() => ({ getDb: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() }));
 vi.mock("../db", () => ({ getDb: mocks.getDb }));
-vi.mock("../_core/logger", () => ({ logger: { warn: mocks.warn, info: mocks.info, error: vi.fn() } }));
+vi.mock("../_core/logger", () => ({ logger: { warn: mocks.warn, info: mocks.info, error: mocks.error } }));
 import { compararItensComPadroes, executarComparacaoESalvar, resolverConvenioIdParaConta } from "./comparadorPadroes";
 import { carregarContextoRegrasConvenioAmbulatorial, validarGuiaAmbulatorial } from "./esteiraAmbulatorialService";
 
@@ -241,5 +241,34 @@ describe("Issue161 — serviço ambulatorial fechado e conexão transacional", (
     expect(where.mock.calls.filter(([table]) => table === contasConvenioItens)).toHaveLength(3);
     expect(mocks.getDb).not.toHaveBeenCalled();
     expect(db.insert).toHaveBeenCalled();
+  });
+
+  it("diagnóstico do contexto real mantém apenas categoria/etapa fixas sem expor erro bruto", async () => {
+    const { db } = criarBanco(new Map(), tabelasPreco);
+    await expect(carregarContextoRegrasConvenioAmbulatorial(db, { hospitalEstabId: hospital, convenioId, convenioNome: convenio.nome }))
+      .rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR", cause: undefined });
+    expect(mocks.error).toHaveBeenCalledOnce();
+    expect(mocks.error).toHaveBeenCalledWith({ tipo: "erro_validacao_ambulatorial", etapa: "carregar_contexto_tabela_precos",
+      hospitalEstabId: hospital, convenioId, erroClassificado: "erro_interno" });
+    expect(JSON.stringify(mocks.error.mock.calls)).not.toMatch(/segredo|SINTETICO|SELECT_PRIVADO/);
+    expect(db.update).not.toHaveBeenCalled();
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(mocks.getDb).not.toHaveBeenCalled();
+  });
+
+  it("comparador real registra categoria fixa e validação continua abortando sem causa bruta", async () => {
+    const base = criarBanco();
+    const contexto = await carregarContextoRegrasConvenioAmbulatorial(base.db, { hospitalEstabId: hospital, convenioId, convenioNome: convenio.nome });
+    const { db } = criarBanco(new Map(), padroesCobranca);
+    await expect(validarGuiaAmbulatorial(db, contexto, guia())).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR", cause: undefined });
+    expect(mocks.error).toHaveBeenCalledTimes(2);
+    expect(mocks.error.mock.calls).toEqual([
+      [{ tipo: "erro_validacao_ambulatorial", etapa: "comparar_itens_padroes", hospitalEstabId: hospital, erroClassificado: "erro_interno" }],
+      [{ tipo: "erro_validacao_ambulatorial", etapa: "comparador_padroes", hospitalEstabId: hospital, convenioId, erroClassificado: "erro_interno" }],
+    ]);
+    expect(JSON.stringify(mocks.error.mock.calls)).not.toMatch(/segredo|SINTETICO|SELECT_PRIVADO/);
+    expect(db.update).not.toHaveBeenCalled();
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(mocks.getDb).not.toHaveBeenCalled();
   });
 });

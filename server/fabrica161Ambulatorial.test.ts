@@ -431,4 +431,254 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
         justificativa: "Exceção sintética", enviarAoConvenioAgora: false } as any)).rejects.toMatchObject({ code: "BAD_REQUEST" });
       expect(db.escritas).toEqual([]);
     });
+
+  it("modo XML puro (sem comparativos) dá entrada como pendente/fila sem chamar regras e nunca envia automático", async () => {
+    const db = banco([]);
+    mocks.contexto.mockRejectedValue(new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Tabelas indisponíveis" }));
+    mocks.validarGuia.mockRejectedValue(new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Comparador indisponível" }));
+
+    const res = await caller().importarLoteAmbulatorialXml({
+      ...importInput,
+      entradaPuraSemComparativos: true,
+      enviarDiretoSeConforme: true,
+    });
+
+    expect(res).toMatchObject({
+      sucesso: true,
+      entradaPuraSemComparativos: true,
+      totalGuias: 1,
+      guiasConformes: 0,
+      guiasDivergentes: 0,
+      guiasPendentes: 1,
+      enviadoDiretoConvenio: false,
+    });
+    expect(mocks.contexto).not.toHaveBeenCalled();
+    expect(mocks.validarGuia).not.toHaveBeenCalled();
+    expect(db.estado().contas[0]).toMatchObject({
+      setorAtual: "faturamento",
+      statusSetor: "fila",
+      statusAuditoriaRegras: "pendente",
+      totalDivergenciasRegras: 0,
+    });
+    expect(db.estado().snapshots[0]).toMatchObject({ statusAnalise: "pendente" });
+
+    await expect(caller().liberarLoteAmbulatorialEnvio({ ...identidade, arquivoXmlFinalId: res.arquivoId })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+
+    mocks.contexto.mockResolvedValue({});
+    mocks.validarGuia.mockResolvedValue(validacaoConforme);
+    const reimp = await caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: false, enviarDiretoSeConforme: false });
+    expect(reimp).toMatchObject({ totalAtualizadas: 1, guiasConformes: 1, guiasDivergentes: 0 });
+    expect(db.estado().contas[0]).toMatchObject({ statusAuditoriaRegras: "conforme", statusSetor: "concluido" });
+  });
+
+  it.each([conta(1), divergente(1), conta(1, { statusAuditoriaRegras: "revisado" }),
+    conta(1, { statusAuditoriaRegras: "pendente", statusSetor: "em_andamento" }),
+    conta(1, { statusAuditoriaRegras: "pendente", statusSetor: "fila", setorAtual: "auditoria_interna" }),
+    conta(1, { statusAuditoriaRegras: "pendente", statusSetor: "fila", setorAtual: "recepcao" }),
+    conta(1, { statusAuditoriaRegras: "pendente", statusSetor: "fila", totalDivergenciasRegras: 1 }),
+    conta(1, { statusAuditoriaRegras: "pendente", statusSetor: "fila", dataEnvioConvenio: "2026-10-15 12:00:00" }),
+    conta(1, { statusAuditoriaRegras: "pendente", statusSetor: "fila", protocoloEnvioConvenio: "PROTOCOLO-SINTETICO" })])(
+    "XML puro não substitui auditoria/decisão ou movimentação anterior (%j)", async anterior => {
+      const db = banco([anterior]);
+      const inicial = structuredClone(db.estado());
+      await expect(caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: true }))
+        .rejects.toMatchObject({ code: "CONFLICT" });
+      expect(db.estado()).toEqual(inicial);
+      expect(db.escritas).toEqual([]);
+      expect(mocks.criarXml).not.toHaveBeenCalled();
+      expect(db.rollbacks).toHaveBeenCalledOnce();
+    });
+
+  it("reentrada pura de pendente mantém XML original e nunca corrige erro histórico sem comparação", async () => {
+    const anterior = conta(1, { statusAuditoriaRegras: "pendente", statusSetor: "fila" });
+    const db = banco([anterior]);
+    const res = await caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: true,
+      enviarDiretoSeConforme: true, exigirSenhaSadt: true });
+    expect(res).toMatchObject({ totalAtualizadas: 1, guiasPendentes: 1, guiasConformes: 0, enviadoDiretoConvenio: false, protocoloEnvio: null });
+    expect(db.estado().contas[0]).toMatchObject({ arquivoXmlFaturamentoId: 90, arquivoXmlFinalId: 200,
+      statusAuditoriaRegras: "pendente", statusSetor: "fila", valorFaturadoFinal: "25.00" });
+    expect(db.estado().erros[0].corrigido).toBe("nao");
+    expect(db.estado().historico).toHaveLength(1);
+    expect(db.estado().historico[0]).toMatchObject({ acao: "xml_importado", setorDestino: "faturamento" });
+    expect(db.estado().historico[0].observacao).toContain("sem validação comparativa");
+    expect(db.estado().historico[0].observacao).not.toContain("100% conforme");
+    expect(db.escritas.some(e => e.tabela === "fabrica_erros_conta")).toBe(false);
+    expect(mocks.contexto).not.toHaveBeenCalled();
+    expect(mocks.validarGuia).not.toHaveBeenCalled();
+  });
+
+  it("XML puro continua exigindo snapshot vigente compatível antes de qualquer escrita", async () => {
+    const anterior = conta(1, { statusAuditoriaRegras: "pendente", statusSetor: "fila" });
+    const db = banco([anterior], { snapshots: [resumo(anterior, { arquivoHospitalId: 999 })] });
+    const inicial = structuredClone(db.estado());
+    await expect(caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: true }))
+      .rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(db.estado()).toEqual(inicial);
+    expect(db.escritas).toEqual([]);
+    expect(mocks.criarXml).not.toHaveBeenCalled();
+    expect(db.rollbacks).toHaveBeenCalledOnce();
+  });
+
+  it("UPDATE stale no XML puro aborta snapshot novo, conta e histórico sem corrigir erros", async () => {
+    const anterior = conta(1, { statusAuditoriaRegras: "pendente", statusSetor: "fila" });
+    const db = banco([anterior], { stale: true });
+    const inicial = structuredClone(db.estado());
+    await expect(caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: true }))
+      .rejects.toMatchObject({ code: "CONFLICT" });
+    expect(db.estado()).toEqual(inicial);
+    expect(db.estado().historico).toEqual([]);
+    expect(db.escritas.some(e => e.tabela === "fabrica_erros_conta")).toBe(false);
+    expect(db.rollbacks).toHaveBeenCalledOnce();
+    expect(db.commits).not.toHaveBeenCalled();
+    expect(mocks.contexto).not.toHaveBeenCalled();
+  });
+
+  it.each(["cofre", "ack", "materializacao", "historico"])("falha de %s no XML puro aborta snapshot e conta", async etapa => {
+    const db = banco([], { erroHistorico: etapa === "historico" });
+    const inicial = structuredClone(db.estado());
+    if (etapa === "cofre") mocks.criarXml.mockRejectedValueOnce(new Error("FALHA_SINTETICA"));
+    if (etapa === "ack") mocks.confirmarXml.mockRejectedValueOnce(new Error("FALHA_SINTETICA"));
+    if (etapa === "materializacao") mocks.popular.mockRejectedValueOnce(new Error("FALHA_SINTETICA"));
+    await expect(caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: true })).rejects.toThrow();
+    expect(db.estado()).toEqual(inicial);
+    expect(db.commits).not.toHaveBeenCalled();
+    expect(db.rollbacks).toHaveBeenCalledOnce();
+    expect(mocks.contexto).not.toHaveBeenCalled();
+  });
+
+  it("XML puro não ignora autorização de hospital nem perfil de setor", async () => {
+    const db = banco([]);
+    mocks.scope.resolverHospitaisAutorizados.mockRejectedValueOnce(new TRPCError({ code: "FORBIDDEN" }));
+    await expect(caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: true })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(db.outer.transaction).not.toHaveBeenCalled();
+    expect(mocks.criarXml).not.toHaveBeenCalled();
+    const restrito = banco([], { perfil: { ...perfil, setoresPermitidos: ["auditoria_externa"] } });
+    await expect(caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: true })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(restrito.escritas).toEqual([]);
+    expect(mocks.criarXml).not.toHaveBeenCalled();
+  });
+});
+
+function xmlTotalAmbulatorial(total: string | null) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<mensagemTISS><cabecalho><origem><identificacaoPrestador><codigoPrestadorNaOperadora>SINTETICO</codigoPrestadorNaOperadora></identificacaoPrestador></origem></cabecalho>
+<prestadorParaOperadora><loteGuias><numeroLote>LOTE-SINTETICO</numeroLote><guiasTISS><guiaSP-SADT>
+<cabecalhoGuia><numeroGuiaPrestador>GUIA-1</numeroGuiaPrestador></cabecalhoGuia>
+<dadosBeneficiario><numeroCarteira>CARTEIRA-SINTETICA</numeroCarteira><nomeBeneficiario>Beneficiário sintético</nomeBeneficiario></dadosBeneficiario>
+<dadosExecutante><contratadoExecutante><codigoPrestadorNaOperadora>SINTETICO</codigoPrestadorNaOperadora></contratadoExecutante></dadosExecutante>
+<procedimentosExecutados><procedimentoExecutado><dataExecucao>2026-10-15</dataExecucao><procedimento><codigoTabela>22</codigoTabela><codigoProcedimento>40304361</codigoProcedimento><descricaoProcedimento>Item sintético</descricaoProcedimento></procedimento>
+<quantidadeExecutada>2</quantidadeExecutada><valorUnitario>25.00</valorUnitario>${total === null ? "" : `<valorTotal>${total}</valorTotal>`}</procedimentoExecutado></procedimentosExecutados>
+</guiaSP-SADT></guiasTISS></loteGuias></prestadorParaOperadora></mensagemTISS>`;
+}
+
+describe.each([true, false])("P2-02: total XML autoritativo no caller real (modo puro=%s)", modoPuro => {
+  it.each([
+    { xmlTotal: "0.00", parsedTotal: 0, total: 0, decimal: "0.00" },
+    { xmlTotal: "12.37", parsedTotal: 12.37, total: 12.37, decimal: "12.37" },
+    { xmlTotal: "50.00", parsedTotal: 50, total: 50, decimal: "50.00" },
+    { xmlTotal: "-12.37", parsedTotal: -12.37, total: -12.37, decimal: "-12.37" },
+    { xmlTotal: null, parsedTotal: undefined, total: 50, decimal: "50.00" },
+  ])("conserva total explícito e fallback só para ausência: $xmlTotal", async fixture => {
+    const parser = await vi.importActual<typeof import("./parsers")>("./parsers");
+    const xml = xmlTotalAmbulatorial(fixture.xmlTotal);
+    const parsed = await parser.parseXML(xml);
+    expect(parsed.success).toBe(true);
+    expect(parsed.procedimentos).toHaveLength(1);
+    expect(parsed.procedimentos[0]).toMatchObject({ quantidade: 2, valorUnitario: 25 });
+    expect(parsed.procedimentos[0].valorTotal).toBe(fixture.parsedTotal);
+    // O caller recebe os mesmos bytes documentais pelo parser real, não um total fabricado.
+    mocks.parseXML.mockImplementation(parser.parseXML);
+    const db = banco([]);
+    const res = await caller().importarLoteAmbulatorialXml({ ...importInput,
+      conteudoBase64: Buffer.from(xml).toString("base64"), entradaPuraSemComparativos: modoPuro,
+      enviarDiretoSeConforme: false });
+
+    expect(mocks.parseXML).toHaveBeenCalledWith(Buffer.from(xml));
+    expect(res).toMatchObject({ sucesso: true, valorTotalLote: fixture.total,
+      totalCriadas: 1, totalAtualizadas: 0, totalGuias: 1, totalItens: 1,
+      entradaPuraSemComparativos: modoPuro, guiasPendentes: modoPuro ? 1 : 0,
+      guiasConformes: modoPuro ? 0 : 1, enviadoDiretoConvenio: false, protocoloEnvio: null });
+    expect(db.estado().contas[0]).toMatchObject({ hospitalEstabelecimentoId: 3, convenioId: 55,
+      numeroGuia: "GUIA-1", numeroLote: identidade.numeroLote, tipoAtendimento: "ambulatorio_sadt",
+      arquivoXmlFaturamentoId: 200, arquivoXmlFinalId: 200,
+      contaConvenioResumoId: db.estado().snapshots[0].id,
+      valorFaturadoInicial: fixture.decimal, valorFaturadoFinal: fixture.decimal,
+      setorAtual: "faturamento", statusSetor: modoPuro ? "fila" : "concluido",
+      statusAuditoriaRegras: modoPuro ? "pendente" : "conforme", totalDivergenciasRegras: 0,
+      protocoloEnvioConvenio: null, dataEnvioConvenio: null, metodoEnvioConvenio: null });
+    expect(db.estado().snapshots[0]).toMatchObject({ origem: "XML", arquivoHospitalId: 200,
+      competencia: "2026/10", totalItens: 1, valorTotal: fixture.decimal,
+      statusAnalise: modoPuro ? "pendente" : "conforme" });
+    const itensTiss = db.escritas.find(e => e.tabela === "faturamento_tiss")!.valores;
+    const itensCc = db.escritas.find(e => e.tabela === "contas_convenio_itens")!.valores;
+    expect(itensTiss).toHaveLength(1);
+    expect(itensTiss[0]).toMatchObject({ quantidade: "2", valorUnitario: "25.00", valorFaturado: fixture.decimal });
+    expect(itensCc).toHaveLength(1);
+    expect(itensCc[0]).toMatchObject({ quantidade: "2", valorUnitario: "25.00", valorTotal: fixture.decimal,
+      statusAnalise: modoPuro ? "pendente" : "conforme" });
+    expect(db.estado().historico).toHaveLength(1);
+    expect(db.estado().historico[0]).toMatchObject({ acao: "xml_importado", valorMovimentado: fixture.decimal });
+    expect(mocks.criarXml).toHaveBeenCalledOnce();
+    expect(mocks.popular).toHaveBeenCalledOnce();
+    expect(mocks.confirmarXml).toHaveBeenCalledWith(expect.anything(), 200, 3, 55, 1);
+    expect(mocks.popular.mock.invocationCallOrder[0]).toBeLessThan(mocks.confirmarXml.mock.invocationCallOrder[0]);
+    expect(db.outer.transaction).toHaveBeenCalledOnce();
+    expect(db.commits).toHaveBeenCalledOnce();
+    expect(db.rollbacks).not.toHaveBeenCalled();
+    expect(db.consultas.every(q => q.lock === "update")).toBe(true);
+    if (modoPuro) {
+      expect(mocks.contexto).not.toHaveBeenCalled();
+      expect(mocks.validarGuia).not.toHaveBeenCalled();
+      expect(db.estado().historico[0].observacao).toContain("sem validação comparativa");
+    } else {
+      expect(mocks.contexto).toHaveBeenCalledOnce();
+      expect(mocks.validarGuia).toHaveBeenCalledWith(expect.anything(), expect.anything(),
+        expect.objectContaining({ itensPadronizados: [expect.objectContaining({ valorTotal: fixture.decimal })] }));
+    }
+  });
+
+  it("reimporta zero do parser real sem alterar identidade nem XML original", async () => {
+    const parser = await vi.importActual<typeof import("./parsers")>("./parsers");
+    mocks.parseXML.mockImplementation(parser.parseXML);
+    const anterior = conta(1, modoPuro ? { statusAuditoriaRegras: "pendente", statusSetor: "fila" } : {});
+    const db = banco([anterior]);
+    const xml = xmlTotalAmbulatorial("0.00");
+    const res = await caller().importarLoteAmbulatorialXml({ ...importInput,
+      conteudoBase64: Buffer.from(xml).toString("base64"), entradaPuraSemComparativos: modoPuro });
+    expect(res).toMatchObject({ totalAtualizadas: 1, totalCriadas: 0, valorTotalLote: 0, enviadoDiretoConvenio: false });
+    const atual = db.estado().contas[0];
+    expect(atual).toMatchObject({ id: anterior.id, hospitalEstabelecimentoId: anterior.hospitalEstabelecimentoId,
+      convenioId: anterior.convenioId, numeroGuia: anterior.numeroGuia, numeroLote: anterior.numeroLote,
+      tipoAtendimento: anterior.tipoAtendimento, arquivoXmlFaturamentoId: anterior.arquivoXmlFaturamentoId,
+      valorFaturadoInicial: anterior.valorFaturadoInicial, valorFaturadoFinal: "0.00", arquivoXmlFinalId: 200 });
+    expect(atual.contaConvenioResumoId).not.toBe(anterior.contaConvenioResumoId);
+    expect(db.estado().snapshots.at(-1)).toMatchObject({ id: atual.contaConvenioResumoId, valorTotal: "0.00", arquivoHospitalId: 200 });
+    expect(db.estado().snapshots[0]).toEqual(resumo(anterior));
+    expect(db.estado().erros[0].corrigido).toBe(modoPuro ? "nao" : "sim");
+    expect(db.commits).toHaveBeenCalledOnce();
+    expect(mocks.confirmarXml).toHaveBeenCalledOnce();
+  });
+
+  it.each([undefined, null])("ausência explícita (%s) mantém o produto legado, distinto de zero", async valorTotal => {
+    const db = banco([]);
+    const procedimento = { ...((await mocks.parseXML()).procedimentos[0]), quantidade: 2, valorTotal };
+    mocks.parseXML.mockResolvedValue({ success: true, procedimentos: [procedimento] });
+    const res = await caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: modoPuro });
+    expect(res.valorTotalLote).toBe(50);
+    expect(db.estado().contas[0].valorFaturadoFinal).toBe("50.00");
+  });
+
+  it.each([NaN, Infinity, -Infinity, "inválido", "", " "])("total presente inválido (%s) aborta sem virar produto ou zero", async valorTotal => {
+    const db = banco([]);
+    const inicial = structuredClone(db.estado());
+    const procedimento = { ...((await mocks.parseXML()).procedimentos[0]), quantidade: 2, valorTotal };
+    mocks.parseXML.mockResolvedValue({ success: true, procedimentos: [procedimento] });
+    await expect(caller().importarLoteAmbulatorialXml({ ...importInput, entradaPuraSemComparativos: modoPuro }))
+      .rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(db.estado()).toEqual(inicial);
+    expect(db.commits).not.toHaveBeenCalled();
+    expect(db.rollbacks).toHaveBeenCalledOnce();
+    expect(mocks.confirmarXml).not.toHaveBeenCalled();
+    expect(mocks.popular).not.toHaveBeenCalled();
+  });
 });

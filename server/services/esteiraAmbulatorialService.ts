@@ -19,6 +19,7 @@ import {
   type Divergencia,
   type ItemParaComparacao,
 } from "./comparadorPadroes";
+import { logErroValidacaoAmbulatorialSeguro } from "./esteiraErrorDiagnostico";
 
 /** Sem causa bruta: o importador deve deixar esse erro abortar a transação. */
 function falhaValidacaoAmbulatorial(): TRPCError {
@@ -118,7 +119,8 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
   try {
     const convenioId = await resolverConvenioIdParaConta(db, params.hospitalEstabId, params.convenioNome, undefined, params.convenioId);
     if (convenioId !== params.convenioId) throw new Error("convenio_invalido");
-  } catch {
+  } catch (err) {
+    logErroValidacaoAmbulatorialSeguro("carregar_contexto_convenio", err, params);
     throw falhaValidacaoAmbulatorial();
   }
 
@@ -143,7 +145,8 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
         mapaPrecosPorCodigo.set(chave, versoes);
       }
     }
-  } catch {
+  } catch (err) {
+    logErroValidacaoAmbulatorialSeguro("carregar_contexto_tabela_precos", err, params);
     throw falhaValidacaoAmbulatorial();
   }
 
@@ -236,7 +239,8 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
         });
       }
     }
-  } catch {
+  } catch (err) {
+    logErroValidacaoAmbulatorialSeguro("carregar_contexto_regras", err, params);
     throw falhaValidacaoAmbulatorial();
   }
 
@@ -388,7 +392,10 @@ export async function validarGuiaAmbulatorial(
     const codNorm = normalizarCodigoProcedimento(codBruto);
     const candidatos = contexto.mapaPrecosPorCodigo.get(codBruto) || contexto.mapaPrecosPorCodigo.get(codNorm) || [];
     const dataReferencia = normalizarDataExecucao(proc.dataExecucao);
-    if (candidatos.length > 0 && !dataReferencia) throw falhaValidacaoAmbulatorial();
+    if (candidatos.length > 0 && !dataReferencia) {
+      logErroValidacaoAmbulatorialSeguro("item_sem_data_execucao", new Error("data_execucao_ausente"), contexto);
+      throw falhaValidacaoAmbulatorial();
+    }
     const precoSelecionado = dataReferencia ? selecionarPrecosAplicaveis(candidatos, {
       estabelecimentoId: contexto.hospitalEstabId, convenioId: contexto.convenioId,
       dataReferencia, codigos: candidatos.map(preco => preco.codigo),
@@ -545,7 +552,7 @@ export async function validarGuiaAmbulatorial(
       itens: guia.itensPadronizados.map(item => ({ ...item, convenioId: contexto.convenioId })),
       banco: db,
     });
-    if (resultadoPadroes.statusGeral === "incompleta") throw falhaValidacaoAmbulatorial();
+    if (resultadoPadroes.statusGeral === "incompleta") throw new Error("comparacao_incompleta");
     scoreRisco = resultadoPadroes.scoreRisco?.score || 0;
 
     for (const div of resultadoPadroes.divergencias || []) {
@@ -582,7 +589,8 @@ export async function validarGuiaAmbulatorial(
         valorEncontrado: div.valorEncontrado,
       });
     }
-  } catch {
+  } catch (err) {
+    logErroValidacaoAmbulatorialSeguro("comparador_padroes", err, contexto);
     throw falhaValidacaoAmbulatorial();
   }
 

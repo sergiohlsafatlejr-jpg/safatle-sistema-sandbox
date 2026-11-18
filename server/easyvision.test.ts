@@ -72,11 +72,11 @@ describe("EasyVisionConnector", () => {
     }));
   });
 
-  it("deve traduzir rejeição do pg_hba para uma orientação operacional", async () => {
+  it("mantém o erro legado genérico e o HBA só na classificação interna", async () => {
     const pg = await import("pg");
     const mockPool = new (pg.default.Pool as any)();
     mockPool.connect.mockRejectedValueOnce(new Error(
-      'no pg_hba.conf entry for host "34.96.50.193", user "TI", database "db1", no encryption'
+      'no pg_hba.conf entry for host "192.0.2.17", user "SYNTHETIC-USER", database "SYNTHETIC-DB", no encryption'
     ));
 
     const connector = new EasyVisionConnector({
@@ -88,9 +88,9 @@ describe("EasyVisionConnector", () => {
     });
 
     await expect(connector.conectar()).resolves.toBe(false);
-    expect(connector.getUltimoErro()).toContain("34.96.50.193");
-    expect(connector.getUltimoErro()).toContain("pg_hba.conf");
-    expect(connector.getUltimoErro()).toContain("sem SSL");
+    expect(connector.getUltimoErro()).toBe("Falha ao conectar ao PostgreSQL.");
+    expect(connector.getDiagnosticoBuscaConta()).toEqual({ category: "PG_HBA_REJECTED", sourceIp: "192.0.2.17", tlsMode: "disabled" });
+    for (const value of ["192.0.2.17", "SYNTHETIC-USER", "SYNTHETIC-DB"]) expect(connector.getUltimoErro()).not.toContain(value);
   });
 
   it("deve desconectar corretamente", async () => {

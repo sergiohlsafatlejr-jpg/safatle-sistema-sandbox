@@ -264,7 +264,7 @@ describe("account-only read methods / no real drivers or network", () => {
     if (kind === "mysql") mocks.execute.mockRejectedValueOnce(error);
     else if (kind === "oracle") mocks.oracleExecute.mockResolvedValueOnce({}).mockRejectedValueOnce(error);
     else mocks.pgQuery.mockResolvedValueOnce({}).mockResolvedValueOnce({}).mockRejectedValueOnce(error);
-    await expect(instance.executarQuerySomenteLeitura("SELECT * FROM contas WHERE numconta = $1", ["synthetic"])).rejects.toThrow("Falha ao executar consulta");
+    await expect(instance.executarQuerySomenteLeitura("SELECT * FROM contas WHERE numconta = $1", ["synthetic"])).rejects.toMatchObject({ name: "RemoteAccountConnectorError", message: "Falha na operação do banco remoto.", diagnostic: { category: "QUERY_ERROR" } });
     if (kind === "mysql") expect(mocks.mysqlRollback).toHaveBeenCalledOnce();
     else if (kind === "oracle") expect(mocks.oracleRollback).toHaveBeenCalledOnce();
     else {
@@ -279,7 +279,7 @@ describe("account-only read methods / no real drivers or network", () => {
     if (kind === "mysql") mocks.mysqlQuery.mockRejectedValueOnce(new Error("synthetic-unsupported"));
     else if (kind === "oracle") mocks.oracleExecute.mockRejectedValueOnce(new Error("synthetic-unsupported"));
     else mocks.pgQuery.mockRejectedValueOnce(new Error("synthetic-unsupported"));
-    await expect(instance.executarQuerySomenteLeitura("SELECT $1", ["synthetic"])).rejects.toThrow("Falha ao executar consulta");
+    await expect(instance.executarQuerySomenteLeitura("SELECT $1", ["synthetic"])).rejects.toMatchObject({ name: "RemoteAccountConnectorError", message: "Falha na operação do banco remoto.", diagnostic: { category: "QUERY_ERROR" } });
     if (kind === "mysql") expect(mocks.execute).not.toHaveBeenCalled();
     else if (kind === "oracle") expect(mocks.oracleExecute).toHaveBeenCalledOnce();
     else expect(mocks.pgQuery.mock.calls).toEqual([["BEGIN READ ONLY"], ["ROLLBACK"]]);
@@ -290,7 +290,7 @@ describe("account-only read methods / no real drivers or network", () => {
     if (kind === "mysql") mocks.mysqlRollback.mockRejectedValueOnce(new Error("synthetic-rollback"));
     else if (kind === "oracle") mocks.oracleRollback.mockRejectedValueOnce(new Error("synthetic-rollback"));
     else mocks.pgQuery.mockResolvedValueOnce({}).mockResolvedValueOnce({}).mockResolvedValueOnce({ rows: [] }).mockRejectedValueOnce(new Error("synthetic-rollback"));
-    await expect(instance.executarQuerySomenteLeitura("SELECT $1", ["synthetic"])).rejects.toThrow("Falha ao encerrar consulta");
+    await expect(instance.executarQuerySomenteLeitura("SELECT $1", ["synthetic"])).rejects.toMatchObject({ name: "RemoteAccountConnectorError", message: "Falha na operação do banco remoto.", diagnostic: { category: "CLEANUP_ERROR" } });
     if (kind === "mysql") {
       expect(mocks.mysqlDestroy).toHaveBeenCalledOnce();
       expect((instance as any).connection).toBeNull();
@@ -303,7 +303,7 @@ describe("account-only read methods / no real drivers or network", () => {
   it("PostgreSQL acquisition failure is sanitized", async () => {
     const instance = await readOnlyConnector("postgres");
     mocks.pgConnect.mockRejectedValueOnce(new Error("synthetic-connection-secret"));
-    await expect(instance.executarQuerySomenteLeitura("SELECT $1", ["synthetic"])).rejects.toThrow("Falha ao executar consulta");
+    await expect(instance.executarQuerySomenteLeitura("SELECT $1", ["synthetic"])).rejects.toMatchObject({ name: "RemoteAccountConnectorError", message: "Falha na operação do banco remoto.", diagnostic: { category: "CONNECTION_ERROR" } });
     expect(mocks.pgQuery).not.toHaveBeenCalled();
     expect(mocks.pgRelease).not.toHaveBeenCalled();
     expect(JSON.stringify(mocks.logger.error.mock.calls)).not.toContain("synthetic-connection-secret");

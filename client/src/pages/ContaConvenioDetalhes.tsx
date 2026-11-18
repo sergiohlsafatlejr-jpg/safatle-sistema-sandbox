@@ -118,6 +118,7 @@ import {
 } from "@/components/contas/ContaContextoMedico";
 import { ProntuarioPdfAnexos } from "@/components/contas/ProntuarioPdfAnexos";
 import { montarScopeContaContextoMedico } from "@/lib/contaContextoMedicoScope";
+import { CobrancaContratualAviso } from "@/components/contas/CobrancaContratualAviso";
 
 // Formatar valor em reais
 const formatCurrency = (value: number | string | null | undefined) => {
@@ -2431,6 +2432,12 @@ function ContaConvenioDetalhesPadrao() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
+                {params.get("origem") === "XML" && !fabricaContaIdUrl && !resumoIdUrl && !isLoading && !!itensData?.items.length && (
+                  <CobrancaContratualAviso
+                    key={JSON.stringify([estabelecimentoId, numeroConta, loteExibicao, arquivoExibicao, competencia])}
+                    escopo={{ estabelecimentoId, numeroConta, numeroLote: loteExibicao, arquivoId: arquivoExibicao, competencia }}
+                  />
+                )}
                 {isLoading ? (
                   <div className="space-y-4">
                     {[1, 2, 3, 4, 5].map(i => (

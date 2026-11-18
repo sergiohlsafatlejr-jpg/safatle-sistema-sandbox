@@ -1,6 +1,7 @@
 import pg from "pg";
 import { logger } from "../_core/logger";
 import { compileReadOnlyAccountQuery } from "./sqlQuerySafety";
+import { classifyRemoteAccountError, RemoteAccountConnectorError, type RemoteAccountDiagnosticDetails } from "./remoteAccountDiagnostic";
 
 const { Pool } = pg;
 
@@ -41,32 +42,8 @@ export interface EasyVisionAtendimentoAFaturar {
   procprin: string;
 }
 
-export function descreverErroConexaoPostgres(error: unknown): string {
-  const mensagem = error instanceof Error ? error.message : String(error);
-  const ipSaida = mensagem.match(/host \"([^\"]+)\"/)?.[1];
-
-  if (mensagem.includes("no pg_hba.conf entry")) {
-    const modo = mensagem.includes("no encryption")
-      ? "sem SSL"
-      : mensagem.includes("SSL encryption")
-        ? "com SSL"
-        : "no modo configurado";
-    const origem = ipSaida ? ` (${ipSaida})` : "";
-    return `O PostgreSQL recusou o IP de saída da aplicação${origem} no pg_hba.conf ${modo}. Autorize a origem no servidor do hospital e confirme a exigência de SSL.`;
-  }
-  if (mensagem.includes("password authentication failed")) {
-    return "O PostgreSQL recusou o usuário ou a senha cadastrados.";
-  }
-  if (mensagem.includes("ENOTFOUND")) {
-    return "O host informado não foi encontrado no DNS.";
-  }
-  if (mensagem.includes("ECONNREFUSED")) {
-    return "O host foi encontrado, mas recusou a conexão na porta cadastrada.";
-  }
-  if (mensagem.includes("ETIMEDOUT") || mensagem.toLowerCase().includes("timeout")) {
-    return "A conexão com o PostgreSQL expirou. Verifique firewall, rota e porta.";
-  }
-  return `Falha ao conectar ao PostgreSQL: ${mensagem}`;
+export function descreverErroConexaoPostgres(_error: unknown): string {
+  return "Falha ao conectar ao PostgreSQL.";
 }
 
 /**
@@ -80,9 +57,21 @@ export class EasyVisionConnector {
   private pool: pg.Pool | null = null;
   private config: EasyVisionConnectorConfig;
   private ultimoErro: string | null = null;
+  private diagnosticoBuscaConta: RemoteAccountDiagnosticDetails | null = null;
 
   constructor(config: EasyVisionConnectorConfig) {
     this.config = config;
+  }
+
+  getDiagnosticoBuscaConta(): RemoteAccountDiagnosticDetails | null {
+    return this.diagnosticoBuscaConta;
+  }
+
+  private diagnosticar(error: unknown, phase: "connect" | "query" | "cleanup"): RemoteAccountConnectorError {
+    this.diagnosticoBuscaConta = classifyRemoteAccountError(error, {
+      phase, tlsMode: this.config.ssl ? "enabled" : "disabled", driver: "postgresql",
+    });
+    return new RemoteAccountConnectorError(this.diagnosticoBuscaConta);
   }
 
   /**
@@ -90,6 +79,8 @@ export class EasyVisionConnector {
    */
   async conectar(): Promise<boolean> {
     this.ultimoErro = null;
+    this.diagnosticoBuscaConta = null;
+    let client: pg.PoolClient | null = null;
     try {
       this.pool = new Pool({
         host: this.config.host,
@@ -106,24 +97,29 @@ export class EasyVisionConnector {
       });
 
       // Testa a conexão
-      const client = await this.pool.connect();
+      client = await this.pool.connect();
       await client.query("SELECT 1");
       client.release();
+      client = null;
 
       logger.info({
         message: "Conexão EASYVISION estabelecida com sucesso",
-        host: this.config.host,
-        database: this.config.database,
       });
 
       return true;
     } catch (error) {
+      this.diagnosticar(error, "connect");
       this.ultimoErro = descreverErroConexaoPostgres(error);
       logger.error({
         message: "Erro ao conectar ao EASYVISION",
-        error: error instanceof Error ? error.message : String(error),
-        host: this.config.host,
       });
+      if (client) {
+        try {
+          client.release(true);
+        } catch {
+          // Uma única tentativa de descarte; preservar a falha original.
+        }
+      }
       if (this.pool) {
         try {
           await this.pool.end();
@@ -144,10 +140,16 @@ export class EasyVisionConnector {
    * Desconecta do banco EASYVISION
    */
   async desconectar(): Promise<void> {
-    if (this.pool) {
-      await this.pool.end();
-      this.pool = null;
-      logger.info({ message: "Conexão EASYVISION fechada" });
+    const pool = this.pool;
+    this.pool = null;
+    if (pool) {
+      try {
+        await pool.end();
+        logger.info({ message: "Conexão EASYVISION fechada" });
+      } catch (error) {
+        logger.error({ message: "Erro ao fechar conexão EASYVISION" });
+        throw this.diagnosticar(error, "cleanup");
+      }
     }
   }
 
@@ -158,30 +160,42 @@ export class EasyVisionConnector {
     let client: pg.PoolClient;
     try {
       client = await this.pool.connect();
-    } catch {
+    } catch (error) {
       logger.error({ message: "Falha ao obter conexão EASYVISION somente leitura" });
-      throw new Error("Falha ao executar consulta EASYVISION somente leitura.");
+      throw this.diagnosticar(error, "connect");
     }
+    let principal: RemoteAccountConnectorError | null = null;
+    let rows: T[] = [];
     try {
       await client.query("BEGIN READ ONLY");
       await client.query("SET LOCAL statement_timeout = 300000");
       const result = await client.query(compiled.sql, compiled.values);
-      return result.rows as T[];
-    } catch {
+      rows = result.rows as T[];
+    } catch (error) {
       logger.error({ message: "Falha na consulta EASYVISION somente leitura" });
-      throw new Error("Falha ao executar consulta EASYVISION somente leitura.");
+      principal = this.diagnosticar(error, "query");
     } finally {
       let destroy = false;
       try {
         await client.query("ROLLBACK");
-      } catch {
+      } catch (error) {
         destroy = true;
         logger.error({ message: "Falha ao encerrar transação EASYVISION somente leitura" });
-        throw new Error("Falha ao encerrar consulta EASYVISION somente leitura.");
+        if (!principal) principal = this.diagnosticar(error, "cleanup");
       } finally {
-        client.release(destroy);
+        try {
+          client.release(destroy);
+        } catch (error) {
+          logger.error({ message: "Falha ao liberar conexão EASYVISION somente leitura" });
+          if (!principal) principal = this.diagnosticar(error, "cleanup");
+        }
       }
     }
+    if (principal) {
+      this.diagnosticoBuscaConta = principal.diagnostic;
+      throw principal;
+    }
+    return rows;
   }
 
   /**

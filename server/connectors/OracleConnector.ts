@@ -2,6 +2,7 @@ import oracledb from "oracledb";
 import * as fs from "fs";
 import { logger } from "../_core/logger";
 import { compileReadOnlyAccountQuery } from "./sqlQuerySafety";
+import { classifyRemoteAccountError, RemoteAccountConnectorError, type RemoteAccountDiagnosticDetails } from "./remoteAccountDiagnostic";
 
 export interface OracleConnectorConfig {
   host: string;
@@ -14,6 +15,7 @@ export interface OracleConnectorConfig {
 export class OracleConnector {
   private connection: oracledb.Connection | null = null;
   private config: OracleConnectorConfig;
+  private diagnosticoBuscaConta: RemoteAccountDiagnosticDetails | null = null;
 
   constructor(config: OracleConnectorConfig) {
     this.config = config;
@@ -21,24 +23,34 @@ export class OracleConnector {
     oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
   }
 
+  getDiagnosticoBuscaConta(): RemoteAccountDiagnosticDetails | null {
+    return this.diagnosticoBuscaConta;
+  }
+
+  private diagnosticar(error: unknown, phase: "connect" | "query" | "cleanup"): RemoteAccountConnectorError {
+    this.diagnosticoBuscaConta = classifyRemoteAccountError(error, {
+      phase, tlsMode: "unknown", driver: "oracle",
+    });
+    return new RemoteAccountConnectorError(this.diagnosticoBuscaConta);
+  }
+
   async conectar(): Promise<boolean> {
+    this.diagnosticoBuscaConta = null;
     // Inicializar cliente Oracle (Thick mode) para suportar senhas legadas (NJS-116)
     if (!oracledb.oracleClientVersionString) {
       try {
         const clientDir = 'C:\\Oracle\\instantclient_23_0';
         if (fs.existsSync(clientDir)) {
           oracledb.initOracleClient({ libDir: clientDir });
-          logger.info({ message: "Oracle client (Thick Mode) inicializado", clientDir });
+          logger.info({ message: "Oracle client (Thick Mode) inicializado" });
         } else {
           // Fallback para PATH ou default client
           oracledb.initOracleClient();
           logger.info({ message: "Oracle client (Thick Mode) inicializado usando PATH do sistema" });
         }
-      } catch (err: any) {
-        // Ignorar erro se já inicializado (DPI-1044)
-        if (!err.message.includes('DPI-1044')) {
-          logger.warn({ message: "Erro ao inicializar Oracle Thick Mode", erro: err.message });
-        }
+      } catch {
+        // Optional client initialization must never log raw driver details.
+        logger.warn({ message: "Não foi possível inicializar Oracle Thick Mode" });
       }
     }
 
@@ -54,29 +66,28 @@ export class OracleConnector {
 
       logger.info({
         message: `Conexão Oracle estabelecida com sucesso`,
-        connectString,
       });
 
       return true;
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      this.diagnosticar(error, "connect");
       logger.error({
         message: `Erro ao conectar ao Oracle`,
-        error: msg,
-        host: this.config.host,
       });
       return false;
     }
   }
 
   async desconectar(): Promise<void> {
-    if (this.connection) {
+    const connection = this.connection;
+    this.connection = null;
+    if (connection) {
       try {
-        await this.connection.close();
-      } catch (e) {
-        logger.warn("Erro ao fechar conexão Oracle: " + String(e));
+        await connection.close();
+      } catch (error) {
+        logger.warn({ message: "Erro ao fechar conexão Oracle" });
+        throw this.diagnosticar(error, "cleanup");
       }
-      this.connection = null;
     }
   }
 
@@ -86,27 +97,34 @@ export class OracleConnector {
     if (!this.connection) throw new Error("Conexão não estabelecida");
     const connection = this.connection;
     const binds = Object.fromEntries(compiled.names.map((name, index) => [name, compiled.values[index]]));
+    let principal: RemoteAccountConnectorError | null = null;
+    let rows: any[] = [];
     try {
       await connection.execute("SET TRANSACTION READ ONLY");
       const result = await connection.execute(compiled.sql, binds as oracledb.BindParameters, {
         autoCommit: false,
         outFormat: oracledb.OUT_FORMAT_OBJECT,
       });
-      return (result.rows as any[]) || [];
-    } catch {
+      rows = (result.rows as any[]) || [];
+    } catch (error) {
       logger.error({ message: "Falha na consulta Oracle somente leitura" });
-      throw new Error("Falha ao executar consulta Oracle somente leitura.");
+      principal = this.diagnosticar(error, "query");
     } finally {
       try {
         await connection.rollback();
-      } catch {
+      } catch (error) {
+        if (!principal) principal = this.diagnosticar(error, "cleanup");
         // A connection with uncertain transaction state cannot remain reusable.
         this.connection = null;
         try { await connection.close(); } catch { /* no raw driver error */ }
         logger.error({ message: "Falha ao encerrar transação Oracle somente leitura" });
-        throw new Error("Falha ao encerrar consulta Oracle somente leitura.");
       }
     }
+    if (principal) {
+      this.diagnosticoBuscaConta = principal.diagnostic;
+      throw principal;
+    }
+    return rows;
   }
 
   async executarQuery(query: string, params?: any[] | Record<string, any>): Promise<any[]> {

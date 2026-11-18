@@ -156,10 +156,48 @@ function completeResult(record: ContratosUploadRecord): ContratosUploadFinalizad
 
 export function createContratosUploadHandlers(deps: ContratosUploadDependencies) {
   const now = deps.now ?? Date.now;
+  const verifyStored = async (key: string, byteLength: number, sha256: string, signal?: AbortSignal) => {
+    let readable: Readable | undefined;
+    let closed = Promise.resolve();
+    const ignoreError = () => undefined;
+    const abort = () => readable?.destroy(new Error("Conferência de armazenamento cancelada."));
+    try {
+      signal?.throwIfAborted();
+      const stream = await deps.storage.get(key, { signal });
+      if (stream instanceof Readable) {
+        readable = stream;
+        if (!readable.closed) closed = new Promise<void>(resolve => readable!.once("close", resolve));
+        readable.on("error", ignoreError);
+      }
+      signal?.addEventListener("abort", abort, { once: true });
+      signal?.throwIfAborted();
+      const hash = createHash("sha256");
+      let size = 0;
+      // Even the final 150 MiB PDF is hashed as a stream, never buffered whole.
+      for await (const bytes of stream) {
+        signal?.throwIfAborted();
+        if (!(bytes instanceof Uint8Array) || size + bytes.byteLength > byteLength) fail(412, "Persistência do objeto não confirmada.");
+        size += bytes.byteLength;
+        hash.update(bytes);
+      }
+      signal?.throwIfAborted();
+      if (size !== byteLength || hash.digest("hex") !== sha256) fail(412, "Persistência do objeto não confirmada.");
+    } catch {
+      signal?.throwIfAborted();
+      fail(412, "Persistência do objeto não confirmada.");
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      readable?.destroy();
+      await closed;
+      readable?.removeListener("error", ignoreError);
+    }
+  };
   const persist = async (manifest: ContratosUploadManifest, signal?: AbortSignal) => {
     const key = manifestKey(manifest);
+    const bytes = Buffer.from(JSON.stringify(manifest));
     signal?.throwIfAborted();
-    await deps.storage.put(key, Buffer.from(JSON.stringify(manifest)), "application/json", { signal });
+    await deps.storage.put(key, bytes, "application/json", { signal });
+    await verifyStored(key, bytes.length, digest(bytes), signal);
     signal?.throwIfAborted();
     return key;
   };
@@ -230,10 +268,12 @@ export function createContratosUploadHandlers(deps: ContratosUploadDependencies)
       const existing = loaded.manifest.parts.find(p => p.index === index);
       if (existing) {
         if (existing.sha256 !== sha256) fail(409, "Bloco duplicado com conteúdo divergente.");
+        await verifyStored(existing.key, existing.byteLength, existing.sha256);
         return { index, reutilizado: true };
       }
       const key = `${root(loaded.manifest)}/parts/${index}/${token()}`;
       await deps.storage.put(key, bytes, "application/octet-stream");
+      await verifyStored(key, bytes.length, sha256);
       // Re-read and CAS merges reordered/concurrent blocks without lost updates.
       for (let attempt = 0; attempt < 8; attempt++) {
         const { record, manifest } = await load(actor, sessionId);
@@ -242,6 +282,7 @@ export function createContratosUploadHandlers(deps: ContratosUploadDependencies)
         const duplicate = manifest.parts.find(p => p.index === index);
         if (duplicate) {
           if (duplicate.sha256 !== sha256) fail(409, "Bloco duplicado com conteúdo divergente.");
+          await verifyStored(duplicate.key, duplicate.byteLength, duplicate.sha256);
           return { index, reutilizado: true };
         }
         const next = { ...manifest, parts: [...manifest.parts, { index, byteLength: bytes.length, sha256, key }].sort((a, b) => a.index - b.index) };
@@ -311,6 +352,8 @@ export function createContratosUploadHandlers(deps: ContratosUploadDependencies)
           if (size !== manifest.byteLength || hash.digest("hex") !== manifest.sha256) fail(422, "Tamanho ou SHA-256 do PDF divergente.");
           const pdfKey = `${root(manifest)}/pdf/${token()}.pdf`;
           await deps.storage.putFile(pdfKey, filePath, { signal: budget.signal });
+          check();
+          await verifyStored(pdfKey, manifest.byteLength, manifest.sha256, budget.signal);
           check();
           // Processors must honor cancellation and settle only after their
           // children/streams close. We never race an uncancellable promise.
