@@ -4,7 +4,7 @@ vi.mock("./db", () => ({ getDb: async () => ({ execute: m.execute }), getRawPool
 vi.mock("./glosaContratualDemonstrativo", () => ({ enriquecerGlosaContratualDemonstrativo: m.enrich }));
 vi.mock("./_core/llm", () => ({ invokeLLM: vi.fn(() => { throw new Error("REAL_IA_PROIBIDA"); }) }));
 import { itensGlosadosDetalheGuiaDemonstrativo, itensGlosadosDetalhePorItemDemonstrativo, itensGlosadosDetalhePorMotivoDemonstrativo } from "./faturamentoUnificadoService";
-const row = { id: 11, fonte: "demo", convenioId: "8", codigo: "X", dataExecucao: "2025-06-01", qtde: "0.000", valorFaturado: "0.30", valorPago: "0.10", valorGlosa: "0.20", valorRecurso: "0.00", glosaAceita: 1, classificacaoGlosa: "aceitar", justificativa: "manual", recursoId: 50, recursoStatus: "recurso_enviado" };
+const row = { id: 11, fonte: "demo", convenioId: "8", codigo: "X", dataExecucao: "2025-06-01", qtde: "0.000", valorFaturado: "0.30", valorPago: "0.10", valorGlosa: "0.20", valorRecurso: "0.00", glosaAceita: 1, classificacaoGlosa: "aceitar", justificativa: "manual", recursoId: 50, recursoStatus: "recurso_enviado", glosaAcatadaValor: "0.00", glosaAcatadaSituacao: "sem_comprovacao" };
 beforeEach(() => { vi.clearAllMocks(); m.execute.mockResolvedValue([[row]]); m.enrich.mockImplementation(async (_db, _h, rows) => rows.map((r: any) => ({ ...r, classificacaoContrato: "indeterminado", valorRecursoSugeridoContrato: 0 }))); });
 describe("PR184 integração mínima serviço", () => {
   it.each([

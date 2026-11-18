@@ -22,6 +22,7 @@ import { useLocation, useSearch } from "wouter";
 import { lerEntradaDecisaoAnalise, type FiltroDecisaoAnalise } from "@/lib/decisaoAnaliseBridge";
 import { statusDecisaoAgrupada, statusDecisaoIndividual, type StatusDecisaoExibicao } from "@/lib/decisaoStatusExibicao";
 import { aceiteValorRecursoExibicao } from "@/lib/aceiteValorRecursoExibicao";
+import { detalheGlosaAcatadaExibicao, grupoGlosaAcatadaExibicao, resumoGlosaAcatadaExibicao, GLOSA_ACATADA_COBERTURA } from "@/lib/glosaAcatadaExibicao";
 import { RecursoGlosaMultiSelect } from "@/components/recurso-glosa/RecursoGlosaMultiSelect";
 import { MAX_RECEBIMENTO_IDS_DEMONSTRATIVO, type DecisaoDemonstrativo } from "@shared/recursoGlosaDemonstrativoFiltros";
 import {
@@ -122,6 +123,7 @@ export default function RecursoGlosaDemonstrativo() {
   const operacaoVigenteBloqueada = useRef(operacaoBloqueada);
   operacaoVigenteBloqueada.current = operacaoBloqueada;
   const acoesVigentesPermitidas = useRef(false);
+  const detalheInformativoVigente = useRef(false);
   const assinaturaAcao = JSON.stringify([scopeKey, detailScope, expandedGuia, expandedItem, expandedMotivo, motivosInternosSelecionados]);
   const cicloAcao = useRef({ assinatura: assinaturaAcao, geracao: 0 });
   if (cicloAcao.current.assinatura !== assinaturaAcao) {
@@ -181,7 +183,7 @@ export default function RecursoGlosaDemonstrativo() {
     },
     { enabled: !!estabelecimentoId }
   );
-  const { data: itensGlosados, isLoading, isFetching: listaAtualizando, isError: listaComErro, refetch } = trpc.faturamentoUnificado.itensGlosadosDemonstrativo.useQuery(
+  const { data: itensGlosados, isLoading, isFetching: listaAtualizando, isError: listaComErro, isPlaceholderData: listaPlaceholder, refetch } = trpc.faturamentoUnificado.itensGlosadosDemonstrativo.useQuery(
     {
       estabelecimentoId,
       competencias: competenciasSelecionadas,
@@ -194,11 +196,11 @@ export default function RecursoGlosaDemonstrativo() {
       page,
       pageSize: 50,
     },
-    { enabled: !!estabelecimentoId && !entradaBloqueada }
+    { enabled: !!estabelecimentoId && !entradaBloqueada, placeholderData: undefined }
   );
 
   const isScopeAtual = !incorporacaoPendente && !entradaBloqueada && !!estabelecimentoId && detailScope === scopeKey;
-  const { data: detalheGuia, refetch: refetchDetalheGuia, isLoading: detalheGuiaCarregando, isFetching: detalheGuiaAtualizando, isError: detalheGuiaComErro } = trpc.faturamentoUnificado.itensGlosadosDetalheGuiaDemonstrativo.useQuery(
+  const { data: detalheGuia, refetch: refetchDetalheGuia, isLoading: detalheGuiaCarregando, isFetching: detalheGuiaAtualizando, isError: detalheGuiaComErro, isPlaceholderData: detalheGuiaPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalheGuiaDemonstrativo.useQuery(
     {
       estabelecimentoId,
       guia: expandedGuia || "",
@@ -208,10 +210,10 @@ export default function RecursoGlosaDemonstrativo() {
       decisaoAnalise,
       decisao: modoConferencia ? undefined : decisao,
     },
-    { enabled: !!expandedGuia && agrupamento === 'guia' && isScopeAtual }
+    { enabled: !!expandedGuia && agrupamento === 'guia' && isScopeAtual, placeholderData: undefined }
   );
 
-  const { data: detalheItem, refetch: refetchDetalheItem, isLoading: detalheItemCarregando, isFetching: detalheItemAtualizando, isError: detalheItemComErro } = trpc.faturamentoUnificado.itensGlosadosDetalhePorItemDemonstrativo.useQuery(
+  const { data: detalheItem, refetch: refetchDetalheItem, isLoading: detalheItemCarregando, isFetching: detalheItemAtualizando, isError: detalheItemComErro, isPlaceholderData: detalheItemPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorItemDemonstrativo.useQuery(
     {
       estabelecimentoId,
       item: expandedItem || "",
@@ -221,10 +223,10 @@ export default function RecursoGlosaDemonstrativo() {
       decisaoAnalise,
       decisao: modoConferencia ? undefined : decisao,
     },
-    { enabled: !!expandedItem && agrupamento === 'item' && isScopeAtual }
+    { enabled: !!expandedItem && agrupamento === 'item' && isScopeAtual, placeholderData: undefined }
   );
 
-  const { data: detalheMotivo, refetch: refetchDetalheMotivo, isLoading: detalheMotivoCarregando, isFetching: detalheMotivoAtualizando, isError: detalheMotivoComErro } = trpc.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.useQuery(
+  const { data: detalheMotivo, refetch: refetchDetalheMotivo, isLoading: detalheMotivoCarregando, isFetching: detalheMotivoAtualizando, isError: detalheMotivoComErro, isPlaceholderData: detalheMotivoPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.useQuery(
     {
       estabelecimentoId,
       codigoGlosa: expandedMotivo || "",
@@ -234,7 +236,7 @@ export default function RecursoGlosaDemonstrativo() {
       decisaoAnalise,
       decisao: modoConferencia ? undefined : decisao,
     },
-    { enabled: !!expandedMotivo && agrupamento === 'motivo' && isScopeAtual }
+    { enabled: !!expandedMotivo && agrupamento === 'motivo' && isScopeAtual, placeholderData: undefined }
   );
 
   const [dossieModalAberto, setDossieModalAberto] = useState(false);
@@ -611,12 +613,14 @@ export default function RecursoGlosaDemonstrativo() {
     return d;
   };
 
-  const listaVisivel = entradaBloqueada || !estabelecimentoId ? undefined : itensGlosados;
+  // Nunca exibir recebimentos de placeholder/cache enquanto o recorte é atualizado.
+  const listaVisivel = incorporacaoPendente || entradaBloqueada || !estabelecimentoId || isLoading || listaAtualizando || listaComErro || listaPlaceholder ? undefined : itensGlosados;
+  const glosaAcatadaResumo = resumoGlosaAcatadaExibicao(listaVisivel?.resumo);
   const items = listaVisivel?.items || [];
   const totalPages = listaVisivel?.totalPages || 1;
-  const detalheGuiaAtual = isScopeAtual ? (detalheGuia || []) : [];
-  const detalheItemAtual = isScopeAtual ? (detalheItem || []) : [];
-  const detalheMotivoAtual = isScopeAtual ? (detalheMotivo || []) : [];
+  const detalheGuiaAtual = isScopeAtual && listaVisivel && !detalheGuiaCarregando && !detalheGuiaAtualizando && !detalheGuiaComErro && !detalheGuiaPlaceholder ? (detalheGuia || []) : [];
+  const detalheItemAtual = isScopeAtual && listaVisivel && !detalheItemCarregando && !detalheItemAtualizando && !detalheItemComErro && !detalheItemPlaceholder ? (detalheItem || []) : [];
+  const detalheMotivoAtual = isScopeAtual && listaVisivel && !detalheMotivoCarregando && !detalheMotivoAtualizando && !detalheMotivoComErro && !detalheMotivoPlaceholder ? (detalheMotivo || []) : [];
   const opcoesMotivosInternos = useMemo(
     () => derivarOpcoesMotivoGlosa(detalheItemAtual),
     [detalheItemAtual],
@@ -630,9 +634,12 @@ export default function RecursoGlosaDemonstrativo() {
     : agrupamento === 'item'
       ? detalheItemFiltrado
       : detalheMotivoAtual;
+  const detalheAtivoInformativo = detalheAtivoRows.some((row: any) => row.somenteLeitura || row.fonte === 'envio-informativo');
+  detalheInformativoVigente.current = detalheAtivoInformativo;
+  const avisoDetalheInformativo = 'Itens informativos do XML; decisões são do resumo da guia';
   const selectedVisibleRows = useMemo(
-    () => detalheAtivoRows.filter((row: any) => selectedDetalheIds.has(row.id)),
-    [detalheAtivoRows, selectedDetalheIds],
+    () => detalheAtivoInformativo ? [] : detalheAtivoRows.filter((row: any) => selectedDetalheIds.has(row.id)),
+    [detalheAtivoRows, selectedDetalheIds, detalheAtivoInformativo],
   );
   const selectedUniqueIds = useMemo(
     () => idsRecebimentosVisiveis(selectedVisibleRows),
@@ -651,12 +658,18 @@ export default function RecursoGlosaDemonstrativo() {
     [selectedVisibleRows, aceiteAutoEscopoConvenio],
   );
   const excedeLimiteAcoes = (rows: Array<{ id: number }>) => idsRecebimentosVisiveis(rows).length > MAX_RECEBIMENTO_IDS_DEMONSTRATIVO;
-  const acoesGuiaBloqueadas = operacaoBloqueada || !isScopeAtual || !detalheGuia || detalheGuiaCarregando || detalheGuiaAtualizando || detalheGuiaComErro || excedeLimiteAcoes(detalheGuiaAtual);
-  const acoesItemBloqueadas = operacaoBloqueada || !isScopeAtual || !detalheItem || detalheItemCarregando || detalheItemAtualizando || detalheItemComErro || excedeLimiteAcoes(detalheItemFiltrado);
-  const acoesMotivoBloqueadas = operacaoBloqueada || !isScopeAtual || !detalheMotivo || detalheMotivoCarregando || detalheMotivoAtualizando || detalheMotivoComErro || excedeLimiteAcoes(detalheMotivoAtual);
+  const acoesGuiaBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || detalheGuiaPlaceholder || !detalheGuia || detalheGuiaCarregando || detalheGuiaAtualizando || detalheGuiaComErro || excedeLimiteAcoes(detalheGuiaAtual);
+  const acoesItemBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || detalheItemPlaceholder || !detalheItem || detalheItemCarregando || detalheItemAtualizando || detalheItemComErro || excedeLimiteAcoes(detalheItemFiltrado);
+  const acoesMotivoBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || detalheMotivoPlaceholder || !detalheMotivo || detalheMotivoCarregando || detalheMotivoAtualizando || detalheMotivoComErro || excedeLimiteAcoes(detalheMotivoAtual);
   acoesVigentesPermitidas.current = !operacaoBloqueada &&
     !(agrupamento === 'guia' ? acoesGuiaBloqueadas : agrupamento === 'item' ? acoesItemBloqueadas : acoesMotivoBloqueadas);
-  const podeAgirNoDetalhe = () => renderVigente() && acoesVigentesPermitidas.current;
+  const podeAgirNoDetalhe = () => {
+    if (detalheInformativoVigente.current) {
+      toast.warning(avisoDetalheInformativo);
+      return false;
+    }
+    return renderVigente() && acoesVigentesPermitidas.current;
+  };
   const podeOperar = () => renderVigente() && !operacaoVigenteBloqueada.current;
 
   // Não remover automaticamente um motivo durante refetch: isso ampliaria a
@@ -777,7 +790,7 @@ export default function RecursoGlosaDemonstrativo() {
       </div>
 
       <div className="text-xs text-muted-foreground">
-        <p>Itens marcados como aceitos (manual, automático ou pela decisão da análise) têm o valor somado em <strong>Aceite</strong> e <strong>Vlr Aceita</strong>. Você pode marcar itens específicos para Aceite Automático ou clicar em <strong>Voltar p/ recurso</strong> a qualquer momento.</p>
+        <p>Itens marcados como aceitos (manual, automático ou pela decisão da análise) representam <strong>não recorrer</strong>: têm o valor somado em <strong>Aceite</strong> e <strong>Vlr Aceita</strong>, mas isso não significa dinheiro pago. Você pode marcar itens específicos para Aceite Automático ou clicar em <strong>Voltar p/ recurso</strong> a qualquer momento. <strong>Glosa acatada</strong> significa pagamento comprovado pelo convênio, separado da decisão da análise.</p>
       </div>
 
       {/* Filtros */}
@@ -798,7 +811,7 @@ export default function RecursoGlosaDemonstrativo() {
               <SelectContent>
                 <SelectItem value="legado">Todos — modo operacional</SelectItem>
                 <SelectItem value="recursar">A recursar (Sim)</SelectItem>
-                <SelectItem value="aceitar">Glosa aceita (Não)</SelectItem>
+                <SelectItem value="aceitar">Não recorrer (Não)</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -810,7 +823,7 @@ export default function RecursoGlosaDemonstrativo() {
               <SelectContent>
                 <SelectItem value="todos">Todas</SelectItem>
                 <SelectItem value="recursar">A Recursar</SelectItem>
-                <SelectItem value="aceita">Glosas Aceitas</SelectItem>
+                <SelectItem value="aceita">Não recorrer (aceite)</SelectItem>
                 <SelectItem value="pendente">Pendentes</SelectItem>
               </SelectContent>
             </Select>
@@ -968,6 +981,7 @@ export default function RecursoGlosaDemonstrativo() {
       )}
 
       {/* KPIs */}
+      {!listaVisivel?.resumo && renderGlosaAcatadaCabecalho()}
       {listaVisivel?.resumo && (() => {
         const resumo = listaVisivel.resumo;
         const glosaInicial = resumo.totalValorGlosa;
@@ -975,8 +989,8 @@ export default function RecursoGlosaDemonstrativo() {
         const refaturamento = 0; // Placeholder - será preenchido quando implementado
         const aceite = resumo.totalValorAceite || 0;
         const naoTrabalhado = resumo.totalValorNaoTrabalhado || 0;
-        const recRecebido = 0; // Placeholder - será preenchido com dados do acompanhamento
-        const saldoAberto = glosaInicial - recurso - refaturamento - aceite - recRecebido;
+        // Saldo de classificação, não de caixa: pagamento pode sobrepor recurso/aceite.
+        const saldoAberto = glosaInicial - recurso - refaturamento - aceite;
         return (
           <div className="space-y-3">
             {/* KPIs no estilo do modelo - linha única com todos os indicadores */}
@@ -1002,15 +1016,13 @@ export default function RecursoGlosaDemonstrativo() {
                   <p className="text-xs font-bold text-muted-foreground mb-1">Não trabalhado</p>
                   <p className="text-sm font-bold text-red-600">{formatCurrency(naoTrabalhado)}</p>
                 </button>
-                <div className="text-center">
-                  <p className="text-xs font-bold text-muted-foreground mb-1">Rec. Recebido</p>
-                  <p className="text-sm font-bold text-green-600">{formatCurrency(recRecebido)}</p>
-                </div>
+                {renderGlosaAcatadaCabecalho()}
                 <div className="text-center">
                   <p className="text-xs font-bold text-muted-foreground mb-1">Saldo aberto</p>
-                  <p className="text-sm font-bold text-green-600">{formatCurrency(Math.max(saldoAberto, 0))}</p>
+                  <p className="text-sm font-bold text-green-600" data-saldo-classificacao>{formatCurrency(Math.max(saldoAberto, 0))}</p>
                 </div>
               </div>
+              <p className="mt-3 text-xs text-muted-foreground">Saldo aberto é saldo de classificação da análise, não saldo de caixa. Composição: glosa inicial − recurso − refaturamento − aceite. O pagamento da glosa acatada pode se sobrepor a recurso/aceite e não é subtraído novamente.</p>
             </div>
             {/* Barra de progresso da análise */}
             <div className="rounded-lg border bg-card p-3 flex flex-col items-start gap-3 md:flex-row md:items-center md:gap-4">
@@ -1032,6 +1044,15 @@ export default function RecursoGlosaDemonstrativo() {
           </div>
         );
       })()}
+
+      <div className="space-y-1 text-xs text-muted-foreground" data-cobertura-glosa-acatada>
+        <p>{GLOSA_ACATADA_COBERTURA}</p>
+        <p>O cabeçalho acompanha o recorte vigente de hospital, convênio, competências, datas e busca; a decisão operacional filtra a tabela, não os KPIs. O motivo interno restringe somente o detalhe.</p>
+        {glosaAcatadaResumo.disponivel && <p>{glosaAcatadaResumo.pagos} item(ns) com pagamento comprovado · {glosaAcatadaResumo.semComprovacao} sem comprovação · {glosaAcatadaResumo.ambiguos} com vínculo ambíguo · {glosaAcatadaResumo.invalidos} inválido(s).</p>}
+      </div>
+
+      {listaComErro && <p role="alert" className="text-sm text-destructive">Não foi possível carregar o recorte atual. Os pagamentos anteriores não são exibidos.</p>}
+      {(isLoading || listaAtualizando || listaPlaceholder) && <p role="status" className="text-sm text-muted-foreground">Atualizando o recorte; glosa acatada indisponível até confirmar os dados atuais.</p>}
 
       {/* Tabs de agrupamento */}
       <Tabs value={agrupamento} onValueChange={(v) => { if (!renderVigente()) return; setAgrupamento(v as any); resetarPorFiltro(); }}>
@@ -1062,15 +1083,16 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-right">Valor Glosa</th>
                       <th className="p-2 text-right">Vlr Recursado</th>
                       <th className="p-2 text-right">Vlr Aceita</th>
+                      <th className="p-2 text-right" title="Pagamento comprovado da glosa, separado do valor pago original">Glosa acatada</th>
                       <th className="p-2 text-left">Status da decisão</th>
                       <th className="p-2 text-left">Andamento operacional</th>
                     </tr>
                   </thead>
                   <tbody>
                     {isLoading ? (
-                      <tr><td colSpan={15} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
+                      <tr><td colSpan={16} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
                     ) : items.length === 0 ? (
-                      <tr><td colSpan={15} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
+                      <tr><td colSpan={16} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
                     ) : items.map((item: any) => (
                       <Fragment key={item.guia}>
                         <tr className="border-b hover:bg-muted/30 cursor-pointer" onClick={() => abrirDetalhe('guia', item.guia, expandedGuia !== item.guia)}>
@@ -1087,6 +1109,7 @@ export default function RecursoGlosaDemonstrativo() {
                           <td className="p-2 text-right text-red-600 font-medium">{formatCurrency(Number(item.valorGlosa))}</td>
                           <td className="p-2 text-right text-blue-600">{formatCurrency(Number(item.valorRecursado || 0))}</td>
                           <td className="p-2 text-right text-orange-600">{formatCurrency(Number(item.valorGlosaAceita || 0))}</td>
+                          {renderGlosaAcatadaGrupo(item)}
                           <td className="p-2" data-status-decisao="guia">{renderStatusDecisao(statusDecisaoAgrupada(item))}</td>
                           <td className="p-2">
                             <Badge variant={item.statusRecurso === 'Finalizado' ? 'default' : item.statusRecurso === 'Iniciado' ? 'secondary' : 'outline'} className="text-xs">
@@ -1096,7 +1119,7 @@ export default function RecursoGlosaDemonstrativo() {
                         </tr>
                         {expandedGuia === item.guia && (
                           <tr key={`${item.guia}-detail`}>
-                            <td colSpan={15} className="p-0">
+                            <td colSpan={16} className="p-0">
                               <div className="bg-muted/20 p-4 border-b">
                                 <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between mb-3">
                                   <span className="text-sm font-medium">Itens glosados da guia {item.guia} ({detalheGuiaAtual.length} itens)</span>
@@ -1134,13 +1157,14 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-right">Valor Faturado</th>
                       <th className="p-2 text-right">Valor Pago</th>
                       <th className="p-2 text-right">Valor Glosa</th>
+                      <th className="p-2 text-right" title="Pagamento comprovado da glosa, separado do valor pago original">Glosa acatada</th>
                     </tr>
                   </thead>
                   <tbody>
                     {isLoading ? (
-                      <tr><td colSpan={10} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
+                      <tr><td colSpan={11} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
                     ) : items.length === 0 ? (
-                      <tr><td colSpan={10} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
+                      <tr><td colSpan={11} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
                     ) : items.map((item: any) => (
                       <Fragment key={item.codigo}>
                         <tr className="border-b hover:bg-muted/30 cursor-pointer" onClick={() => abrirDetalhe('item', item.codigo, expandedItem !== item.codigo)}>
@@ -1154,10 +1178,11 @@ export default function RecursoGlosaDemonstrativo() {
                           <td className="p-2 text-right">{formatCurrency(Number(item.valorFaturado))}</td>
                           <td className="p-2 text-right">{formatCurrency(Number(item.valorPago))}</td>
                           <td className="p-2 text-right text-red-600 font-medium">{formatCurrency(Number(item.valorGlosa))}</td>
+                          {renderGlosaAcatadaGrupo(item)}
                         </tr>
                         {expandedItem === item.codigo && (
                           <tr key={`${item.codigo}-detail`}>
-                            <td colSpan={10} className="p-0">
+                            <td colSpan={11} className="p-0">
                               <div className="bg-muted/20 p-4 border-b">
                                 <div className="mb-3 flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
                                   <div>
@@ -1207,13 +1232,14 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-right">Valor Faturado</th>
                       <th className="p-2 text-right">Valor Pago</th>
                       <th className="p-2 text-right">Valor Glosa</th>
+                      <th className="p-2 text-right" title="Pagamento comprovado da glosa, separado do valor pago original">Glosa acatada</th>
                     </tr>
                   </thead>
                   <tbody>
                     {isLoading ? (
-                      <tr><td colSpan={9} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
+                      <tr><td colSpan={10} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
                     ) : items.length === 0 ? (
-                      <tr><td colSpan={9} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
+                      <tr><td colSpan={10} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
                     ) : items.map((item: any) => {
                       const motivoKey = item.codigoGlosa || 'SEM_CODIGO';
                       return (
@@ -1228,10 +1254,11 @@ export default function RecursoGlosaDemonstrativo() {
                             <td className="p-2 text-right">{formatCurrency(Number(item.valorFaturado))}</td>
                             <td className="p-2 text-right">{formatCurrency(Number(item.valorPago))}</td>
                             <td className="p-2 text-right text-red-600 font-medium">{formatCurrency(Number(item.valorGlosa))}</td>
+                            {renderGlosaAcatadaGrupo(item)}
                           </tr>
                           {expandedMotivo === motivoKey && (
                             <tr key={`${motivoKey}-detail`}>
-                              <td colSpan={9} className="p-0">
+                              <td colSpan={10} className="p-0">
                                 <div className="bg-muted/20 p-4 border-b">
                                   <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between mb-3">
                                     <span className="text-sm font-medium">Itens com motivo {item.codigoGlosa === 'SEM_CODIGO' ? 'Sem código' : item.codigoGlosa} ({detalheMotivoAtual.length} ocorrências)</span>
@@ -1271,7 +1298,7 @@ export default function RecursoGlosaDemonstrativo() {
         abaInicial={dossieAbaInicial}
       />}
 
-      <Dialog open={aceiteAutoModalOpen} onOpenChange={(open) => { if (!colocarEmAceiteAutomaticoMutation.isPending) setAceiteAutoModalOpen(open); }}>
+      <Dialog open={aceiteAutoModalOpen && !detalheAtivoInformativo} onOpenChange={(open) => { if (open && !podeAgirNoDetalhe()) return; if (!colocarEmAceiteAutomaticoMutation.isPending) setAceiteAutoModalOpen(open); }}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -1369,10 +1396,26 @@ export default function RecursoGlosaDemonstrativo() {
     </div>
   );
 
+  function renderGlosaAcatadaCabecalho() {
+    return <div className="rounded-md border border-green-200 bg-green-50 p-2 text-center dark:border-green-800 dark:bg-green-950/30" data-glosa-acatada-kpi>
+      <p className="mb-1 text-xs font-bold text-green-800 dark:text-green-300">Glosa acatada</p>
+      <p className="text-[10px] text-green-700 dark:text-green-300">Paga pelo convênio</p>
+      <p className="text-sm font-bold text-green-700 dark:text-green-300" data-glosa-acatada-valor>{glosaAcatadaResumo.valor}</p>
+    </div>;
+  }
+
+  function renderGlosaAcatadaGrupo(item: unknown) {
+    const pagamento = grupoGlosaAcatadaExibicao(item);
+    return <td className="p-2 text-right text-green-700" data-glosa-acatada-grupo>
+      <span>{pagamento.valor}</span>
+      {pagamento.disponivel && <span className="block text-[10px] text-muted-foreground">{pagamento.quantidade} item(ns) pago(s)</span>}
+    </td>;
+  }
+
   function renderStatusDecisao(status: StatusDecisaoExibicao) {
     return <div className="space-y-1">
       <Badge variant="outline" className={`text-xs ${status.tipo === 'recursar' ? 'border-blue-300 bg-blue-50 text-blue-800' : status.tipo === 'aceitar' ? 'border-orange-300 bg-orange-50 text-orange-800' : status.tipo === 'mistas-parciais' ? 'border-amber-300 bg-amber-50 text-amber-800' : 'text-muted-foreground'}`}>
-        {status.rotulo}
+        {status.tipo === 'aceitar' ? 'Não recorrer (Não)' : status.rotulo}
       </Badge>
       {status.resumo && <p className="text-[10px] text-muted-foreground">{status.resumo}</p>}
     </div>;
@@ -1469,6 +1512,7 @@ export default function RecursoGlosaDemonstrativo() {
 
     return (
       <div className="flex flex-wrap gap-2">
+        {detalheAtivoInformativo && <p role="status" className="w-full text-xs text-amber-700">{avisoDetalheInformativo}</p>}
         <Button size="sm" variant="outline" onClick={() => handleGerarIA(idsNaoAceitos)} disabled={bloqueadas || idsNaoAceitos.length === 0 || mutacaoEmCurso}>
           <Sparkles className="h-3 w-3 mr-1" /> Gerar IA ({idsNaoAceitos.length} filtradas)
         </Button>
@@ -1578,7 +1622,7 @@ export default function RecursoGlosaDemonstrativo() {
     if (comErro) return <p role="alert" className="text-sm text-destructive">Não foi possível carregar os detalhes deste item.</p>;
     if (!data || data.length === 0) return <p className="text-sm text-muted-foreground">Nenhum item encontrado</p>;
     const idsVisiveis = idsRecebimentosVisiveis(data);
-    const totalMarcados = idsVisiveis.filter((id) => selectedDetalheIds.has(id)).length;
+    const totalMarcados = detalheAtivoInformativo ? 0 : idsVisiveis.filter((id) => selectedDetalheIds.has(id)).length;
     const todosMarcados = idsVisiveis.length > 0 && totalMarcados === idsVisiveis.length;
     const algunsMarcados = totalMarcados > 0 && !todosMarcados;
     const checkboxDesabilitado = operacaoBloqueada || acoesBloqueadas;
@@ -1610,6 +1654,7 @@ export default function RecursoGlosaDemonstrativo() {
               <th className="p-2 text-right">Faturado</th>
               <th className="p-2 text-right">Pago</th>
               <th className="p-2 text-right">Glosa</th>
+              <th className="p-2 text-right" title="Pagamento comprovado da glosa pelo convênio">Glosa acatada<span className="block text-[10px] font-normal">Paga pelo convênio</span></th>
               <th className="p-2 text-right" title="Valor total da tabela vigente na data histórica de execução">Contratado</th>
               <th className="p-2 text-left">Contrato</th>
               <th className="p-2 text-left">Cód. Glosa</th>
@@ -1623,7 +1668,8 @@ export default function RecursoGlosaDemonstrativo() {
           <tbody>
             {data.map((row: any, index: number) => {
               const exibicao = aceiteValorRecursoExibicao(row);
-              const selecionado = selectedDetalheIds.has(row.id);
+              const pagamento = detalheGlosaAcatadaExibicao(row);
+              const selecionado = !detalheAtivoInformativo && selectedDetalheIds.has(row.id);
               const isAceiteAuto = Boolean(row.glosaAceitaPor && (row.glosaAceitaPor.includes('Aceite Auto') || row.glosaAceitaPor.includes('(Auto:')));
               return (
               <tr key={`${row.id}:${index}`} className={`border-b hover:bg-muted/20 ${selecionado ? 'bg-blue-50/50 dark:bg-blue-950/20' : ''}`} data-detalhe-id={row.id}>
@@ -1647,13 +1693,18 @@ export default function RecursoGlosaDemonstrativo() {
                 <td className="p-2 text-right">{formatCurrency(row.valorFaturado)}</td>
                 <td className="p-2 text-right">{formatCurrency(row.valorPago)}</td>
                 <td className="p-2 text-right text-red-600">{formatCurrency(row.valorGlosa)}</td>
+                <td className="p-2 text-right" data-glosa-acatada-detalhe>
+                  <span className={pagamento.paga ? 'font-semibold text-green-700' : 'text-muted-foreground'}>{pagamento.valor}</span>
+                  {pagamento.paga && <Badge variant="outline" className="mt-1 border-green-300 bg-green-50 text-green-800" data-glosa-acatada-badge>Glosa acatada</Badge>}
+                  <p className="mt-1 text-[10px] text-muted-foreground">{pagamento.observacao}</p>
+                </td>
                 {renderCelulasContrato(row, acoesBloqueadas)}
                 <td className="p-2 font-mono" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.textoFormatado || ""}>{row.codigoGlosa || '-'}</td>
                 <td className="p-2 max-w-[180px] truncate" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa || ""}>{resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa}</td>
                 <td className="p-2 text-right" data-valor-recurso-exibicao>
                   {exibicao.aceita ? (
                     <span className="text-muted-foreground">{formatCurrency(exibicao.valorRecurso)}</span>
-                  ) : !podeAgirNoDetalhe() ? (
+                  ) : !acoesVigentesPermitidas.current ? (
                     <span>{formatCurrency(row.valorRecurso)}</span>
                   ) : editingValorRecurso?.id === row.id ? (
                     <div className="flex items-center gap-1">
@@ -1676,7 +1727,7 @@ export default function RecursoGlosaDemonstrativo() {
                   {exibicao.aceita ? (
                     <div className="flex flex-col items-center gap-1">
                       <Badge variant="destructive" className="text-xs">
-                        <Ban className="h-3 w-3 mr-1" /> Aceita
+                        <Ban className="h-3 w-3 mr-1" /> Não recorrer
                       </Badge>
                       {!exibicao.aceiteDecisao && exibicao.aceiteOperacional && row.glosaAceitaPor ? (
                         <div className="text-[10px] text-muted-foreground flex items-center justify-center gap-1 max-w-[160px]" title={row.glosaAceitaPor}>
@@ -1691,7 +1742,7 @@ export default function RecursoGlosaDemonstrativo() {
                       ) : exibicao.origem ? (
                         <p className="text-[10px] text-muted-foreground">{exibicao.origem}</p>
                       ) : null}
-                      {podeAgirNoDetalhe() && (
+                      {acoesVigentesPermitidas.current && (
                         <Button
                           size="sm"
                           variant="outline"
@@ -1713,7 +1764,7 @@ export default function RecursoGlosaDemonstrativo() {
                         </Button>
                       )}
                     </div>
-                  ) : !podeAgirNoDetalhe() ? (
+                  ) : !acoesVigentesPermitidas.current ? (
                     <span>Não marcado</span>
                   ) : (
                     <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={(e) => { e.stopPropagation(); if (!podeAgirNoDetalhe()) return; marcarGlosaAceitaMutation.mutate({ recebimentoId: row.id, aceita: true, fonte: row.fonte, estabelecimentoId, guia: expandedGuia || row.guia }); }}>
@@ -1734,7 +1785,7 @@ export default function RecursoGlosaDemonstrativo() {
                   </>}
                 </td>
                 <td className="p-2">
-                  {!podeAgirNoDetalhe() ? (
+                  {!acoesVigentesPermitidas.current ? (
                     <span className="whitespace-pre-wrap">{row.justificativa || 'Sem justificativa de recurso'}</span>
                   ) : editingJustificativa?.id === row.id ? (
                     <div className="flex items-center gap-1">

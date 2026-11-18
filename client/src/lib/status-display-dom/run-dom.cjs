@@ -41,7 +41,7 @@ fs.mkdirSync(OUT, { recursive: true });
     const snap = () => page.evaluate(() => window.statusDisplay.snapshot());
     const fresh = path => api('fresh', path);
     const expand = async guia => { await page.evaluate(g => {
-      const n = [...document.querySelectorAll('tbody tr')].find(n => n.children.length === 15 && n.children[1].textContent === g);
+      const n = [...document.querySelectorAll('tbody tr')].find(n => n.children.length === 16 && n.children[1].textContent === g);
       if (!n) throw new Error(`Guia ausente ${g}`); n.click();
     }, guia); await pause(); };
     const click = async text => { await page.evaluate(t => {
@@ -63,7 +63,7 @@ fs.mkdirSync(OUT, { recursive: true });
       const q = s.queries.find(q => q.name.endsWith('itensGlosadosDemonstrativo'));
       return [s.groups.length === 6 && q.input.decisaoAnalise === 'recursar' &&
         by('GUIA-SIM').decision === 'A recursar (Sim)' && by('GUIA-SIM').operational === 'Pendente' &&
-        by('GUIA-NAO').decision === 'Glosa aceita (Não)' && by('GUIA-NAO').operational === 'Iniciado' &&
+        by('GUIA-NAO').decision === 'Não recorrer (Não)' && by('GUIA-NAO').operational === 'Iniciado' &&
         by('GUIA-MISTA').decision.includes('Decisões mistas/parciais') && by('GUIA-MISTA').decision.includes('Sim: 1 · Não: 1 · Sem decisão: 1') && by('GUIA-MISTA').operational === 'Finalizado' &&
         by('GUIA-PARCIAL').decision.includes('Decisões mistas/parciais') && by('GUIA-PARCIAL').decision.includes('Não: 0') &&
         by('GUIA-SEM').decision === 'Sem decisão Sim/Não registrada' &&
@@ -74,7 +74,7 @@ fs.mkdirSync(OUT, { recursive: true });
       await expand('GUIA-SIM'); const s = await snap();
       return [s.decisions.length === 2 && s.decisions.every(d => d.badge === 'A recursar (Sim)') &&
         // b0892f0 unificou selo Aceita com origem em data-aceite-origem; divergência operacional continua visível.
-        s.visual.find(v => v.id === 801)?.badge === 'Aceita' && s.visual.find(v => v.id === 801)?.origin === 'Aceite operacional' && s.text.includes('Não marcado') && s.text.includes('Aceite Auto FICTÍCIO') &&
+        s.visual.find(v => v.id === 801)?.badge === 'Não recorrer' && s.visual.find(v => v.id === 801)?.origin === 'Aceite operacional' && s.text.includes('Não marcado') && s.text.includes('Aceite Auto FICTÍCIO') &&
         s.text.includes('JUSTIFICATIVA FICTÍCIA PRESERVADA') && s.text.includes('podem divergir') && noWrites(s), s];
     });
     await test('click_decision_and_open_details_zero_mutations', async () => {
@@ -87,8 +87,8 @@ fs.mkdirSync(OUT, { recursive: true });
       await fresh(aceitarURL); await expand('GUIA-NAO'); const s = await snap();
       const v = s.visual.find(r => r.id === 803);
       // Adaptação intencional da apresentação Não: o raw continua flag=false / valor=75.
-      return [s.decisions.length === 1 && s.decisions[0].badge === 'Glosa aceita (Não)' &&
-        v.badge === 'Aceita' && v.origin === 'Decisão da análise (Não)' && v.value === 'R$ 0,00' && !v.badgeClickable &&
+      return [s.decisions.length === 1 && s.decisions[0].badge === 'Não recorrer (Não)' &&
+        v.badge === 'Não recorrer' && v.origin === 'Decisão da análise (Não)' && v.value === 'R$ 0,00' && !v.badgeClickable &&
         s.text.includes('MOTIVO NÃO FICTÍCIO') && s.text.includes('JUSTIFICATIVA FICTÍCIA PRESERVADA') &&
         s.text.includes('R$ 75,00') && s.groups.find(g => g.guia === 'GUIA-SIM').decision === 'A recursar (Sim)' && noWrites(s), s];
     });
@@ -97,7 +97,7 @@ fs.mkdirSync(OUT, { recursive: true });
       await expand('GUIA-PARCIAL'); const partial = await snap();
       await expand('GUIA-SEM'); const empty = await snap();
       await expand('GUIA-INDISPONIVEL'); const missing = await snap();
-      return [mixed.decisions.map(d => d.badge).join('|') === 'A recursar (Sim)|Glosa aceita (Não)|Sem decisão Sim/Não registrada' &&
+      return [mixed.decisions.map(d => d.badge).join('|') === 'A recursar (Sim)|Não recorrer (Não)|Sem decisão Sim/Não registrada' &&
         partial.decisions.map(d => d.badge).join('|') === 'A recursar (Sim)|Sem decisão Sim/Não registrada' &&
         empty.decisions.length === 2 && empty.decisions.every(d => d.badge === 'Sem decisão Sim/Não registrada' && !d.text.includes('Orientação da análise:')) &&
         missing.decisions[0].badge === 'Sem decisão Sim/Não registrada' && noWrites(missing), { mixed, partial, empty, missing }];
@@ -112,7 +112,7 @@ fs.mkdirSync(OUT, { recursive: true });
     for (const tab of ['Por Item', 'Por Motivo']) await test(`details_badges_${tab.replaceAll(' ', '_')}`, async () => {
       await fresh(recursarURL); await click(tab);
       await page.evaluate(() => document.querySelector('[role=tabpanel][data-state=active] tbody tr').click()); await pause(); const s = await snap();
-      return [s.decisions.length === 11 && s.decisions.some(d => d.badge === 'A recursar (Sim)') && s.decisions.some(d => d.badge === 'Glosa aceita (Não)') &&
+      return [s.decisions.length === 11 && s.decisions.some(d => d.badge === 'A recursar (Sim)') && s.decisions.some(d => d.badge === 'Não recorrer (Não)') &&
         s.decisions.some(d => d.badge === 'Sem decisão Sim/Não registrada') && s.text.includes('Aceite / decisão') && s.text.includes('Decisão não muda a flag operacional') && noWrites(s), s];
     });
     await test('hospital_switch_late_details_no_leak', async () => {
@@ -122,7 +122,7 @@ fs.mkdirSync(OUT, { recursive: true });
       return [before.pending === 1 && before.text.includes('Carregando detalhes') && before.instance === after.instance &&
         q.input.estabelecimentoId === 202 && !q.input.convenioId && !q.input.decisaoAnalise &&
         after.commits.length > 0 && after.commits.every(c => !c.text.includes('ITEM FICTÍCIO SIM') && !c.text.includes('GUIA-SIM')) &&
-        !after.text.includes('ITEM FICTÍCIO SIM') && newDetail.decisions[0].badge === 'Glosa aceita (Não)' && newDetail.text.includes('ITEM FICTÍCIO NOVO ESCOPO') && noWrites(newDetail), { before, after, newDetail }];
+        !after.text.includes('ITEM FICTÍCIO SIM') && newDetail.decisions[0].badge === 'Não recorrer (Não)' && newDetail.text.includes('ITEM FICTÍCIO NOVO ESCOPO') && noWrites(newDetail), { before, after, newDetail }];
     });
     await test('same_hospital_scope_switch_late_details_no_leak', async () => {
       await fresh(recursarURL); await api('delay'); await expand('GUIA-SIM'); const before = await snap(); await api('observe');
@@ -130,18 +130,18 @@ fs.mkdirSync(OUT, { recursive: true });
       await api('resolveLate'); const after = await snap(); await expand('GUIA-NOVO-HOSPITAL'); const detail = await snap();
       const q = after.queries.filter(q => q.name.endsWith('itensGlosadosDemonstrativo')).at(-1);
       return [before.pending === 1 && before.instance === after.instance && q.input.estabelecimentoId === 101 && q.input.convenioId === 22 && q.input.decisaoAnalise === 'aceitar' &&
-        after.commits.every(c => !c.text.includes('ITEM FICTÍCIO SIM')) && !detail.text.includes('ITEM FICTÍCIO SIM') && detail.decisions[0].badge === 'Glosa aceita (Não)' && noWrites(detail), { before, after, detail }];
+        after.commits.every(c => !c.text.includes('ITEM FICTÍCIO SIM')) && !detail.text.includes('ITEM FICTÍCIO SIM') && detail.decisions[0].badge === 'Não recorrer (Não)' && noWrites(detail), { before, after, detail }];
     });
     await test('totals_and_raw_flags_preserved', async () => {
       await fresh(); const s = await snap(); await expand('GUIA-NAO'); const detail = await snap();
       return [s.raw === baseline.raw && detail.raw === baseline.raw && JSON.stringify(s.kpis) === JSON.stringify(baseline.kpis) &&
         JSON.stringify(s.groups.map(g => g.money)) === JSON.stringify(baseline.groups.map(g => g.money)) &&
-        s.kpis.join('|') === 'Glosa Inicial\nR$ 800,00|Recurso\nR$ 250,00|Refaturamento\nR$ 0,00|Aceite\nR$ 120,00|Não trabalhado\nR$ 430,00|Rec. Recebido\nR$ 0,00|Saldo aberto\nR$ 430,00' &&
+        s.kpis.join('|') === 'Glosa Inicial\nR$ 800,00|Recurso\nR$ 250,00|Refaturamento\nR$ 0,00|Aceite\nR$ 120,00|Não trabalhado\nR$ 430,00|Glosa acatada\nPaga pelo convênio\nIndisponível|Saldo aberto\nR$ 430,00' &&
         s.groups.every(g => g.money.join('|') === 'R$ 240,00|R$ 40,00|R$ 200,00|R$ 75,00|R$ 25,00') && noWrites(detail), { before: baseline, after: detail }];
     });
     const visualExpected = s => {
       const by = id => s.visual.find(r => r.id === id);
-      const decision = v => v?.value === 'R$ 0,00' && v.badge === 'Aceita' && v.destructive && v.origin === 'Decisão da análise (Não)' &&
+      const decision = v => v?.value === 'R$ 0,00' && v.badge === 'Não recorrer' && v.destructive && v.origin === 'Decisão da análise (Não)' &&
         !v.valueEditor && !v.valueClickable && !v.badgeClickable && v.badgeTabIndex === null && !v.acceptButton && !v.acceptText.includes('OPERADOR');
       return s.visual.length === 6 && decision(by(901)) && decision(by(906)) &&
         by(902).value === 'R$ 80,00' && !by(902).badge && by(902).origin === null &&

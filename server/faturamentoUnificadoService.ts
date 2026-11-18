@@ -11,6 +11,11 @@ import { glosasAceiteAutomatico } from "../drizzle/schema";
 import { buscarPrecosPorItens, dataReferenciaUnica } from "./contratosPrecoAplicavel";
 import { enriquecerCobrancaContratualPorItem } from "./faturamentoDossieIssue182";
 import { enriquecerGlosaContratualDemonstrativo } from "./glosaContratualDemonstrativo";
+import {
+  sqlGlosaAcatadaDemonstrativo, SQL_GLOSA_ACATADA_AGRUPADA, SQL_GLOSA_ACATADA_RESUMO,
+  camposGlosaAcatada, camposGlosaAcatadaAgrupada, linhasGlosaAcatada, resumoGlosaAcatada,
+  GLOSA_ACATADA_SINTETICA, MOTIVOS_GLOSA_ACATADA_1A1_SQL,
+} from "./glosaAcatadaDemonstrativo";
 import { CODIGO_GLOSA_DEMONSTRATIVO_SQL } from "./recursoGlosaDemonstrativoCodigoSql";
 import { registrarGlosaManualSegura, type RegistrarGlosaManualInput, type RegistrarGlosaManualResult } from "./glosaManualService";
 import {
@@ -5161,6 +5166,7 @@ export async function itensGlosadosDemonstrativo(params: {
   }
 
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
+  const acatamento = sqlGlosaAcatadaDemonstrativo();
 
   // Subquery unificada - agora usa apenas tabela demonstrativo
   const montarSubquery = (whereClause: string) => `(
@@ -5174,6 +5180,7 @@ export async function itensGlosadosDemonstrativo(params: {
       d.convenio_id as convenioId, c.nome as convenio,
       COALESCE(d.valor_pago, 0) as valorPago,
       COALESCE(d.valor_glosa, 0) as valorGlosa,
+      ${acatamento.colunas},
       COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0) as valorFaturado,
       ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
       d.classificacao_glosa as classificacaoGlosa,
@@ -5197,6 +5204,7 @@ export async function itensGlosadosDemonstrativo(params: {
       AND rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item
       AND rg_d.estabelecimentoId = d.estabelecimentoId AND rg_d.convenioId = d.convenio_id
       AND rg_d.status <> 'cancelado'
+    ${acatamento.join}
     ${whereClause}
   )`;
   const unionSubquery = montarSubquery(whereDemo + filtroApresentacao);
@@ -5221,6 +5229,7 @@ export async function itensGlosadosDemonstrativo(params: {
         SUM(u.valorFaturado) as valorFaturado,
         SUM(u.valorPago) as valorPago,
         SUM(u.valorGlosa) as valorGlosa,
+        ${SQL_GLOSA_ACATADA_AGRUPADA},
         SUM(CASE WHEN u.decisaoStatus = 'recursar' THEN COALESCE(u.valorRecurso, 0) ELSE 0 END) as valorRecursado,
         SUM(CASE WHEN u.glosaAceita = 1 THEN COALESCE(u.valorGlosa, 0) ELSE 0 END) as valorGlosaAceita,
         CASE
@@ -5248,6 +5257,7 @@ export async function itensGlosadosDemonstrativo(params: {
         SUM(u.valorFaturado) as valorFaturado,
         SUM(u.valorPago) as valorPago,
         SUM(u.valorGlosa) as valorGlosa,
+        ${SQL_GLOSA_ACATADA_AGRUPADA},
         NULL as justificativasPreenchidas
       FROM ${unionSubquery} u
       GROUP BY u.codigo
@@ -5269,9 +5279,10 @@ export async function itensGlosadosDemonstrativo(params: {
         SUM(u.valorFaturado) as valorFaturado,
         SUM(u.valorPago) as valorPago,
         SUM(u.valorGlosa) as valorGlosa,
+        ${SQL_GLOSA_ACATADA_AGRUPADA},
         NULL as justificativasPreenchidas
       FROM ${unionSubquery} u
-      LEFT JOIN motivosGlosa mg ON mg.codigo = u.codigoGlosa
+      LEFT JOIN ${MOTIVOS_GLOSA_ACATADA_1A1_SQL} mg ON mg.codigo = u.codigoGlosa
       GROUP BY COALESCE(u.codigoGlosa, 'SEM_CODIGO')
       ORDER BY COUNT(*) DESC
       LIMIT ${pageSize} OFFSET ${offset}
@@ -5287,6 +5298,7 @@ export async function itensGlosadosDemonstrativo(params: {
       SUM(u.valorFaturado) as totalValorFaturado,
       SUM(u.valorPago) as totalValorPago,
       SUM(u.valorGlosa) as totalValorGlosa,
+      ${SQL_GLOSA_ACATADA_RESUMO},
       SUM(CASE WHEN u.decisaoStatus = 'recursar' THEN COALESCE(u.valorRecurso, u.valorGlosa, 0) ELSE 0 END) as totalValorRecurso,
       SUM(CASE WHEN u.glosaAceita = 1 THEN COALESCE(u.valorGlosa, 0) ELSE 0 END) as totalValorAceite,
       SUM(CASE WHEN u.decisaoStatus = 'pendente' THEN COALESCE(u.valorGlosa, 0) ELSE 0 END) as totalValorNaoTrabalhado,
@@ -5299,13 +5311,15 @@ export async function itensGlosadosDemonstrativo(params: {
     db.execute(sql.raw(countQuery)),
     db.execute(sql.raw(resumoQuery)),
   ]);
+  const acatamentoResumo = resumoGlosaAcatada(resumoResult);
+  const acatamentoItems: any[] = linhasGlosaAcatada(items).map(r => ({ ...r, ...camposGlosaAcatadaAgrupada(r) }));
   const total = (countResult as any[])[0]?.total || 0;
   const resumoRow = (resumoResult as any[])[0] || {};
   const totalItens = Number(resumoRow.totalItens || 0);
   const totalItensAnalisados = Number(resumoRow.totalItensAnalisados || 0);
   const percentualAnalise = totalItens > 0 ? Math.round((totalItensAnalisados / totalItens) * 10000) / 100 : 0;
   return {
-    items: items as any[],
+    items: acatamentoItems,
     total: Number(total),
     page,
     pageSize,
@@ -5321,6 +5335,7 @@ export async function itensGlosadosDemonstrativo(params: {
       totalValorNaoTrabalhado: Number(resumoRow.totalValorNaoTrabalhado || 0),
       totalItensAnalisados,
       percentualAnalise,
+      ...acatamentoResumo,
     },
   };
 }
@@ -5347,6 +5362,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   const { guia } = params;
 
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
+  const acatamento = sqlGlosaAcatadaDemonstrativo();
 
   // Query from demonstrativo table only
   const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.numero_guia = '${guia.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}${filtroApresentacao}`;
@@ -5369,6 +5385,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
         COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0) as valorFaturado,
         COALESCE(d.valor_pago, 0) as valorPago,
         COALESCE(d.valor_glosa, 0) as valorGlosa,
+        ${acatamento.colunas},
         ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
         COALESCE(mg.descricao, mg2.descricao, CASE WHEN d.erro_tiss IS NOT NULL AND d.erro_tiss != '' THEN SUBSTRING_INDEX(d.erro_tiss, '-', -1) ELSE 'Não informado' END) as motivoGlosa,
         d.justificativa_recurso as justificativa,
@@ -5383,14 +5400,16 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
         d.recurso_id as recursoId
       FROM demonstrativo d
       LEFT JOIN convenios c ON c.id = d.convenio_id
-      LEFT JOIN motivosGlosa mg ON mg.codigo = d.codigo_glosa
-      LEFT JOIN motivosGlosa mg2 ON mg2.codigo = CASE WHEN d.codigo_glosa IS NULL AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
+      LEFT JOIN ${MOTIVOS_GLOSA_ACATADA_1A1_SQL} mg ON mg.codigo = d.codigo_glosa
+      LEFT JOIN ${MOTIVOS_GLOSA_ACATADA_1A1_SQL} mg2 ON mg2.codigo = CASE WHEN d.codigo_glosa IS NULL AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
+      ${acatamento.join}
       ${whereDemo}
     ) unified
     ORDER BY guia, dataExecucao
   `));
 
-  const auditadas = await enriquecerGlosaContratualDemonstrativo(db, recorte.estabelecimentoId, rows as any[]);
+  const comprovadas: any[] = linhasGlosaAcatada(rows).map(r => ({ ...r, ...camposGlosaAcatada(r) }));
+  const auditadas = await enriquecerGlosaContratualDemonstrativo(db, recorte.estabelecimentoId, comprovadas);
   const results = auditadas.map((r: any) => ({
     ...r,
     convenioId: r.convenioId != null ? Number(r.convenioId) : null,
@@ -5411,7 +5430,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
     const guiaEscaped = guia.replace(/'/g, "''");
     const [envioRows] = await db.execute(sql.raw(`
       SELECT 
-        ${results[0]?.id || 'ft.id'} as id, 'demo' as fonte,
+        ft.id as id, 'envio-informativo' as fonte,
         ft.numero_guia_prestador as guia,
         ${results[0]?.convenioId ?? 'NULL'} as convenioId,
         ${results[0]?.convenioNome ? `'${String(results[0].convenioNome).replace(/'/g, "''")}'` : 'NULL'} as convenioNome,
@@ -5445,9 +5464,12 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
 
     if ((envioRows as any[]).length > 0) {
       // Sem comparativo por item: a PK de resumo não identifica cada linha do envio.
-      // Retornar os itens do envio com o motivo de glosa da guia
+      // Identidade do XML apenas para apresentação; decisões pertencem ao resumo.
       return (envioRows as any[]).map((r: any) => ({
         ...r,
+        ...GLOSA_ACATADA_SINTETICA,
+        fonte: 'envio-informativo',
+        somenteLeitura: true,
         id: Number(r.id),
         convenioId: r.convenioId != null ? Number(r.convenioId) : null,
         valorFaturado: Number(r.valorFaturado),
@@ -5483,6 +5505,7 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
   if (!db) throw new Error("Database não disponível");
   const { item: codigo } = params;
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
+  const acatamento = sqlGlosaAcatadaDemonstrativo();
 
   const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.codigo_item = '${codigo.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}${filtroApresentacao}`;
 
@@ -5504,6 +5527,7 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
         COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0) as valorFaturado,
         COALESCE(d.valor_pago, 0) as valorPago,
         COALESCE(d.valor_glosa, 0) as valorGlosa,
+        ${acatamento.colunas},
         ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
         COALESCE(mg.descricao, mg2.descricao, CASE WHEN d.erro_tiss IS NOT NULL AND d.erro_tiss != '' THEN SUBSTRING_INDEX(d.erro_tiss, '-', -1) ELSE 'Não informado' END) as motivoGlosa,
         d.justificativa_recurso as justificativa,
@@ -5518,13 +5542,15 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
         d.recurso_id as recursoId
       FROM demonstrativo d
       LEFT JOIN convenios c ON c.id = d.convenio_id
-      LEFT JOIN motivosGlosa mg ON mg.codigo = d.codigo_glosa
-      LEFT JOIN motivosGlosa mg2 ON mg2.codigo = CASE WHEN d.codigo_glosa IS NULL AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
+      LEFT JOIN ${MOTIVOS_GLOSA_ACATADA_1A1_SQL} mg ON mg.codigo = d.codigo_glosa
+      LEFT JOIN ${MOTIVOS_GLOSA_ACATADA_1A1_SQL} mg2 ON mg2.codigo = CASE WHEN d.codigo_glosa IS NULL AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
+      ${acatamento.join}
       ${whereDemo}
     ) unified
     ORDER BY guia, dataExecucao
   `));
-  const auditadas = await enriquecerGlosaContratualDemonstrativo(db, recorte.estabelecimentoId, rows as any[]);
+  const comprovadas: any[] = linhasGlosaAcatada(rows).map(r => ({ ...r, ...camposGlosaAcatada(r) }));
+  const auditadas = await enriquecerGlosaContratualDemonstrativo(db, recorte.estabelecimentoId, comprovadas);
   return auditadas.map((r: any) => ({
     ...r,
     convenioId: r.convenioId != null ? Number(r.convenioId) : null,
@@ -5557,6 +5583,7 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
   if (!db) throw new Error("Database não disponível");
   const { codigoGlosa } = params;
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
+  const acatamento = sqlGlosaAcatadaDemonstrativo();
 
   const codigoGlosaExpr = CODIGO_GLOSA_DEMONSTRATIVO_SQL('d');
   const codigoFilterDemo = codigoGlosa === 'SEM_CODIGO' ? `AND ${codigoGlosaExpr} IS NULL` : `AND ${codigoGlosaExpr} = '${codigoGlosa.replace(/'/g, "''")}'`;
@@ -5580,6 +5607,7 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
         COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0) as valorFaturado,
         COALESCE(d.valor_pago, 0) as valorPago,
         COALESCE(d.valor_glosa, 0) as valorGlosa,
+        ${acatamento.colunas},
         ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
         COALESCE(mg.descricao, mg2.descricao, CASE WHEN d.erro_tiss IS NOT NULL AND d.erro_tiss != '' THEN SUBSTRING_INDEX(d.erro_tiss, '-', -1) ELSE 'Não informado' END) as motivoGlosa,
         d.justificativa_recurso as justificativa,
@@ -5594,13 +5622,15 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
         d.recurso_id as recursoId
       FROM demonstrativo d
       LEFT JOIN convenios c ON c.id = d.convenio_id
-      LEFT JOIN motivosGlosa mg ON mg.codigo = d.codigo_glosa
-      LEFT JOIN motivosGlosa mg2 ON mg2.codigo = CASE WHEN d.codigo_glosa IS NULL AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
+      LEFT JOIN ${MOTIVOS_GLOSA_ACATADA_1A1_SQL} mg ON mg.codigo = d.codigo_glosa
+      LEFT JOIN ${MOTIVOS_GLOSA_ACATADA_1A1_SQL} mg2 ON mg2.codigo = CASE WHEN d.codigo_glosa IS NULL AND d.erro_tiss REGEXP '^[0-9]+' THEN CAST(REGEXP_SUBSTR(d.erro_tiss, '^[0-9]+') AS CHAR) ELSE NULL END
+      ${acatamento.join}
       ${whereDemo}
     ) unified
     ORDER BY guia, dataExecucao
   `));
-  const auditadas = await enriquecerGlosaContratualDemonstrativo(db, recorte.estabelecimentoId, rows as any[]);
+  const comprovadas: any[] = linhasGlosaAcatada(rows).map(r => ({ ...r, ...camposGlosaAcatada(r) }));
+  const auditadas = await enriquecerGlosaContratualDemonstrativo(db, recorte.estabelecimentoId, comprovadas);
   return auditadas.map((r: any) => ({
     ...r,
     convenioId: r.convenioId != null ? Number(r.convenioId) : null,

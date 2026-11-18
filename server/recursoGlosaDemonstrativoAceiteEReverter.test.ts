@@ -282,11 +282,17 @@ describe("Recurso Glosa Demonstrativo - Reverter Aceite, Cabeçalho Vlr Aceita e
             totalValorAceite: 9300,
             totalValorNaoTrabalhado: 700,
             totalItensAnalisados: 1,
+            totalValorGlosaAcatada: "0.00",
+            totalItensGlosaAcatada: 0,
+            totalItensAcatamentoSemComprovacao: 2,
+            totalItensAcatamentoAmbiguo: 0,
+            totalItensAcatamentoInvalido: 0,
           }]];
         }
         if (s.includes("GROUP BY u.guia")) {
           return [[{
             guia: "273757970",
+            itensGlosados: 2,
             qtdDecisaoRecursar: 0,
             qtdDecisaoAceitar: 1,
             qtdSemDecisao: 1,
@@ -294,6 +300,8 @@ describe("Recurso Glosa Demonstrativo - Reverter Aceite, Cabeçalho Vlr Aceita e
             valorRecursado: 700,
             valorGlosaAceita: 9300,
             statusRecurso: "Iniciado",
+            glosaAcatadaValor: "0.00",
+            qtdGlosasAcatadas: 0,
           }]];
         }
         return [[]];
@@ -335,6 +343,8 @@ describe("Recurso Glosa Demonstrativo - Reverter Aceite, Cabeçalho Vlr Aceita e
           glosaAceitaPor: null,
           recursoStatus: "sem_recurso",
           dataExecucao: "2026-01-10",
+          glosaAcatadaValor: "0.00",
+          glosaAcatadaSituacao: "sem_comprovacao",
         },
       ]]);
 

@@ -96,7 +96,27 @@ describe("recursoGlosaDemonstrativoFiltros", () => {
 describe("consultas do demonstrativo com filtros múltiplos", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockExecute.mockResolvedValue([[]]);
+    mockExecute.mockImplementation(async (query: unknown) => {
+      const text = sqlText(query);
+      if (text.includes("as totalItens,")) return [[{
+        totalItens: 0,
+        totalGuias: 0,
+        totalValorFaturado: 0,
+        totalValorPago: 0,
+        totalValorGlosa: 0,
+        totalValorRecurso: 0,
+        totalValorAceite: 0,
+        totalValorNaoTrabalhado: 0,
+        totalItensAnalisados: 0,
+        totalValorGlosaAcatada: "0.00",
+        totalItensGlosaAcatada: 0,
+        totalItensAcatamentoSemComprovacao: 0,
+        totalItensAcatamentoAmbiguo: 0,
+        totalItensAcatamentoInvalido: 0,
+      }]];
+      if (text.includes("SELECT COUNT(DISTINCT")) return [[{ total: 0 }]];
+      return [[]];
+    });
   });
 
   it("aplica competências OR, datas OR e dimensões AND na lista, sem voltar a unir recebimentos_excel", async () => {
@@ -144,6 +164,8 @@ describe("consultas do demonstrativo com filtros múltiplos", () => {
       valorGlosa: "10",
       valorRecurso: "10",
       glosaAceita: 0,
+      glosaAcatadaValor: "0.00",
+      glosaAcatadaSituacao: "sem_comprovacao",
     }]]);
 
     const rows = await itensGlosadosDetalhePorItemDemonstrativo({ estabelecimentoId: 7, item: "4030" });
