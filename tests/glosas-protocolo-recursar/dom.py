@@ -30,6 +30,7 @@ with sync_playwright() as p:
         page.evaluate('(o)=>setFixture(o)', over); wait()
     def fresh():
         page.goto('http://fixture.invalid/index.html'); page.locator('[data-glosa-acatada-kpi]').wait_for(); wait()
+        assert page.evaluate('fixture.fixtureVersion') == 'dom-final-repair-v2'
     def expand(tab='guia'):
         name = {'guia':'GUIA-SINTETICA','item':'ITEM-SINTETICO','motivo':'FICT-1701'}[tab]
         page.get_by_text(name, exact=True).click(); page.locator('[data-detalhe-id]').first.wait_for(); wait()
@@ -40,6 +41,17 @@ with sync_playwright() as p:
     def resolve(): page.evaluate('resolveMutation()'); wait()
     def calls(): return page.evaluate('fixture.calls')
     def kpi(): return page.locator('[data-glosa-acatada-valor]').inner_text().strip()
+    def convenio(name):
+        page.get_by_role('combobox', name='Convênio do demonstrativo').click()
+        page.get_by_role('option', name=name, exact=True).click(); wait()
+    def invalidations_origin(request):
+        actual = page.evaluate('fixture.invalidations')
+        expected_names = ['itensGlosadosDemonstrativo', 'itensGlosadosDetalheGuiaDemonstrativo', 'itensGlosadosDetalhePorItemDemonstrativo', 'itensGlosadosDetalhePorMotivoDemonstrativo']
+        scope = {'estabelecimentoId': request['estabelecimentoId']}
+        if request.get('convenioId') is not None: scope['convenioId'] = request['convenioId']
+        assert len(actual) == 4 and sorted(x[0] for x in actual) == sorted(expected_names), actual
+        assert all(x[1] == scope for x in actual), (actual, scope)
+        return actual
     for tab, title in [('guia','Por Guia/Paciente'),('item','Por Item'),('motivo','Por Motivo de Glosa')]:
         fresh()
         protocol = page.get_by_role('textbox', name='Protocolo do demonstrativo', exact=True)
@@ -123,7 +135,91 @@ with sync_playwright() as p:
         resolve(); page.evaluate('oldConfirm()'); wait()
         assert len(calls()) == 1 and not page.evaluate('fixture.toasts') and not page.evaluate('fixture.refetches')
         assert state()['selectedIds'] == [] and not page.get_by_role('dialog').count()
+        invalidations_origin(calls()[0][1])
         passed('resposta_tardia_descartada_'+kind)
+    for outcome in ['success','error']:
+        for destination in ['hospital','convenio']:
+            fresh(); convenio('Convênio fictício A (6)')
+            expand(); select_all(); set_fixture(outcome=outcome); confirm()
+            request = calls()[0][1]
+            assert request['estabelecimentoId'] == 7 and request['convenioId'] == 8
+            if destination == 'hospital': set_fixture(hospital=9)
+            convenio('Convênio fictício B (4)')
+            page.get_by_role('textbox', name='Protocolo do demonstrativo', exact=True).fill('000987'); wait()
+            page.get_by_role('button', name='Próxima', exact=False).click(); wait(); expand()
+            current = state()
+            destination_queries = page.evaluate('fixture.queries.filter(x=>x[0]==="itensGlosadosDemonstrativo" && x[2].enabled!==false).slice(-1)')
+            assert destination_queries[0][1]['convenioId'] == 9
+            assert destination_queries[0][1]['estabelecimentoId'] == (9 if destination == 'hospital' else 7)
+            assert current['page'] == 2 and page.locator('[data-detalhe-id]').count() == 6
+            page.evaluate('()=>{ fixture.toasts=[]; fixture.refetches=[]; }')
+            resolve()
+            invalidations_origin(request)
+            assert len(calls()) == 1 and not page.evaluate('fixture.toasts') and not page.evaluate('fixture.refetches')
+            assert not page.get_by_role('dialog').count()
+            assert state()['scopeKey'] == current['scopeKey'] and state()['page'] == current['page']
+            assert state()['selectedIds'] == current['selectedIds']
+            assert page.get_by_role('textbox', name='Protocolo do demonstrativo', exact=True).input_value() == '000987'
+            assert page.locator('[data-detalhe-id]').count() == 6 and kpi() == 'R$ 45,60'
+            assert page.evaluate('rawRowsUnchanged()')
+            passed('conclusao_tardia_'+outcome+'_invalida_4_caches_so_origem_preserva_destino_'+destination)
+        for return_phase in ['antes_conclusao','apos_conclusao']:
+            fresh(); convenio('Convênio fictício A (6)'); expand(); select_all(); set_fixture(outcome=outcome)
+            button().click(); page.get_by_role('dialog').wait_for()
+            page.evaluate('()=>{window.oldConfirm=recursarProbe.confirmarRecursar;window.oldOpen=recursarProbe.abrirConfirmacaoRecursar;}')
+            page.get_by_role('button', name='Confirmar recursar', exact=True).click(); wait()
+            request = calls()[0][1]
+            set_fixture(hospital=9)
+            if return_phase == 'antes_conclusao':
+                set_fixture(hospital=7); convenio('Convênio fictício A (6)'); expand()
+                page.evaluate('oldConfirm();oldOpen();recursarProbe.toggleSelecionarItem(11);recursarProbe.abrirConfirmacaoRecursar();recursarProbe.confirmarRecursar()'); wait()
+                assert len(calls()) == 1 and not page.get_by_role('dialog').count()
+            resolve()
+            invalidated = invalidations_origin(request)
+            assert not page.evaluate('fixture.toasts') and not page.evaluate('fixture.refetches')
+            # Mantém dados antigos na fixture, mas assinala a releitura por procedure/escopo.
+            # Só o cache invalidado da origem entra em fetching; nunca o hospital destino.
+            set_fixture(cacheFetching=invalidated)
+            if return_phase == 'apos_conclusao':
+                assert kpi() == 'R$ 45,60'
+                set_fixture(hospital=7); convenio('Convênio fictício A (6)')
+            page.evaluate('oldConfirm();oldOpen();recursarProbe.toggleSelecionarItem(11);recursarProbe.abrirConfirmacaoRecursar();recursarProbe.confirmarRecursar()'); wait()
+            assert len(calls()) == 1 and not page.get_by_role('dialog').count()
+            assert not state()['recursarHabilitado'] and state()['selectedIds'] == []
+            assert page.locator('[data-detalhe-id]').count() == 0
+            assert 'Atualizando o recorte' in page.inner_text('body') and kpi() != 'R$ 45,60'
+            assert page.evaluate('rawRowsUnchanged()')
+            # A leitura concluída entrega uma nova versão elegível ao contrato real,
+            # não libera handlers antigos nem reenvia automaticamente o lote.
+            set_fixture(cacheFetching=[], scenario='revalidated')
+            if not page.locator('[data-detalhe-id]').count(): expand()
+            select_all()
+            assert state()['selectedIds'] == [11,12,13,14,15,16] and state()['recursaveis'] == []
+            page.evaluate('oldConfirm();oldOpen();recursarProbe.abrirConfirmacaoRecursar();recursarProbe.confirmarRecursar()'); wait()
+            assert len(calls()) == 1 and not page.get_by_role('dialog').count()
+            assert not state()['recursarHabilitado'] and page.evaluate('rawRowsUnchanged()')
+            passed('a_b_a_'+outcome+'_'+return_phase+'_cache_antigo_bloqueado_ate_releitura')
+    for tab, title in [('guia','Por Guia/Paciente'),('item','Por Item'),('motivo','Por Motivo de Glosa')]:
+        fresh(); set_fixture(scenario='resourceStatuses')
+        if tab != 'guia': page.get_by_role('tab', name=title, exact=True).click(); wait()
+        expand(tab)
+        for blocked_id in [22,23,24,25]:
+            page.evaluate('(id)=>recursarProbe.toggleSelecionarItem(id)', blocked_id); wait()
+            assert state()['recursaveis'] == [] and not state()['recursarHabilitado']
+            page.evaluate('recursarProbe.abrirConfirmacaoRecursar();recursarProbe.confirmarRecursar()'); wait()
+            assert not calls() and not page.get_by_role('dialog').count()
+            page.evaluate('(id)=>recursarProbe.toggleSelecionarItem(id)', blocked_id); wait()
+        select_all()
+        assert state()['selectedIds'] == [21,22,23,24,25] and state()['recursaveis'] == [21]
+        assert button().is_enabled()
+        button().click(); page.get_by_role('dialog').wait_for()
+        assert '4 item(ns) marcado(s) excluído(s)' in page.get_by_role('dialog').inner_text()
+        page.get_by_role('button', name='Confirmar recursar', exact=True).click(); wait()
+        assert len(calls()) == 1 and calls()[0][1]['recebimentoIds'] == [21]
+        resolve()
+        assert page.evaluate('fixture.toasts') == [['success','1 item(ns) retornado(s) para A recursar.']]
+        assert kpi() == 'R$ 45,60' and page.evaluate('rawRowsUnchanged()')
+        passed('recurso_criado_sem_id_elegivel_vinculado_enviado_bloqueado_'+tab)
     fresh(); expand(); select_all(); button().click()
     page.evaluate('()=>{ window.oldConfirm=recursarProbe.confirmarRecursar; }')
     page.keyboard.press('Escape')

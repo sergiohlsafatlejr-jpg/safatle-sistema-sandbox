@@ -3,7 +3,11 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import Page from "../../client/src/pages/RecursoGlosaDemonstrativo";
 
-export const model = { hospital: 7, search: "", listState: "ready", detailState: "ready", scenario: "mixed", calls: [] as unknown[], queries: [] as unknown[], refetches: [] as string[], toasts: [] as unknown[], commits: [] as unknown[], outcome: "success", pending: [] as Array<{ resolve: (v: unknown) => void; reject: (e: Error) => void }>, legacyPending: false };
+type CacheScope = Record<string, unknown>;
+type CacheEntry = [name: string, input: CacheScope];
+const detailProcedures = ["itensGlosadosDetalheGuiaDemonstrativo", "itensGlosadosDetalhePorItemDemonstrativo", "itensGlosadosDetalhePorMotivoDemonstrativo"];
+const recursarCaches = ["itensGlosadosDemonstrativo", ...detailProcedures];
+export const model = { fixtureVersion: "dom-final-repair-v2", hospital: 7, search: "", listState: "ready", detailState: "ready", scenario: "mixed", calls: [] as unknown[], queries: [] as unknown[], refetches: [] as string[], invalidations: [] as CacheEntry[], cacheFetching: [] as CacheEntry[], toasts: [] as unknown[], commits: [] as unknown[], outcome: "success", pending: [] as Array<{ resolve: (v: unknown) => void; reject: (e: Error) => void }>, legacyPending: false };
 const base = { fonte: "demo", guia: "GUIA-SINTETICA", paciente: "Pessoa fictícia", convenioId: 8, protocolo: "000123", tipo: "Taxa", qtde: 1, dataExecucao: "2026-10-01", valorFaturado: 123.45, valorPago: 0, valorGlosa: 123.45, valorRecurso: 0, classificacaoGlosa: "aceitar", glosaAceita: true, codigoGlosa: "FICT-1701", motivoGlosa: "Motivo sintético", justificativa: "Defesa sintética preservada", recursoId: null, recursoStatus: "sem_recurso", glosaAcatadaValor: "0.00", glosaAcatadaSituacao: "sem_comprovacao" };
 export const rows = Object.freeze([
   Object.freeze({ ...base, id: 11, codigo: "ACEITO", descricao: "Aceite da equipe sintético" }),
@@ -19,6 +23,14 @@ function details() {
   if (model.scenario === "invalidIds") return [{ ...base, id: 0, codigo: "ZERO" }, { ...base, id: -1, codigo: "NEGATIVO" }, { ...base, id: 1.5, codigo: "FRACIONARIO" }, ...rows];
   if (model.scenario === "xml") return rows.map(r => ({ ...r, fonte: "envio-informativo", somenteLeitura: true }));
   if (model.scenario === "invisible") return rows.filter(r => r.id !== 11);
+  if (model.scenario === "revalidated") return rows.map(r => r.id === 11 ? { ...r, glosaAceita: false, classificacaoGlosa: "recursar", valorRecurso: 123.45 } : r);
+  if (model.scenario === "resourceStatuses") return [
+    { ...base, id: 21, codigo: "CRIADO-SEM-ID", recursoStatus: "recurso_criado" },
+    { ...base, id: 22, codigo: "CRIADO-VINCULADO", recursoStatus: "recurso_criado", recursoId: 101 },
+    { ...base, id: 23, codigo: "ENVIADO-SEM-ID", recursoStatus: "recurso_enviado" },
+    { ...base, id: 24, codigo: "ENVIADO-VINCULADO", recursoStatus: "recurso_enviado", recursoId: 102 },
+    { ...base, id: 25, codigo: "VINCULADO-SEM-ID", recursoStatus: "recurso_vinculado" },
+  ];
   return rows;
 }
 function list() {
@@ -36,7 +48,23 @@ const client = { faturamentoUnificado: { recursarItensMarcadosDemonstrativo: { m
   model.calls.push(["recursarItensMarcadosDemonstrativo", input]);
   return new Promise((resolve, reject) => model.pending.push({ resolve, reject }));
 } } } };
-const utils = new Proxy({ client }, { get: (t, key) => key === "client" ? t.client : new Proxy({}, { get: () => ({ invalidate: async () => {} }) }) });
+const invalidate = (name: string) => async (input: CacheScope = {}) => {
+  model.invalidations.push([name, JSON.parse(JSON.stringify(input))]);
+};
+const faturamentoUtils = new Proxy({ ...Object.fromEntries([
+  ...recursarCaches, "competenciasDemonstrativo", "conveniosDemonstrativo", "datasPagamentoDemonstrativo",
+].map(name => [name, { invalidate: invalidate(name) }])), invalidate: invalidate("faturamentoUnificado") }, {
+  get: (target, key: string) => {
+    if (!(key in target)) throw new Error(`Procedure de invalidação inexistente na fixture: faturamentoUnificado.${key}`);
+    return target[key];
+  },
+});
+const utils = {
+  client, faturamentoUnificado: faturamentoUtils,
+  aceiteAutomatico: { listar: { invalidate: invalidate("aceiteAutomatico.listar") } },
+  glosa: { invalidate: invalidate("glosa") }, recursos: { invalidate: invalidate("recursos") },
+  contratosConvenios: { invalidate: invalidate("contratosConvenios") },
+};
 function procedure(name: string) { return {
   useQuery: (input: Record<string, unknown> = {}, opts: Record<string, unknown> = {}) => {
     model.queries.push([name, input, opts]);
@@ -45,9 +73,13 @@ function procedure(name: string) { return {
     if (name === "conveniosDemonstrativo") data = [{ convenioId: 8, convenio: "Convênio fictício A", total: 6 }, { convenioId: 9, convenio: "Convênio fictício B", total: 4 }];
     if (name === "datasPagamentoDemonstrativo") data = [{ dataPagto: "2026-10-01", total: 6 }];
     if (name === "itensGlosadosDemonstrativo") data = list();
-    if (name.startsWith("itensGlosadosDetalhe")) data = details();
+    if (detailProcedures.includes(name)) data = details();
     if (name === "list") data = [];
-    const state = name === "itensGlosadosDemonstrativo" ? model.listState : name.startsWith("itensGlosadosDetalhe") ? model.detailState : "ready";
+    // A invalidação é registrada, não modifica dados nem torna todo hospital indisponível.
+    // O DOM controla a releitura sintética com os mesmos filtros parciais de origem.
+    const fetching = model.cacheFetching.some(([cache, scope]) => cache === name &&
+      Object.entries(scope).every(([key, value]) => input[key] === value));
+    const state = fetching ? "fetching" : name === "itensGlosadosDemonstrativo" ? model.listState : detailProcedures.includes(name) ? model.detailState : "ready";
     if (state === "absent" || opts.enabled === false) data = undefined;
     return { data, isLoading: state === "loading", isFetching: ["loading", "fetching"].includes(state), isError: state === "error", isPlaceholderData: state === "placeholder", isStale: false, refetch: () => { model.refetches.push(name); } };
   },
