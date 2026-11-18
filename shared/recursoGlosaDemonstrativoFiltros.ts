@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sql, type SQL } from "drizzle-orm";
 
 /** Limites defensivos para filtros enviados pela tela de recurso de glosa. */
 export const MAX_COMPETENCIAS_DEMONSTRATIVO = 60;
@@ -52,6 +53,9 @@ export const recebimentoIdsDemonstrativoSchema = z
 export const pageDemonstrativoSchema = z.number().int().min(1).max(MAX_PAGE_DEMONSTRATIVO);
 export const pageSizeDemonstrativoSchema = z.number().int().min(1).max(MAX_PAGE_SIZE_DEMONSTRATIVO);
 
+/** Mesmo limite de demonstrativo.protocolo; vazio inválido nunca vira "Todos". */
+export const protocoloDemonstrativoSchema = z.string().trim().min(1).max(50);
+
 /** Filtro de apresentação operacional; não substitui decisão Sim/Não estrita. */
 export const decisaoDemonstrativoSchema = z.enum(["todos", "recursar", "aceita", "pendente"]);
 export type DecisaoDemonstrativo = z.infer<typeof decisaoDemonstrativoSchema>;
@@ -82,6 +86,7 @@ export const recursoGlosaDemonstrativoRecorteSchema = z.object({
   competencias: competenciasDemonstrativoSchema.optional(),
   dataPagto: dataPagamentoDemonstrativoSchema.optional(),
   datasPagto: datasPagamentoDemonstrativoSchema.optional(),
+  protocolo: protocoloDemonstrativoSchema.optional(),
   recebimentoIds: recebimentoIdsDemonstrativoSchema.optional(),
 });
 
@@ -93,6 +98,7 @@ export type RecursoGlosaDemonstrativoRecorteNormalizado = {
   competencias?: string[];
   datasPagto?: string[];
   recebimentoIds?: number[];
+  protocolo?: string;
   competenciasFoiInformado: boolean;
   datasPagtoFoiInformado: boolean;
   recebimentoIdsFoiInformado: boolean;
@@ -130,6 +136,7 @@ export function normalizarRecorteRecursoGlosaDemonstrativo(
     convenioId: parsed.convenioId,
     competencias: competencias?.length ? competencias : undefined,
     datasPagto: datasPagto?.length ? datasPagto : undefined,
+    protocolo: parsed.protocolo,
     recebimentoIds: recebimentoIds?.length ? recebimentoIds : undefined,
     competenciasFoiInformado,
     datasPagtoFoiInformado,
@@ -149,6 +156,23 @@ function quoted(values: string[]): string {
   return values.map(value => `'${value.replace(/'/g, "''")}'`).join(", ");
 }
 
+/** Até recorte "normalizado" é entrada não confiável; revalidar seus valores. */
+function revalidarRecorte(input: RecursoGlosaDemonstrativoRecorteInput | RecursoGlosaDemonstrativoRecorteNormalizado) {
+  return normalizarRecorteRecursoGlosaDemonstrativo(input);
+}
+
+/** Bind nativo para o campo livre; igualdade textual exata, sem LIKE ou conversão numérica. */
+export function montarRecorteRecursoGlosaDemonstrativoVinculadoSql(
+  alias: string,
+  input: RecursoGlosaDemonstrativoRecorteInput | RecursoGlosaDemonstrativoRecorteNormalizado,
+): SQL {
+  assertSqlAlias(alias);
+  const recorte = revalidarRecorte(input);
+  const base = sql.raw(montarRecorteRecursoGlosaDemonstrativoSql(alias, { ...recorte, protocolo: undefined }));
+  return recorte.protocolo === undefined ? base
+    : sql`${base} AND ${sql.raw(`${alias}.protocolo`)} = ${recorte.protocolo}`;
+}
+
 /**
  * Cria o predicado comum de todas as consultas da seção. A competência é sempre
  * derivada do mês de `data_pagamento`, e não de uma coluna de competência.
@@ -158,9 +182,7 @@ export function montarRecorteRecursoGlosaDemonstrativoSql(
   input: RecursoGlosaDemonstrativoRecorteInput | RecursoGlosaDemonstrativoRecorteNormalizado,
 ): string {
   assertSqlAlias(alias);
-  const filters = "competenciasFoiInformado" in input
-    ? input
-    : normalizarRecorteRecursoGlosaDemonstrativo(input);
+  const filters = revalidarRecorte(input);
 
   const conditions = [`${alias}.estabelecimentoId = ${filters.estabelecimentoId}`];
   if (filters.convenioId !== undefined) {
@@ -174,6 +196,14 @@ export function montarRecorteRecursoGlosaDemonstrativoSql(
   }
   if (filters.recebimentoIds?.length) {
     conditions.push(`${alias}.id IN (${filters.recebimentoIds.join(", ")})`);
+  }
+
+  if (filters.protocolo !== undefined) {
+    // Compatibilidade dos consumidores legados que exigem string: somente bytes
+    // hexadecimais UTF-8, sem aspas/backslash vindos da entrada, independente de
+    // NO_BACKSLASH_ESCAPES. Novas consultas devem preferir o helper vinculado.
+    const hex = Array.from(new TextEncoder().encode(filters.protocolo), b => b.toString(16).padStart(2, "0")).join("");
+    conditions.push(`${alias}.protocolo = CONVERT(X'${hex}' USING utf8mb4)`);
   }
 
   return conditions.join(" AND ");

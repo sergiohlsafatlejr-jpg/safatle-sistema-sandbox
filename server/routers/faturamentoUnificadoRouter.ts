@@ -32,6 +32,7 @@ import {
 import { decisaoAnaliseDemonstrativoSchema } from "../../shared/recursoGlosaDemonstrativoDecisao";
 import { aplicarContratoDemonstrativoSchema, aplicarSugestaoContratualDemonstrativo } from "../glosaContratualDemonstrativo";
 import { lerDemonstrativoComDecisao } from "../recursoGlosaDemonstrativoDecisaoLeitura";
+import { recursarItensMarcadosDemonstrativoSchema, recursarItensMarcadosDemonstrativo } from "../recursarItensMarcadosDemonstrativo";
 
 const filtrosDemonstrativoSchema = recursoGlosaDemonstrativoRecorteSchema.pick({
   estabelecimentoId: true,
@@ -40,7 +41,21 @@ const filtrosDemonstrativoSchema = recursoGlosaDemonstrativoRecorteSchema.pick({
   competencias: true,
   dataPagto: true,
   datasPagto: true,
+  protocolo: true,
 });
+
+const ERRO_RECURSAR_MARCADOS = "Não foi possível confirmar a reversão dos itens marcados. Atualize os dados antes de tentar novamente";
+// Envolve também a permissão automática do protectedProcedure: driver nunca vaza.
+const recursarMarcadosProcedure = publicProcedure.use(async opts => {
+  const result = await opts.next();
+  if (!result.ok) {
+    const code = result.error.code;
+    throw new TRPCError({ code, message: code === "INTERNAL_SERVER_ERROR" ? ERRO_RECURSAR_MARCADOS
+      : code === "BAD_REQUEST" ? "Recorte ou seleção inválidos para reversão"
+      : "Sem acesso à reversão no escopo informado" });
+  }
+  return result;
+}).concat(protectedProcedure);
 
 // Mantém sessão/anti-cron/hospital do protectedProcedure. O envoltório externo
 // sanitiza também falhas de driver na permissão automática de não-admin.
@@ -1095,6 +1110,24 @@ export const faturamentoUnificadoRouter = router({
     .mutation(async ({ input, ctx }) => {
       await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await faturamentoService.replicarJustificativasDemonstrativo(input);
+    }),
+
+  recursarItensMarcadosDemonstrativo: recursarMarcadosProcedure
+    .input(recursarItensMarcadosDemonstrativoSchema)
+    .mutation(async ({ input, ctx }) => {
+      try {
+        if (input.convenioId !== undefined) {
+          await exigirConvenioDoEstabelecimento(ctx.user.id, input.convenioId, input.estabelecimentoId, "editar");
+        } else await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+        const db = await getDb();
+        if (!db) throw new Error("Banco indisponível");
+        return await recursarItensMarcadosDemonstrativo(db, { ...input, userId: ctx.user.id });
+      } catch (err) {
+        if (err instanceof TRPCError && ["FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND", "BAD_REQUEST"].includes(err.code)) {
+          throw new TRPCError({ code: err.code, message: "Sem acesso à reversão no escopo informado" });
+        }
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: ERRO_RECURSAR_MARCADOS });
+      }
     }),
 
   aplicarSugestaoContratualDemonstrativo: protectedProcedure
