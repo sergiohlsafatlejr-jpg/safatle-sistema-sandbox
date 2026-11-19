@@ -12,6 +12,9 @@ RUN apt-get update \
        ca-certificates \
        libatomic1 \
        poppler-utils \
+       tesseract-ocr \
+       tesseract-ocr-por \
+       tesseract-ocr-eng \
        util-linux \
        python3 \
        python3-venv \
@@ -20,6 +23,8 @@ RUN apt-get update \
     && test -x /usr/bin/pdfinfo \
     && test -x /usr/bin/pdftotext \
     && test -x /usr/bin/prlimit \
+    && tesseract --list-langs | grep -Fx 'por' \
+    && tesseract --list-langs | grep -Fx 'eng' \
     && python3 -c "import pandas, openpyxl" \
     && rm -rf /var/lib/apt/lists/*
 

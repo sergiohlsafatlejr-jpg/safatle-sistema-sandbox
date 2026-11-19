@@ -1,2 +1,5 @@
 # Schemas TISS oficiais importados são preservados byte a byte.
 server/tiss/schemas/** -whitespace
+
+# PDFs raster sintéticos de testes: preservar seus bytes e offsets xref.
+server/fixtures/contratosOcrLocalExisting/*.pdf binary

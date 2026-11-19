@@ -13,7 +13,8 @@ export type Ocr188Motivo = "storage_indisponivel" | "pdf_invalido" | "limite_byt
   "limite_paginas" | "limite_lote" | "ia_indisponivel" | "resposta_invalida" |
   "leitura_incompleta" | "texto_insuficiente" | "banco_indisponivel" |
   "persistencia_falhou" | "estado_alterado" | "operacao_em_andamento" | "cancelado" |
-  "prazo_esgotado" | "escopo_invalido" | "persistencia_incerta" | "limite_operacoes";
+  "prazo_esgotado" | "escopo_invalido" | "persistencia_incerta" | "limite_operacoes" |
+  "pdf_protegido" | "binarios_indisponiveis";
 export class Ocr188Error extends Error {
   constructor(public readonly motivo: Ocr188Motivo, public readonly paginasLidas = 0) { super(motivo); }
 }
