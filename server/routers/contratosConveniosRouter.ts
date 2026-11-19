@@ -13,6 +13,8 @@ import {
   ensureContratosConveniosDocumentosTable,
   executarOcrDocumentoContrato,
   executarOcrDocumentosContrato,
+  executarOcrLocalDocumentoContrato,
+  executarOcrLocalDocumentosContrato,
   obterContextoContratualParaGlosa,
   obterUrlDownloadPdfContrato,
   type ContratoConvenioPonto,
@@ -105,6 +107,8 @@ function publicarDocumento(documento: ContratoConvenioDocumento) {
     sha256: documento.sha256,
     paginas: documento.paginas,
     status: documento.status,
+    ocrPendente: documento.status === "ocr_necessario" ||
+      (documento.status === "concluido" && (documento.textoExtraido ?? "").trim().length < 80),
     pontosImportantes: (documento.pontosImportantes ??
       []) as ContratoConvenioPonto[],
     erroProcessamento: documento.erroProcessamento,
@@ -319,6 +323,35 @@ export const contratosConveniosRouter = router({
         contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId,
       }, { database: db, autorizacao: { contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId, gerenciar: true },
         signal, operacaoId: input.operacaoId }));
+    })),
+
+  executarOcrLocalDocumento: protectedProcedure
+    .input(z.object({ id: z.number().int().positive(), operacaoId: operacaoIdOcr188 }))
+    .mutation(async ({ ctx, input }) => operacaoOcrSegura188(async () => {
+      const db = dbObrigatorio(await getDb());
+      const [documento] = await db.select().from(contratosConveniosDocumentos)
+        .where(eq(contratosConveniosDocumentos.id, input.id)).limit(1);
+      if (!documento) throw new TRPCError({ code: "NOT_FOUND", message: "Documento não encontrado." });
+      const contrato = await contratoAutorizado(db, ctx.user, documento.contratoId, "gerenciar");
+      if (documento.estabelecimentoId !== contrato.estabelecimentoId) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Documento não pertence à unidade do contrato autorizado." });
+      }
+      // Auth is constructed solely from server-authorized canonical rows.
+      return comCancelamentoHttpOcr188(ctx, signal => executarOcrLocalDocumentoContrato(documento, {
+        database: db, autorizacao: { contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId, gerenciar: true },
+        operacaoId: input.operacaoId, signal,
+      }));
+    })),
+
+  executarOcrLocalContrato: protectedProcedure
+    .input(z.object({ contratoId: z.number().int().positive(), operacaoId: operacaoIdOcr188 }))
+    .mutation(async ({ ctx, input }) => operacaoOcrSegura188(async () => {
+      const db = dbObrigatorio(await getDb());
+      const contrato = await contratoAutorizado(db, ctx.user, input.contratoId, "gerenciar");
+      return comCancelamentoHttpOcr188(ctx, signal => executarOcrLocalDocumentosContrato({
+        contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId,
+      }, { database: db, autorizacao: { contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId, gerenciar: true },
+        operacaoId: input.operacaoId, signal }));
     })),
 
   obterDossie: protectedProcedure

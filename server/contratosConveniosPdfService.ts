@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import pdfParse from "pdf-parse";
 import { and, count, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { contratosConvenios, contratosConveniosDocumentos, convenios, regrasNegocio } from "../drizzle/schema";
@@ -9,6 +10,8 @@ import { getDb } from "./db";
 import { storagePut, storageGet } from "./storage";
 import { criarLeitorContratoPdfArquivo } from "./contratosPdfArquivo";
 import { OCR188_LIMITES, OCR188_SCHEMA, OCR188_SLOTS_LOCAIS, Ocr188Error, contarPaginasOcr188, criarOrcamentoOcr188, fingerprintOcr188, operacaoOcr188Id, validarRespostaOcr188, type Ocr188Motivo, type Ocr188Autorizacao, type Ocr188Efeitos } from "./contratosOcrIssue188";
+import { executarPopplerLimitado, ContratoPdfArquivoError } from "./contratosPdfArquivo";
+import type { ContratoOcrLocalResultado } from "./contratosOcrLocal";
 
 export const CONTRATOS_PDF_MAX_BYTES = 150 * 1024 * 1024; // 150 MB por PDF
 export const CONTRATOS_PDF_MAX_TOTAL_BYTES = 600 * 1024 * 1024; // 600 MB por lote
@@ -828,6 +831,9 @@ export type ResultadoOcrDocumentoContrato = {
   ocrExecutado: boolean; integral: boolean; persistido: boolean | null; persistenciaIncerta: boolean;
   motivo: Ocr188Motivo | null; efeitos: Ocr188Efeitos;
   executados: number; concluidos: number; concluidosConfirmados: number; incertos: number; falhas: number; cancelados: number;
+  metodo?: "local";
+  /** Candidates extracted from actual OCR lines; never published prices. */
+  itensIdentificados?: number; avisoSeguro?: string;
   reconciliacao?: { somenteLeitura: true; estado: "releitura_necessaria" | "pos_estado_observado";
     confirmaAutoriaCommit: false; novaPreviaNecessaria: boolean };
 };
@@ -844,9 +850,79 @@ export type Ocr188Deps = {
   tempoMs?: number;
   acumulado?: { bytes: number; paginas: number };
 };
+export type OcrLocalDeps = Ocr188Deps & {
+  leitorLocal?: (bytes: Buffer, options: { signal?: AbortSignal; tempoMs?: number }) => Promise<ContratoOcrLocalResultado>;
+};
+type OcrContratoDeps = OcrLocalDeps & { modo?: "local" };
+// Admission is owned by the service, not by client input or an injected reader.
+const OCR_LOCAL_LIMITES_SERVICO = Object.freeze({ bytesPdf: 32 * 1024 * 1024, paginasPdf: 25,
+  documentosLote: 3, bytesLote: 32 * 1024 * 1024, paginasLote: 25,
+  tempoDocumentoMs: 75_000, tempoLoteMs: 150_000 });
+const AVISO_OCR_LOCAL = "OCR local: confira o texto e os valores no PDF original. Itens identificados são candidatos; nenhum preço foi publicado.";
+const limitesOcrContrato = (deps: OcrContratoDeps) => deps.modo === "local" ? OCR_LOCAL_LIMITES_SERVICO : OCR188_LIMITES;
+
+/** Independent pdfinfo preflight, including for injected readers. No 2 MiB parser. */
+async function contarPaginasOcrLocalServico(bytes: Buffer, budget: ReturnType<typeof criarOrcamentoOcr188>): Promise<number> {
+  let dir: string | undefined;
+  let file: Awaited<ReturnType<typeof fs.open>> | undefined;
+  try {
+    budget.check();
+    dir = await fs.mkdtemp(path.join(tmpdir(), "contratos-ocr-local-info-"));
+    await fs.chmod(dir, 0o700);
+    file = await fs.open(path.join(dir, "documento.pdf"), "wx+", 0o600);
+    await file.writeFile(bytes); budget.check();
+    const result = await executarPopplerLimitado({ ferramenta: "pdfinfo", argumentos: ["-enc", "UTF-8", "/proc/self/fd/3"],
+      inputFd: file.fd, timeoutMs: 10_000, maxStdoutBytes: 64 * 1024, signal: budget.signal });
+    budget.check();
+    if (result.stderr.toString("utf8").trim()) throw new Ocr188Error("pdf_invalido");
+    const info = new TextDecoder("utf-8", { fatal: true }).decode(result.stdout);
+    if (/^Encrypted:\s*yes\b/im.test(info)) throw new Ocr188Error("pdf_protegido");
+    const matches = [...info.matchAll(/^Pages:\s*([0-9]+)\s*$/gm)];
+    const paginas = matches.length === 1 ? Number(matches[0][1]) : 0;
+    if (!Number.isSafeInteger(paginas) || paginas <= 0) throw new Ocr188Error("pdf_invalido");
+    return paginas;
+  } catch (error) {
+    budget.check();
+    if (error instanceof Ocr188Error) throw error;
+    if (error instanceof ContratoPdfArquivoError && error.code === "PDF_PROCESSADOR_INDISPONIVEL") throw new Ocr188Error("binarios_indisponiveis");
+    throw new Ocr188Error("pdf_invalido");
+  } finally {
+    try { await file?.close(); } finally { if (dir) await fs.rm(dir, { recursive: true, force: true }); }
+  }
+}
+
+function validarResultadoOcrLocalServico(value: ContratoOcrLocalResultado, total: number): { texto: string; pontos: ContratoConvenioPonto[]; paginasLidas: number } {
+  const motivos = ["pdf_invalido", "pdf_protegido", "limite_bytes", "limite_paginas", "prazo_esgotado", "cancelado",
+    "binarios_indisponiveis", "leitura_incompleta", "texto_insuficiente", "operacao_em_andamento"] as const;
+  const v: any = value;
+  if (!v || typeof v !== "object" || !Number.isSafeInteger(v.paginas) || (v.paginas !== 0 && v.paginas !== total) ||
+      !Number.isSafeInteger(v.paginasLidas) || v.paginasLidas < 0 || v.paginasLidas > v.paginas) throw new Ocr188Error("leitura_incompleta");
+  if (v.status === "ocr_necessario" && v.completo === false && motivos.includes(v.motivo)) {
+    throw new Ocr188Error(v.motivo, v.paginasLidas);
+  }
+  if (v.status !== "concluido" || v.completo !== true || v.paginas !== total || v.paginasLidas !== total || !Array.isArray(v.paginasTexto) ||
+      v.paginasTexto.length !== total || typeof v.texto !== "string") throw new Ocr188Error("leitura_incompleta");
+  if (Buffer.byteLength(v.texto) > 512 * 1024) throw new Ocr188Error("resposta_invalida");
+  const validas = new Set<number>();
+  for (const p of v.paginasTexto) if (p && Number.isSafeInteger(p.numero) && p.numero >= 1 && p.numero <= total &&
+    typeof p.texto === "string" && Buffer.byteLength(p.texto) <= 64 * 1024 && normalizarTextoPdf(p.texto).trim()) validas.add(p.numero);
+  for (const [i, p] of v.paginasTexto.entries()) {
+    if (p && typeof p.texto === "string" && Buffer.byteLength(p.texto) > 64 * 1024) throw new Ocr188Error("resposta_invalida");
+    if (!p || p.numero !== i + 1 || typeof p.texto !== "string" || !normalizarTextoPdf(p.texto).trim()) {
+      throw new Ocr188Error("leitura_incompleta", validas.size);
+    }
+  }
+  const texto = normalizarTextoPdf(v.paginasTexto.map((p: { texto: string }) => p.texto).join("\n\n"));
+  if (texto !== normalizarTextoPdf(v.texto) || Buffer.byteLength(texto) > 512 * 1024) throw new Ocr188Error("resposta_invalida");
+  if (texto.trim().length < 80) throw new Ocr188Error("texto_insuficiente", total);
+  return { texto, pontos: extrairPontosImportantes(texto), paginasLidas: total };
+}
 // Bounded process-local quarantine, not a distributed lease or durable operation marker.
 // Retain only hashes after uncertainty; never evict an unknown outcome to admit a retry.
 const ocr188Pendentes = new Map<string, { incerto: boolean; contratoHash?: string; posHash?: string }>();
+// Reserve the whole 32 MiB admission ceiling BEFORE acquiring bytes. No queue,
+// and keep ownership while an injected/uncancellable reader is still pending.
+let ocrLocalReservaBytesEmCurso = false;
 function efeitosOcr188(confirmados: number, incertos = 0, parcial = false): Ocr188Efeitos {
   return { documentosPersistidos: incertos ? null : confirmados, documentosPersistidosConfirmados: confirmados,
     documentosPersistidosIncerto: incertos, alteracoesParciais: incertos ? null : parcial, alteracoesPossiveis: incertos > 0 };
@@ -869,18 +945,19 @@ function resultadoOcr188(documento: Ocr188Documento, operacaoId: string, motivo:
 function ocr188Scope(doc: Ocr188Documento, auth?: Ocr188Autorizacao) {
   if (!auth?.gerenciar || auth.contratoId !== doc.contratoId || auth.estabelecimentoId !== doc.estabelecimentoId) throw new Ocr188Error("escopo_invalido");
 }
-function ocr188Metadados(doc: Ocr188Documento) {
+function ocr188Metadados(doc: Ocr188Documento, limites = OCR188_LIMITES as Pick<typeof OCR188_LIMITES, "bytesPdf">) {
   if (!Number.isSafeInteger(doc.id) || doc.id <= 0 || !Number.isSafeInteger(doc.contratoId) || doc.contratoId <= 0 ||
       !Number.isSafeInteger(doc.estabelecimentoId) || doc.estabelecimentoId <= 0 || !Number.isSafeInteger(doc.tamanhoBytes) || doc.tamanhoBytes <= 0 ||
       doc.mimeType !== "application/pdf" || !/^[a-f0-9]{64}$/.test(doc.sha256) || !Number.isFinite(new Date(doc.updatedAt).getTime())) throw new Ocr188Error("pdf_invalido");
-  if (doc.tamanhoBytes > OCR188_LIMITES.bytesPdf) throw new Ocr188Error("limite_bytes");
+  if (doc.tamanhoBytes > limites.bytesPdf) throw new Ocr188Error("limite_bytes");
   // Both namespaces are issued by the existing authorized upload paths. No
   // arbitrary local keys, manifests, traversal or cross-contract pointers.
   const legacy = new RegExp(`^contratos-convenios/${doc.estabelecimentoId}/${doc.contratoId}/[a-zA-Z0-9_-]+\\.pdf$`);
   const chunked = new RegExp(`^contratos-upload/${doc.contratoId}/${doc.criadoPor}/[a-f0-9]{64}/b[1-9][0-9]*/[a-f0-9]{48}/pdf/[a-f0-9]{48}\\.pdf$`);
   if (!legacy.test(doc.storageKey) && !chunked.test(doc.storageKey)) throw new Ocr188Error("escopo_invalido");
 }
-async function adquirirPdfOcr188(doc: Ocr188Documento, deps: Ocr188Deps, budget: ReturnType<typeof criarOrcamentoOcr188>) {
+async function adquirirPdfOcr188(doc: Ocr188Documento, deps: OcrContratoDeps, budget: ReturnType<typeof criarOrcamentoOcr188>) {
+  const limites = limitesOcrContrato(deps);
   let response: Response | undefined;
   try {
     const ref = await budget.esperar((deps.obterUrl ?? storageGet)(doc.storageKey, budget.signal));
@@ -901,7 +978,7 @@ async function adquirirPdfOcr188(doc: Ocr188Documento, deps: Ocr188Deps, budget:
       for (;;) {
         const next = await budget.esperar(reader.read());
         if (next.done) break;
-        if (size + next.value.byteLength > doc.tamanhoBytes || size + next.value.byteLength > OCR188_LIMITES.bytesPdf) throw new Ocr188Error("limite_bytes");
+        if (size + next.value.byteLength > doc.tamanhoBytes || size + next.value.byteLength > limites.bytesPdf) throw new Ocr188Error("limite_bytes");
         bytes.set(next.value, size); size += next.value.byteLength;
       }
       if (size !== doc.tamanhoBytes || sha256Pdf(bytes) !== doc.sha256 || !bytes.subarray(0, 8).toString("ascii").startsWith("%PDF-")) throw new Ocr188Error("pdf_invalido");
@@ -919,11 +996,21 @@ async function adquirirPdfOcr188(doc: Ocr188Documento, deps: Ocr188Deps, budget:
 }
 
 export async function executarOcrDocumentoContrato(documento: Ocr188Documento, deps: Ocr188Deps = {}): Promise<ResultadoOcrDocumentoContrato> {
+  // The public IA entrypoint cannot be switched by client-supplied properties.
+  return executarOcrDocumentoContratoModo(documento, { ...deps, modo: undefined });
+}
+export async function executarOcrLocalDocumentoContrato(documento: Ocr188Documento, deps: OcrLocalDeps = {}): Promise<ResultadoOcrDocumentoContrato> {
+  const r = await executarOcrDocumentoContratoModo(documento, { ...deps, modo: "local" });
+  return { ...r, metodo: "local", itensIdentificados: r.itensIdentificados ?? 0, avisoSeguro: AVISO_OCR_LOCAL };
+}
+async function executarOcrDocumentoContratoModo(documento: Ocr188Documento, deps: OcrContratoDeps): Promise<ResultadoOcrDocumentoContrato> {
+  const limites = limitesOcrContrato(deps);
   const operacaoId = operacaoOcr188Id(deps.operacaoId);
-  const tempo = Math.min(OCR188_LIMITES.tempoDocumentoMs, deps.tempoMs && deps.tempoMs > 0 ? deps.tempoMs : OCR188_LIMITES.tempoDocumentoMs);
+  const tempo = Math.min(limites.tempoDocumentoMs, deps.tempoMs && deps.tempoMs > 0 ? deps.tempoMs : limites.tempoDocumentoMs);
   const budget = criarOrcamentoOcr188(tempo, deps.signal);
   const pendingKey = `${documento.estabelecimentoId}:${documento.contratoId}:${documento.id}`;
   let owns = false, executado = false, total = 0, lidas = 0, integral = false;
+  let ownsLocalBytes = false;
   let persistenciaIncerta = false;
   let upstream: Promise<unknown> | undefined;
   let upstreamSettled = true;
@@ -964,15 +1051,20 @@ export async function executarOcrDocumentoContrato(documento: Ocr188Documento, d
     budget.check();
     if (!atual || fingerprintOcr188(atual) !== fingerprintOcr188(documento)) throw new Ocr188Error("estado_alterado");
     if (!["ocr_necessario", "concluido"].includes(atual.status)) throw new Ocr188Error("estado_alterado");
-    ocr188Metadados(atual);
-    if (deps.acumulado && deps.acumulado.bytes + atual.tamanhoBytes > OCR188_LIMITES.bytesLote) throw new Ocr188Error("limite_lote");
+    if (deps.modo === "local" && atual.status !== "ocr_necessario" && (atual.textoExtraido ?? "").trim().length >= 80) throw new Ocr188Error("estado_alterado");
+    ocr188Metadados(atual, limites);
+    if (deps.acumulado && deps.acumulado.bytes + atual.tamanhoBytes > limites.bytesLote) throw new Ocr188Error("limite_lote");
+    if (deps.modo === "local") {
+      if (ocrLocalReservaBytesEmCurso) throw new Ocr188Error("operacao_em_andamento");
+      ocrLocalReservaBytesEmCurso = true; ownsLocalBytes = true;
+    }
     const bytes = await adquirirPdfOcr188(atual, deps, budget);
     if (deps.acumulado) deps.acumulado.bytes += bytes.length;
-    total = await contarPaginasOcr188(bytes, budget.signal); budget.check();
-    if (total > OCR188_LIMITES.paginasPdf) throw new Ocr188Error("limite_paginas");
+    total = deps.modo === "local" ? await contarPaginasOcrLocalServico(bytes, budget) : await contarPaginasOcr188(bytes, budget.signal); budget.check();
+    if (total > limites.paginasPdf) throw new Ocr188Error("limite_paginas");
     if (atual.paginas !== null && atual.paginas !== total) throw new Ocr188Error("pdf_invalido");
     if (deps.acumulado) {
-      if (deps.acumulado.paginas + total > OCR188_LIMITES.paginasLote) throw new Ocr188Error("limite_lote");
+      if (deps.acumulado.paginas + total > limites.paginasLote) throw new Ocr188Error("limite_lote");
       deps.acumulado.paginas += total;
     }
     const [preIaContrato] = await db.select().from(contratosConvenios).where(eq(contratosConvenios.id, contrato.id)).limit(1);
@@ -983,6 +1075,27 @@ export async function executarOcrDocumentoContrato(documento: Ocr188Documento, d
     budget.check();
     if (!preIaContrato || !preIaDocumento || fingerprintOcr188(preIaContrato) !== fingerprintOcr188(contrato) ||
         fingerprintOcr188(preIaDocumento) !== fingerprintOcr188(atual)) throw new Ocr188Error("estado_alterado");
+    let parsed: { texto: string; pontos: ContratoConvenioPonto[]; paginasLidas: number };
+    let itensIdentificados: number | undefined;
+    if (deps.modo === "local") {
+      // No import/call to any LLM or automatic IA fallback on this branch.
+      const leitor = deps.leitorLocal ?? ((input: Buffer, options: { signal?: AbortSignal; tempoMs?: number }) =>
+        import("./contratosOcrLocal").then(({ executarOcrLocalContrato }) => executarOcrLocalContrato(input, options)));
+      budget.check(); executado = true;
+      upstreamSettled = false;
+      const request = leitor(bytes, { signal: budget.signal, tempoMs: tempo });
+      upstream = request;
+      void request.then(() => { upstreamSettled = true; }, () => { upstreamSettled = true; });
+      let response: ContratoOcrLocalResultado;
+      try { response = await budget.esperar(request); }
+      catch (error) { budget.check(); if (error instanceof Ocr188Error) throw error; throw new Ocr188Error("leitura_incompleta"); }
+      parsed = validarResultadoOcrLocalServico(response, total);
+      // Existing deterministic parser, read-only; counts candidates from text,
+      // not categories, summaries, or prices in registered tables.
+      const { extrairLinhasTabelaValoresPdf } = await budget.esperar(import("./contratosConveniosDossieService"));
+      itensIdentificados = extrairLinhasTabelaValoresPdf(parsed.texto, atual.nomeArquivo).length;
+      budget.check();
+    } else {
     // OCR has its own catalog/model/image transport; the shared LLM helper
     // remains byte-identical for clause analysis and all other features.
     const invoke = deps.chamarLLM ?? ((params: import("./_core/llm").InvokeParams) =>
@@ -1001,7 +1114,8 @@ export async function executarOcrDocumentoContrato(documento: Ocr188Documento, d
       void request.then(() => { upstreamSettled = true; }, () => { upstreamSettled = true; });
       response = await budget.esperar(request);
     } catch (error) { budget.check(); throw new Ocr188Error("ia_indisponivel"); }
-    const parsed = validarRespostaOcr188(response, total);
+    parsed = validarRespostaOcr188(response, total);
+    }
     lidas = parsed.paginasLidas; integral = true;
     const textoExtraido = normalizarTextoPdf(parsed.texto);
     if (textoExtraido.length < 80) throw new Ocr188Error("texto_insuficiente");
@@ -1053,6 +1167,7 @@ export async function executarOcrDocumentoContrato(documento: Ocr188Documento, d
     }
     return { ...resultadoOcr188(documento, operacaoId, null, executado, total, lidas, true), success: true,
       status: "concluido", textoExtraido, pontosImportantes, persistido: true,
+      ...(deps.modo === "local" ? { metodo: "local" as const, itensIdentificados, avisoSeguro: AVISO_OCR_LOCAL } : {}),
       efeitos: efeitosOcr188(1), concluidos: 1, concluidosConfirmados: 1, falhas: 0 };
   } catch (error) {
     const motivo = persistenciaIncerta ? "persistencia_incerta" : error instanceof Ocr188Error ? error.motivo : "persistencia_falhou";
@@ -1060,6 +1175,11 @@ export async function executarOcrDocumentoContrato(documento: Ocr188Documento, d
     return resultadoOcr188(documento, operacaoId, motivo, executado, total, lidas, integral);
   } finally {
     budget.dispose();
+    if (ownsLocalBytes) {
+      if (upstream && !upstreamSettled) void upstream.then(
+        () => { ocrLocalReservaBytesEmCurso = false; }, () => { ocrLocalReservaBytesEmCurso = false; });
+      else ocrLocalReservaBytesEmCurso = false;
+    }
     if (owns && !persistenciaIncerta) {
       // Refute a second local admission while uncancellable upstream work is
       // still pending. The settlement continuation can only release the slot,
@@ -1079,10 +1199,19 @@ export type ResultadoOcrLoteContrato = {
   naoExecutados: number;
   executados: number; falhas: number; cancelados: number; paginasTotal: number; paginasLidas: number;
   efeitos: Ocr188Efeitos; documentos: ResultadoOcrDocumentoContrato[];
+  metodo?: "local"; itensIdentificados?: number; avisoSeguro?: string;
 };
 export async function executarOcrDocumentosContrato(params: { contratoId: number; estabelecimentoId?: number }, deps: Ocr188Deps = {}): Promise<ResultadoOcrLoteContrato> {
+  return executarOcrDocumentosContratoModo(params, { ...deps, modo: undefined });
+}
+export async function executarOcrLocalDocumentosContrato(params: { contratoId: number; estabelecimentoId?: number }, deps: OcrLocalDeps = {}): Promise<ResultadoOcrLoteContrato> {
+  const r = await executarOcrDocumentosContratoModo(params, { ...deps, modo: "local" });
+  return { ...r, metodo: "local", itensIdentificados: r.documentos.reduce((n, doc) => n + (doc.itensIdentificados ?? 0), 0), avisoSeguro: AVISO_OCR_LOCAL };
+}
+async function executarOcrDocumentosContratoModo(params: { contratoId: number; estabelecimentoId?: number }, deps: OcrContratoDeps): Promise<ResultadoOcrLoteContrato> {
+  const limites = limitesOcrContrato(deps);
   const operacaoId = operacaoOcr188Id(deps.operacaoId);
-  const budget = criarOrcamentoOcr188(Math.min(OCR188_LIMITES.tempoLoteMs, deps.tempoMs && deps.tempoMs > 0 ? deps.tempoMs : OCR188_LIMITES.tempoLoteMs), deps.signal);
+  const budget = criarOrcamentoOcr188(Math.min(limites.tempoLoteMs, deps.tempoMs && deps.tempoMs > 0 ? deps.tempoMs : limites.tempoLoteMs), deps.signal);
   const r: ResultadoOcrLoteContrato = { contratoId: params.contratoId, estabelecimentoId: params.estabelecimentoId ?? 0, operacaoId,
     success: false, ocrExecutado: false, integral: false, persistido: false, persistenciaIncerta: false, status: "erro", motivo: null,
     totalPendentesOcr: 0, concluidos: 0, concluidosConfirmados: 0, incertos: 0, naoExecutados: 0, permanecemOcr: 0, executados: 0, falhas: 0, cancelados: 0,
@@ -1116,30 +1245,44 @@ export async function executarOcrDocumentosContrato(params: { contratoId: number
         sql`CHAR_LENGTH(TRIM(COALESCE(${contratosConveniosDocumentos.textoExtraido}, ''))) < 80`)));
     const [countRow] = await db.select({ total: count() }).from(contratosConveniosDocumentos).where(filter);
     budget.check(); const n = Number(countRow?.total);
+    if (deps.modo === "local" && countRow?.total == null) throw new Ocr188Error("persistencia_falhou");
     if (!Number.isSafeInteger(n) || n < 0) throw new Ocr188Error("persistencia_falhou");
     r.totalPendentesOcr = n;
-    if (n > OCR188_LIMITES.documentosLote) { r.falhas = n; throw new Ocr188Error("limite_lote"); }
-    const docs = await db.select().from(contratosConveniosDocumentos).where(filter).orderBy(desc(contratosConveniosDocumentos.createdAt)).limit(OCR188_LIMITES.documentosLote + 1);
+    if (n > limites.documentosLote) { r.falhas = n; throw new Ocr188Error("limite_lote"); }
+    const docs = await db.select().from(contratosConveniosDocumentos).where(filter).orderBy(desc(contratosConveniosDocumentos.createdAt)).limit(limites.documentosLote + 1);
     budget.check();
-    if (docs.length !== n || docs.length > OCR188_LIMITES.documentosLote) throw new Ocr188Error("estado_alterado");
-    if (docs.reduce((s, d) => s + d.tamanhoBytes, 0) > OCR188_LIMITES.bytesLote) { r.falhas = n; throw new Ocr188Error("limite_lote"); }
+    if (docs.length !== n || docs.length > limites.documentosLote) throw new Ocr188Error("estado_alterado");
+    if (deps.modo === "local") for (const doc of docs) {
+      ocr188Scope(doc, deps.autorizacao); ocr188Metadados(doc, limites);
+      if (!["ocr_necessario", "concluido"].includes(doc.status) ||
+          doc.status !== "ocr_necessario" && (doc.textoExtraido ?? "").trim().length >= 80) throw new Ocr188Error("estado_alterado");
+    }
+    if (docs.reduce((s, d) => s + d.tamanhoBytes, 0) > limites.bytesLote) { r.falhas = n; throw new Ocr188Error("limite_lote"); }
     const acumulado = { bytes: 0, paginas: 0 };
     for (const doc of docs) {
-      const res = await executarOcrDocumentoContrato(doc, { ...deps, database: db, operacaoId, signal: budget.signal, acumulado });
+      if (deps.modo === "local") budget.check();
+      const run = deps.modo === "local" ? executarOcrLocalDocumentoContrato : executarOcrDocumentoContrato;
+      const res = await run(doc, { ...deps, database: db, operacaoId, signal: budget.signal, acumulado });
       r.documentos.push(res);
       r.executados += res.executados; r.concluidos += res.concluidos; r.falhas += res.falhas; r.cancelados += res.cancelados;
       r.incertos += res.incertos;
       r.paginasTotal += res.paginasTotal; r.paginasLidas += res.paginasLidas;
       if (res.persistenciaIncerta) { r.naoExecutados = n - r.documentos.length; break; } // No second operation/cost.
+      if (deps.modo === "local" && (res.motivo === "cancelado" || res.motivo === "prazo_esgotado")) {
+        r.naoExecutados = n - r.documentos.length; r.cancelados += r.naoExecutados; break;
+      }
     }
     r.success = r.incertos === 0 && r.concluidos === n; r.integral = r.success; r.persistido = n > 0 && r.success;
     r.status = r.success ? "concluido" : r.concluidos > 0 ? "parcial" : r.cancelados > 0 ? "cancelado" : "erro";
     r.motivo = r.documentos.find(d => !d.success)?.motivo ?? null;
+    if (deps.modo === "local" && r.cancelados > 0 && budget.signal.reason instanceof Ocr188Error &&
+        budget.signal.reason.motivo === "prazo_esgotado") r.motivo = "prazo_esgotado";
   } catch (error) {
     r.motivo = error instanceof Ocr188Error ? error.motivo : "persistencia_falhou";
     const cancelled = r.motivo === "cancelado" || r.motivo === "prazo_esgotado";
     r.status = r.concluidos > 0 ? "parcial" : cancelled ? "cancelado" : "erro";
     const remaining = (r.totalPendentesOcr ?? 0) - r.concluidos - r.falhas - r.cancelados - r.incertos;
+    if (deps.modo === "local" && cancelled) r.naoExecutados = Math.max(r.naoExecutados, (r.totalPendentesOcr ?? 0) - r.documentos.length);
     if (cancelled) r.cancelados += Math.max(0, remaining); else r.falhas += Math.max(0, remaining);
   } finally { budget.dispose(); }
   r.concluidosConfirmados = r.concluidos; r.persistenciaIncerta = r.incertos > 0;
