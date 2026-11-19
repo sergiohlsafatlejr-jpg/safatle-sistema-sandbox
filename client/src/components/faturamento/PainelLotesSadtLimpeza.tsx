@@ -21,6 +21,8 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc";
+import { confirmarManualSadtValido, retiradasPendentesSadt, mesmaComposicaoSadt } from "@/lib/sadtConfirmacao";
+import { createSadtUiRequestState, sadtUiIdsContext, sadtUiRevisaoValida, type SadtUiRequestTicket } from "@/lib/sadtUiRequestState";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -104,6 +106,11 @@ export default function PainelLotesSadtLimpeza({
   onAbrirUploadIndividualFallback,
 }: PainelLotesSadtLimpezaProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const utils = trpc.useUtils();
+  const [upIdsAdicionais, setUpIdsAdicionais] = useState("");
+  const [upRevisaoEsperada, setUpRevisaoEsperada] = useState<string | undefined>();
+  const [envioRevisaoEsperada, setEnvioRevisaoEsperada] = useState<string | undefined>();
+  const [confirmarEnvioManual, setConfirmarEnvioManual] = useState(false);
 
   const hospitaisValidos = useMemo(
     () => hospitais.filter((h) => h.id !== 2160001),
@@ -157,7 +164,7 @@ export default function PainelLotesSadtLimpeza({
   } | null>(null);
   const [metodoEnvioLote, setMetodoEnvioLote] = useState<
     "rpa_portal" | "webservice_tiss" | "manual"
-  >("rpa_portal");
+  >("manual");
   const [protocoloEnvioLote, setProtocoloEnvioLote] = useState<string>("");
   const [confirmarComDivergencia, setConfirmarComDivergencia] = useState<boolean>(false);
   const [justificativaDivergencia, setJustificativaDivergencia] = useState<string>("");
@@ -167,51 +174,77 @@ export default function PainelLotesSadtLimpeza({
     onRecarregarEsteira();
   };
 
-  const importarXmlLimpoMutation =
-    trpc.fabricaFaturamento.importarXmlLimpoLoteSadt.useMutation({
-      onSuccess: (res) => {
-        setResultadoConciliacao(res);
-        setArquivoXmlLimpo(null);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-        const idsFora = (res.guiasForaDoXml || []).map((g: any) => Number(g.id));
-        setIdsRetiradasSelecionadas(idsFora);
-        setRetiradasJaTratadas(idsFora.length === 0);
-        if (idsFora.length > 0) {
-          toast.warning(res.mensagem);
-        } else {
-          toast.success(res.mensagem);
-        }
-        recarregarTudoSadt();
-      },
-      onError: (err) => toast.error(err.message),
-    });
+  // Revisão e operação têm relógios distintos: escolher File não reaproveita um
+  // submit, mas tampouco apaga uma revisão íntegra da mesma origem.
+  const requests = useRef({
+    uploadReview: createSadtUiRequestState(), upload: createSadtUiRequestState(),
+    envioReview: createSadtUiRequestState(), envio: createSadtUiRequestState(),
+    retiradas: createSadtUiRequestState(),
+  }).current;
+  const uploadReviewBinding = useRef<SadtUiRequestTicket | undefined>(undefined);
+  const envioReviewBinding = useRef<SadtUiRequestTicket | undefined>(undefined);
+  const [uploadSubmitting, setUploadSubmitting] = useState(false);
+  const [envioSubmitting, setEnvioSubmitting] = useState(false);
+  const [retiradasSubmitting, setRetiradasSubmitting] = useState(false);
+  const [upContextoInvalidado, setUpContextoInvalidado] = useState(false);
+  const busy = useRef({ upload: false, envio: false, retiradas: false });
+  const filtroContext = JSON.stringify([hospitalFiltro, convenioFiltro, competenciaFiltro, filtroLoteAtivo]);
+  const originContext = (hospital: string, convenio: string, lote: string | null, arquivo: number | null, ids: readonly number[]) =>
+    JSON.stringify([filtroContext, hospital, convenio, lote, arquivo, sadtUiIdsContext(ids)]);
+  const envioContext = (alvo: typeof loteAlvoEnvio) => JSON.stringify([filtroContext, alvo && {
+    ...alvo, contaIds: sadtUiIdsContext(alvo.contaIds),
+  }]);
+  const uploadOriginContext = originContext(upHospitalId, upConvenioId, upNumeroLoteOrigem, upArquivoXmlOrigemId, upContaIdsEsperadas);
+  const uploadContext = JSON.stringify([uploadOriginContext, upNumeroLoteManual.trim(), upIdsAdicionais,
+    upExigirSenhaSadt, upRevisaoEsperada, upContextoInvalidado]);
+  const manualContext = JSON.stringify([envioContext(loteAlvoEnvio), envioRevisaoEsperada,
+    confirmarEnvioManual, metodoEnvioLote, protocoloEnvioLote.trim(), confirmarComDivergencia, justificativaDivergencia.trim()]);
+  const retiradasContext = JSON.stringify([filtroContext, resultadoConciliacao,
+    sadtUiIdsContext(idsRetiradasSelecionadas), motivoRetiradas.trim()]);
+  const current = useRef({ uploadOriginContext, uploadContext, manualContext, retiradasContext,
+    envioOriginContext: envioContext(loteAlvoEnvio), file: arquivoXmlLimpo, uploadOpen: modalUploadOpen, envioOpen: modalEnvioLoteOpen });
+  current.current = { uploadOriginContext, uploadContext, manualContext, retiradasContext,
+    envioOriginContext: envioContext(loteAlvoEnvio), file: arquivoXmlLimpo, uploadOpen: modalUploadOpen, envioOpen: modalEnvioLoteOpen };
 
-  const tratarRetiradasMutation =
-    trpc.fabricaFaturamento.tratarGuiasRetiradasLoteSadt.useMutation({
-      onSuccess: (res) => {
-        toast.success(res.mensagem);
-        setRetiradasJaTratadas(true);
-        setIdsRetiradasSelecionadas([]);
-        recarregarTudoSadt();
-      },
-      onError: (err) => toast.error(err.message),
-    });
+  const invalidarOperacaoUpload = () => { requests.upload.invalidate(); busy.current.upload = false; setUploadSubmitting(false); };
+  const invalidarOperacaoEnvio = () => { requests.envio.invalidate(); busy.current.envio = false; setEnvioSubmitting(false); };
+  const invalidarRetiradas = () => { requests.retiradas.invalidate(); busy.current.retiradas = false; setRetiradasSubmitting(false); };
+  const fecharUpload = () => {
+    requests.uploadReview.invalidate(); uploadReviewBinding.current = undefined;
+    invalidarOperacaoUpload(); invalidarRetiradas();
+    current.current.uploadOpen = false;
+    setUpRevisaoEsperada(undefined); setModalUploadOpen(false);
+  };
+  const fecharEnvio = () => {
+    requests.envioReview.invalidate(); envioReviewBinding.current = undefined;
+    invalidarOperacaoEnvio(); current.current.envioOpen = false;
+    setEnvioRevisaoEsperada(undefined); setModalEnvioLoteOpen(false); setLoteAlvoEnvio(null);
+  };
+  // Mudanças de filtros vindas do pai também invalidam continuations. A checagem
+  // por contexto nos handlers não depende da execução tardia deste effect.
+  useEffect(() => { fecharUpload(); fecharEnvio(); }, [filtroContext]);
+  useEffect(() => () => {
+    Object.values(requests).forEach(state => state.invalidate());
+    current.current.uploadOpen = false; current.current.envioOpen = false;
+  }, [requests]);
 
-  const enviarLoteMutation =
-    trpc.fabricaFaturamento.enviarLoteSadtConvenio.useMutation({
-      onSuccess: (res) => {
-        toast.success(res.mensagem);
-        setModalEnvioLoteOpen(false);
-        setLoteAlvoEnvio(null);
-        if (filtroLoteAtivo) {
-          onChangeFiltroLote(null);
-        }
-        recarregarTudoSadt();
-      },
-      onError: (err) => toast.error(err.message),
-    });
+  const importarXmlLimpoMutation = trpc.fabricaFaturamento.importarXmlLimpoLoteSadt.useMutation();
+  const tratarRetiradasMutation = trpc.fabricaFaturamento.tratarGuiasRetiradasLoteSadt.useMutation();
+  const enviarLoteMutation = trpc.fabricaFaturamento.enviarLoteSadtConvenio.useMutation();
 
-  const abrirModalUploadParaGrupo = (
+  const mudarContextoUpload = (hospital: string, convenio: string) => {
+    // Uma origem de grupo não pode ser transportada para outro hospital/convênio.
+    requests.uploadReview.invalidate(); uploadReviewBinding.current = undefined;
+    invalidarOperacaoUpload(); invalidarRetiradas();
+    setUpContextoInvalidado(upContextoInvalidado || Boolean(upArquivoXmlOrigemId || upNumeroLoteOrigem || upContaIdsEsperadas.length));
+    setUpHospitalId(hospital); setUpConvenioId(convenio);
+    setUpNumeroLoteOrigem(null); setUpArquivoXmlOrigemId(null); setUpContaIdsEsperadas([]);
+    setUpNumeroLoteManual(""); setUpIdsAdicionais(""); setUpRevisaoEsperada(undefined);
+    setArquivoXmlLimpo(null); setResultadoConciliacao(null); setContaReferenciaIndividual(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const abrirModalUploadParaGrupo = async (
     grupo?: {
       hospitalEstabelecimentoId: number;
       convenioId: number | null;
@@ -221,6 +254,12 @@ export default function PainelLotesSadtLimpeza({
     },
     contaIndividualRef?: any
   ) => {
+    grupo = grupo ? { ...grupo, contaIds: [...grupo.contaIds] } : undefined;
+    fecharEnvio(); fecharUpload();
+    setUpContextoInvalidado(false);
+    setUpExigirSenhaSadt(false);
+    setUpRevisaoEsperada(undefined);
+    setUpIdsAdicionais("");
     setResultadoConciliacao(null);
     setArquivoXmlLimpo(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -251,10 +290,27 @@ export default function PainelLotesSadtLimpeza({
       setUpContaIdsEsperadas([]);
     }
 
+    const contexto = originContext(
+      grupo ? String(grupo.hospitalEstabelecimentoId) : (hospitalFiltro !== "todos" ? hospitalFiltro : String(hospitaisValidos[0]?.id || "")),
+      grupo ? (grupo.convenioId ? String(grupo.convenioId) : "auto") : (convenioFiltro !== "todos" ? convenioFiltro : "auto"),
+      grupo?.numeroLote || null, grupo?.arquivoXmlFinalId || null, grupo?.contaIds || []);
+    const ticket = requests.uploadReview.issue(contexto);
+    uploadReviewBinding.current = ticket;
+    current.current.uploadOriginContext = contexto; current.current.uploadOpen = true;
+    const ativo = () => current.current.uploadOpen && requests.uploadReview.isCurrent(ticket, current.current.uploadOriginContext);
     setModalUploadOpen(true);
+    if (grupo?.arquivoXmlFinalId && grupo?.numeroLote && grupo?.convenioId) {
+      try {
+        const revisao = await utils.fabricaFaturamento.revisaoLoteSadt.fetch({ hospitalEstabelecimentoId: grupo.hospitalEstabelecimentoId, convenioId: grupo.convenioId, numeroLote: grupo.numeroLote, arquivoXmlFinalId: grupo.arquivoXmlFinalId });
+        if (!ativo()) return;
+        if (!sadtUiRevisaoValida(revisao.revisaoEsperada)) throw new Error("Revisão SADT inválida.");
+        if (!mesmaComposicaoSadt(grupo.contaIds, revisao.contaIds)) throw new Error("Composição mudou; atualize o grupo antes de importar.");
+        setUpRevisaoEsperada(revisao.revisaoEsperada);
+      } catch (err) { if (ativo()) toast.error(err instanceof Error ? err.message : "Não foi possível validar revisão SADT."); }
+    }
   };
 
-  const abrirModalEnvioParaGrupo = (grupo: {
+  const abrirModalEnvioParaGrupo = async (grupo: {
     hospitalEstabelecimentoId: number;
     hospitalNome: string;
     convenioId: number | null;
@@ -266,6 +322,7 @@ export default function PainelLotesSadtLimpeza({
     guiasDivergentes: number;
     contaIds?: number[];
   }) => {
+    grupo = { ...grupo, contaIds: grupo.contaIds ? [...grupo.contaIds] : undefined };
     if (!grupo.arquivoXmlFinalId || !grupo.numeroLote || !grupo.convenioId) {
       toast.info(
         "Importe primeiro o arquivo XML Limpo do Lote SADT para vincular todas as guias ao mesmo arquivo antes de enviar ao convênio."
@@ -280,7 +337,8 @@ export default function PainelLotesSadtLimpeza({
       return;
     }
 
-    setLoteAlvoEnvio({
+    fecharUpload(); fecharEnvio();
+    const alvo = {
       hospitalEstabelecimentoId: grupo.hospitalEstabelecimentoId,
       hospitalNome: grupo.hospitalNome,
       convenioId: grupo.convenioId,
@@ -290,13 +348,28 @@ export default function PainelLotesSadtLimpeza({
       totalGuias: grupo.totalGuias,
       valorTotal: grupo.valorTotal,
       guiasDivergentes: grupo.guiasDivergentes,
-      contaIds: grupo.contaIds,
-    });
-    setMetodoEnvioLote("rpa_portal");
+      contaIds: grupo.contaIds ? [...grupo.contaIds] : undefined,
+    };
+    setLoteAlvoEnvio(alvo);
+    const contexto = envioContext(alvo);
+    const ticket = requests.envioReview.issue(contexto);
+    envioReviewBinding.current = ticket;
+    current.current.envioOriginContext = contexto; current.current.envioOpen = true;
+    const ativo = () => current.current.envioOpen && requests.envioReview.isCurrent(ticket, current.current.envioOriginContext);
+    setMetodoEnvioLote("manual");
+    setEnvioRevisaoEsperada(undefined);
+    setConfirmarEnvioManual(false);
     setProtocoloEnvioLote("");
     setConfirmarComDivergencia(false);
     setJustificativaDivergencia("");
     setModalEnvioLoteOpen(true);
+    try {
+      const revisao = await utils.fabricaFaturamento.revisaoLoteSadt.fetch({ hospitalEstabelecimentoId: grupo.hospitalEstabelecimentoId, convenioId: grupo.convenioId, numeroLote: grupo.numeroLote, arquivoXmlFinalId: grupo.arquivoXmlFinalId });
+      if (!ativo()) return;
+      if (!sadtUiRevisaoValida(revisao.revisaoEsperada)) throw new Error("Revisão SADT inválida.");
+      if (!mesmaComposicaoSadt(grupo.contaIds, revisao.contaIds)) throw new Error("Composição completa mudou; atualize a tela e não confirme subconjunto do XML.");
+      setEnvioRevisaoEsperada(revisao.revisaoEsperada);
+    } catch (err) { if (ativo()) toast.error(err instanceof Error ? err.message : "Não foi possível validar revisão SADT."); }
   };
 
   // Intercepta cliques vindos dos botões das linhas individuais SADT na tabela do Setor 5
@@ -369,37 +442,80 @@ export default function PainelLotesSadtLimpeza({
       return;
     }
 
-    const base64 = await fileToBase64(arquivoXmlLimpo);
-    const convObj =
-      upConvenioId && upConvenioId !== "auto"
-        ? convenios.find((c) => String(c.id) === upConvenioId)
-        : null;
-
-    importarXmlLimpoMutation.mutate({
-      hospitalEstabelecimentoId: Number(upHospitalId),
-      convenioId: convObj ? Number(convObj.id) : null,
-      convenioNome: convObj ? convObj.nome : null,
-      nomeArquivo: arquivoXmlLimpo.name,
-      conteudoBase64: base64,
-      numeroLoteManual: upNumeroLoteManual.trim() || null,
-      numeroLoteOrigem: upNumeroLoteOrigem,
-      arquivoXmlFinalIdOrigem: upArquivoXmlOrigemId,
-      contaIdsEsperadasLimpeza:
-        upContaIdsEsperadas.length > 0 ? upContaIdsEsperadas : undefined,
-      exigirSenhaSadt: upExigirSenhaSadt,
-    });
+    if (!current.current.uploadOpen || busy.current.upload) return;
+    if (upContextoInvalidado || (upArquivoXmlOrigemId && (!sadtUiRevisaoValida(upRevisaoEsperada) ||
+      !requests.uploadReview.isCurrent(uploadReviewBinding.current, current.current.uploadOriginContext)))) {
+      toast.error("Revisão de origem indisponível/obsoleta. Atualize o lote antes de importar."); return;
+    }
+    const convObj = upConvenioId !== "auto" ? convenios.find(c => String(c.id) === upConvenioId) : null;
+    const ids = upIdsAdicionais.trim() ? upIdsAdicionais.split(",").map(id => Number(id.trim())) : [];
+    if ((upConvenioId !== "auto" && !convObj) || (convObj?.estabelecimentoId && Number(convObj.estabelecimentoId) !== Number(upHospitalId)) ||
+      (ids.length && !convObj) || ids.some(id => !Number.isSafeInteger(id) || id <= 0) || new Set(ids).size !== ids.length) {
+      toast.error("IDs adicionais exigem convênio selecionado e IDs SADT positivos únicos."); return;
+    }
+    // Capturar input e File antes do primeiro await; edições/cancel invalidam o ticket.
+    const file = arquivoXmlLimpo;
+    const input = {
+      hospitalEstabelecimentoId: Number(upHospitalId), convenioId: convObj ? Number(convObj.id) : null,
+      convenioNome: convObj ? convObj.nome : null, nomeArquivo: file.name,
+      numeroLoteManual: upNumeroLoteManual.trim() || null, numeroLoteOrigem: upNumeroLoteOrigem,
+      arquivoXmlFinalIdOrigem: upArquivoXmlOrigemId, contaIdsEsperadasLimpeza: [...upContaIdsEsperadas],
+      revisaoOrigemEsperada: upRevisaoEsperada, exigirSenhaSadt: upExigirSenhaSadt,
+    };
+    const ticket = requests.upload.issue(uploadContext, file);
+    const ativo = () => current.current.uploadOpen && requests.upload.isCurrent(ticket, current.current.uploadContext, current.current.file);
+    busy.current.upload = true;
+    setUploadSubmitting(true);
+    try {
+      const base64 = await fileToBase64(file);
+      if (!ativo()) return;
+      const contasAdicionaisEsperadas = ids.length ? await utils.fabricaFaturamento.revisoesGuiasAdicionaisSadt.fetch({
+        hospitalEstabelecimentoId: input.hospitalEstabelecimentoId, convenioId: convObj!.id, contaIds: ids,
+      }) : [];
+      if (!ativo()) return;
+      if (!mesmaComposicaoSadt(ids, contasAdicionaisEsperadas.map(c => c.id)) ||
+        contasAdicionaisEsperadas.some(c => !sadtUiRevisaoValida(c.revisao))) throw new Error("Revisões dos IDs adicionais inválidas; atualize antes de importar.");
+      const res = await importarXmlLimpoMutation.mutateAsync({ ...input, conteudoBase64: base64, contasAdicionaisEsperadas });
+      if (!ativo()) return;
+      // Lote final/arquivo novo podem legitimamente mudar na conciliação; hospital
+      // e convênio explicitamente selecionados não podem mudar na resposta.
+      if (Number(res.hospitalEstabelecimentoId) !== input.hospitalEstabelecimentoId ||
+        (input.convenioId && Number(res.convenioId) !== input.convenioId)) throw new Error("Resposta de conciliação não corresponde ao contexto solicitado.");
+      setResultadoConciliacao(res); setArquivoXmlLimpo(null);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      const idsFora = (res.guiasForaDoXml || []).map((g: any) => Number(g.id));
+      setIdsRetiradasSelecionadas(idsFora); setRetiradasJaTratadas(idsFora.length === 0);
+      if (idsFora.length) toast.warning(res.mensagem); else toast.success(res.mensagem);
+      recarregarTudoSadt();
+    } catch (err) { if (ativo()) toast.error(err instanceof Error ? err.message : "Não foi possível importar o XML SADT."); }
+    finally { if (ativo()) { busy.current.upload = false; setUploadSubmitting(false); } }
   };
 
-  const handleTratarRetiradas = (acao: "manter_limpeza_sem_lote" | "devolver_faturamento") => {
-    if (idsRetiradasSelecionadas.length === 0) {
-      toast.error("Selecione pelo menos uma guia retirada do arquivo.");
-      return;
-    }
-    tratarRetiradasMutation.mutate({
-      contaIds: idsRetiradasSelecionadas,
-      acao,
-      motivo: motivoRetiradas.trim() || null,
-    });
+  const handleTratarRetiradas = async (acao: "manter_limpeza_sem_lote" | "devolver_faturamento") => {
+    if (!current.current.uploadOpen || !resultadoConciliacao || busy.current.retiradas) return;
+    if (idsRetiradasSelecionadas.length === 0) { toast.error("Selecione pelo menos uma guia retirada do arquivo."); return; }
+    const resultado = resultadoConciliacao;
+    const input = {
+      contaIds: [...idsRetiradasSelecionadas], arquivoConciliadoId: resultado.arquivoId,
+      revisaoOrigemEsperada: resultado.revisaoOrigemEsperada,
+      revisoesEsperadas: resultado.guiasForaDoXml.filter((g: any) => idsRetiradasSelecionadas.includes(Number(g.id))).map((g: any) => ({ id: Number(g.id), revisao: g.revisaoEsperada })),
+      acao, motivo: motivoRetiradas.trim() || null,
+    };
+    const ticket = requests.retiradas.issue(retiradasContext);
+    const ativo = () => current.current.uploadOpen && requests.retiradas.isCurrent(ticket, current.current.retiradasContext);
+    busy.current.retiradas = true;
+    setRetiradasSubmitting(true);
+    try {
+      const res = await tratarRetiradasMutation.mutateAsync(input);
+      if (!ativo()) return;
+      if (!Array.isArray(res.contaIdsProcessadas) || new Set(res.contaIdsProcessadas).size !== res.contaIdsProcessadas.length ||
+        res.contaIdsProcessadas.some((id: number) => !input.contaIds.includes(id))) throw new Error("Resposta de retirada não corresponde às guias solicitadas.");
+      const restantes = retiradasPendentesSadt(resultado.guiasForaDoXml || [], res.contaIdsProcessadas);
+      setResultadoConciliacao((atual: any) => atual === resultado ? { ...atual, guiasForaDoXml: restantes } : atual);
+      setRetiradasJaTratadas(restantes.length === 0); setIdsRetiradasSelecionadas([]);
+      toast.success(res.mensagem); recarregarTudoSadt();
+    } catch (err) { if (ativo()) toast.error(err instanceof Error ? err.message : "Não foi possível tratar as retiradas."); }
+    finally { if (ativo()) { busy.current.retiradas = false; setRetiradasSubmitting(false); } }
   };
 
   const handleAvancarEnvioPosConciliacao = () => {
@@ -407,7 +523,7 @@ export default function PainelLotesSadtLimpeza({
     const hospObj = hospitais.find(
       (h) => Number(h.id) === Number(resultadoConciliacao.hospitalEstabelecimentoId)
     );
-    setModalUploadOpen(false);
+    fecharUpload();
     abrirModalEnvioParaGrupo({
       hospitalEstabelecimentoId: Number(resultadoConciliacao.hospitalEstabelecimentoId),
       hospitalNome:
@@ -423,8 +539,10 @@ export default function PainelLotesSadtLimpeza({
     });
   };
 
-  const handleConfirmarEnvioLote = () => {
-    if (!loteAlvoEnvio) return;
+  const handleConfirmarEnvioLote = async () => {
+    if (!loteAlvoEnvio || !current.current.envioOpen || busy.current.envio) return;
+    if (!requests.envioReview.isCurrent(envioReviewBinding.current, current.current.envioOriginContext)) return;
+    if (!confirmarManualSadtValido({ revisao: envioRevisaoEsperada, contaIds: loteAlvoEnvio.contaIds, declarado: confirmarEnvioManual, protocolo: protocoloEnvioLote, metodo: metodoEnvioLote })) { toast.error("Informe protocolo externo e declare envio manual já realizado, com revisão integral válida."); return; }
     if (loteAlvoEnvio.guiasDivergentes > 0 && !confirmarComDivergencia) {
       toast.error(
         "Confirme o envio com justificativa técnica ou revise as guias divergentes antes de enviar."
@@ -440,17 +558,33 @@ export default function PainelLotesSadtLimpeza({
       return;
     }
 
-    enviarLoteMutation.mutate({
+    const input = {
       hospitalEstabelecimentoId: loteAlvoEnvio.hospitalEstabelecimentoId,
       convenioId: loteAlvoEnvio.convenioId,
       numeroLote: loteAlvoEnvio.numeroLote,
       arquivoXmlFinalId: loteAlvoEnvio.arquivoXmlFinalId,
-      contaIds: loteAlvoEnvio.contaIds,
+      contaIds: [...loteAlvoEnvio.contaIds!],
+      revisaoEsperada: envioRevisaoEsperada!,
+      confirmarEnvioManual,
       metodoEnvioConvenio: metodoEnvioLote,
       protocoloEnvio: protocoloEnvioLote.trim() || null,
       permitirComDivergenciaRegra: confirmarComDivergencia,
       justificativaDivergencia: justificativaDivergencia.trim() || null,
-    });
+    };
+    const ticket = requests.envio.issue(manualContext);
+    const ativo = () => current.current.envioOpen && requests.envio.isCurrent(ticket, current.current.manualContext);
+    busy.current.envio = true;
+    setEnvioSubmitting(true);
+    try {
+      const res = await enviarLoteMutation.mutateAsync(input);
+      if (!ativo()) return;
+      toast.success(res.mensagem);
+      fecharEnvio();
+      if (filtroLoteAtivo) onChangeFiltroLote(null);
+      recarregarTudoSadt();
+    } catch (err) { if (ativo()) toast.error(err instanceof Error ? err.message : "Não foi possível registrar a confirmação manual."); }
+    finally { if (ativo()) { busy.current.envio = false; setEnvioSubmitting(false); } }
+
   };
 
   return (
@@ -475,7 +609,7 @@ export default function PainelLotesSadtLimpeza({
             <p className="text-xs text-muted-foreground">
               O ERP hospitalar gera <strong>1 único XML SADT contendo todas as guias</strong>.
               Suba o arquivo XML limpo apenas 1 vez por lote para conciliar todas as guias e faça o{" "}
-              <strong>envio único</strong> com um só protocolo.
+              <strong>envio único assistido no portal</strong>; depois registre aqui a confirmação manual com protocolo externo obrigatório.
             </p>
           </div>
 
@@ -674,7 +808,7 @@ export default function PainelLotesSadtLimpeza({
                         className="h-7 px-2.5 text-[11px] gap-1 ml-auto bg-cyan-600 hover:bg-cyan-700 text-white"
                       >
                         <Send className="h-3 w-3" />
-                        Enviar Lote ({lote.totalGuias})
+                        Confirmar Manual ({lote.totalGuias})
                       </Button>
                     </div>
                   </CardContent>
@@ -686,7 +820,7 @@ export default function PainelLotesSadtLimpeza({
       </div>
 
       {/* MODAL 1: UPLOAD ÚNICO & CONCILIAÇÃO DO ARQUIVO XML LIMPO SADT */}
-      <Dialog open={modalUploadOpen} onOpenChange={setModalUploadOpen}>
+      <Dialog open={modalUploadOpen} onOpenChange={(open) => { if (!open) fecharUpload(); }}>
         <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -713,10 +847,11 @@ export default function PainelLotesSadtLimpeza({
                 </div>
               )}
 
+              {upContextoInvalidado && <p role="alert" className="text-xs text-amber-800">Hospital/convênio alterado: origem descartada. Feche e reabra o grupo atualizado ou use Importar XML Limpo de Lote SADT para iniciar explicitamente um novo lote.</p>}
               <div className="grid sm:grid-cols-3 gap-3">
                 <div className="space-y-1.5">
                   <Label className="text-xs">Hospital (Estabelecimento) *</Label>
-                  <Select value={upHospitalId} onValueChange={setUpHospitalId}>
+                  <Select value={upHospitalId} onValueChange={(id) => { if (id !== upHospitalId) mudarContextoUpload(id, "auto"); }}>
                     <SelectTrigger className="h-9 text-xs">
                       <SelectValue placeholder="Selecione..." />
                     </SelectTrigger>
@@ -732,7 +867,7 @@ export default function PainelLotesSadtLimpeza({
 
                 <div className="space-y-1.5">
                   <Label className="text-xs">Convênio</Label>
-                  <Select value={upConvenioId} onValueChange={setUpConvenioId}>
+                  <Select value={upConvenioId} onValueChange={(id) => { if (id !== upConvenioId) mudarContextoUpload(upHospitalId, id); }}>
                     <SelectTrigger className="h-9 text-xs">
                       <SelectValue placeholder="Auto pelo Registro ANS..." />
                     </SelectTrigger>
@@ -751,7 +886,7 @@ export default function PainelLotesSadtLimpeza({
                   <Label className="text-xs">Nº do Lote Final (Opcional)</Label>
                   <Input
                     value={upNumeroLoteManual}
-                    onChange={(e) => setUpNumeroLoteManual(e.target.value)}
+                    onChange={(e) => { invalidarOperacaoUpload(); setUpNumeroLoteManual(e.target.value); }}
                     maxLength={20}
                     placeholder="Extraído do XML..."
                     className="h-9 text-xs font-mono"
@@ -765,7 +900,7 @@ export default function PainelLotesSadtLimpeza({
                   type="file"
                   accept=".xml,text/xml,application/xml"
                   className="hidden"
-                  onChange={(e) => setArquivoXmlLimpo(e.target.files?.[0] || null)}
+                  onChange={(e) => { invalidarOperacaoUpload(); setArquivoXmlLimpo(e.target.files?.[0] || null); }}
                 />
                 <FileText className="h-9 w-9 text-indigo-600 mx-auto" />
                 {arquivoXmlLimpo ? (
@@ -776,7 +911,7 @@ export default function PainelLotesSadtLimpeza({
                     <button
                       type="button"
                       className="text-red-600 hover:underline"
-                      onClick={() => setArquivoXmlLimpo(null)}
+                      onClick={() => { invalidarOperacaoUpload(); setArquivoXmlLimpo(null); if (fileInputRef.current) fileInputRef.current.value = ""; }}
                     >
                       Remover
                     </button>
@@ -796,11 +931,16 @@ export default function PainelLotesSadtLimpeza({
                 </Button>
               </div>
 
+              <div className="space-y-1.5">
+                <Label className="text-xs">IDs de guias SADT de setores anteriores (opcional, separados por vírgula)</Label>
+                <Input value={upIdsAdicionais} onChange={e => { invalidarOperacaoUpload(); setUpIdsAdicionais(e.target.value); }} placeholder="IDs reais da esteira, com acesso ao setor de origem" />
+                <p className="text-xs text-muted-foreground">Para puxar contas existentes, informe os IDs exatos. O servidor valida tipo SADT, hospital, convênio, setor autorizado e revisão de cada snapshot; não escolhe homônimos nem converte internação.</p>
+              </div>
               <label className="flex items-center gap-2 text-xs cursor-pointer">
                 <input
                   type="checkbox"
                   checked={upExigirSenhaSadt}
-                  onChange={(e) => setUpExigirSenhaSadt(e.target.checked)}
+                  onChange={(e) => { invalidarOperacaoUpload(); setUpExigirSenhaSadt(e.target.checked); }}
                 />
                 Exigir preenchimento de Senha de Autorização em todas as guias SADT deste lote
               </label>
@@ -816,7 +956,7 @@ export default function PainelLotesSadtLimpeza({
                     className="text-primary underline font-medium"
                     onClick={() => {
                       const alvo = contaReferenciaIndividual;
-                      setModalUploadOpen(false);
+                      fecharUpload();
                       onAbrirUploadIndividualFallback(alvo);
                     }}
                   >
@@ -826,15 +966,15 @@ export default function PainelLotesSadtLimpeza({
               )}
 
               <DialogFooter>
-                <Button variant="outline" onClick={() => setModalUploadOpen(false)}>
+                <Button variant="outline" onClick={fecharUpload}>
                   Cancelar
                 </Button>
                 <Button
                   onClick={handleExecutarUploadXmlLimpo}
-                  disabled={!arquivoXmlLimpo || importarXmlLimpoMutation.isPending}
+                  disabled={!arquivoXmlLimpo || uploadSubmitting}
                   className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white"
                 >
-                  {importarXmlLimpoMutation.isPending ? (
+                  {uploadSubmitting ? (
                     <>
                       <RefreshCw className="h-4 w-4 animate-spin" />
                       Conciliando Guias do XML...
@@ -940,6 +1080,7 @@ export default function PainelLotesSadtLimpeza({
                                     type="checkbox"
                                     checked={checked}
                                     onChange={(e) => {
+                                      invalidarRetiradas();
                                       const idNum = Number(g.id);
                                       if (e.target.checked) {
                                         setIdsRetiradasSelecionadas([
@@ -972,7 +1113,7 @@ export default function PainelLotesSadtLimpeza({
                           </Label>
                           <Input
                             value={motivoRetiradas}
-                            onChange={(e) => setMotivoRetiradas(e.target.value)}
+                            onChange={(e) => { invalidarRetiradas(); setMotivoRetiradas(e.target.value); }}
                             placeholder="Ex: Guia sem assinatura/autorização, ficará para a próxima remessa..."
                             className="h-8 text-xs bg-white dark:bg-slate-900"
                           />
@@ -985,7 +1126,7 @@ export default function PainelLotesSadtLimpeza({
                             variant="outline"
                             disabled={
                               idsRetiradasSelecionadas.length === 0 ||
-                              tratarRetiradasMutation.isPending
+                              retiradasSubmitting
                             }
                             onClick={() => handleTratarRetiradas("manter_limpeza_sem_lote")}
                             className="h-8 text-xs bg-white dark:bg-slate-900"
@@ -998,7 +1139,7 @@ export default function PainelLotesSadtLimpeza({
                             variant="destructive"
                             disabled={
                               idsRetiradasSelecionadas.length === 0 ||
-                              tratarRetiradasMutation.isPending
+                              retiradasSubmitting
                             }
                             onClick={() => handleTratarRetiradas("devolver_faturamento")}
                             className="h-8 text-xs gap-1"
@@ -1013,7 +1154,7 @@ export default function PainelLotesSadtLimpeza({
                 )}
 
               <DialogFooter className="gap-2">
-                <Button variant="outline" onClick={() => setModalUploadOpen(false)}>
+                <Button variant="outline" onClick={fecharUpload}>
                   Concluir e Fechar
                 </Button>
                 <Button
@@ -1021,7 +1162,7 @@ export default function PainelLotesSadtLimpeza({
                   className="gap-1.5 bg-cyan-600 hover:bg-cyan-700 text-white"
                 >
                   <Send className="h-4 w-4" />
-                  Enviar Lote #{resultadoConciliacao.numeroLote} ao Convênio Agora (
+                  Confirmar Manual após Envio Assistido (Lote #{resultadoConciliacao.numeroLote},
                   {resultadoConciliacao.totalGuiasXml} guias)
                   <ArrowRight className="h-4 w-4" />
                 </Button>
@@ -1032,12 +1173,12 @@ export default function PainelLotesSadtLimpeza({
       </Dialog>
 
       {/* MODAL 2: ENVIO FINAL UNIFICADO DO LOTE SADT AO CONVÊNIO */}
-      <Dialog open={modalEnvioLoteOpen} onOpenChange={setModalEnvioLoteOpen}>
+      <Dialog open={modalEnvioLoteOpen} onOpenChange={(open) => { if (!open) fecharEnvio(); }}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Send className="h-5 w-5 text-cyan-600" />
-              Enviar Lote SADT Único ao Convênio (#{loteAlvoEnvio?.numeroLote})
+              Confirmar Envio Manual SADT (#{loteAlvoEnvio?.numeroLote})
             </DialogTitle>
             <DialogDescription>
               <strong>{loteAlvoEnvio?.hospitalNome}</strong> •{" "}
@@ -1045,7 +1186,7 @@ export default function PainelLotesSadtLimpeza({
               <br />
               Todas as <strong>{loteAlvoEnvio?.totalGuias} guia(s)</strong> deste arquivo (
               <strong>{formatCurrency(loteAlvoEnvio?.valorTotal)}</strong>) avançarão juntas para{" "}
-              <strong>Enviado / Recursos</strong> com o mesmo protocolo.
+              <strong>Enviado / Recursos</strong> somente após sua declaração de envio externo e protocolo do convênio. Esta tela não transmite XML. O adapter existente é assistido; SOAP/autodispatch não estão implementados neste endpoint.
             </DialogDescription>
           </DialogHeader>
 
@@ -1062,9 +1203,9 @@ export default function PainelLotesSadtLimpeza({
                     <input
                       type="checkbox"
                       checked={confirmarComDivergencia}
-                      onChange={(e) => setConfirmarComDivergencia(e.target.checked)}
+                      onChange={(e) => { invalidarOperacaoEnvio(); setConfirmarComDivergencia(e.target.checked); }}
                     />
-                    Autorizar e justificar o envio deste lote mesmo com divergência apontada
+                    Divergências devem ser revisadas coerentemente em contas, snapshots e itens antes de confirmar. Justificativa nesta tela não libera o lote.
                   </label>
                   {confirmarComDivergencia && (
                     <div className="space-y-1">
@@ -1072,7 +1213,7 @@ export default function PainelLotesSadtLimpeza({
                       <Textarea
                         rows={2}
                         value={justificativaDivergencia}
-                        onChange={(e) => setJustificativaDivergencia(e.target.value)}
+                        onChange={(e) => { invalidarOperacaoEnvio(); setJustificativaDivergencia(e.target.value); }}
                         placeholder="Informe o motivo técnico/contratual para liberar o lote..."
                         className="text-xs bg-white dark:bg-slate-900"
                       />
@@ -1082,38 +1223,11 @@ export default function PainelLotesSadtLimpeza({
               )}
 
               <div className="space-y-2">
-                <Label>Mecanismo de Envio do Arquivo SADT</Label>
-                <Select
-                  value={metodoEnvioLote}
-                  onValueChange={(v: any) => setMetodoEnvioLote(v)}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="rpa_portal">
-                      Robô RPA Safatle — Envio no Portal do Convênio
-                    </SelectItem>
-                    <SelectItem value="webservice_tiss">
-                      Webservice TISS (Transmissão Direta SOAP/ANS)
-                    </SelectItem>
-                    <SelectItem value="manual">
-                      Protocolo Manual (Arquivo do lote já enviado no portal)
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="space-y-2">
-                <Label>
-                  Número de Protocolo Único do Lote{" "}
-                  {metodoEnvioLote !== "manual" && "(Gerado automaticamente se em branco)"}
-                </Label>
-                <Input
-                  value={protocoloEnvioLote}
-                  onChange={(e) => setProtocoloEnvioLote(e.target.value)}
-                  placeholder="Ex: PROT-2026-994812"
-                />
+                <Label>Confirmação manual após envio assistido</Label>
+                <p className="text-xs text-muted-foreground">Realize o envio no portal pelo modo assistido existente, confira o recebimento e então registre o protocolo externo. Esta confirmação não aciona robô ou webservice.</p>
+                <Label>Número de Protocolo Externo do Convênio *</Label>
+                <Input value={protocoloEnvioLote} onChange={(e) => { invalidarOperacaoEnvio(); setProtocoloEnvioLote(e.target.value); }} placeholder="Protocolo fornecido pelo convênio" />
+                <label className="flex gap-2 text-xs"><input type="checkbox" checked={confirmarEnvioManual} onChange={(e) => { invalidarOperacaoEnvio(); setConfirmarEnvioManual(e.target.checked); }} />Declaro que enviei manualmente este XML completo pelo portal assistido e conferi o protocolo externo informado.</label>
               </div>
 
               <div className="rounded-lg bg-cyan-50 dark:bg-cyan-950/30 border border-cyan-200 p-3 text-xs text-cyan-800 dark:text-cyan-300">
@@ -1126,18 +1240,18 @@ export default function PainelLotesSadtLimpeza({
           )}
 
           <DialogFooter>
-            <Button variant="outline" onClick={() => setModalEnvioLoteOpen(false)}>
+            <Button variant="outline" onClick={fecharEnvio}>
               Cancelar
             </Button>
             <Button
               onClick={handleConfirmarEnvioLote}
-              disabled={enviarLoteMutation.isPending}
+              disabled={envioSubmitting || !envioRevisaoEsperada || !confirmarEnvioManual || protocoloEnvioLote.trim().length < 4 || loteAlvoEnvio?.guiasDivergentes !== 0}
               className="gap-2 bg-cyan-600 hover:bg-cyan-700 text-white"
             >
               <Send className="h-4 w-4" />
-              {enviarLoteMutation.isPending
-                ? "Enviando Lote..."
-                : `Confirmar Envio do Lote (${loteAlvoEnvio?.totalGuias || 0} guias)`}
+              {envioSubmitting
+                ? "Registrando Confirmação..."
+                : `Registrar Confirmação Manual (${loteAlvoEnvio?.totalGuias || 0} guias)`}
             </Button>
           </DialogFooter>
         </DialogContent>

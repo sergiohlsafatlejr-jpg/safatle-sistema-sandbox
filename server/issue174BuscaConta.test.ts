@@ -208,5 +208,11 @@ describe("Recepção pré-cadastro por atendimento sem conta gerada e vínculo i
     expect(() => exigirIdentidadeVinculoInicialBanco({
       hospitalEstabelecimentoId: 20, numeroContaHospital: null, numeroAtendimento: "800", nomePaciente: "Outro Paciente", convenioId: 41,
     }, col)).toThrow();
+    expect(() => exigirIdentidadeVinculoInicialBanco({
+      hospitalEstabelecimentoId: 20, numeroContaHospital: null, numeroAtendimento: "800", numeroGuia: "GUIA-DIVERGENTE", nomePaciente: row.nomepaciente, convenioId: 41,
+    }, col)).toThrow();
+    expect(() => exigirIdentidadeVinculoInicialBanco({
+      hospitalEstabelecimentoId: 21, numeroContaHospital: null, numeroAtendimento: "800", nomePaciente: row.nomepaciente, convenioId: 41,
+    }, col)).toThrow();
   });
 });

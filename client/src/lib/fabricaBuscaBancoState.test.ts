@@ -88,9 +88,11 @@ describe("Issue168: identidade volátil das buscas da Recepção", () => {
   });
 
   it("recibo restrito é confirmado sem exigir itens ou valores do novo setor", () => {
-    const inicio = page.indexOf("const sincronizarContaBancoEsteiraMutation");
-    const fim = page.indexOf("const sincronizarContaBanco =", inicio);
+    const inicio = page.indexOf("const sincronizarContaBanco =");
+    const fim = page.indexOf("const handleBuscarContaNoBancoRecepcao", inicio);
     const retorno = page.slice(inicio, fim);
+    expect(inicio).toBeGreaterThan(0);
+    expect(fim).toBeGreaterThan(inicio);
     expect(retorno).toContain('"reconciliacaoRestrita" in res && res.reconciliacaoRestrita');
     expect(retorno.indexOf("res.reconciliacaoRestrita")).toBeLessThan(retorno.indexOf("res.possuiItensBaixados"));
     expect(retorno).toContain("toast.success(res.mensagem)");

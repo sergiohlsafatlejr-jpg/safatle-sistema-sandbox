@@ -226,7 +226,9 @@ export function exigirIdentidadeVinculoInicialBanco(conta: any, colecao: Colecao
   if (conta.numeroAtendimento && (conta.numeroAtendimento || null) !== h.numeroAtendimento) {
     throw new TRPCError({ code: "CONFLICT", message: "O atendimento da origem difere do atendimento cadastrado na esteira." });
   }
-  if (!conta.numeroAtendimento && conta.numeroGuia && (conta.numeroGuia || null) !== h.numeroGuia) {
+  // Guia já cadastrada é identidade imutável, mesmo com atendimento igual.
+  // O vínculo só enriquece campos ausentes; divergências exigem revisão cadastral.
+  if (conta.numeroGuia && conta.numeroGuia !== h.numeroGuia) {
     throw new TRPCError({ code: "CONFLICT", message: "A guia da origem difere da guia cadastrada na esteira." });
   }
 }

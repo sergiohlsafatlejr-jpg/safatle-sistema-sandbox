@@ -47,6 +47,7 @@ import {
   obterReuniaoMatinalConsolidada,
   obterReuniaoMatinalIndividual,
 } from "../services/agentes/fabricaReuniaoMatinalService";
+import { dataReferenciaReuniaoSchema } from "../../shared/fabricaReuniaoMatinal";
 import { parseXML } from "../parsers";
 import {
   normalizarTextoConvenio,
@@ -77,6 +78,7 @@ import {
   confirmarArquivoXmlFabrica,
   decodificarXmlFabricaBase64,
 } from "../fabricaXmlSeguro";
+import { carregarIntegridadeSadt, manifestoXmlSadt, mesmoConjuntoSadt, gravarEvidenciaSadt, hashSadt, revisaoContaSadt, atualizarContaSadtCas, exigirRetiradaSadt, affectedSadt, codigoTabelaSadt, conflitoSadt, validarPrestadorContextoSadt, snapshotsAdicionaisSadtBloqueados, criarProvaRetiradaSadt, detalhesSnapshotSadt, atualizarMetadadosRetiradaSadtCas, gravarTratamentoRetiradaSadt, hashXmlSadt } from "../fabricaSadtIntegridade";
 import { indexarHonorariosFabricaCanonicos } from "../fabricaContextoMedico";
 
 function extrairLinhasSql(res: any): any[] {
@@ -4245,13 +4247,13 @@ export const fabricaFaturamentoRouter = router({
     }),
 
   // ============================================================
-  // 15. AGENTE DE REUNIÃO MATINAL DA ESTEIRA (07:30 DIÁRIO + SOB DEMANDA)
+  // 15. AGENTE DE REUNIÃO MATINAL DA ESTEIRA (MANUAL ASSISTIDA; AUTOMÁTICO INDISPONÍVEL)
   // ============================================================
   obterMinhaReuniaoMatinal: fabricaProcedure
     .input(
       z
         .object({
-          dataReferencia: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+          dataReferencia: dataReferenciaReuniaoSchema.optional(),
           targetUsuarioId: z.number().int().positive().optional(),
           hospitalEstabelecimentoId: z.number().int().positive().optional(),
           forcarRegeracao: z.boolean().optional(),
@@ -4278,7 +4280,7 @@ export const fabricaFaturamentoRouter = router({
     .input(
       z
         .object({
-          dataReferencia: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+          dataReferencia: dataReferenciaReuniaoSchema.optional(),
           hospitalEstabelecimentoId: z.number().int().positive().optional(),
           forcarRegeracao: z.boolean().optional(),
         })
@@ -4303,7 +4305,7 @@ export const fabricaFaturamentoRouter = router({
     .input(
       z
         .object({
-          dataReferencia: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+          dataReferencia: dataReferenciaReuniaoSchema.optional(),
           hospitalEstabelecimentoId: z.number().int().positive().optional(),
         })
         .optional()
@@ -4500,7 +4502,9 @@ export const fabricaFaturamentoRouter = router({
           .nullable(),
         numeroLoteOrigem: z.string().trim().optional().nullable(),
         arquivoXmlFinalIdOrigem: z.number().int().positive().optional().nullable(),
-        contaIdsEsperadasLimpeza: z.array(z.number().int().positive()).optional(),
+        contaIdsEsperadasLimpeza: z.array(z.number().int().positive()).default([]),
+        revisaoOrigemEsperada: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        contasAdicionaisEsperadas: z.array(z.object({ id: z.number().int().positive(), revisao: z.string().regex(/^[a-f0-9]{64}$/) })).default([]),
         exigirSenhaSadt: z.boolean().default(false),
       })
     )
@@ -4525,6 +4529,7 @@ export const fabricaFaturamentoRouter = router({
         });
       }
 
+      const manifestoNovo = manifestoXmlSadt(parseResult, input.numeroLoteManual);
       return dbOuter.transaction(async (db: any) => {
         const hospitalEstabId = input.hospitalEstabelecimentoId;
         const todosProcs = parseResult.procedimentos;
@@ -4548,14 +4553,14 @@ export const fabricaFaturamentoRouter = router({
             registrosAnsDistintos.push(rAns);
           }
         }
-        if (!input.convenioId && registrosAnsDistintos.length > 1) {
+        if (registrosAnsDistintos.length > 1) {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message:
-              "O arquivo XML contém guias de operadoras/registros ANS distintos no mesmo lote. Separe os lotes ou selecione o convênio manualmente.",
+              "O arquivo XML contém guias de operadoras/registros ANS distintos no mesmo lote. Separe as operadoras antes de persistir, inclusive com seleção manual.",
           });
         }
-        const registroAnsXml = registrosAnsDistintos[0] || primeiroProcGeral.registroANS || null;
+        const registroAnsXml = manifestoNovo.registroAns;
 
         const convenioResolvido = await resolverConvenioDoHospital(
           db,
@@ -4569,34 +4574,7 @@ export const fabricaFaturamentoRouter = router({
         const convenioIdFinal = convenioResolvido.id;
         const convenioNomeFinal = convenioResolvido.nome || input.convenioNome || "CONVÊNIO";
 
-        let codigoPrestadorPadrao: string | null =
-          primeiroProcGeral.codigoPrestadorExecutante ||
-          primeiroProcGeral.codigoPrestadorOperadora ||
-          null;
-
-        if (!codigoPrestadorPadrao) {
-          try {
-            const [cepRows]: any = await db.execute(
-              sql.raw(`
-                SELECT codigoPrestador
-                FROM convenioEstabelecimentoPrestador
-                WHERE estabelecimentoId = ${Number(hospitalEstabId)}
-                  AND convenioId = ${Number(convenioIdFinal)}
-                  AND tipoPrestador = 'proprio'
-                  AND ativo = 'sim'
-                LIMIT 1
-              `)
-            );
-            if (Array.isArray(cepRows) && cepRows.length > 0 && cepRows[0]?.codigoPrestador) {
-              codigoPrestadorPadrao = String(cepRows[0].codigoPrestador).trim();
-            }
-          } catch {
-            // Ignora em mocks sem a tabela auxiliar
-          }
-        }
-        if (!codigoPrestadorPadrao && Number(hospitalEstabId) === 3) {
-          codigoPrestadorPadrao = "05562645000131";
-        }
+        const codigoPrestadorPadrao = await validarPrestadorContextoSadt(db, parseResult, hospitalEstabId, convenioIdFinal);
 
         const mapaGuias = new Map<string, typeof todosProcs>();
         for (let i = 0; i < todosProcs.length; i++) {
@@ -4610,11 +4588,7 @@ export const fabricaFaturamentoRouter = router({
           mapaGuias.set(chaveGuia, lista);
         }
 
-        const numeroLoteFinal =
-          input.numeroLoteManual?.trim() ||
-          primeiroProcGeral.numeroLote?.trim() ||
-          input.numeroLoteOrigem?.trim() ||
-          `SADT-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${randomBytes(4).toString("hex").slice(0, 7)}`;
+        const numeroLoteFinal = manifestoNovo.numeroLote;
         exigirNumeroAmbulatorial(numeroLoteFinal, "Nº do lote");
         for (const numeroGuia of mapaGuias.keys()) {
           exigirNumeroAmbulatorial(numeroGuia, "Nº da guia");
@@ -4654,73 +4628,42 @@ export const fabricaFaturamentoRouter = router({
           });
         }
 
-        const elegiveisConvenio = contasHospitalPreEnvio.filter(
-          (c: any) => !c.convenioId || Number(c.convenioId) === Number(convenioIdFinal)
-        );
-
+        const origem = input.arquivoXmlFinalIdOrigem ? await carregarIntegridadeSadt(db, {
+          hospitalEstabelecimentoId: hospitalEstabId, convenioId: convenioIdFinal,
+          numeroLote: input.numeroLoteOrigem || "", arquivoXmlFinalId: input.arquivoXmlFinalIdOrigem,
+        }, { exigirEvidencia: false }) : null;
+        if (origem) {
+          if (!input.revisaoOrigemEsperada || input.revisaoOrigemEsperada !== origem.revisao || !mesmoConjuntoSadt(input.contaIdsEsperadasLimpeza, origem.contas.map((c: any) => Number(c.id)))) conflitoSadt();
+          if (origem.contas.some((c: any) => c.setorAtual !== "limpeza_prontuario")) conflitoSadt("A composição de origem não está integralmente na Limpeza.");
+          await exigirSetoresLoteColaborador(db, usuario, origem.contas);
+        } else if (input.contaIdsEsperadasLimpeza.length || input.numeroLoteOrigem || input.revisaoOrigemEsperada) conflitoSadt("IDs esperados exigem arquivo e revisão de origem completos.");
+        const adicionais = input.contasAdicionaisEsperadas;
+        if (new Set(adicionais.map(c => c.id)).size !== adicionais.length) conflitoSadt("IDs adicionais duplicados.");
         const idsReivindicados = new Set<number>();
         const matchPorGuiaXml = new Map<string, any>();
         const loteOrigemLimpo = input.numeroLoteOrigem?.trim() || null;
-
-        const ordenarPrioridadeMatch = (candidatas: any[]) =>
-          [...candidatas].sort((a, b) => {
-            const aLimpeza = a.setorAtual === "limpeza_prontuario" ? 0 : 1;
-            const bLimpeza = b.setorAtual === "limpeza_prontuario" ? 0 : 1;
-            if (aLimpeza !== bLimpeza) return aLimpeza - bLimpeza;
-
-            const aMesmoLoteOrig =
-              loteOrigemLimpo && String(a.numeroLote || "").trim() === loteOrigemLimpo ? 0 : 1;
-            const bMesmoLoteOrig =
-              loteOrigemLimpo && String(b.numeroLote || "").trim() === loteOrigemLimpo ? 0 : 1;
-            if (aMesmoLoteOrig !== bMesmoLoteOrig) return aMesmoLoteOrig - bMesmoLoteOrig;
-
-            const aMesmoLoteFinal =
-              String(a.numeroLote || "").trim() === numeroLoteFinal ? 0 : 1;
-            const bMesmoLoteFinal =
-              String(b.numeroLote || "").trim() === numeroLoteFinal ? 0 : 1;
-            if (aMesmoLoteFinal !== bMesmoLoteFinal) return aMesmoLoteFinal - bMesmoLoteFinal;
-
-            const aSadt = a.tipoAtendimento === "ambulatorio_sadt" ? 0 : 1;
-            const bSadt = b.tipoAtendimento === "ambulatorio_sadt" ? 0 : 1;
-            if (aSadt !== bSadt) return aSadt - bSadt;
-
-            return Number(b.id) - Number(a.id);
-          });
-
+        const elegiveisConvenio = contasHospitalPreEnvio.filter((c: any) => c.tipoAtendimento === "ambulatorio_sadt" && Number(c.convenioId) === convenioIdFinal);
+        const refs = (c: any, num: string, oper: string) => [c.numeroGuia, c.numeroContaHospital, c.numeroAtendimento].filter(Boolean).some(v => String(v).trim() === num || (oper && String(v).trim() === oper));
         for (const [numeroGuia, procsGuia] of mapaGuias.entries()) {
-          const guiaOperadora = String(procsGuia[0]?.numeroGuiaOperadora || "").trim();
-          const disponiveis = elegiveisConvenio.filter(
-            (c: any) => !idsReivindicados.has(Number(c.id))
-          );
-
-          let candidatas = disponiveis.filter(
-            (c: any) => String(c.numeroGuia || "").trim() === numeroGuia
-          );
-          if (candidatas.length === 0) {
-            candidatas = disponiveis.filter((c: any) => {
-              const refs = [
-                String(c.numeroContaHospital || "").trim(),
-                String(c.numeroAtendimento || "").trim(),
-                String(c.numeroGuia || "").trim(),
-              ].filter(Boolean);
-              return (
-                refs.includes(numeroGuia) ||
-                (guiaOperadora.length > 0 && refs.includes(guiaOperadora))
-              );
-            });
-          }
-
-          if (candidatas.length > 0) {
-            const escolhida = ordenarPrioridadeMatch(candidatas)[0];
-            idsReivindicados.add(Number(escolhida.id));
-            matchPorGuiaXml.set(numeroGuia, escolhida);
+          const oper = String(procsGuia[0].numeroGuiaOperadora || "").trim();
+          const todasHom = contasHospitalPreEnvio.filter((c: any) => refs(c, numeroGuia, oper));
+          const candidatas = elegiveisConvenio.filter((c: any) => !idsReivindicados.has(c.id) && refs(c, numeroGuia, oper) && (origem?.contas.some((o: any) => o.id === c.id) || adicionais.some(a => a.id === c.id)));
+          if (candidatas.length > 1 || (todasHom.length && candidatas.length !== 1)) conflitoSadt("Guia homônima ou identidade/setor/arquivo sem IDs e revisão autorizados explícitos. Nenhuma conta foi convertida ou escolhida pelo maior ID.");
+          if (candidatas.length === 1) {
+            const c = candidatas[0];
+            await exigirSetoresLoteColaborador(db, usuario, [c]);
+            if (!origem?.contas.some((o: any) => o.id === c.id)) {
+              await autorizarContasAmbulatoriais(db, usuario, [c]);
+              const adicionaisAtuais = await snapshotsAdicionaisSadtBloqueados(db, [c], snapshotsAmbulatoriaisBloqueados, { manifesto: manifestoNovo, xmlHash: hashXmlSadt(xmlBuffer) });
+              if (adicionaisAtuais.revisoes.get(c.id) !== adicionais.find(a => a.id === c.id)?.revisao) conflitoSadt();
+            }
+            exigirEstadoAmbulatorial(c, "reimportar");
+            idsReivindicados.add(c.id); matchPorGuiaXml.set(numeroGuia, c);
           }
         }
-
+        if (adicionais.some(a => !idsReivindicados.has(a.id))) conflitoSadt("Composição adicional esperada não foi integralmente encontrada no XML.");
         // Identificar guias do grupo de origem em Limpeza que NÃO vieram neste XML limpo
-        const idsEsperadosSet = new Set(
-          (input.contaIdsEsperadasLimpeza || []).map((id) => Number(id))
-        );
+        const idsEsperadosSet = new Set(input.contaIdsEsperadasLimpeza);
         const guiasForaDoXml = elegiveisConvenio
           .filter((c: any) => {
             if (c.setorAtual !== "limpeza_prontuario") return false;
@@ -4849,7 +4792,7 @@ export const fabricaFaturamentoRouter = router({
               dataExecucao: dataExecucaoItemAmbulatorial(p.dataExecucao),
               tipoItem: tipoItemPadronizado,
               codigoDespesa: p.codigoDespesa || null,
-              codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
+              codigoTabela: codigoTabelaSadt(p),
               codigoItem: p.codigo || "00000000",
               descricaoItem: p.descricao || "Item XML Ambulatorial",
               quantidade: String(qtd),
@@ -4882,7 +4825,7 @@ export const fabricaFaturamentoRouter = router({
               tipoItem: tipoItemPadronizado,
               codigoItem: p.codigo || "00000000",
               codigoItemTuss: p.codigo || "00000000",
-              codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
+              codigoTabela: codigoTabelaSadt(p),
               descricaoItem: p.descricao || "Item XML Ambulatorial",
               quantidade: String(qtd),
               valorUnitario: String(vu.toFixed(2)),
@@ -5063,22 +5006,7 @@ export const fabricaFaturamentoRouter = router({
               ultimoMotivoRetorno: g.validacao.resumoMotivoRetorno,
             };
 
-            const updRes = await db
-              .update(fabricaContas)
-              .set(updates)
-              .where(
-                and(
-                  eq(fabricaContas.id, contaId),
-                  eq(fabricaContas.hospitalEstabelecimentoId, hospitalEstabId)
-                )
-              );
-            const affected = Number((Array.isArray(updRes) ? updRes[0] : updRes)?.affectedRows ?? 1);
-            if (affected !== 1) {
-              throw new TRPCError({
-                code: "CONFLICT",
-                message: "Uma guia do lote foi alterada concorrentemente durante a limpeza. Tente novamente.",
-              });
-            }
+            await atualizarContaSadtCas(db, existente, updates);
 
             await db
               .update(fabricaErrosConta)
@@ -5168,6 +5096,21 @@ export const fabricaFaturamentoRouter = router({
           });
         }
 
+        const lotePersistido = await carregarIntegridadeSadt(db, { hospitalEstabelecimentoId: hospitalEstabId, convenioId: convenioIdFinal, numeroLote: numeroLoteFinal, arquivoXmlFinalId: arquivoId }, { exigirEvidencia: false });
+        await gravarEvidenciaSadt(db, lotePersistido);
+        for (const retirada of guiasForaDoXml) {
+          const conta = origem!.contas.find((c: any) => c.id === retirada.id);
+          const snap = origem!.snapshots.find((s: any) => s.id === conta.contaConvenioResumoId);
+          const detalhes = { ...detalhesSnapshotSadt(snap), sadtRetirada: await criarProvaRetiradaSadt(db, conta, snap, origem!, lotePersistido) };
+          await atualizarMetadadosRetiradaSadtCas(db, snap, detalhes);
+        }
+        const vigente = await carregarIntegridadeSadt(db, { hospitalEstabelecimentoId: hospitalEstabId, convenioId: convenioIdFinal, numeroLote: numeroLoteFinal, arquivoXmlFinalId: arquivoId });
+        const retiradasComRevisao = [];
+        for (const retirada of guiasForaDoXml) {
+          const conta = origem!.contas.find((c: any) => c.id === retirada.id);
+          const [snap] = await db.select().from(contasConvenioResumo).where(eq(contasConvenioResumo.id, conta.contaConvenioResumoId)).for("update");
+          retiradasComRevisao.push({ ...retirada, revisaoEsperada: revisaoContaSadt(conta, snap) });
+        }
         const guiasConformes = guiasProcessadas.filter(
           (g) => g.validacao.statusAuditoriaRegras === "conforme"
         );
@@ -5191,7 +5134,9 @@ export const fabricaFaturamentoRouter = router({
           totalItensLote: todosTissValues.length,
           valorTotalLote: Number(valorTotalLote.toFixed(2)),
           contaIdsDoLoteLimpo,
-          guiasForaDoXml,
+          guiasForaDoXml: retiradasComRevisao,
+          revisaoEsperada: vigente.revisao,
+          revisaoOrigemEsperada: origem?.revisao || null,
           guiasComDivergenciaResumo: guiasDivergentes.slice(0, 30).map((g) => ({
             numeroGuia: g.numeroGuia,
             nomePaciente: g.nomePaciente,
@@ -5202,7 +5147,7 @@ export const fabricaFaturamentoRouter = router({
           mensagem:
             guiasForaDoXml.length > 0
               ? `XML Limpo do Lote SADT #${numeroLoteFinal} conciliado (${guiasProcessadas.length} guias no arquivo, R$ ${valorTotalLote.toFixed(2)})! Atenção: ${guiasForaDoXml.length} guia(s) que estavam na Limpeza não constam neste XML — escolha abaixo como tratá-las.`
-              : `XML Limpo do Lote SADT #${numeroLoteFinal} conciliado com sucesso (${guiasProcessadas.length} guias, R$ ${valorTotalLote.toFixed(2)}) e pronto para envio único ao convênio!`,
+              : `XML Limpo do Lote SADT #${numeroLoteFinal} conciliado com sucesso (${guiasProcessadas.length} guias, R$ ${valorTotalLote.toFixed(2)}) — confirme manualmente somente após envio assistido e revisão elegível!`,
         };
       });
     }),
@@ -5211,6 +5156,9 @@ export const fabricaFaturamentoRouter = router({
     .input(
       z.object({
         contaIds: z.array(z.number().int().positive()).min(1),
+        arquivoConciliadoId: z.number().int().positive(),
+        revisaoOrigemEsperada: z.string().regex(/^[a-f0-9]{64}$/),
+        revisoesEsperadas: z.array(z.object({ id: z.number().int().positive(), revisao: z.string().regex(/^[a-f0-9]{64}$/) })).min(1),
         acao: z.enum(["manter_limpeza_sem_lote", "devolver_faturamento"]),
         tipoErro: z
           .enum([
@@ -5237,6 +5185,7 @@ export const fabricaFaturamentoRouter = router({
           db,
           inArray(fabricaContas.id, contaIds)
         );
+        if (contaIds.length !== input.contaIds.length) conflitoSadt("IDs de retirada duplicados.");
         if (contas.length !== contaIds.length) {
           throw new TRPCError({
             code: "NOT_FOUND",
@@ -5259,6 +5208,9 @@ export const fabricaFaturamentoRouter = router({
           }
         }
 
+        await autorizarContasAmbulatoriais(db, usuario, contas);
+        if (!mesmoConjuntoSadt(contaIds, input.revisoesEsperadas.map(r => r.id))) conflitoSadt();
+        for (const c of contas) await exigirRetiradaSadt(db, c, input.arquivoConciliadoId, input.revisaoOrigemEsperada, input.revisoesEsperadas.find(r => r.id === c.id)!.revisao);
         const now = new Date();
         const nowStr = toMysqlDateTime(now);
         const usuarioNome = ctx.user.name || ctx.user.email || `Usuário #${usuario.id}`;
@@ -5275,25 +5227,18 @@ export const fabricaFaturamentoRouter = router({
               ? String(conta.valorFaturadoFinal)
               : String(conta.valorFaturadoInicial || "0.00");
 
+          let historicoResult: any;
           if (input.acao === "manter_limpeza_sem_lote") {
-            await db
-              .update(fabricaContas)
-              .set({
+            await atualizarContaSadtCas(db, conta, {
                 numeroLote: null,
                 arquivoXmlFinalId: null,
                 statusSetor: "fila",
                 limpezaPorId: usuario.id,
                 limpezaPorNome: usuarioNome,
                 observacoes: `${conta.observacoes ? `${conta.observacoes} | ` : ""}Retirada do Lote SADT ${loteAntigo} na limpeza (${motivoFinal})`,
-              })
-              .where(
-                and(
-                  eq(fabricaContas.id, conta.id),
-                  eq(fabricaContas.hospitalEstabelecimentoId, conta.hospitalEstabelecimentoId)
-                )
-              );
+              });
 
-            await db.insert(fabricaHistoricoFluxo).values({
+            historicoResult = await db.insert(fabricaHistoricoFluxo).values({
               fabricaContaId: conta.id,
               hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId,
               setorOrigem: "limpeza_prontuario",
@@ -5308,9 +5253,9 @@ export const fabricaFaturamentoRouter = router({
               observacao: `Guia SADT retirada do Lote ${loteAntigo} e mantida em Limpeza aguardando próximo lote: ${motivoFinal}`,
             });
           } else {
-            await db
-              .update(fabricaContas)
-              .set({
+            await atualizarContaSadtCas(db, conta, {
+                numeroLote: null,
+                arquivoXmlFinalId: null,
                 setorAtual: "faturamento",
                 statusSetor: "devolvido_erro",
                 entradaSetorAtualEm: now,
@@ -5320,13 +5265,7 @@ export const fabricaFaturamentoRouter = router({
                 limpezaPorNome: usuarioNome,
                 qtdRetrabalhos: (Number(conta.qtdRetrabalhos) || 0) + 1,
                 ultimoMotivoRetorno: motivoFinal,
-              })
-              .where(
-                and(
-                  eq(fabricaContas.id, conta.id),
-                  eq(fabricaContas.hospitalEstabelecimentoId, conta.hospitalEstabelecimentoId)
-                )
-              );
+              });
 
             await db.insert(fabricaErrosConta).values({
               fabricaContaId: conta.id,
@@ -5344,7 +5283,7 @@ export const fabricaFaturamentoRouter = router({
               corrigido: "nao",
             });
 
-            await db.insert(fabricaHistoricoFluxo).values({
+            historicoResult = await db.insert(fabricaHistoricoFluxo).values({
               fabricaContaId: conta.id,
               hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId,
               setorOrigem: "limpeza_prontuario",
@@ -5359,11 +5298,16 @@ export const fabricaFaturamentoRouter = router({
               observacao: `Guia SADT fora do XML limpo do Lote ${loteAntigo} — devolvida ao Faturamento: ${motivoFinal}`,
             });
           }
+          affectedSadt(historicoResult);
+          const historicoId = Number((Array.isArray(historicoResult) ? historicoResult[0] : historicoResult)?.insertId);
+          if (!Number.isSafeInteger(historicoId) || historicoId <= 0) conflitoSadt("Histórico da retirada SADT não confirmado.");
+          await gravarTratamentoRetiradaSadt(db, conta, input.acao, usuario.id, now, historicoId);
         }
 
         return {
           sucesso: true,
           totalProcessadas: contas.length,
+          contaIdsProcessadas: contaIds,
           acao: input.acao,
           mensagem:
             input.acao === "manter_limpeza_sem_lote"
@@ -5373,200 +5317,67 @@ export const fabricaFaturamentoRouter = router({
       });
     }),
 
-  enviarLoteSadtConvenio: fabricaProcedure
-    .input(
-      z.object({
-        hospitalEstabelecimentoId: z.number().int().positive(),
-        convenioId: z.number().int().positive(),
-        numeroLote: z.string().trim().min(1),
-        arquivoXmlFinalId: z.number().int().positive(),
-        contaIds: z.array(z.number().int().positive()).min(1).optional(),
-        metodoEnvioConvenio: z
-          .enum(["manual", "rpa_portal", "webservice_tiss"])
-          .default("rpa_portal"),
-        protocoloEnvio: z.string().max(120).optional().nullable(),
-        permitirComDivergenciaRegra: z.boolean().default(false),
-        justificativaDivergencia: z.string().max(2000).optional().nullable(),
-      })
-    )
-    .mutation(async ({ input, ctx }) => {
-      const usuario = usuarioFabrica(ctx);
-      await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
-      const dbOuter = await obterDbFabrica();
+  revisoesGuiasAdicionaisSadt: fabricaProcedure.input(z.object({ hospitalEstabelecimentoId: z.number().int().positive(), convenioId: z.number().int().positive(), contaIds: z.array(z.number().int().positive()).min(1) })).query(async ({ input, ctx }) => {
+    const usuario = usuarioFabrica(ctx);
+    await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+    const dbOuter = await obterDbFabrica();
+    return dbOuter.transaction(async (db: any) => {
+      const contas = await selecionarContasAmbulatoriaisBloqueadas(db, inArray(fabricaContas.id, input.contaIds));
+      if (!mesmoConjuntoSadt(input.contaIds, contas.map((c: any) => Number(c.id))) || contas.some((c: any) => c.tipoAtendimento !== "ambulatorio_sadt" || Number(c.hospitalEstabelecimentoId) !== input.hospitalEstabelecimentoId || Number(c.convenioId) !== input.convenioId)) conflitoSadt("IDs adicionais não correspondem a SADT autorizado deste hospital/convênio.");
+      await autorizarContasAmbulatoriais(db, usuario, contas);
+      const adicionaisAtuais = await snapshotsAdicionaisSadtBloqueados(db, contas, snapshotsAmbulatoriaisBloqueados);
+      for (const c of contas) exigirEstadoAmbulatorial(c, "reimportar");
+      return contas.map((c: any) => ({ id: Number(c.id), revisao: adicionaisAtuais.revisoes.get(c.id)! }));
+    });
+  }),
 
-      return dbOuter.transaction(async (db: any) => {
-        await exigirHospitalProprietario(usuario, input.hospitalEstabelecimentoId, "editar", db);
-        await exigirSetorColaborador(
-          db,
-          usuario,
-          ["limpeza_prontuario", "recursos"],
-          [input.hospitalEstabelecimentoId]
-        );
-        await exigirConvenioDoEstabelecimento(
-          usuario.id,
-          input.convenioId,
-          input.hospitalEstabelecimentoId,
-          "editar",
-          db
-        );
+  // Revisão lida do produto, nunca de IDs/fingerprints inventados pelo cliente.
+  revisaoLoteSadt: fabricaProcedure.input(z.object({ hospitalEstabelecimentoId: z.number().int().positive(), convenioId: z.number().int().positive(), numeroLote: z.string().trim().min(1), arquivoXmlFinalId: z.number().int().positive() })).query(async ({ input, ctx }) => {
+    const usuario = usuarioFabrica(ctx);
+    await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+    const dbOuter = await obterDbFabrica();
+    return dbOuter.transaction(async (db: any) => {
+      await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, input.hospitalEstabelecimentoId, "editar", db);
+      const lote = await carregarIntegridadeSadt(db, input, { exigirEvidencia: false });
+      await autorizarContasAmbulatoriais(db, usuario, lote.contas);
+      return { revisaoEsperada: lote.revisao, contaIds: lote.contas.map((c: any) => Number(c.id)) };
+    });
+  }),
 
-        const numLoteLimpo = input.numeroLote.trim();
-        const contasLote = await selecionarContasAmbulatoriaisBloqueadas(
-          db,
-          and(
-            eq(fabricaContas.hospitalEstabelecimentoId, input.hospitalEstabelecimentoId),
-            eq(fabricaContas.convenioId, input.convenioId),
-            eq(fabricaContas.tipoAtendimento, "ambulatorio_sadt"),
-            eq(fabricaContas.setorAtual, "limpeza_prontuario"),
-            eq(fabricaContas.numeroLote, numLoteLimpo),
-            eq(fabricaContas.arquivoXmlFinalId, input.arquivoXmlFinalId)
-          )
-        );
-
-        if (contasLote.length === 0) {
-          throw new TRPCError({
-            code: "NOT_FOUND",
-            message:
-              "Nenhuma guia SADT encontrada em Limpeza / Envio para este Lote e Arquivo XML.",
-          });
-        }
-
-        if (input.contaIds && input.contaIds.length > 0) {
-          const esperadoSet = new Set(input.contaIds.map((id) => Number(id)));
-          const encontradoSet = new Set(contasLote.map((c: any) => Number(c.id)));
-          if (
-            esperadoSet.size !== encontradoSet.size ||
-            [...esperadoSet].some((id) => !encontradoSet.has(id))
-          ) {
-            throw new TRPCError({
-              code: "CONFLICT",
-              message:
-                "A composição de guias deste Lote SADT mudou na fila de Limpeza. Atualize a tela e confirme novamente.",
-            });
-          }
-        }
-
-        const divergentes = contasLote.filter(
-          (c: any) =>
-            c.statusAuditoriaRegras === "divergente" ||
-            Number(c.totalDivergenciasRegras) > 0
-        );
-        if (divergentes.length > 0 && !input.permitirComDivergenciaRegra) {
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: `Este lote possui ${divergentes.length} guia(s) com divergência apontada pelo Motor de Regras. Marque a confirmação com justificativa para liberar o envio do lote ou corrija o XML.`,
-          });
-        }
-        if (
-          divergentes.length > 0 &&
-          input.permitirComDivergenciaRegra &&
-          (!input.justificativaDivergencia || input.justificativaDivergencia.trim().length < 3)
-        ) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message:
-              "Informe uma justificativa técnica/contratual (mínimo 3 caracteres) para enviar o lote com divergências.",
-          });
-        }
-
-        const now = new Date();
-        const nowStr = toMysqlDateTime(now);
-        const usuarioNome = ctx.user.name || ctx.user.email || `Usuário #${usuario.id}`;
-        const protocolo =
-          input.protocoloEnvio?.trim() ||
-          `PROT-SADT-${input.hospitalEstabelecimentoId}-${numLoteLimpo.slice(0, 20)}`;
-
-        let valorTotalEnviado = 0;
-        for (const conta of contasLote) {
-          const entradaAnterior = conta.entradaSetorAtualEm
-            ? new Date(conta.entradaSetorAtualEm)
-            : now;
-          const duracaoSegundos = Math.max(
-            0,
-            Math.floor((now.getTime() - entradaAnterior.getTime()) / 1000)
-          );
-          const valorContaNum =
-            Number(conta.valorFaturadoFinal) > 0
-              ? Number(conta.valorFaturadoFinal)
-              : Number(conta.valorFaturadoInicial) || 0;
-          valorTotalEnviado += valorContaNum;
-
-          const eraDivergente =
-            conta.statusAuditoriaRegras === "divergente" ||
-            Number(conta.totalDivergenciasRegras) > 0;
-
-          const updates: Record<string, any> = {
-            setorAtual: "enviado_convenio",
-            statusSetor: "concluido",
-            entradaSetorAtualEm: now,
-            limpezaPorId: usuario.id,
-            limpezaPorNome: usuarioNome,
-            protocoloEnvioConvenio: protocolo,
-            metodoEnvioConvenio: input.metodoEnvioConvenio,
-            dataEnvioConvenio: nowStr,
-          };
-
-          if (eraDivergente && input.justificativaDivergencia?.trim()) {
-            updates.statusAuditoriaRegras = "revisado";
-            updates.totalDivergenciasRegras = 0;
-            updates.ultimoMotivoRetorno = null;
-            updates.observacoes = `${conta.observacoes ? `${conta.observacoes} | ` : ""}Divergência justificada no envio do Lote SADT por ${usuarioNome}: ${input.justificativaDivergencia.trim()}`;
-
-            await db
-              .update(fabricaErrosConta)
-              .set({ corrigido: "sim", dataCorrecao: nowStr })
-              .where(
-                and(
-                  eq(fabricaErrosConta.fabricaContaId, conta.id),
-                  eq(fabricaErrosConta.hospitalEstabelecimentoId, input.hospitalEstabelecimentoId),
-                  eq(fabricaErrosConta.corrigido, "nao")
-                )
-              );
-          }
-
-          const updRes = await db
-            .update(fabricaContas)
-            .set(updates)
-            .where(
-              and(
-                eq(fabricaContas.id, conta.id),
-                eq(fabricaContas.hospitalEstabelecimentoId, input.hospitalEstabelecimentoId),
-                eq(fabricaContas.setorAtual, "limpeza_prontuario")
-              )
-            );
-          const affected = Number((Array.isArray(updRes) ? updRes[0] : updRes)?.affectedRows ?? 1);
-          if (affected !== 1) {
-            throw new TRPCError({
-              code: "CONFLICT",
-              message: "Uma guia do lote mudou de setor durante o envio. Atualize a tela.",
-            });
-          }
-
-          await db.insert(fabricaHistoricoFluxo).values({
-            fabricaContaId: conta.id,
-            hospitalEstabelecimentoId: input.hospitalEstabelecimentoId,
-            setorOrigem: "limpeza_prontuario",
-            setorDestino: "enviado_convenio",
-            acao: "enviado_convenio",
-            usuarioId: usuario.id,
-            usuarioNome,
-            dataEntradaSetor: toMysqlDateTime(entradaAnterior),
-            dataSaidaSetor: nowStr,
-            duracaoSegundos,
-            valorMovimentado: valorContaNum.toFixed(2),
-            observacao: `Lote SADT #${numLoteLimpo} (${contasLote.length} guias no arquivo único #${input.arquivoXmlFinalId}) enviado ao convênio via ${input.metodoEnvioConvenio}. Protocolo único: ${protocolo}.`,
-          });
-        }
-
-        return {
-          sucesso: true,
-          numeroLote: numLoteLimpo,
-          protocoloEnvio: protocolo,
-          totalGuiasEnviadas: contasLote.length,
-          valorTotalEnviado: Number(valorTotalEnviado.toFixed(2)),
-          mensagem: `Lote SADT #${numLoteLimpo} enviado com sucesso! Todas as ${contasLote.length} guia(s) (R$ ${valorTotalEnviado.toFixed(2)}) avançaram juntas para Enviado / Recursos com o protocolo ${protocolo}.`,
-        };
-      });
-    }),
+  enviarLoteSadtConvenio: fabricaProcedure.input(z.object({
+    hospitalEstabelecimentoId: z.number().int().positive(), convenioId: z.number().int().positive(),
+    numeroLote: z.string().trim().min(1), arquivoXmlFinalId: z.number().int().positive(),
+    contaIds: z.array(z.number().int().positive()).min(1), revisaoEsperada: z.string().regex(/^[a-f0-9]{64}$/),
+    metodoEnvioConvenio: z.enum(["manual", "rpa_portal", "webservice_tiss"]).default("manual"),
+    protocoloEnvio: z.string().max(120).optional().nullable(), confirmarEnvioManual: z.boolean().default(false),
+    permitirComDivergenciaRegra: z.boolean().default(false), justificativaDivergencia: z.string().max(2000).optional().nullable(),
+  })).mutation(async ({ input, ctx }) => {
+    // Este endpoint NÃO transmite. O único adapter existente é assistido (RPA portal).
+    if (input.metodoEnvioConvenio !== "manual") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Método não implementado neste endpoint. Use o modo assistido existente no portal e, após envio externo, confirme manualmente com protocolo. Não há autodispatch/SOAP." });
+    const protocolo = input.protocoloEnvio?.trim();
+    if (!input.confirmarEnvioManual || !protocolo || protocolo.length < 4 || /^PROT-SADT-/i.test(protocolo) || /[\u0000-\u001f]/.test(protocolo)) throw new TRPCError({ code: "BAD_REQUEST", message: "Confirme explicitamente que o arquivo foi enviado externamente e informe o protocolo fornecido pelo convênio; o sistema não gera protocolo." });
+    const usuario = usuarioFabrica(ctx);
+    await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+    const dbOuter = await obterDbFabrica();
+    return dbOuter.transaction(async (db: any) => {
+      await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, input.hospitalEstabelecimentoId, "editar", db);
+      const lote = await carregarIntegridadeSadt(db, input);
+      await autorizarContasAmbulatoriais(db, usuario, lote.contas);
+      if (!mesmoConjuntoSadt(input.contaIds, lote.contas.map((c: any) => Number(c.id))) || input.revisaoEsperada !== lote.revisao) conflitoSadt();
+      // Justificativa no envio não altera apenas a conta: sem homologação coerente, falha sem DML.
+      await carregarIntegridadeSadt(db, input, { exigirElegivel: true });
+      const now = new Date(); const nowStr = toMysqlDateTime(now);
+      const usuarioNome = ctx.user.name || `Usuário #${usuario.id}`;
+      let valorTotalEnviado = 0;
+      for (const conta of lote.contas) {
+        const valor = Number(conta.valorFaturadoFinal || conta.valorFaturadoInicial || 0); valorTotalEnviado += valor;
+        await atualizarContaSadtCas(db, conta, { setorAtual: "enviado_convenio", statusSetor: "concluido", entradaSetorAtualEm: now, limpezaPorId: usuario.id, limpezaPorNome: usuarioNome, protocoloEnvioConvenio: protocolo, metodoEnvioConvenio: "manual", dataEnvioConvenio: nowStr });
+        affectedSadt(await db.insert(fabricaHistoricoFluxo).values({ fabricaContaId: conta.id, hospitalEstabelecimentoId: input.hospitalEstabelecimentoId, setorOrigem: "limpeza_prontuario", setorDestino: "enviado_convenio", acao: "enviado_convenio", usuarioId: usuario.id, usuarioNome, dataEntradaSetor: nowStr, dataSaidaSetor: nowStr, duracaoSegundos: 0, valorMovimentado: valor.toFixed(2), observacao: `Confirmação declarada pelo operador após envio manual assistido; arquivo #${lote.arquivo.id}, revisão ${lote.revisao}, protocolo externo informado: ${protocolo}. Este endpoint não transmitiu XML.` }));
+      }
+      const publicadas = await selecionarContasAmbulatoriaisBloqueadas(db, inArray(fabricaContas.id, input.contaIds));
+      if (!mesmoConjuntoSadt(input.contaIds, publicadas.map((c: any) => Number(c.id))) || publicadas.some((c: any) => c.setorAtual !== "enviado_convenio" || c.statusSetor !== "concluido" || c.protocoloEnvioConvenio !== protocolo)) conflitoSadt("Readback das guias SADT não confirmou publicação manual; operação desfeita.");
+      return { sucesso: true, numeroLote: input.numeroLote, protocoloEnvio: protocolo, totalGuiasEnviadas: lote.contas.length, valorTotalEnviado: Number(valorTotalEnviado.toFixed(2)), mensagem: `Confirmação manual registrada para ${lote.contas.length} guias. Não houve transmissão por este endpoint.` };
+    });
+  }),
 
 });

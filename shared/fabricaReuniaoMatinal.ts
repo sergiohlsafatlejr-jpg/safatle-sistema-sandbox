@@ -199,6 +199,7 @@ export interface ResumoSetorReuniao {
 }
 
 export interface ResumoColaboradorNaReuniao {
+  hospitaisEscopoIds: number[];
   usuarioId: number;
   usuarioNome: string;
   usuarioEmail: string;
@@ -217,6 +218,7 @@ export interface ResumoColaboradorNaReuniao {
 }
 
 export interface RelatorioConsolidadoReuniao {
+  setoresEscopo: string[];
   dataReferencia: string;
   competencia: string;
   geradoEmIso: string;
@@ -249,6 +251,19 @@ export interface RelatorioConsolidadoReuniao {
 /**
  * Formata uma data no fuso oficial de São Paulo para chave civil YYYY-MM-DD.
  */
+export function dataCivilReuniaoValida(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const [ano, mes, dia] = match.slice(1).map(Number);
+  const bissexto = ano % 4 === 0 && (ano % 100 !== 0 || ano % 400 === 0);
+  return ano >= 1 && ano <= 9999 && mes >= 1 && mes <= 12 && dia >= 1 &&
+    dia <= [31, bissexto ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mes - 1];
+}
+
+export const dataReferenciaReuniaoSchema = z.string().refine(dataCivilReuniaoValida, {
+  message: "Data de referência deve ser uma data civil válida (YYYY-MM-DD).",
+});
+
 export function obterDataReferenciaSaoPaulo(agora: Date = new Date()): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/Sao_Paulo",
@@ -272,11 +287,16 @@ export function calcularDiasUteisCompetencia(
   const compMatch = /^(\d{4})-(\d{2})$/.exec(competencia);
   const refMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dataReferenciaIso);
 
-  const ano = compMatch ? Number(compMatch[1]) : Number(refMatch?.[1] || 2026);
-  const mes = compMatch ? Number(compMatch[2]) : Number(refMatch?.[2] || 1);
-  const ultimoDiaMes = new Date(Date.UTC(ano, mes, 0)).getUTCDate();
+  if (!compMatch || !dataCivilReuniaoValida(`${competencia}-01`) || !dataCivilReuniaoValida(dataReferenciaIso)) {
+    throw new Error("Competência ou data civil inválida para a reunião.");
+  }
+  const ano = Number(compMatch[1]);
+  const mes = Number(compMatch[2]);
+  const fim = new Date(0);
+  fim.setUTCFullYear(ano, mes, 0);
+  const ultimoDiaMes = fim.getUTCDate();
 
-  let refDia = ultimoDiaMes;
+  let refDia = ultimoDiaMes + 1;
   if (refMatch) {
     const refAno = Number(refMatch[1]);
     const refMes = Number(refMatch[2]);
@@ -293,7 +313,9 @@ export function calcularDiasUteisCompetencia(
   let diasUteisRestantes = 0;
 
   for (let d = 1; d <= ultimoDiaMes; d++) {
-    const dow = new Date(Date.UTC(ano, mes - 1, d)).getUTCDay();
+    const civil = new Date(0);
+    civil.setUTCFullYear(ano, mes - 1, d);
+    const dow = civil.getUTCDay();
     const ehDiaUtil = dow >= 1 && dow <= 5;
     if (!ehDiaUtil) continue;
     diasUteisTotal += 1;

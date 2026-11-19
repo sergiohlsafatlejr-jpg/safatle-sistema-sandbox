@@ -6,8 +6,6 @@ import { arquivos } from "../../drizzle/schema";
 import { WarleineConnector } from "../connectors/WarleineConnector";
 import { ehIntegracaoLegadaHup } from "../hupLegacyCutover";
 import { assertInternalProcessingReady, dispatchInternalFileProcessing, INTERNAL_DISPATCH_REVIEW_MARKER } from "../internalFileDispatch";
-import { executarAgenteReuniaoMatinalDiaria } from "../services/agentes/fabricaReuniaoMatinalService";
-import { CRON_REUNIAO_MATINAL_PADRAO } from "../../shared/fabricaReuniaoMatinal";
 
 const activeJobs: Map<number, ReturnType<typeof cron.schedule>> = new Map();
 const runningJobs: Set<number> = new Set();
@@ -33,9 +31,6 @@ export async function initializeJobScheduler() {
     // Inicializar watchdog de arquivos travados (a cada 3 minutos)
     initializeFileWatchdog();
 
-    // Inicializar Agente de Reunião Matinal da Esteira (somente quando explicitamente habilitado)
-    initializeFabricaReuniaoMatinalCron();
-
     console.log("[JobScheduler] Jobs agendados com sucesso!");
   } catch (error) {
     console.error("[JobScheduler] Erro ao inicializar:", error);
@@ -48,26 +43,6 @@ export async function initializeJobScheduler() {
  * é resetado para "pendente" e o reprocessamento é disparado automaticamente.
  * Limite de 3 tentativas (baseado em process_logs) para evitar loops infinitos.
  */
-function initializeFabricaReuniaoMatinalCron() {
-  if (process.env.FABRICA_REUNIAO_MATINAL_CRON_ENABLED !== "true") {
-    return;
-  }
-  cron.schedule(
-    CRON_REUNIAO_MATINAL_PADRAO,
-    async () => {
-      try {
-        await executarAgenteReuniaoMatinalDiaria(new Date());
-      } catch (error) {
-        console.error("[FabricaReuniaoMatinal] Erro na execução agendada das 07:30:", error);
-      }
-    },
-    { timezone: "America/Sao_Paulo" },
-  );
-  console.log(
-    "[FabricaReuniaoMatinal] Agente matinal da Esteira inicializado (seg-sex às 07:30 America/Sao_Paulo)",
-  );
-}
-
 let watchdogRunning = false;
 
 function initializeFileWatchdog() {

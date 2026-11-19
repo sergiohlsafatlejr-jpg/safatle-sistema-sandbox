@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { carregarIntegridadeSadt, hashXmlSadt, mesmoConjuntoSadt, atualizarContaSadtCas, affectedSadt } from "../fabricaSadtIntegridade";
 import { and, eq, inArray } from "drizzle-orm";
 import {
   convenios,
@@ -99,6 +101,9 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       estabelecimentoId: filaEnvioXmlPortal.estabelecimentoId,
       convenioId: filaEnvioXmlPortal.convenioId,
       fabricaContaId: filaEnvioXmlPortal.fabricaContaId,
+      arquivoId: filaEnvioXmlPortal.arquivoId,
+      hashXml: filaEnvioXmlPortal.hashXml,
+      resumoGuiasJson: filaEnvioXmlPortal.resumoGuiasJson,
       nomeArquivo: filaEnvioXmlPortal.nomeArquivo,
       numeroLote: filaEnvioXmlPortal.numeroLote,
       registroAns: filaEnvioXmlPortal.registroAns,
@@ -287,9 +292,7 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       );
       senhaPlana = obterSenhaParaRobo(credEspecifica.senha);
     } catch (errSeguranca: any) {
-      const msgSeguranca =
-        errSeguranca.message ||
-        "Falha na validação de segurança da credencial/URL do portal.";
+      const msgSeguranca = "Falha na validação de segurança da credencial/URL do portal; confira a configuração autorizada no cofre.";
       for (const lote of listaLotesCandidatos) {
         await db
           .update(filaEnvioXmlPortal)
@@ -319,6 +322,20 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       continue;
     }
 
+    // Pré-validação SADT ANTES do adapter/claim; não converte mãe legada em lote SADT.
+    const revisoesSadt = new Map<number, string>();
+    const validarSadtFila = async (tx: any, candidato: any) => {
+      const maes = await tx.select().from(fabricaContas).where(eq(fabricaContas.id, Number(candidato.fabricaContaId))).for("update");
+      const mae = maes[0];
+      if (maes.length !== 1 || Number(mae.hospitalEstabelecimentoId) !== estabId || Number(mae.convenioId) !== convId) throw new Error("SADT_OWNER_INVALID");
+      if (mae.tipoAtendimento !== "ambulatorio_sadt") return null; // Sem replicação para mãe de outro tipo.
+      if (!mae.arquivoXmlFinalId || (candidato.arquivoId != null && Number(candidato.arquivoId) !== Number(mae.arquivoXmlFinalId))) throw new Error("SADT_FILE_INVALID");
+      // Fila legada pode não ter arquivoId: hash dos bytes + manifesto protegido da mãe vinculam o arquivo real, nunca um ID inventado.
+      const lote = await carregarIntegridadeSadt(tx, { hospitalEstabelecimentoId: estabId, convenioId: convId, numeroLote: candidato.numeroLote, arquivoXmlFinalId: Number(mae.arquivoXmlFinalId) }, { exigirElegivel: true });
+      const manifestoFila = candidato.resumoGuiasJson;
+      if (!Array.isArray(manifestoFila) || !mesmoConjuntoSadt(manifestoFila.map((g: any) => String(g.numeroGuia)), lote.manifesto.guias.map(g => g.numeroGuia)) || Number(candidato.qtdGuias) !== lote.contas.length || candidato.hashXml !== lote.evidencia.xmlHash || hashXmlSadt(readFileSync(validarCaminhoContidoXmlRpa(process.cwd(), candidato.caminhoArquivoXml))) !== lote.evidencia.xmlHash) throw new Error("SADT_MANIFEST_INVALID");
+      return lote;
+    };
     // Claim atômico lote a lote: somente lotes que ainda estão em LIBERADO_ENVIO entram na sessão
     const listaLotesReivindicados: typeof listaLotesCandidatos = [];
     for (const candidato of listaLotesCandidatos) {
@@ -329,7 +346,7 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
           .update(filaEnvioXmlPortal)
           .set({
             statusEsteira: "ERRO_ROBO",
-            mensagemPortal: errPath.message || "Caminho de arquivo XML inválido.",
+            mensagemPortal: "Caminho de arquivo XML inválido ou fora do diretório privado autorizado.",
           })
           .where(
             and(
@@ -343,6 +360,15 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
         continue;
       }
 
+      if (candidato.fabricaContaId) {
+        try {
+          const validado = await db.transaction((tx: any) => validarSadtFila(tx, candidato));
+          if (validado) revisoesSadt.set(candidato.id, validado.revisao);
+        } catch {
+          await db.update(filaEnvioXmlPortal).set({ statusEsteira: "ERRO_ROBO", mensagemPortal: "Pré-validação de identidade/arquivo/snapshot/manifesto SADT falhou. Nenhuma transmissão iniciada; reconcilie o lote autorizado." }).where(and(eq(filaEnvioXmlPortal.id, candidato.id), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId), eq(filaEnvioXmlPortal.statusEsteira, "LIBERADO_ENVIO")));
+          erros++; totalLotesProcessados++; continue;
+        }
+      }
       const claimRes = await db
         .update(filaEnvioXmlPortal)
         .set({
@@ -504,129 +530,62 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
           ? "AGUARDANDO_PORTAL"
           : resLote.status;
 
-      const updRes = await db
-        .update(filaEnvioXmlPortal)
-        .set({
-          statusEsteira: statusFinal,
-          protocoloRetorno: foiProtocoladoCorrelacionado ? resLote.protocolo : null,
-          idRecebimentoPortal: modoExecucao === "producao" ? resLote.idRecebimento || null : null,
-          mensagemPortal: resLote.mensagem,
-          comprovanteUrl: resLote.evidenciaPath || null,
-          screenshotBase64: resLote.screenshotBase64 || null,
-          tentativas: novasTentativas,
-          enviadoEm: foiProtocoladoCorrelacionado ? now : null,
-        })
-        .where(
-          and(
-            eq(filaEnvioXmlPortal.id, resLote.filaId),
-            eq(filaEnvioXmlPortal.estabelecimentoId, estabId),
-            eq(filaEnvioXmlPortal.statusEsteira, "PROCESSANDO_ROBO")
-          )
-        );
-
-      if (affectedRowsOf(updRes) !== 1) {
-        continue;
-      }
-
-      totalLotesProcessados++;
-      if (statusFinal === "PROTOCOLADO") protocolados++;
-      else if (statusFinal === "SIMULADO_OK") simuladosOk++;
-      else if (!resLote.sucesso) erros++;
-
-      // Avança a conta na Esteira exclusivamente quando PROTOCOLADO em produção com protocolo correlacionado
-      if (
-        loteOrig.fabricaContaId &&
-        foiProtocoladoCorrelacionado &&
-        resLote.protocolo
-      ) {
-        try {
-          const nowStr = toMysqlDateTime(now);
-          await db
-            .update(fabricaContas)
-            .set({
-              setorAtual: "enviado_convenio",
-              statusSetor: "concluido",
-              protocoloEnvioConvenio: resLote.protocolo,
-              metodoEnvioConvenio: "rpa_portal",
-              dataEnvioConvenio: nowStr,
-            })
-            .where(
-              and(
-                eq(fabricaContas.id, Number(loteOrig.fabricaContaId)),
-                eq(fabricaContas.hospitalEstabelecimentoId, estabId)
-              )
-            );
-
-          await db.insert(fabricaHistoricoFluxo).values({
-            fabricaContaId: Number(loteOrig.fabricaContaId),
-            hospitalEstabelecimentoId: estabId,
-            setorOrigem: "limpeza_prontuario",
-            setorDestino: "enviado_convenio",
-            acao: "enviado_convenio",
-            usuarioId: opcoes.usuarioIdExecutor || null,
-            usuarioNome: opcoes.usuarioNomeExecutor || "Robô RPA",
-            dataEntradaSetor: nowStr,
-            dataSaidaSetor: nowStr,
-            duracaoSegundos: 0,
-            valorMovimentado: String(loteOrig.valorTotal || "0.00"),
-            observacao: `Enviado automaticamente via Robô RPA (${primeiro.convenioNome}). Protocolo: ${resLote.protocolo}`,
-          });
-          // Se for Lote SADT com múltiplas guias na Limpeza compartilhando o mesmo lote/convênio/hospital,
-          // replica o protocolo único para todas as demais guias SADT do lote em limpeza_prontuario
-          if (loteOrig.numeroLote && String(loteOrig.numeroLote).trim()) {
-            const irmasSadt = await db
-              .select()
-              .from(fabricaContas)
-              .where(
-                and(
-                  eq(fabricaContas.hospitalEstabelecimentoId, estabId),
-                  eq(fabricaContas.convenioId, convId),
-                  eq(fabricaContas.tipoAtendimento, "ambulatorio_sadt"),
-                  eq(fabricaContas.setorAtual, "limpeza_prontuario"),
-                  eq(fabricaContas.numeroLote, String(loteOrig.numeroLote).trim())
-                )
-              );
-            for (const irma of irmasSadt || []) {
-              if (Number(irma.id) === Number(loteOrig.fabricaContaId)) continue;
-              await db
-                .update(fabricaContas)
-                .set({
-                  setorAtual: "enviado_convenio",
-                  statusSetor: "concluido",
-                  protocoloEnvioConvenio: resLote.protocolo,
-                  metodoEnvioConvenio: "rpa_portal",
-                  dataEnvioConvenio: nowStr,
-                })
-                .where(
-                  and(
-                    eq(fabricaContas.id, Number(irma.id)),
-                    eq(fabricaContas.hospitalEstabelecimentoId, estabId),
-                    eq(fabricaContas.setorAtual, "limpeza_prontuario")
-                  )
-                );
-              await db.insert(fabricaHistoricoFluxo).values({
-                fabricaContaId: Number(irma.id),
-                hospitalEstabelecimentoId: estabId,
-                setorOrigem: "limpeza_prontuario",
-                setorDestino: "enviado_convenio",
-                acao: "enviado_convenio",
-                usuarioId: opcoes.usuarioIdExecutor || null,
-                usuarioNome: opcoes.usuarioNomeExecutor || "Robô RPA",
-                dataEntradaSetor: nowStr,
-                dataSaidaSetor: nowStr,
-                duracaoSegundos: 0,
-                valorMovimentado: String(
-                  irma.valorFaturadoFinal || irma.valorFaturadoInicial || "0.00"
-                ),
-                observacao: `Lote SADT #${loteOrig.numeroLote} enviado automaticamente via Robô RPA (${primeiro.convenioNome}). Protocolo único: ${resLote.protocolo}`,
-              });
+      // ACK externo não pode virar sucesso local parcial. Fila + mãe + irmãs + histórico no mesmo commit.
+      try {
+        await db.transaction(async (tx: any) => {
+          const filaAtual = await tx.select().from(filaEnvioXmlPortal).where(and(eq(filaEnvioXmlPortal.id, resLote.filaId), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId))).for("update");
+          if (filaAtual.length !== 1 || filaAtual[0].statusEsteira !== "PROCESSANDO_ROBO" || ["fabricaContaId", "arquivoId", "numeroLote", "hashXml", "caminhoArquivoXml", "qtdGuias"].some(key => filaAtual[0][key] !== (loteOrig as any)[key]) || JSON.stringify(filaAtual[0].resumoGuiasJson) !== JSON.stringify(loteOrig.resumoGuiasJson)) throw new Error("QUEUE_IDENTITY_CHANGED_AFTER_ACK");
+          let contasPublicar: any[] = [];
+          if (foiProtocoladoCorrelacionado && loteOrig.fabricaContaId) {
+            const validado = await validarSadtFila(tx, loteOrig);
+            if (validado) {
+              if (revisoesSadt.get(loteOrig.id) !== validado.revisao) throw new Error("SADT_REVISION_CHANGED_AFTER_ACK");
+              contasPublicar = validado.contas;
+            } else {
+              const maes = await tx.select().from(fabricaContas).where(and(eq(fabricaContas.id, Number(loteOrig.fabricaContaId)), eq(fabricaContas.hospitalEstabelecimentoId, estabId), eq(fabricaContas.convenioId, convId))).for("update");
+              if (maes.length !== 1) throw new Error("MOTHER_OWNER_INVALID_AFTER_ACK");
+              contasPublicar = maes; // Preserva mãe legada, nunca replica irmãs SADT por número de lote.
             }
           }
-        } catch (errFab: any) {
-          logger.warn({
-            message: `[RPA Envio] Aviso ao atualizar fabrica_contas #${loteOrig.fabricaContaId}: ${errFab.message}`,
-          });
-        }
+          affectedSadt(await tx.update(filaEnvioXmlPortal).set({
+            statusEsteira: statusFinal, protocoloRetorno: foiProtocoladoCorrelacionado ? resLote.protocolo : null,
+            idRecebimentoPortal: modoExecucao === "producao" ? resLote.idRecebimento || null : null,
+            mensagemPortal: foiProtocoladoCorrelacionado ? "ACK externo correlacionado e publicação local atômica confirmada." : "Resultado assistido: confira a evidência no portal antes de confirmar/repetir envio.",
+            comprovanteUrl: resLote.evidenciaPath || null, screenshotBase64: resLote.screenshotBase64 || null,
+            tentativas: novasTentativas, enviadoEm: foiProtocoladoCorrelacionado ? now : null,
+          }).where(and(eq(filaEnvioXmlPortal.id, resLote.filaId), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId), eq(filaEnvioXmlPortal.statusEsteira, "PROCESSANDO_ROBO"))));
+          const nowStr = toMysqlDateTime(now);
+          for (const conta of contasPublicar) {
+            const values = { setorAtual: "enviado_convenio", statusSetor: "concluido", protocoloEnvioConvenio: resLote.protocolo, metodoEnvioConvenio: "rpa_portal", dataEnvioConvenio: nowStr };
+            if (conta.tipoAtendimento === "ambulatorio_sadt") await atualizarContaSadtCas(tx, conta, values);
+            else affectedSadt(await tx.update(fabricaContas).set(values as any).where(and(eq(fabricaContas.id, conta.id), eq(fabricaContas.hospitalEstabelecimentoId, estabId), eq(fabricaContas.convenioId, convId), eq(fabricaContas.setorAtual, conta.setorAtual), eq(fabricaContas.updatedAt, conta.updatedAt))));
+            affectedSadt(await tx.insert(fabricaHistoricoFluxo).values({ fabricaContaId: conta.id, hospitalEstabelecimentoId: estabId, setorOrigem: conta.setorAtual, setorDestino: "enviado_convenio", acao: "enviado_convenio", usuarioId: opcoes.usuarioIdExecutor || null, usuarioNome: opcoes.usuarioNomeExecutor || "Operador assistido", dataEntradaSetor: nowStr, dataSaidaSetor: nowStr, duracaoSegundos: 0, valorMovimentado: String(conta.valorFaturadoFinal || conta.valorFaturadoInicial || "0.00"), observacao: "Protocolo externo correlacionado pelo adapter assistido; publicação local atômica do conjunto XML validado." }));
+          }
+          if (contasPublicar.length) {
+            const publicadas = await tx.select().from(fabricaContas).where(inArray(fabricaContas.id, contasPublicar.map(c => Number(c.id)))).for("update");
+            if (!mesmoConjuntoSadt(publicadas.map((c: any) => Number(c.id)), contasPublicar.map(c => Number(c.id))) || publicadas.some((c: any) => Number(c.hospitalEstabelecimentoId) !== estabId || Number(c.convenioId) !== convId || c.setorAtual !== "enviado_convenio" || c.statusSetor !== "concluido" || c.protocoloEnvioConvenio !== resLote.protocolo)) throw new Error("ACCOUNTS_ACK_READBACK_INVALID");
+          }
+          const readback = await tx.select().from(filaEnvioXmlPortal).where(and(eq(filaEnvioXmlPortal.id, resLote.filaId), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId))).for("update");
+          if (readback.length !== 1 || readback[0].statusEsteira !== statusFinal || (foiProtocoladoCorrelacionado && readback[0].protocoloRetorno !== resLote.protocolo)) throw new Error("QUEUE_ACK_READBACK_INVALID");
+        });
+        totalLotesProcessados++;
+        if (statusFinal === "PROTOCOLADO") protocolados++;
+        else if (statusFinal === "SIMULADO_OK") simuladosOk++;
+        else if (!resLote.sucesso) erros++;
+      } catch {
+        // Sem reenvio: AGUARDANDO_PORTAL (ou claim PROCESSANDO se nem a recuperação local puder ser confirmada).
+        const mensagemRecuperacao = foiProtocoladoCorrelacionado
+          ? "ACK externo recebido, publicação local NÃO confirmada. Recuperação local obrigatória com o protocolo preservado; NÃO reenviar XML ao portal."
+          : "Resultado local NÃO confirmado após claim. Reconciliação obrigatória; NÃO reenviar às cegas.";
+        let recuperacaoLocalPersistida = false;
+        try {
+          affectedSadt(await db.update(filaEnvioXmlPortal).set({ statusEsteira: "AGUARDANDO_PORTAL", protocoloRetorno: foiProtocoladoCorrelacionado ? resLote.protocolo : null, idRecebimentoPortal: resLote.idRecebimento || null, mensagemPortal: mensagemRecuperacao, tentativas: novasTentativas }).where(and(eq(filaEnvioXmlPortal.id, resLote.filaId), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId), eq(filaEnvioXmlPortal.statusEsteira, "PROCESSANDO_ROBO"))));
+          const rows = await db.select().from(filaEnvioXmlPortal).where(and(eq(filaEnvioXmlPortal.id, resLote.filaId), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId)));
+          recuperacaoLocalPersistida = rows.length === 1 && rows[0].statusEsteira === "AGUARDANDO_PORTAL" && (!foiProtocoladoCorrelacionado || rows[0].protocoloRetorno === resLote.protocolo);
+        } catch { /* Mantém claim não elegível; resultado explícito abaixo exige intervenção local. */ }
+        Object.assign(resLote, { sucesso: false, status: "AGUARDANDO_PORTAL", mensagem: mensagemRecuperacao, recuperacaoLocalPersistida });
+        totalLotesProcessados++; erros++;
+        logger.error({ message: "[RPA Envio] Persistência local incerta; recuperação obrigatória SEM reenvio.", estabelecimentoId: estabId, convenioId: convId, recuperacaoLocalPersistida });
       }
     }
 
