@@ -208,6 +208,7 @@ async function carregarArquivoHistoricoRetiradaSadt(db: any, c: any, arquivoId: 
   for (const s of snapshots) {
     const g = manifesto.guias.find(g => g.numeroGuia === s.numeroConta)!;
     const membro = evidencia.membros.find(m => m.snapshotId === s.id);
+    if (!membro) conflitoSadt("Snapshot/itens históricos SADT divergentes.");
     const items = itens.filter((i: any) => i.numeroConta === s.numeroConta);
     if (s.origem !== "XML" || s.estabelecimentoId !== c.hospitalEstabelecimentoId || s.convenioId !== c.convenioId || s.numeroLote !== manifesto.numeroLote || s.competencia !== g.competencia || Number(s.totalItens) !== g.qtdItens || membro?.numeroGuia !== s.numeroConta || membro.competencia !== s.competencia
       || items.length !== g.qtdItens || items.some((i: any) => i.origem !== "XML" || i.estabelecimentoId !== c.hospitalEstabelecimentoId || i.convenioId !== c.convenioId || i.numeroGuia !== s.numeroConta || i.numeroLote !== s.numeroLote || i.competencia !== s.competencia)) conflitoSadt("Snapshot/itens históricos SADT divergentes.");
