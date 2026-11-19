@@ -115,7 +115,7 @@ describe("predicado coeso em lista/COUNT/KPIs e três detalhes", () => {
       await itensGlosadosDemonstrativo({ ...scope, agrupamento, decisaoAnalise, busca: "O'X", page: 2, pageSize: 10 });
       expect(queries()).toHaveLength(3);
       expect(queries()[0]).toContain("LIMIT 10 OFFSET 10");
-      for (const text of queries()) {
+      for (const [i, text] of queries().entries()) {
         expect(text).toContain("d.estabelecimentoId = 7 AND d.convenio_id = 8");
         expect(text).toContain("IN ('2026-02', '2026-03')");
         expect(text).toContain("IN ('2026-02-03', '2026-03-04')");
@@ -123,10 +123,13 @@ describe("predicado coeso em lista/COUNT/KPIs e três detalhes", () => {
         if (decisaoAnalise) expect(text).toContain(`AND d.classificacao_glosa = '${decisaoAnalise}'`);
         else expect(text).not.toContain("AND d.classificacao_glosa");
         // DEM-02: vínculo explícito evita multiplicar origens e exige a mesma identidade.
-        expect(text).toContain("LEFT JOIN recursosGlosa rg_d ON rg_d.id = d.recurso_id");
-        expect(text).toContain("rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item");
-        expect(text).toContain("rg_d.estabelecimentoId = d.estabelecimentoId AND rg_d.convenioId = d.convenio_id");
-        expect(text).toContain("rg_d.status <> 'cancelado'");
+        if (i === 1) expect(text).not.toMatch(/\bJOIN\b|glosaAcatada|FROM \(/);
+        else {
+          expect(text).toContain("LEFT JOIN recursosGlosa rg_d ON rg_d.id = d.recurso_id");
+          expect(text).toContain("rg_d.guiaNumero = d.numero_guia AND rg_d.codigoProcedimento = d.codigo_item");
+          expect(text).toContain("rg_d.estabelecimentoId = d.estabelecimentoId AND rg_d.convenioId = d.convenio_id");
+          expect(text).toContain("rg_d.status <> 'cancelado'");
+        }
         expect(text).not.toContain("classificacaoGlosa =");
       }
     });

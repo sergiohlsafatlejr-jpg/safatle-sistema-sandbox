@@ -1215,7 +1215,13 @@ export default function RecursoGlosaDemonstrativo() {
         {glosaAcatadaResumo.disponivel && <p>{glosaAcatadaResumo.pagos} item(ns) com pagamento informado · {glosaAcatadaResumo.semComprovacao} sem comprovação · {glosaAcatadaResumo.ambiguos} com vínculo ambíguo · {glosaAcatadaResumo.invalidos} inválido(s){glosaAcatadaResumo.conflitos !== undefined && <> · {glosaAcatadaResumo.conflitos} com fontes conflitantes — fora do total</>}.</p>}
       </div>
 
-      {listaComErro && <p role="alert" className="text-sm text-destructive">Não foi possível carregar o recorte atual. Os pagamentos anteriores não são exibidos.</p>}
+      {listaComErro && <div role="alert" className="space-y-2 text-sm text-destructive">
+        <p>Não foi possível carregar o recorte atual. Os pagamentos anteriores não são exibidos.</p>
+        <Button variant="outline" size="sm" disabled={listaAtualizando || incorporacaoPendente || entradaBloqueada || !estabelecimentoId}
+          onClick={() => { if (renderVigente() && !incorporacaoPendente && !entradaBloqueada && estabelecimentoId) void refetch(); }}>
+          Tentar carregar novamente
+        </Button>
+      </div>}
       {(isLoading || listaAtualizando || listaPlaceholder) && <p role="status" className="text-sm text-muted-foreground">Atualizando o recorte; glosa acatada indisponível até confirmar os dados atuais.</p>}
 
       {/* Tabs de agrupamento */}

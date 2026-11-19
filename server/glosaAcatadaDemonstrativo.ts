@@ -1,5 +1,6 @@
 import Decimal from "decimal.js";
 import { dataCivilOrientacao, sqlGlosaAcatadaOrientacaoJoin } from "./glosaAcatadaOrientacao";
+import type { RecursoGlosaDemonstrativoRecorteNormalizado } from "../shared/recursoGlosaDemonstrativoFiltros";
 
 /** Recebimento manual ou orientação legada confirmada; nunca aprovação/aceite. */
 export type GlosaAcatadaSituacao = "paga" | "sem_comprovacao" | "vinculo_ambiguo" | "registro_invalido" | "conflito";
@@ -32,11 +33,11 @@ export const MOTIVOS_GLOSA_ACATADA_1A1_SQL = `(SELECT m_ac.codigo, m_ac.descrica
  * Não varre recursos sem vínculo; a nota só é da própria linha atual.
  * Alias fixos internos; não recebe texto/identificadores do navegador.
  */
-export function sqlGlosaAcatadaDemonstrativo() {
+export function sqlGlosaAcatadaDemonstrativo(recorte?: RecursoGlosaDemonstrativoRecorteNormalizado) {
   const join = `LEFT JOIN recursosGlosa rg_ac ON rg_ac.id = d.recurso_id
       AND rg_ac.guiaNumero = d.numero_guia AND rg_ac.codigoProcedimento = d.codigo_item
       AND rg_ac.estabelecimentoId = d.estabelecimentoId AND rg_ac.convenioId = d.convenio_id
-    ${sqlGlosaAcatadaOrientacaoJoin()}`;
+    ${sqlGlosaAcatadaOrientacaoJoin(recorte)}`;
   // Contrato manual PR210 intocado, inclusive valor/data e ordem das guardas.
   const manual = `CASE
       WHEN d.recurso_id IS NULL THEN 'sem_comprovacao'
