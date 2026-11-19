@@ -449,7 +449,7 @@ describe("PR176 — routers Banco preservam identidade e falham sem efeitos", ()
     expect(f.writes).toHaveLength(0); expect(m.compare).not.toHaveBeenCalled();
   });
 
-  it("fluxo Recepção por atendimento sem numconta → Setor 2 vincula conta gerada no ERP e importa itens", async () => {
+  it("pré-cadastro por atendimento recusa guia divergente mesmo com atendimento igual, sem escrita", async () => {
     const f = fixture({ noAccount: true });
     m.remote.mockResolvedValueOnce([{
       numconta: null, numatend: "3267455", guiacobra: "GUIA-URO-1", pacientenome: "Paciente sintético",
@@ -490,6 +490,10 @@ describe("PR176 — routers Banco preservam identidade e falham sem efeitos", ()
       expectedVersion: v0,
     })).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
 
+    const beforeWrites = f.writes.length;
+    const beforeSummaries = f.summaries.map(s => ({ ...s }));
+    const beforeItems = f.items.map(i => ({ ...i }));
+    const beforeHistory = f.history.map(h => ({ ...h }));
     m.remote.mockResolvedValueOnce([{
       ...row,
       numconta: "147320",
@@ -497,28 +501,86 @@ describe("PR176 — routers Banco preservam identidade e falham sem efeitos", ()
       guiacobra: "GUIA-URO-REAL",
       competencia: "2026-11",
     }]);
-    const syncRes = await caller().sincronizarContaDoBancoNaEsteira({
-      fabricaContaId: contaCriada.id,
-      numeroContaOverride: "147320",
-      expectedVersion: v0,
-      idempotencyKey: "bind-initial-urologico",
-    });
-    expect(syncRes.sucesso).toBe(true);
-    expect(syncRes.numeroConta).toBe("147320");
-    expect(contaCriada.numeroContaHospital).toBe("147320");
-    expect(contaCriada.totalItensXml).toBe(1);
-
-    const replay = await caller().sincronizarContaDoBancoNaEsteira({
-      fabricaContaId: contaCriada.id,
-      numeroContaOverride: "147320",
-      expectedVersion: v0,
-      idempotencyKey: "bind-initial-urologico",
-    });
-    expect(replay.replay).toBe(true);
     await expect(caller().sincronizarContaDoBancoNaEsteira({
       fabricaContaId: contaCriada.id,
-      numeroContaOverride: "999999",
-      expectedVersion: versaoContaBanco(contaCriada),
+      numeroContaOverride: "147320",
+      expectedVersion: v0,
+      idempotencyKey: "bind-initial-urologico",
     })).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(f.writes).toHaveLength(beforeWrites);
+    expect(f.summaries).toEqual(beforeSummaries);
+    expect(f.items).toEqual(beforeItems);
+    expect(f.history).toEqual(beforeHistory);
+    expect(f.account.numeroContaHospital).toBeNull();
+    expect(f.account.numeroGuia).toBe("GUIA-URO-1");
+    expect(m.compare).not.toHaveBeenCalled();
+  });
+});
+
+describe("PR208 corretiva — integridade do primeiro vínculo", () => {
+  const initial = (opts: any = {}) => fixture({ ...opts, account: { numeroContaHospital: null,
+    contaConvenioResumoId: null, arquivoXmlFaturamentoId: null, arquivoXmlFinalId: null,
+    totalItensXml: 0, valorFaturadoInicial: "0.00", valorFaturadoFinal: "0.00", ...opts.account } });
+
+  it.each(["GUIA-A", null])("guia válida/ausente %s permite vínculo, segunda sync e replay local preservando histórico e CAS", async numeroGuia => {
+    const f = initial({ account: { numeroGuia } });
+    const firstInput = { numeroContaOverride: "CONTA-A", expectedVersion: versaoContaBanco(f.account), idempotencyKey: "initial-valid" };
+    const first = await sync(f, firstInput);
+    expect(first.numeroConta).toBe("CONTA-A"); expect(first.expectedVersion).toBe(versaoContaBanco(f.account));
+    expect(f.account.numeroGuia).toBe("GUIA-A");
+    const firstWrites = f.writes.length;
+    expect((await sync(f, firstInput)).replay).toBe(true); expect(f.writes).toHaveLength(firstWrites);
+    const oldSummary = { ...f.summaries[1] }, oldItem = { ...f.items[1] }, oldHistory = { ...f.history[0] };
+    const secondInput = { expectedVersion: first.expectedVersion, idempotencyKey: "second-valid" };
+    m.remote.mockResolvedValue([{ ...row, valortotal: "60.00", valorunitario: "60.00" }]);
+    const second = await sync(f, secondInput);
+    expect(second.sucesso).toBe(true); expect(second.contaConvenioResumoId).not.toBe(first.contaConvenioResumoId);
+    expect(second.expectedVersion).toBe(versaoContaBanco(f.account));
+    expect(f.summaries).toHaveLength(3); expect(f.items).toHaveLength(3); expect(f.history).toHaveLength(2);
+    expect(f.summaries[1]).toEqual(oldSummary); expect(f.items[1]).toEqual(oldItem); expect(f.history[0]).toEqual(oldHistory);
+    const active = await details().listarItens({ numeroConta: "CONTA-A", estabelecimentoId: 20, origem: "BANCO_CLIENTE", fabricaContaId: 9, resumoId: second.contaConvenioResumoId });
+    expect(active.items).toHaveLength(1); expect(active.items[0].numeroLote).toBe(`BANCO:v1:${second.contaConvenioResumoId}`);
+    const writes = f.writes.length, remoteCalls = m.remote.mock.calls.length;
+    m.remote.mockRejectedValue(new Error("OFFLINE_REPLAY"));
+    expect((await sync(f, secondInput)).replay).toBe(true); expect(f.writes).toHaveLength(writes); expect(m.remote).toHaveBeenCalledTimes(remoteCalls);
+    await expect(sync(f, firstInput)).rejects.toMatchObject({ code: "CONFLICT" }); expect(f.writes).toHaveLength(writes);
+    const cas = f.writes.filter(w => w.type === "update" && w.table === fabricaContas);
+    expect(cas).toHaveLength(2);
+    expect(cas[0].query.sql).toContain("numero_conta_hospital` <=>"); expect(cas[0].query.params).toContain(null);
+    expect(cas[1].query.params).toContain("CONTA-A");
+    expect(f.events.filter(e => e.type === "lock").map(e => e.table)).toEqual(expect.arrayContaining([estabelecimentos, fabricaContas, contasConvenioResumo]));
+    expect(m.permission).toHaveBeenCalledWith(71, 20, "editar", f.db);
+  });
+
+  it.each([contasConvenioResumo, contasConvenioItens, fabricaHistoricoFluxo])("falha inicial de snapshot/itens/histórico reverte tudo: %s", async fail => {
+    const f = initial({ fail }), before = new Map([...f.state].map(([table, rows]) => [table, rows.map(r => ({ ...r }))]));
+    await expect(sync(f, { numeroContaOverride: "CONTA-A", idempotencyKey: "rollback-initial" })).rejects.toThrow("SYNTHETIC_INSERT_FAILURE");
+    expect(f.state).toEqual(before); expect(f.writes).toHaveLength(0); expect(f.history).toHaveLength(0);
+    expect(f.events.some(e => e.type === "rollback")).toBe(true);
+  });
+
+  it.each([{ numeroAtendimento: "OUTRO" }, { nomePaciente: "Outro paciente sintético" }, { convenioId: 31 }, { numeroGuia: "OUTRA" }])("divergência inicial recusa antes de escrita: %j", async account => {
+    const f = initial({ account });
+    if (account.convenioId) f.state.get(convenios)!.push({ ...f.state.get(convenios)![0], id: 31, codigo: "OTHER" });
+    await expect(sync(f, { numeroContaOverride: "CONTA-A" })).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(f.writes).toHaveLength(0); expect(m.compare).not.toHaveBeenCalled();
+  });
+  it("edição durante leitura inicial invalida versão", async () => {
+    const f = initial(), expectedVersion = versaoContaBanco(f.account);
+    m.remote.mockImplementation(async () => { f.account.observacoes = "Edição sintética"; return [row]; });
+    await expect(sync(f, { numeroContaOverride: "CONTA-A", expectedVersion })).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(f.writes).toHaveLength(0);
+  });
+  it("duas recepções concorrentes só permitem uma reivindicação da conta real", async () => {
+    const f = initial(), a = { ...f.account }, b = { ...a, id: 10 }; f.state.set(fabricaContas, [a, b]);
+    const results = await Promise.allSettled([a, b].map(c => caller().sincronizarContaDoBancoNaEsteira({ fabricaContaId: c.id,
+      numeroContaOverride: "CONTA-A", expectedVersion: versaoContaBanco(c), idempotencyKey: `claim-${c.id}` })));
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1); expect(results.filter(r => r.status === "rejected")).toHaveLength(1);
+    expect(f.state.get(fabricaContas)!.filter(c => c.numeroContaHospital === "CONTA-A")).toHaveLength(1);
+  });
+  it("primeiro vínculo não grava quando não há conta real", async () => {
+    const f = initial(); m.remote.mockResolvedValue([{ ...row, numconta: null }]);
+    await expect(sync(f, { numeroContaOverride: "CONTA-A" })).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+    expect(f.writes).toHaveLength(0);
   });
 });
