@@ -13,7 +13,7 @@ const fabricaReunioesMatinais = mysqlTable("fabrica_reunioes_matinais", {
   escopoTipo: mysqlEnum("escopo_tipo", ["individual", "consolidado"]).notNull(),
   usuarioId: int("usuario_id").notNull(),
   escopoHash: varchar("escopo_hash", { length: 64 }).notNull(),
-  origemGeracao: varchar("origem_geracao", { length: 30 }).default("cron_0730").notNull(),
+  origemGeracao: varchar("origem_geracao", { length: 30 }).default("manual").notNull(),
   geradoPorIa: int("gerado_por_ia").default(1).notNull(),
   payloadJson: json("payload_json").notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
@@ -23,6 +23,7 @@ import {
   avaliarRitmoMeta,
   briefingIaReuniaoSchema,
   calcularDiasUteisCompetencia,
+  dataCivilReuniaoValida,
   calcularScoreUrgenciaContaReuniao,
   HORAS_CONTA_PARADA_SETOR_ALERTA,
   HORAS_CONTA_PARADA_SETOR_CRITICA,
@@ -37,7 +38,7 @@ import {
   type ResumoColaboradorNaReuniao,
   type ResumoSetorReuniao,
 } from "../../../shared/fabricaReuniaoMatinal";
-import { calcularAlertasPrazoContaFabrica } from "../../../shared/fabricaPrazosAlertas";
+import { calcularAlertasPrazoReuniaoSaoPaulo } from "./fabricaReuniaoPrazoSaoPaulo";
 import {
   setoresConsultaDoPerfil,
   TODOS_SETORES_OPERACIONAIS,
@@ -101,6 +102,8 @@ interface ContextoColetadoEsteira {
   };
   producaoPorUsuario: Map<number, ProducaoMesUsuarioReuniao>;
   producaoPorUsuarioHospital: Map<string, ProducaoMesUsuarioReuniao>;
+  producaoPorUsuarioHospitalSetor: Map<string, ProducaoMesUsuarioReuniao>;
+  resumoContasPorHospitalSetor: Map<string, ContextoColetadoEsteira["resumoContasMes"]>;
   resumoContasPorHospital: Map<number, ContextoColetadoEsteira["resumoContasMes"]>;
   producaoPorSetorMes: Map<string, { qtd: number; valor: number }>;
   metas: MetaLinhaBruta[];
@@ -113,7 +116,176 @@ const cacheMemoriaReunioes = new Map<
   { payload: RelatorioIndividualReuniao | RelatorioConsolidadoReuniao; createdAtIso: string }
 >();
 
-let batchReuniaoEmExecucao = false;
+type EscopoReuniao = { hospitais: number[]; setores: string[] };
+
+function filtroSqlInTextos(coluna: string, valores: readonly string[]) {
+  if (!valores.length) return sql`FALSE`;
+  return sql`${sql.raw(coluna)} IN (${sql.join(valores.map((v) => sql`${v}`), sql`, `)})`;
+}
+
+function exigirEscopoReuniao(hospitais: readonly number[], setores: readonly string[]) {
+  if (!hospitais.length || !setores.length) throw new TRPCError({ code: "FORBIDDEN", message: "Nenhum hospital/setor efetivo autorizado para a reunião." });
+}
+
+async function resolverEscopoUsuarioReuniao(db: any, usuario: UsuarioHospital, hospitais: readonly number[]): Promise<EscopoReuniao> {
+  const permitidos = (await Promise.all(hospitais.map(async (h) =>
+    await verificarPermissaoEstabelecimento(usuario.id, h, "visualizar") ? h : null
+  ))).filter((h): h is number => h !== null);
+  return resolverEscopoLeituraFabrica(db, usuario, permitidos);
+}
+
+async function exigirGestaoReuniao(usuario: UsuarioHospital, perfil: PerfilColaboradorFabrica | null, hospitais: readonly number[]) {
+  if (usuario.role === "admin" || perfil?.isGestorFabrica === true || perfil?.verRelatoriosGerenciais === true) return;
+  // Gerenciar a Central não empresta gestão de hospitais. Todo o escopo pedido deve ser gerenciável.
+  const permitido = hospitais.length > 0 && (await Promise.all(hospitais.map((h) =>
+    verificarPermissaoEstabelecimento(usuario.id, h, "gerenciar")
+  ))).every(Boolean);
+  if (!permitido) throw new TRPCError({ code: "FORBIDDEN", message: "A reunião de equipe é restrita à gestão autorizada nos hospitais efetivos." });
+}
+
+function validarReferenciaReuniao(data: string | undefined, agora: Date, forcar: boolean): string {
+  const hoje = obterDataReferenciaSaoPaulo(agora);
+  const referencia = data === undefined ? hoje : data;
+  if (!dataCivilReuniaoValida(referencia)) throw new TRPCError({ code: "BAD_REQUEST", message: "Data de referência civil inválida (YYYY-MM-DD)." });
+  if (referencia > hoje || (forcar && referencia !== hoje)) throw new TRPCError({ code: "BAD_REQUEST", message: "Geração permitida somente para hoje; datas passadas são leitura de snapshot." });
+  return referencia;
+}
+
+function exigirGeracaoAtual(data: string, agora: Date) {
+  if (data !== obterDataReferenciaSaoPaulo(agora)) throw new TRPCError({ code: "NOT_FOUND", message: "Nenhum snapshot da reunião disponível para esta data e escopo autorizado." });
+}
+
+function somarProducoes(producoes: readonly ProducaoMesUsuarioReuniao[]): ProducaoMesUsuarioReuniao {
+  const total = producaoVazia();
+  for (const p of producoes) {
+    total.recepcionadas += p.recepcionadas;
+    total.faturadas += p.faturadas;
+    total.valorFaturado += p.valorFaturado;
+    total.auditadasInterna += p.auditadasInterna;
+    total.auditadasExterna += p.auditadasExterna;
+    total.enviadasConvenio += p.enviadasConvenio;
+    total.totalMovimentadas += p.totalMovimentadas;
+  }
+  return total;
+}
+
+function resumoVazio(): ContextoColetadoEsteira["resumoContasMes"] {
+  return { totalRecebidas: 0, totalFaturadas: 0, totalEnviadasConvenio: 0, valorTotalFaturado: 0 };
+}
+
+function somarResumos(resumos: readonly ContextoColetadoEsteira["resumoContasMes"][]) {
+  const total = resumoVazio();
+  for (const r of resumos) {
+    total.totalRecebidas += r.totalRecebidas;
+    total.totalFaturadas += r.totalFaturadas;
+    total.totalEnviadasConvenio += r.totalEnviadasConvenio;
+    total.valorTotalFaturado += r.valorTotalFaturado;
+  }
+  return total;
+}
+
+function resumoNoEscopo(contexto: ContextoColetadoEsteira, hospitais: readonly number[], setores: readonly string[]) {
+  return somarResumos(hospitais.flatMap((h) => setores.map((s) =>
+    contexto.resumoContasPorHospitalSetor.get(`${h}:${s}`) ?? resumoVazio()
+  )));
+}
+
+function producaoUsuarioNoEscopo(contexto: ContextoColetadoEsteira, id: number, hospitais: readonly number[], setores: readonly string[]) {
+  return somarProducoes(hospitais.flatMap((h) => setores.map((s) =>
+    contexto.producaoPorUsuarioHospitalSetor.get(`${id}:${h}:${s}`) ?? producaoVazia()
+  )));
+}
+
+async function restringirColaboradoresAutoritativos(db: any, contexto: ContextoColetadoEsteira, escopo: EscopoReuniao) {
+  const colaboradores: ColaboradorCadastro[] = [];
+  for (const colab of contexto.colaboradores) {
+    try {
+      const efetivo = await resolverEscopoUsuarioReuniao(db, { id: colab.id, role: colab.role }, escopo.hospitais);
+      const setores = TODOS_SETORES_OPERACIONAIS.filter((s) => efetivo.setores.includes(s) && escopo.setores.includes(s));
+      if (!efetivo.hospitais.length || !setores.length) continue;
+      colaboradores.push({ ...colab, perfil: { ...colab.perfil, hospitaisPermitidos: efetivo.hospitais, setoresPermitidos: setores } });
+    } catch (err) {
+      if (!(err instanceof TRPCError && err.code === "FORBIDDEN")) throw err;
+      // Perfil inválido/alvo sem interseção nunca recebe produção por fallback auxiliar.
+    }
+  }
+  contexto.colaboradores = colaboradores;
+}
+
+function mesmoConjunto(a: unknown, b: readonly (string | number)[]): boolean {
+  return Array.isArray(a) && a.length === new Set(a).size && a.length === new Set(b).size && b.every((v) => a.includes(v));
+}
+
+function snapshotNoEscopo(payload: any, params: { dataReferencia: string; escopoTipo: string; usuarioId: number; escopoHash: string; hospitalIds: readonly number[]; setores: readonly string[] }): boolean {
+  if (!payload || payload.dataReferencia !== params.dataReferencia || payload.competencia !== params.dataReferencia.slice(0, 7) ||
+      payload.calendario?.dataReferencia !== params.dataReferencia ||
+      !mesmoConjunto(payload.hospitaisEscopoIds, params.hospitalIds)) return false;
+  const individual = params.escopoTipo === "individual";
+  if (individual && payload.usuarioId !== params.usuarioId) return false;
+  const setores = individual
+    ? setoresConsultaDoPerfil(Array.isArray(payload.setoresPermitidos) ? payload.setoresPermitidos : [])
+    : payload.setoresEscopo;
+  if (!mesmoConjunto(setores, params.setores) || calcularHashEscopo(params.escopoTipo as "individual" | "consolidado", params.usuarioId, payload.hospitaisEscopoIds, setores) !== params.escopoHash) return false;
+  const contaOk = (c: any) => c && params.hospitalIds.includes(c.hospitalEstabelecimentoId) && params.setores.includes(c.setorAtual);
+  const metaOk = (m: any) => m && params.setores.includes(m.setor) && (m.hospitalEstabelecimentoId === null || params.hospitalIds.includes(m.hospitalEstabelecimentoId));
+  const listas = individual
+    ? [payload.demandas?.atribuidasAoUsuario, payload.demandas?.devolvidasErro, payload.demandas?.contasParadas, payload.demandas?.filaSetorPrioritaria]
+    : [payload.contasCriticasSemResponsavel, payload.topContasParadasGeral, ...(payload.colaboradores || []).map((c: any) => c.topContasCriticas)];
+  if (!listas.every((lista) => Array.isArray(lista) && lista.every(contaOk))) return false;
+  const metas = individual ? payload.metas : payload.metasGerais;
+  if (!Array.isArray(metas) || !metas.every(metaOk)) return false;
+  if (!individual && (!Array.isArray(payload.porSetor) || !payload.porSetor.every((s: any) => params.setores.includes(s.setor)) ||
+      !Array.isArray(payload.colaboradores) || !payload.colaboradores.every((c: any) => Array.isArray(c.setoresPermitidos) &&
+        c.setoresPermitidos.every((s: string) => params.setores.includes(s)) &&
+        Array.isArray(c.hospitaisEscopoIds) && c.hospitaisEscopoIds.every((h: number) => params.hospitalIds.includes(h)) &&
+        (!c.metaPrincipal || metaOk(c.metaPrincipal))))) return false;
+  return true;
+}
+
+async function snapshotColaboradoresAindaAutorizados(db: any, payload: RelatorioConsolidadoReuniao, escopo: EscopoReuniao): Promise<boolean> {
+  for (const colab of payload.colaboradores) {
+    try {
+      const atual = await resolverEscopoUsuarioReuniao(db, { id: colab.usuarioId, role: "user" }, escopo.hospitais);
+      const setores = atual.setores.filter((s) => escopo.setores.includes(s));
+      if (!mesmoConjunto(colab.hospitaisEscopoIds, atual.hospitais) || !mesmoConjunto(colab.setoresPermitidos, setores)) return false;
+    } catch (err) {
+      if (err instanceof TRPCError && err.code === "FORBIDDEN") return false;
+      throw err;
+    }
+  }
+  return true;
+}
+
+// Somente categorias fechadas e contagens agregadas. Nunca copiar DTO, textos livres,
+// IDs, nomes de hospital/convênio/colaborador/paciente ou valores individuais para IA.
+function contagem(value: unknown): number { return Math.max(0, Math.trunc(Number(value) || 0)); }
+function metasSeguras(metas: readonly MetaUsuarioReuniao[]) {
+  return TODOS_SETORES_OPERACIONAIS.map((setor) => {
+    const grupo = metas.filter((m) => m.setor === setor);
+    return { setor, quantidadeMetas: grupo.length,
+      metasBatidas: grupo.filter((m) => m.statusRitmo === "batida").length,
+      metasEmAtencao: grupo.filter((m) => m.statusRitmo === "atencao" || m.statusRitmo === "atrasada").length };
+  }).filter((s) => s.quantidadeMetas > 0);
+}
+function agregadosSegurosIndividual(base: Omit<RelatorioIndividualReuniao, "briefingIa" | "geradoPorIa">): Record<string, unknown> {
+  const n = base.resumoNumeros;
+  return { demandas: contagem(n.totalDemandasAtivas), atribuidas: contagem(n.minhasAtribuidas), fila: contagem(n.filaDoMeuSetor),
+    devolvidasErro: contagem(n.devolvidasComErro), errosPendentes: contagem(n.errosPendentesCorrecao),
+    paradas24h: contagem(n.contasParadasMais24h), paradas48h: contagem(n.contasParadasMais48h),
+    sla60h: contagem(n.sla60hEstouradas), alertaSla: contagem(n.sla60hAlerta), guia25d: contagem(n.guiasVencidas25d), alertaGuia: contagem(n.guiasAlerta20d),
+    diasUteisRestantes: contagem(base.calendario.diasUteisRestantes), metas: metasSeguras(base.metas) };
+}
+function agregadosSegurosConsolidado(base: Omit<RelatorioConsolidadoReuniao, "briefingIa" | "geradoPorIa">): Record<string, unknown> {
+  const n = base.resumoGeral;
+  return { demandas: contagem(n.totalContasAtivasEsteira), semResponsavel: contagem(n.totalFilaSemResponsavel),
+    devolvidasErro: contagem(n.totalDevolvidasErro), paradas24h: contagem(n.totalParadasMais24h), paradas48h: contagem(n.totalParadasMais48h),
+    sla60h: contagem(n.totalSla60hEstouradas), guia25d: contagem(n.totalGuiasVencidas25d),
+    colaboradoresNoEscopo: base.colaboradores.length, diasUteisRestantes: contagem(base.calendario.diasUteisRestantes),
+    setores: TODOS_SETORES_OPERACIONAIS.filter((s) => base.setoresEscopo.includes(s)).map((setor) => {
+      const item = base.porSetor.find((s) => s.setor === setor);
+      return { setor, demandas: contagem(item?.totalContas), fila: contagem(item?.emFila), devolvidasErro: contagem(item?.devolvidasErro), paradas24h: contagem(item?.paradasMais24h) };
+    }), metas: metasSeguras(base.metasGerais) };
+}
 
 function extrairLinhasSql(res: unknown): any[] {
   if (!res) return [];
@@ -150,10 +322,12 @@ function intervaloCompetenciaDeData(dataReferencia: string): {
   dataIni: string;
   dataFim: string;
 } {
-  const match = /^(\d{4})-(\d{2})-\d{2}$/.exec(dataReferencia);
-  const comp = match ? `${match[1]}-${match[2]}` : dataReferencia.slice(0, 7);
+  if (!dataCivilReuniaoValida(dataReferencia)) throw new TRPCError({ code: "BAD_REQUEST", message: "Data civil inválida." });
+  const comp = dataReferencia.slice(0, 7);
   const [ano, mes] = comp.split("-").map(Number);
-  const ultimoDia = new Date(Date.UTC(ano, mes, 0)).getUTCDate();
+  const fim = new Date(0);
+  fim.setUTCFullYear(ano, mes, 0);
+  const ultimoDia = fim.getUTCDate();
   return {
     competencia: comp,
     dataIni: `${comp}-01`,
@@ -168,6 +342,7 @@ function calcularHashEscopo(
   setores: readonly string[]
 ): string {
   const canonico = JSON.stringify({
+    versaoIntegridade: 2, // Não reutiliza snapshots anteriores às correções de escopo/minimização.
     escopoTipo,
     usuarioId,
     hospitais: [...new Set(hospitalIds)].sort((a, b) => a - b),
@@ -572,13 +747,18 @@ async function carregarContextoBrutoEsteira(
   db: any,
   hospitalIds: readonly number[],
   dataReferencia: string,
-  agora: Date
+  agora: Date,
+  setores: readonly string[]
 ): Promise<ContextoColetadoEsteira> {
   const { competencia, dataIni, dataFim } = intervaloCompetenciaDeData(dataReferencia);
   const filtroHospFc = filtroSqlInNumeros("fc.hospital_estabelecimento_id", hospitalIds);
   const filtroHosp = filtroSqlInNumeros("hospital_estabelecimento_id", hospitalIds);
   const filtroHospId = filtroSqlInNumeros("e.id", hospitalIds);
   const filtroHospPe = filtroSqlInNumeros("pe.estabelecimentoId", hospitalIds);
+  const filtroSetorConta = filtroSqlInTextos("fc.setor_atual", setores);
+  // A origem operacional do evento, não o setor atual da conta, governa produção.
+  const setorEvento = "CASE WHEN acao = 'recepcionado' THEN 'recepcao' WHEN acao = 'xml_importado' THEN 'faturamento' ELSE COALESCE(setor_origem, setor_destino) END";
+  const filtroSetorEvento = filtroSqlInTextos(setorEvento, setores);
 
   const [
     hospitaisRes,
@@ -608,10 +788,10 @@ async function carregarContextoBrutoEsteira(
         fc.numero_guia as numeroGuia,
         fc.setor_atual as setorAtual,
         fc.status_setor as statusSetor,
-        fc.entrada_setor_atual_em as entradaSetorAtualEm,
-        fc.data_entrada as dataEntrada,
-        fc.data_alta as dataAlta,
-        fc.data_recebimento_safatle as dataRecebimentoSafatle,
+        DATE_FORMAT(fc.entrada_setor_atual_em, '%Y-%m-%d %H:%i:%s') as entradaSetorAtualEm,
+        DATE_FORMAT(fc.data_entrada, '%Y-%m-%d') as dataEntrada,
+        DATE_FORMAT(fc.data_alta, '%Y-%m-%d') as dataAlta,
+        DATE_FORMAT(fc.data_recebimento_safatle, '%Y-%m-%d %H:%i:%s') as dataRecebimentoSafatle,
         fc.responsavel_atual_id as responsavelAtualId,
         fc.responsavel_atual_nome as responsavelAtualNome,
         fc.faturista_id as faturistaId,
@@ -619,22 +799,24 @@ async function carregarContextoBrutoEsteira(
         fc.valor_faturado_inicial as valorFaturadoInicial,
         fc.valor_faturado_final as valorFaturadoFinal,
         fc.qtd_retrabalhos as qtdRetrabalhos,
-        fc.ultimo_motivo_retorno as ultimoMotivoRetorno,
-        TIMESTAMPDIFF(HOUR, fc.entrada_setor_atual_em, NOW()) as horasNoSetorAtual
+        fc.ultimo_motivo_retorno as ultimoMotivoRetorno
       FROM fabrica_contas fc
       LEFT JOIN estabelecimentos e ON e.id = fc.hospital_estabelecimento_id
       LEFT JOIN convenios c ON c.id = fc.convenio_id
       WHERE fc.setor_atual NOT IN ('enviado_convenio', 'finalizado')
         AND ${filtroHospFc}
+        AND ${filtroSetorConta}
       ORDER BY fc.entrada_setor_atual_em ASC, fc.id ASC
     `),
     db.execute(sql`
       SELECT
         fabrica_conta_id as contaId,
         COUNT(*) as qtdErros
-      FROM fabrica_erros_conta
-      WHERE corrigido = 'nao'
-        AND ${filtroHosp}
+      FROM fabrica_erros_conta fec
+      INNER JOIN fabrica_contas fc ON fc.id = fec.fabrica_conta_id
+      WHERE fec.corrigido = 'nao'
+        AND ${filtroHospFc}
+        AND ${filtroSetorConta}
       GROUP BY fabrica_conta_id
     `),
     db.execute(sql`
@@ -647,10 +829,12 @@ async function carregarContextoBrutoEsteira(
       WHERE DATE(fc.data_recebimento_safatle) >= ${dataIni}
         AND DATE(fc.data_recebimento_safatle) <= ${dataFim}
         AND ${filtroHospFc}
+        AND ${filtroSetorConta}
     `),
     db.execute(sql`
       SELECT
         fc.hospital_estabelecimento_id as hospitalId,
+        fc.setor_atual as setor,
         COUNT(*) as totalRecebidas,
         SUM(CASE WHEN setor_atual NOT IN ('recepcao', 'faturamento') THEN 1 ELSE 0 END) as totalFaturadas,
         SUM(CASE WHEN setor_atual IN ('enviado_convenio', 'recursos', 'finalizado') THEN 1 ELSE 0 END) as totalEnviadasConvenio,
@@ -659,7 +843,8 @@ async function carregarContextoBrutoEsteira(
       WHERE DATE(fc.data_recebimento_safatle) >= ${dataIni}
         AND DATE(fc.data_recebimento_safatle) <= ${dataFim}
         AND ${filtroHospFc}
-      GROUP BY fc.hospital_estabelecimento_id
+        AND ${filtroSetorConta}
+      GROUP BY fc.hospital_estabelecimento_id, fc.setor_atual
     `),
     db.execute(sql`
       SELECT
@@ -677,12 +862,14 @@ async function carregarContextoBrutoEsteira(
         AND DATE(created_at) >= ${dataIni}
         AND DATE(created_at) <= ${dataFim}
         AND ${filtroHosp}
+        AND ${filtroSetorEvento}
       GROUP BY usuario_id
     `),
     db.execute(sql`
       SELECT
         usuario_id as usuarioId,
         hospital_estabelecimento_id as hospitalId,
+        ${sql.raw(setorEvento)} as setor,
         SUM(CASE WHEN acao = 'recepcionado' THEN 1 ELSE 0 END) as recepcionadas,
         SUM(CASE WHEN (setor_origem = 'faturamento' AND setor_destino = 'auditoria_interna') OR acao = 'xml_importado' THEN 1 ELSE 0 END) as faturadas,
         COALESCE(SUM(CASE WHEN (setor_origem = 'faturamento' AND setor_destino = 'auditoria_interna') OR acao = 'xml_importado' THEN valor_movimentado ELSE 0 END), 0) as valorFaturado,
@@ -695,18 +882,20 @@ async function carregarContextoBrutoEsteira(
         AND DATE(created_at) >= ${dataIni}
         AND DATE(created_at) <= ${dataFim}
         AND ${filtroHosp}
-      GROUP BY usuario_id, hospital_estabelecimento_id
+        AND ${filtroSetorEvento}
+      GROUP BY usuario_id, hospital_estabelecimento_id, ${sql.raw(setorEvento)}
     `),
     db.execute(sql`
       SELECT
-        COALESCE(setor_origem, setor_destino) as setor,
+        ${sql.raw(setorEvento)} as setor,
         COUNT(DISTINCT fabrica_conta_id) as qtd,
         COALESCE(SUM(valor_movimentado), 0) as valor
       FROM fabrica_historico_fluxo
       WHERE DATE(created_at) >= ${dataIni}
         AND DATE(created_at) <= ${dataFim}
         AND ${filtroHosp}
-      GROUP BY COALESCE(setor_origem, setor_destino)
+        AND ${filtroSetorEvento}
+      GROUP BY ${sql.raw(setorEvento)}
     `),
     db.execute(sql`
       SELECT
@@ -716,6 +905,7 @@ async function carregarContextoBrutoEsteira(
       LEFT JOIN estabelecimentos e ON e.id = m.hospital_estabelecimento_id
       WHERE m.competencia = ${competencia}
         AND (${filtroSqlInNumeros("m.hospital_estabelecimento_id", hospitalIds)} OR m.hospital_estabelecimento_id IS NULL)
+        AND ${filtroSqlInTextos("m.setor", setores)}
       ORDER BY m.setor, m.usuario_nome
     `),
     db.execute(sql`
@@ -746,17 +936,12 @@ async function carregarContextoBrutoEsteira(
 
   const contasAtivas: ContaDemandaReuniaoItem[] = extrairLinhasSql(contasAtivasRes).map((r: any) => {
     const id = Number(r.id);
-    const horasNoSetorInformadas =
-      r.horasNoSetorAtual !== null && r.horasNoSetorAtual !== undefined
-        ? Number(r.horasNoSetorAtual)
-        : undefined;
-    const alertas = calcularAlertasPrazoContaFabrica(
+    const alertas = calcularAlertasPrazoReuniaoSaoPaulo(
       {
         dataEntrada: r.dataEntrada,
         dataAlta: r.dataAlta,
         dataRecebimentoSafatle: r.dataRecebimentoSafatle,
         entradaSetorAtualEm: r.entradaSetorAtualEm,
-        horasNoSetorAtual: horasNoSetorInformadas,
         setorAtual: r.setorAtual,
         statusSetor: r.statusSetor,
       },
@@ -844,16 +1029,19 @@ async function carregarContextoBrutoEsteira(
     valorTotalFaturado: Number(resumoRow.valorTotalFaturado) || 0,
   };
 
+  const resumoContasPorHospitalSetor = new Map<string, ContextoColetadoEsteira["resumoContasMes"]>();
   const resumoContasPorHospital = new Map<number, ContextoColetadoEsteira["resumoContasMes"]>();
   for (const r of extrairLinhasSql(resumoMesHospRes)) {
     const hid = Number(r.hospitalId);
     if (!hid) continue;
-    resumoContasPorHospital.set(hid, {
+    const resumoHospitalSetor = {
       totalRecebidas: Number(r.totalRecebidas) || 0,
       totalFaturadas: Number(r.totalFaturadas) || 0,
       totalEnviadasConvenio: Number(r.totalEnviadasConvenio) || 0,
       valorTotalFaturado: Number(r.valorTotalFaturado) || 0,
-    });
+    };
+    resumoContasPorHospitalSetor.set(`${hid}:${r.setor}`, resumoHospitalSetor);
+    resumoContasPorHospital.set(hid, somarResumos([resumoContasPorHospital.get(hid) ?? resumoVazio(), resumoHospitalSetor]));
   }
 
   const producaoPorUsuario = new Map<number, ProducaoMesUsuarioReuniao>();
@@ -873,11 +1061,12 @@ async function carregarContextoBrutoEsteira(
   }
 
   const producaoPorUsuarioHospital = new Map<string, ProducaoMesUsuarioReuniao>();
+  const producaoPorUsuarioHospitalSetor = new Map<string, ProducaoMesUsuarioReuniao>();
   for (const r of extrairLinhasSql(producaoUserHospRes)) {
     const uid = Number(r.usuarioId);
     const hid = Number(r.hospitalId);
     if (!uid || !hid) continue;
-    producaoPorUsuarioHospital.set(`${uid}:${hid}`, {
+    const prodHospitalSetor: ProducaoMesUsuarioReuniao = {
       recepcionadas: Number(r.recepcionadas) || 0,
       faturadas: Number(r.faturadas) || 0,
       valorFaturado: Number(r.valorFaturado) || 0,
@@ -886,7 +1075,10 @@ async function carregarContextoBrutoEsteira(
       enviadasConvenio: Number(r.enviadasConvenio) || 0,
       totalMovimentadas: Number(r.totalMovimentadas) || 0,
       tempoMedioMinutos: 0,
-    });
+    };
+    producaoPorUsuarioHospitalSetor.set(`${uid}:${hid}:${r.setor}`, prodHospitalSetor);
+    const anterior = producaoPorUsuarioHospital.get(`${uid}:${hid}`) ?? producaoVazia();
+    producaoPorUsuarioHospital.set(`${uid}:${hid}`, somarProducoes([anterior, prodHospitalSetor]));
   }
 
   const producaoPorSetorMes = new Map<string, { qtd: number; valor: number }>();
@@ -968,13 +1160,22 @@ async function carregarContextoBrutoEsteira(
     contasAtivas,
     resumoContasMes,
     resumoContasPorHospital,
+    resumoContasPorHospitalSetor,
     producaoPorUsuario,
     producaoPorUsuarioHospital,
+    producaoPorUsuarioHospitalSetor,
     producaoPorSetorMes,
     metas,
     colaboradores,
     hospitaisMap,
   };
+}
+
+function setoresDaMeta(setor: string, permitidos: readonly string[]): string[] {
+  // Grupo compartilhado de Limpeza/Recursos continua limitado aos setores efetivos.
+  const grupo = ["limpeza_prontuario", "recursos", "enviado_convenio", "finalizado"].includes(setor)
+    ? ["limpeza_prontuario", "recursos", "enviado_convenio", "finalizado"] : [setor];
+  return grupo.filter((s) => permitidos.includes(s));
 }
 
 function calcularMetasParaUsuario(params: {
@@ -986,6 +1187,7 @@ function calcularMetasParaUsuario(params: {
   producaoPorUsuarioHospital?: Map<string, ProducaoMesUsuarioReuniao>;
   resumoContasMes: ContextoColetadoEsteira["resumoContasMes"];
   resumoContasPorHospital?: Map<number, ContextoColetadoEsteira["resumoContasMes"]>;
+  resumoContasPorHospitalSetor: Map<string, ContextoColetadoEsteira["resumoContasMes"]>;
   calendario: ReturnType<typeof calcularDiasUteisCompetencia>;
 }): MetaUsuarioReuniao[] {
   const setoresSet = new Set(params.setoresPermitidos);
@@ -994,7 +1196,7 @@ function calcularMetasParaUsuario(params: {
   const elegiveis = params.metas.filter((m) => {
     const hospitalOk =
       m.hospitalEstabelecimentoId === null || hospSet.has(m.hospitalEstabelecimentoId);
-    if (!hospitalOk) return false;
+    if (!hospitalOk || !setoresSet.has(m.setor)) return false;
     if (m.usuarioId === params.usuarioId) return true;
     return m.usuarioId === null && setoresSet.has(m.setor);
   });
@@ -1012,15 +1214,10 @@ function calcularMetasParaUsuario(params: {
       individual && m.hospitalEstabelecimentoId !== null
         ? (params.producaoPorUsuarioHospital?.get(`${params.usuarioId}:${m.hospitalEstabelecimentoId}`) ?? producaoVazia())
         : params.producaoMes;
-    const resumoScoped =
-      !individual && m.hospitalEstabelecimentoId !== null
-        ? (params.resumoContasPorHospital?.get(m.hospitalEstabelecimentoId) ?? {
-            totalRecebidas: 0,
-            totalFaturadas: 0,
-            totalEnviadasConvenio: 0,
-            valorTotalFaturado: 0,
-          })
-        : params.resumoContasMes;
+    const hospitaisMeta = m.hospitalEstabelecimentoId === null ? params.hospitalIdsEscopo : [m.hospitalEstabelecimentoId];
+    const resumoScoped = somarResumos(hospitaisMeta.flatMap((h) => setoresDaMeta(m.setor, params.setoresPermitidos).map((setor) =>
+      params.resumoContasPorHospitalSetor.get(`${h}:${setor}`) ?? resumoVazio()
+    )));
 
     const realizado = individual
       ? selecionarRealizadoPorSetorUsuario(m.setor, prodUsuarioScoped)
@@ -1046,7 +1243,7 @@ function calcularMetasParaUsuario(params: {
       metaId: m.id,
       setor: m.setor,
       hospitalEstabelecimentoId: m.hospitalEstabelecimentoId,
-      hospitalNome: m.hospitalNome,
+      hospitalNome: m.hospitalEstabelecimentoId === null ? "Escopo hospitalar autorizado" : m.hospitalNome,
       individual,
       usuarioId: m.usuarioId,
       usuarioNome: m.usuarioNome,
@@ -1145,6 +1342,7 @@ function construirDadosIndividual(params: {
     producaoPorUsuarioHospital: contexto.producaoPorUsuarioHospital,
     resumoContasMes: contexto.resumoContasMes,
     resumoContasPorHospital: contexto.resumoContasPorHospital,
+    resumoContasPorHospitalSetor: contexto.resumoContasPorHospitalSetor,
     calendario,
   });
 
@@ -1226,26 +1424,29 @@ function construirDadosConsolidado(params: {
     contexto.dataReferencia
   );
 
+  const colabsElegiveis = contexto.colaboradores.filter((c) =>
+    c.perfil.hospitaisPermitidos.some((h) => hospSet.has(h)) &&
+    c.perfil.setoresPermitidos.some((setor) => setoresSet.has(setor))
+  );
   const metasGerais: MetaUsuarioReuniao[] = contexto.metas
     .filter(
       (m) =>
-        m.hospitalEstabelecimentoId === null || hospSet.has(m.hospitalEstabelecimentoId)
+        setoresSet.has(m.setor) &&
+        (m.hospitalEstabelecimentoId === null || hospSet.has(m.hospitalEstabelecimentoId)) &&
+        (m.usuarioId === null || colabsElegiveis.some((c) => c.id === m.usuarioId &&
+          setoresConsultaDoPerfil(c.perfil.setoresPermitidos).some((s) => s === m.setor) &&
+          (m.hospitalEstabelecimentoId === null || c.perfil.hospitaisPermitidos.includes(m.hospitalEstabelecimentoId))))
     )
     .map((m) => {
-      const prodUser = m.usuarioId
-        ? m.hospitalEstabelecimentoId !== null
-          ? (contexto.producaoPorUsuarioHospital.get(`${m.usuarioId}:${m.hospitalEstabelecimentoId}`) ?? producaoVazia())
-          : contexto.producaoPorUsuario.get(m.usuarioId) ?? producaoVazia()
+      const colabMeta = colabsElegiveis.find((c) => c.id === m.usuarioId);
+      const prodUser = colabMeta
+        ? producaoUsuarioNoEscopo(contexto, colabMeta.id,
+            colabMeta.perfil.hospitaisPermitidos.filter((h) => m.hospitalEstabelecimentoId === null || h === m.hospitalEstabelecimentoId),
+            setoresConsultaDoPerfil(colabMeta.perfil.setoresPermitidos).filter((s) => setoresSet.has(s)))
         : null;
-      const resumoScoped =
-        !m.usuarioId && m.hospitalEstabelecimentoId !== null
-          ? (contexto.resumoContasPorHospital.get(m.hospitalEstabelecimentoId) ?? {
-              totalRecebidas: 0,
-              totalFaturadas: 0,
-              totalEnviadasConvenio: 0,
-              valorTotalFaturado: 0,
-            })
-          : contexto.resumoContasMes;
+      const resumoScoped = resumoNoEscopo(contexto,
+        m.hospitalEstabelecimentoId === null ? hospitaisEscopoIds : [m.hospitalEstabelecimentoId],
+        setoresDaMeta(m.setor, setoresEscopo));
       const realizado = prodUser
         ? selecionarRealizadoPorSetorUsuario(m.setor, prodUser)
         : {
@@ -1270,7 +1471,7 @@ function construirDadosConsolidado(params: {
         metaId: m.id,
         setor: m.setor,
         hospitalEstabelecimentoId: m.hospitalEstabelecimentoId,
-        hospitalNome: m.hospitalNome,
+        hospitalNome: m.hospitalEstabelecimentoId === null ? "Escopo hospitalar autorizado" : m.hospitalNome,
         individual: m.usuarioId !== null,
         usuarioId: m.usuarioId,
         usuarioNome: m.usuarioNome,
@@ -1284,13 +1485,11 @@ function construirDadosConsolidado(params: {
     });
 
   const colaboradoresResumo: ResumoColaboradorNaReuniao[] = [];
-  for (const colab of contexto.colaboradores) {
+  for (const colab of colabsElegiveis) {
     if (colab.perfil.setoresPermitidos.length === 0) continue;
-    const setoresColab = new Set<string>(setoresConsultaDoPerfil(colab.perfil.setoresPermitidos));
-    const hospColab =
-      colab.perfil.hospitaisPermitidos.length > 0
-        ? new Set(colab.perfil.hospitaisPermitidos.filter((h) => hospSet.has(h)))
-        : hospSet;
+    const setoresColab = new Set<string>(setoresConsultaDoPerfil(colab.perfil.setoresPermitidos).filter((s) => setoresSet.has(s)));
+    if (!setoresColab.size) continue;
+    const hospColab = new Set(colab.perfil.hospitaisPermitidos.filter((h) => hospSet.has(h)));
 
     if (hospColab.size === 0) continue;
 
@@ -1306,16 +1505,18 @@ function construirDadosConsolidado(params: {
         setoresColab.has(c.setorAtual) &&
         c.responsavelAtualId === null
     );
-    const prod = contexto.producaoPorUsuario.get(colab.id) ?? producaoVazia();
+    const prod = producaoUsuarioNoEscopo(contexto, colab.id, [...hospColab], [...setoresColab]);
+    const prodPorHospital = new Map([...hospColab].map((h) => [`${colab.id}:${h}`, producaoUsuarioNoEscopo(contexto, colab.id, [h], [...setoresColab])]));
     const metasColab = calcularMetasParaUsuario({
       usuarioId: colab.id,
-      setoresPermitidos: colab.perfil.setoresPermitidos,
+      setoresPermitidos: [...setoresColab],
       hospitalIdsEscopo: [...hospColab],
       metas: contexto.metas,
       producaoMes: prod,
-      producaoPorUsuarioHospital: contexto.producaoPorUsuarioHospital,
-      resumoContasMes: contexto.resumoContasMes,
-      resumoContasPorHospital: contexto.resumoContasPorHospital,
+      producaoPorUsuarioHospital: prodPorHospital,
+      resumoContasMes: resumoNoEscopo(contexto, [...hospColab], [...setoresColab]),
+      resumoContasPorHospital: new Map([...hospColab].map((h) => [h, resumoNoEscopo(contexto, [h], [...setoresColab])])),
+      resumoContasPorHospitalSetor: contexto.resumoContasPorHospitalSetor,
       calendario,
     });
     const metaPrincipal = metasColab[0] || null;
@@ -1325,7 +1526,7 @@ function construirDadosConsolidado(params: {
       (c) => c.guiaVencida25Dias || c.prazoFaturamento60hEstourado
     ).length;
 
-    const setorPrimario = colab.perfil.setoresPermitidos[0] || "faturamento";
+    const setorPrimario = [...setoresColab][0];
     const prodPrincipal = selecionarRealizadoPorSetorUsuario(setorPrimario, prod);
 
     const partesPauta: string[] = [
@@ -1342,10 +1543,11 @@ function construirDadosConsolidado(params: {
 
     colaboradoresResumo.push({
       usuarioId: colab.id,
+      hospitaisEscopoIds: [...hospColab],
       usuarioNome: colab.nome,
       usuarioEmail: colab.email,
       cargoSetor: colab.perfil.cargoSetor,
-      setoresPermitidos: [...colab.perfil.setoresPermitidos],
+      setoresPermitidos: [...setoresColab],
       demandasAtribuidas: contasDoColab.length,
       filaDisponivelSetor: filaSetorColab.length,
       devolvidasErro,
@@ -1406,6 +1608,7 @@ function construirDadosConsolidado(params: {
     geradoEmIso: contexto.agora.toISOString(),
     origemGeracao: params.origemGeracao,
     hospitaisEscopoIds: [...hospitaisEscopoIds],
+    setoresEscopo: [...setoresEscopo],
     calendario,
     resumoGeral: {
       totalContasAtivasEsteira: contasEscopo.length,
@@ -1438,6 +1641,8 @@ async function buscarSnapshotSalvo<T extends RelatorioIndividualReuniao | Relato
     escopoTipo: "individual" | "consolidado";
     usuarioId: number;
     escopoHash: string;
+    hospitalIds: readonly number[];
+    setores: readonly string[];
   }
 ): Promise<{ payload: T; tabelaDisponivel: boolean } | null> {
   const chaveMem = `${params.dataReferencia}:${params.escopoTipo}:${params.usuarioId}:${params.escopoHash}`;
@@ -1459,13 +1664,17 @@ async function buscarSnapshotSalvo<T extends RelatorioIndividualReuniao | Relato
         typeof rows[0].payloadJson === "string"
           ? (JSON.parse(rows[0].payloadJson) as T)
           : (rows[0].payloadJson as T);
+      const row = rows[0];
+      if (row.dataReferencia !== params.dataReferencia || row.escopoTipo !== params.escopoTipo ||
+          row.usuarioId !== params.usuarioId || row.escopoHash !== params.escopoHash ||
+          !snapshotNoEscopo(payload, params)) return null;
       return { payload, tabelaDisponivel: true };
     }
     return null;
   } catch (err) {
     if (erroTabelaReuniaoAusente(err)) {
       const mem = cacheMemoriaReunioes.get(chaveMem);
-      return mem ? { payload: mem.payload as T, tabelaDisponivel: false } : null;
+      return mem && snapshotNoEscopo(mem.payload, params) ? { payload: mem.payload as T, tabelaDisponivel: false } : null;
     }
     logger.warn({
       message: "[FabricaReuniaoMatinal] Erro ao ler snapshot persistido",
@@ -1530,7 +1739,8 @@ async function salvarSnapshotReuniao(
 async function listarDatasHistoricoReuniao(
   db: any,
   escopoTipo: "individual" | "consolidado",
-  usuarioId: number
+  usuarioId: number,
+  escopoHash: string
 ): Promise<string[]> {
   try {
     const rows = await db
@@ -1539,14 +1749,17 @@ async function listarDatasHistoricoReuniao(
       .where(
         and(
           eq(fabricaReunioesMatinais.escopoTipo, escopoTipo),
-          eq(fabricaReunioesMatinais.usuarioId, usuarioId)
+          eq(fabricaReunioesMatinais.usuarioId, usuarioId),
+          eq(fabricaReunioesMatinais.escopoHash, escopoHash)
         )
       )
       .orderBy(desc(fabricaReunioesMatinais.dataReferencia))
       .limit(20);
     return [...new Set<string>((rows || []).map((r: any) => String(r.dataReferencia)))];
   } catch {
-    return [];
+    return [...cacheMemoriaReunioes.keys()]
+      .filter((key) => key.endsWith(`:${escopoTipo}:${usuarioId}:${escopoHash}`))
+      .map((key) => key.slice(0, 10)).sort().reverse().slice(0, 20);
   }
 }
 
@@ -1564,7 +1777,7 @@ export async function obterReuniaoMatinalIndividual(params: {
   persistidoEmBanco: boolean;
 }> {
   const agora = params.deps?.agora ?? new Date();
-  const dataReferencia = params.dataReferencia || obterDataReferenciaSaoPaulo(agora);
+  const dataReferencia = validarReferenciaReuniao(params.dataReferencia, agora, Boolean(params.forcarRegeracao));
   const solicitante = params.usuario;
   await exigirAcessoFabrica(solicitante);
   const hospitalIdsSolicitante = await resolverHospitaisAutorizados(
@@ -1590,61 +1803,22 @@ export async function obterReuniaoMatinalIndividual(params: {
   const targetId = params.targetUsuarioId ?? solicitante.id;
   const ehOutroUsuario = targetId !== solicitante.id;
 
-  if (ehOutroUsuario) {
-    const podeGerenciar =
-      solicitante.role === "admin" ||
-      (perfilSolicitante?.isGestorFabrica ?? false) ||
-      (perfilSolicitante?.verRelatoriosGerenciais ?? false) ||
-      (await verificarPermissaoEstabelecimento(
-        solicitante.id,
-        ESTABELECIMENTO_CENTRAL_SAFATLE,
-        "gerenciar"
-      ));
-    if (!podeGerenciar) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: "Apenas gestores podem consultar o relatório individual de outros colaboradores.",
-      });
-    }
-  }
-
-  const contexto = await carregarContextoBrutoEsteira(
-    db,
-    hospitalIdsSolicitante,
-    dataReferencia,
-    agora
-  );
-
-  const colabAlvo = contexto.colaboradores.find((c) => c.id === targetId);
-  const usuarioAlvoObj: UsuarioHospital = colabAlvo
-    ? { id: colabAlvo.id, role: colabAlvo.role }
-    : { id: targetId, role: ehOutroUsuario ? "user" : solicitante.role };
-
-  const escopoAlvo = await resolverEscopoLeituraFabrica(
-    db,
-    usuarioAlvoObj,
-    hospitalIdsSolicitante
-  );
-
-  // Restrição adicional se o gestor consultante tem perfil com setores restritos.
-  const setoresSolicitante =
-    perfilSolicitante && !perfilSolicitante.isGestorFabrica
-      ? new Set(setoresConsultaDoPerfil(perfilSolicitante.setoresPermitidos))
-      : null;
-
-  const setoresEfetivos = (colabAlvo?.perfil.setoresPermitidos ?? TODOS_SETORES_OPERACIONAIS).filter(
-    (s) => !setoresSolicitante || setoresSolicitante.has(s)
-  );
-  const hospitaisEfetivos =
-    perfilSolicitante && perfilSolicitante.hospitaisPermitidos.length > 0
-      ? escopoAlvo.hospitais.filter((h) => perfilSolicitante.hospitaisPermitidos.includes(h))
-      : escopoAlvo.hospitais;
+  const escopoSolicitante = await resolverEscopoLeituraFabrica(db, solicitante, hospitalIdsSolicitante);
+  const usuarioAlvoObj: UsuarioHospital = { id: targetId, role: ehOutroUsuario ? "user" : solicitante.role };
+  const escopoAlvo = ehOutroUsuario
+    ? await resolverEscopoUsuarioReuniao(db, usuarioAlvoObj, escopoSolicitante.hospitais)
+    : escopoSolicitante;
+  const setoresConsultaEfetivos = escopoAlvo.setores.filter((s) => escopoSolicitante.setores.some((permitido) => permitido === s));
+  const setoresEfetivos = TODOS_SETORES_OPERACIONAIS.filter((s) => setoresConsultaEfetivos.includes(s));
+  const hospitaisEfetivos = escopoAlvo.hospitais.filter((h) => escopoSolicitante.hospitais.includes(h));
+  exigirEscopoReuniao(hospitaisEfetivos, setoresConsultaEfetivos);
+  if (ehOutroUsuario) await exigirGestaoReuniao(solicitante, perfilSolicitante, hospitaisEfetivos);
 
   const escopoHash = calcularHashEscopo(
     "individual",
     targetId,
     hospitaisEfetivos,
-    setoresEfetivos
+    setoresConsultaEfetivos
   );
 
   if (!params.forcarRegeracao) {
@@ -1653,12 +1827,14 @@ export async function obterReuniaoMatinalIndividual(params: {
       escopoTipo: "individual",
       usuarioId: targetId,
       escopoHash,
+      hospitalIds: hospitaisEfetivos,
+      setores: setoresConsultaEfetivos,
     });
     if (salvo) {
       const datasDisponiveis = await listarDatasHistoricoReuniao(
         db,
         "individual",
-        targetId
+        targetId, escopoHash
       );
       return {
         relatorio: salvo.payload,
@@ -1668,6 +1844,10 @@ export async function obterReuniaoMatinalIndividual(params: {
     }
   }
 
+  exigirGeracaoAtual(dataReferencia, agora);
+  const contexto = await carregarContextoBrutoEsteira(db, hospitaisEfetivos, dataReferencia, agora, setoresConsultaEfetivos);
+  const colabAlvo = contexto.colaboradores.find((c) => c.id === targetId);
+  const perfilAlvo = ehOutroUsuario ? await obterPerfilPersonalizadoColaborador(db, usuarioAlvoObj) : perfilSolicitante;
   const base = construirDadosIndividual({
     contexto,
     usuarioId: targetId,
@@ -1675,7 +1855,7 @@ export async function obterReuniaoMatinalIndividual(params: {
       colabAlvo?.nome ||
       (ehOutroUsuario ? `Usuário #${targetId}` : solicitante.name || solicitante.email || `Usuário #${targetId}`),
     usuarioEmail: colabAlvo?.email || (ehOutroUsuario ? "" : solicitante.email || ""),
-    cargoSetor: colabAlvo?.perfil.cargoSetor || "Equipe Operacional",
+    cargoSetor: perfilAlvo?.cargoSetor || "Equipe Operacional",
     setoresPermitidos: setoresEfetivos,
     hospitaisEscopoIds: hospitaisEfetivos,
     origemGeracao: params.origemGeracao ?? "tempo_real",
@@ -1684,28 +1864,7 @@ export async function obterReuniaoMatinalIndividual(params: {
   const fallback = construirBriefingDeterministicoIndividual(base);
   const { briefing, geradoPorIa } = await gerarBriefingIaComFallback(
     "individual",
-    {
-      usuarioNome: base.usuarioNome,
-      cargoSetor: base.cargoSetor,
-      dataReferencia: base.dataReferencia,
-      resumoNumeros: base.resumoNumeros,
-      producaoMes: base.producaoMes,
-      metas: base.metas,
-      amostraContasCriticas: [
-        ...base.demandas.devolvidasErro.slice(0, 6),
-        ...base.demandas.contasParadas.slice(0, 6),
-      ].map((c) => ({
-        contaId: c.id,
-        hospital: c.hospitalNome,
-        convenio: c.convenioNome,
-        setor: c.setorAtual,
-        status: c.statusSetor,
-        horasNoSetor: c.horasNoSetor,
-        diasDesdeAlta: c.diasDesdeAlta,
-        valor: c.valorFaturado,
-        motivo: c.ultimoMotivoRetorno,
-      })),
-    },
+    agregadosSegurosIndividual(base),
     fallback,
     params.deps?.llmCaller
   );
@@ -1727,7 +1886,7 @@ export async function obterReuniaoMatinalIndividual(params: {
     payload: relatorio,
   });
 
-  const datasDisponiveis = await listarDatasHistoricoReuniao(db, "individual", targetId);
+  const datasDisponiveis = await listarDatasHistoricoReuniao(db, "individual", targetId, escopoHash);
 
   return {
     relatorio,
@@ -1749,7 +1908,7 @@ export async function obterReuniaoMatinalConsolidada(params: {
   persistidoEmBanco: boolean;
 }> {
   const agora = params.deps?.agora ?? new Date();
-  const dataReferencia = params.dataReferencia || obterDataReferenciaSaoPaulo(agora);
+  const dataReferencia = validarReferenciaReuniao(params.dataReferencia, agora, Boolean(params.forcarRegeracao));
   const usuario = params.usuario;
 
   await exigirAcessoFabrica(usuario);
@@ -1768,15 +1927,9 @@ export async function obterReuniaoMatinalConsolidada(params: {
   }
 
   const perfilCustom = await obterPerfilPersonalizadoColaborador(db, usuario);
-  if (perfilCustom && !perfilCustom.verRelatoriosGerenciais && !perfilCustom.isGestorFabrica) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message:
-        "A visão consolidada da Reunião Matinal é restrita à coordenação e gestão da Fábrica.",
-    });
-  }
-
   const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitalIds);
+  exigirEscopoReuniao(escopo.hospitais, escopo.setores);
+  await exigirGestaoReuniao(usuario, perfilCustom, escopo.hospitais);
   const escopoHash = calcularHashEscopo(
     "consolidado",
     usuario.id,
@@ -1790,12 +1943,14 @@ export async function obterReuniaoMatinalConsolidada(params: {
       escopoTipo: "consolidado",
       usuarioId: usuario.id,
       escopoHash,
+      hospitalIds: escopo.hospitais,
+      setores: escopo.setores,
     });
-    if (salvo) {
+    if (salvo && await snapshotColaboradoresAindaAutorizados(db, salvo.payload, escopo)) {
       const datasDisponiveis = await listarDatasHistoricoReuniao(
         db,
         "consolidado",
-        usuario.id
+        usuario.id, escopoHash
       );
       return {
         relatorio: salvo.payload,
@@ -1805,12 +1960,15 @@ export async function obterReuniaoMatinalConsolidada(params: {
     }
   }
 
+  exigirGeracaoAtual(dataReferencia, agora);
   const contexto = await carregarContextoBrutoEsteira(
     db,
     escopo.hospitais,
     dataReferencia,
-    agora
+    agora,
+    escopo.setores
   );
+  await restringirColaboradoresAutoritativos(db, contexto, escopo);
 
   const base = construirDadosConsolidado({
     contexto,
@@ -1822,23 +1980,7 @@ export async function obterReuniaoMatinalConsolidada(params: {
   const fallback = construirBriefingDeterministicoConsolidado(base);
   const { briefing, geradoPorIa } = await gerarBriefingIaComFallback(
     "consolidado",
-    {
-      dataReferencia: base.dataReferencia,
-      calendario: base.calendario,
-      resumoGeral: base.resumoGeral,
-      porSetor: base.porSetor,
-      metasGerais: base.metasGerais.slice(0, 8),
-      colaboradoresResumo: base.colaboradores.slice(0, 15).map((c) => ({
-        nome: c.usuarioNome,
-        cargo: c.cargoSetor,
-        atribuidas: c.demandasAtribuidas,
-        filaSetor: c.filaDisponivelSetor,
-        devolvidasErro: c.devolvidasErro,
-        paradas: c.contasParadas,
-        alertasPrazo: c.alertasPrazoCriticos,
-        produzidoMes: c.produzidoContasMes,
-      })),
-    },
+    agregadosSegurosConsolidado(base),
     fallback,
     params.deps?.llmCaller
   );
@@ -1860,121 +2002,13 @@ export async function obterReuniaoMatinalConsolidada(params: {
     payload: relatorio,
   });
 
-  const datasDisponiveis = await listarDatasHistoricoReuniao(db, "consolidado", usuario.id);
+  const datasDisponiveis = await listarDatasHistoricoReuniao(db, "consolidado", usuario.id, escopoHash);
 
   return {
     relatorio,
     datasDisponiveis: [...new Set([dataReferencia, ...datasDisponiveis])].sort().reverse(),
     persistidoEmBanco,
   };
-}
-
-/**
- * Gera em lote os relatórios individuais e consolidados da equipe autorizada.
- * Usado pelo agendador automático de segunda a sexta às 07:30 (America/Sao_Paulo)
- * ou por disparo manual de um gestor.
- */
-export async function executarAgenteReuniaoMatinalDiaria(
-  agora: Date = new Date(),
-  deps?: FabricaReuniaoDeps
-): Promise<{
-  dataReferencia: string;
-  totalUsuariosProcessados: number;
-  totalConsolidadosProcessados: number;
-  erros: string[];
-}> {
-  const dataReferencia = obterDataReferenciaSaoPaulo(agora);
-  if (batchReuniaoEmExecucao) {
-    return {
-      dataReferencia,
-      totalUsuariosProcessados: 0,
-      totalConsolidadosProcessados: 0,
-      erros: ["Execução já em andamento."],
-    };
-  }
-
-  batchReuniaoEmExecucao = true;
-  const erros: string[] = [];
-  let totalUsuariosProcessados = 0;
-  let totalConsolidadosProcessados = 0;
-
-  try {
-    const db = await getDb();
-    if (!db) {
-      return {
-        dataReferencia,
-        totalUsuariosProcessados: 0,
-        totalConsolidadosProcessados: 0,
-        erros: ["Banco de dados indisponível."],
-      };
-    }
-
-    const [usuariosCentralRes] = await db.execute(sql`
-      SELECT DISTINCT u.id, u.name, u.email, u.role
-      FROM users u
-      LEFT JOIN permissoesEstabelecimento pe
-        ON pe.userId = u.id AND pe.estabelecimentoId = ${ESTABELECIMENTO_CENTRAL_SAFATLE}
-      WHERE u.role = 'admin' OR pe.podeVisualizar = 'sim'
-      ORDER BY u.id ASC
-    `);
-
-    const usuariosElegiveis = extrairLinhasSql(usuariosCentralRes);
-    for (const u of usuariosElegiveis) {
-      const usuario: UsuarioHospital & { name?: string | null; email?: string | null } = {
-        id: Number(u.id),
-        role: String(u.role || "user"),
-        name: u.name ? String(u.name) : null,
-        email: u.email ? String(u.email) : null,
-      };
-
-      try {
-        await obterReuniaoMatinalIndividual({
-          usuario,
-          dataReferencia,
-          forcarRegeracao: true,
-          origemGeracao: "cron_0730",
-          deps: { ...deps, agora },
-        });
-        totalUsuariosProcessados += 1;
-      } catch (err) {
-        if (!(err instanceof TRPCError && err.code === "FORBIDDEN")) {
-          erros.push(`Individual #${usuario.id}: ${(err as Error).message}`);
-        }
-      }
-
-      try {
-        await obterReuniaoMatinalConsolidada({
-          usuario,
-          dataReferencia,
-          forcarRegeracao: true,
-          origemGeracao: "cron_0730",
-          deps: { ...deps, agora },
-        });
-        totalConsolidadosProcessados += 1;
-      } catch (err) {
-        if (!(err instanceof TRPCError && err.code === "FORBIDDEN")) {
-          erros.push(`Consolidado #${usuario.id}: ${(err as Error).message}`);
-        }
-      }
-    }
-
-    logger.info({
-      message: "[FabricaReuniaoMatinal] Ciclo concluído",
-      dataReferencia,
-      totalUsuariosProcessados,
-      totalConsolidadosProcessados,
-      errosCount: erros.length,
-    });
-
-    return {
-      dataReferencia,
-      totalUsuariosProcessados,
-      totalConsolidadosProcessados,
-      erros,
-    };
-  } finally {
-    batchReuniaoEmExecucao = false;
-  }
 }
 
 /**
@@ -1993,7 +2027,7 @@ export async function gerarReuniaoMatinalEquipeEscopo(params: {
   persistidoEmBanco: boolean;
 }> {
   const agora = params.deps?.agora ?? new Date();
-  const dataReferencia = params.dataReferencia || obterDataReferenciaSaoPaulo(agora);
+  const dataReferencia = validarReferenciaReuniao(params.dataReferencia, agora, true);
 
   const consolidadoRes = await obterReuniaoMatinalConsolidada({
     usuario: params.usuario,

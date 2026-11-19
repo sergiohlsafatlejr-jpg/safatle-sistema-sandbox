@@ -111,7 +111,7 @@ function badgeStatusRitmo(status: MetaUsuarioReuniao["statusRitmo"]) {
 function badgeOrigemGeracao(origem: string, geradoPorIa: boolean) {
   const origemLabel =
     origem === "cron_0730"
-      ? "Agente Automático 07:30"
+      ? "Snapshot automático legado"
       : origem === "manual"
         ? "Atualizado Manualmente"
         : "Leitura em Tempo Real";
@@ -517,6 +517,10 @@ export default function FabricaReuniaoMatinalPanel({
   }, [consolidadaQuery.data, individualQuery.data, hoje, dataSelecionada, visaoEfetiva]);
 
   const handleAtualizarAgora = async () => {
+    if (dataSelecionada !== obterDataHojeSaoPaulo()) {
+      toast.error("Datas passadas são somente leitura de snapshot. Selecione Hoje para gerar.");
+      return;
+    }
     setAtualizandoManual(true);
     try {
       if (visaoEfetiva === "consolidado" && podeVerRelatorios) {
@@ -554,6 +558,8 @@ export default function FabricaReuniaoMatinalPanel({
   };
 
   const handleExportarPdf = () => {
+    if ((consolidadaQuery.error && visaoEfetiva === "consolidado") ||
+        (individualQuery.error && visaoEfetiva === "individual")) return;
     if (visaoEfetiva === "consolidado" && consolidadaQuery.data?.relatorio) {
       gerarPdfReuniaoConsolidada(consolidadaQuery.data.relatorio);
       toast.success("PDF consolidado da Reunião Matinal gerado!");
@@ -598,11 +604,11 @@ export default function FabricaReuniaoMatinalPanel({
                   Agente de Reunião Matinal — Esteira de Faturamento
                 </CardTitle>
                 <Badge variant="outline" className="text-xs">
-                  Disparo Automático: Seg–Sex às 07:30
+                  Manual assistida • Automático indisponível
                 </Badge>
               </div>
               <CardDescription>
-                Leitura completa da esteira por usuário e setor: demandas prioritárias, contas paradas, alertas de prazo (60h / 25d) e acompanhamento de metas mensais.
+                Leitura no escopo autorizado por usuário, hospital e setor: demandas prioritárias, contas paradas, alertas de prazo (60h / 25d) e acompanhamento de metas mensais.
               </CardDescription>
             </div>
 
@@ -682,7 +688,7 @@ export default function FabricaReuniaoMatinalPanel({
                 size="sm"
                 variant="outline"
                 onClick={handleAtualizarAgora}
-                disabled={atualizandoManual || carregando}
+                disabled={atualizandoManual || carregando || dataSelecionada !== hoje}
                 className="h-9 gap-1.5 text-xs"
               >
                 {atualizandoManual ? (
@@ -696,7 +702,7 @@ export default function FabricaReuniaoMatinalPanel({
               <Button
                 size="sm"
                 onClick={handleExportarPdf}
-                disabled={carregando || (!relatorioCons && !relatorioInd)}
+                disabled={carregando || Boolean(erroConsulta) || (!relatorioCons && !relatorioInd)}
                 className="h-9 gap-1.5 text-xs"
               >
                 <Download className="h-3.5 w-3.5" />
@@ -705,9 +711,12 @@ export default function FabricaReuniaoMatinalPanel({
             </div>
           </div>
 
+          <p className="mt-3 text-xs text-muted-foreground">
+            Geração de equipe manual assistida, restrita à gestão autorizada. Automação indisponível e desligada por padrão (DefaultOff); configuração futura requer autorização separada. Datas passadas consultam somente snapshots do escopo atual.
+          </p>
           {persistidoEmBanco === false && !carregando && (
             <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
-              Modo em memória ativo: a leitura em tempo real funciona normalmente, mas o histórico persistido entre reinicializações requer a aplicação da migração <code>0150_fabrica_reuniao_matinal.sql</code>.
+              Snapshot disponível apenas na memória deste processo, não durável entre reinicializações. Persistência futura exige configuração e validação separadas; nenhuma migração é aplicada por esta tela.
             </div>
           )}
         </CardHeader>
@@ -733,7 +742,7 @@ export default function FabricaReuniaoMatinalPanel({
       )}
 
       {/* VISÃO CONSOLIDADA (GESTORES) */}
-      {!carregando && visaoEfetiva === "consolidado" && relatorioCons && (
+      {!carregando && !erroConsulta && visaoEfetiva === "consolidado" && relatorioCons && (
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             {badgeOrigemGeracao(relatorioCons.origemGeracao, relatorioCons.geradoPorIa)}
@@ -1016,7 +1025,7 @@ export default function FabricaReuniaoMatinalPanel({
       )}
 
       {/* VISÃO INDIVIDUAL (POR USUÁRIO DA ESTEIRA) */}
-      {!carregando && visaoEfetiva === "individual" && relatorioInd && (
+      {!carregando && !erroConsulta && visaoEfetiva === "individual" && relatorioInd && (
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             {badgeOrigemGeracao(relatorioInd.origemGeracao, relatorioInd.geradoPorIa)}

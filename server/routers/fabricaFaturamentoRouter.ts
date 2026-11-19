@@ -47,6 +47,7 @@ import {
   obterReuniaoMatinalConsolidada,
   obterReuniaoMatinalIndividual,
 } from "../services/agentes/fabricaReuniaoMatinalService";
+import { dataReferenciaReuniaoSchema } from "../../shared/fabricaReuniaoMatinal";
 import { parseXML } from "../parsers";
 import {
   normalizarTextoConvenio,
@@ -4245,13 +4246,13 @@ export const fabricaFaturamentoRouter = router({
     }),
 
   // ============================================================
-  // 15. AGENTE DE REUNIÃO MATINAL DA ESTEIRA (07:30 DIÁRIO + SOB DEMANDA)
+  // 15. AGENTE DE REUNIÃO MATINAL DA ESTEIRA (MANUAL ASSISTIDA; AUTOMÁTICO INDISPONÍVEL)
   // ============================================================
   obterMinhaReuniaoMatinal: fabricaProcedure
     .input(
       z
         .object({
-          dataReferencia: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+          dataReferencia: dataReferenciaReuniaoSchema.optional(),
           targetUsuarioId: z.number().int().positive().optional(),
           hospitalEstabelecimentoId: z.number().int().positive().optional(),
           forcarRegeracao: z.boolean().optional(),
@@ -4278,7 +4279,7 @@ export const fabricaFaturamentoRouter = router({
     .input(
       z
         .object({
-          dataReferencia: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+          dataReferencia: dataReferenciaReuniaoSchema.optional(),
           hospitalEstabelecimentoId: z.number().int().positive().optional(),
           forcarRegeracao: z.boolean().optional(),
         })
@@ -4303,7 +4304,7 @@ export const fabricaFaturamentoRouter = router({
     .input(
       z
         .object({
-          dataReferencia: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+          dataReferencia: dataReferenciaReuniaoSchema.optional(),
           hospitalEstabelecimentoId: z.number().int().positive().optional(),
         })
         .optional()
