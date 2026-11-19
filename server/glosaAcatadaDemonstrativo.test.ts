@@ -46,7 +46,8 @@ afterEach(() => {
 
 function assertProofSql(text: string) {
   const { join, colunas } = sqlGlosaAcatadaDemonstrativo();
-  expect(text).toContain(join);
+  // O WHERE interno de candidatos varia pelo recorte; o join manual e os CASEs não.
+  expect(text).toContain(join.split("LEFT JOIN (")[0]);
   expect(text).toContain(colunas);
   expect(text).toContain("WHEN d.recurso_id IS NULL THEN 'sem_comprovacao'");
   expect(text).toContain("WHEN rg_ac.status = 'cancelado' THEN 'sem_comprovacao'");
@@ -72,8 +73,9 @@ describe("SELECTs de pagamento e recorte", () => {
     it.each([undefined, "recursar", "aceitar"] as const)(`${agrupamento}: filtros coesos e ambiguidade global com decisão análise %s`, async decisaoAnalise => {
       await service.itensGlosadosDemonstrativo({ ...scope, agrupamento, decisaoAnalise, busca: "O'X", page: 2, pageSize: 10 });
       expect(queries()).toHaveLength(3);
-      for (const q of queries()) {
-        assertProofSql(q);
+      for (const [i, q] of queries().entries()) {
+        if (i === 1) expect(q).not.toMatch(/\bJOIN\b|glosaAcatada|FROM \(/);
+        else assertProofSql(q);
         expect(q).toContain("d.estabelecimentoId = 7 AND d.convenio_id = 8");
         expect(q).toContain("IN ('2026-02', '2026-03')");
         expect(q).toContain("IN ('2026-02-03', '2026-03-04')");
@@ -117,7 +119,10 @@ describe("SELECTs de pagamento e recorte", () => {
   }
   it("arrays vazios preservam Todas com hospital obrigatório", async () => {
     await service.itensGlosadosDemonstrativo({ estabelecimentoId: 7, competencias: [], datasPagto: [], agrupamento: "guia" });
-    for (const q of queries()) { expect(q).toContain("d.estabelecimentoId = 7"); expect(q).not.toContain("DATE_FORMAT(d.data_pagamento"); assertProofSql(q); }
+    for (const [i, q] of queries().entries()) {
+      expect(q).toContain("d.estabelecimentoId = 7"); expect(q).not.toContain("DATE_FORMAT(d.data_pagamento");
+      if (i === 1) expect(q).not.toMatch(/\bJOIN\b|glosaAcatada|FROM \(/); else assertProofSql(q);
+    }
   });
   it("competência e data singulares preservam o filtro original", async () => {
     await service.itensGlosadosDemonstrativo({ estabelecimentoId: 7, convenioId: 8, competencia: "2026-02", dataPagto: "2026-02-03", agrupamento: "guia" });

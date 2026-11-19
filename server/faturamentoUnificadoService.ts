@@ -5168,7 +5168,7 @@ export async function itensGlosadosDemonstrativo(params: {
   }
 
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
-  const acatamento = sqlGlosaAcatadaDemonstrativo();
+  const acatamento = sqlGlosaAcatadaDemonstrativo(recorte);
 
   // Subquery unificada - agora usa apenas tabela demonstrativo
   const montarSubquery = (whereClause: string) => `(
@@ -5211,6 +5211,9 @@ export async function itensGlosadosDemonstrativo(params: {
   )`;
   const unionSubquery = montarSubquery(whereDemo + filtroApresentacao);
   const unionSubqueryResumo = montarSubquery(whereDemo);
+  // Os joins por PK não filtram nem multiplicam d. Count só precisa da chave e
+  // do mesmo recorte/decisão/busca; preservar DISTINCT (ignora NULL em guia/item).
+  const fonteCount = `FROM demonstrativo d ${whereDemo}${filtroApresentacao}`;
 
   let query = '';
   let countQuery = '';
@@ -5244,7 +5247,7 @@ export async function itensGlosadosDemonstrativo(params: {
       ORDER BY SUM(u.valorGlosa) DESC
       LIMIT ${pageSize} OFFSET ${offset}
     `;
-    countQuery = `SELECT COUNT(DISTINCT u.guia) as total FROM ${unionSubquery} u`;
+    countQuery = `SELECT COUNT(DISTINCT d.numero_guia) as total ${fonteCount}`;
   } else if (agrupamento === 'item') {
     query = `
       SELECT 
@@ -5266,7 +5269,7 @@ export async function itensGlosadosDemonstrativo(params: {
       ORDER BY COUNT(*) DESC
       LIMIT ${pageSize} OFFSET ${offset}
     `;
-    countQuery = `SELECT COUNT(DISTINCT u.codigo) as total FROM ${unionSubquery} u`;
+    countQuery = `SELECT COUNT(DISTINCT d.codigo_item) as total ${fonteCount}`;
   } else {
     // motivo
     query = `
@@ -5289,7 +5292,7 @@ export async function itensGlosadosDemonstrativo(params: {
       ORDER BY COUNT(*) DESC
       LIMIT ${pageSize} OFFSET ${offset}
     `;
-    countQuery = `SELECT COUNT(DISTINCT COALESCE(u.codigoGlosa, 'SEM_CODIGO')) as total FROM ${unionSubquery} u`;
+    countQuery = `SELECT COUNT(DISTINCT COALESCE(${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')}, 'SEM_CODIGO')) as total ${fonteCount}`;
   }
 
   // Query de resumo para KPIs
@@ -5365,7 +5368,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
   const { guia } = params;
 
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
-  const acatamento = sqlGlosaAcatadaDemonstrativo();
+  const acatamento = sqlGlosaAcatadaDemonstrativo(recorte);
 
   // Query from demonstrativo table only
   const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.numero_guia = '${guia.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}${filtroApresentacao}`;
@@ -5509,7 +5512,7 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
   if (!db) throw new Error("Database não disponível");
   const { item: codigo } = params;
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
-  const acatamento = sqlGlosaAcatadaDemonstrativo();
+  const acatamento = sqlGlosaAcatadaDemonstrativo(recorte);
 
   const whereDemo = `WHERE ${montarRecorteRecursoGlosaDemonstrativoSql('d', recorte)} AND d.codigo_item = '${codigo.replace(/'/g, "''")}' AND d.valor_glosa > 0${filtroDecisao}${filtroApresentacao}`;
 
@@ -5588,7 +5591,7 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
   if (!db) throw new Error("Database não disponível");
   const { codigoGlosa } = params;
   const aceiteExpr = ACEITE_DEMONSTRATIVO_SQL('d');
-  const acatamento = sqlGlosaAcatadaDemonstrativo();
+  const acatamento = sqlGlosaAcatadaDemonstrativo(recorte);
 
   const codigoGlosaExpr = CODIGO_GLOSA_DEMONSTRATIVO_SQL('d');
   const codigoFilterDemo = codigoGlosa === 'SEM_CODIGO' ? `AND ${codigoGlosaExpr} IS NULL` : `AND ${codigoGlosaExpr} = '${codigoGlosa.replace(/'/g, "''")}'`;

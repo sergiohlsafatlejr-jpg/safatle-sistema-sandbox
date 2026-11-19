@@ -1,6 +1,6 @@
 import { trpc } from "@/lib/trpc";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { httpBatchLink } from "@trpc/client";
+import { criarLinkLeiturasDemonstrativo } from "@/lib/demonstrativoTransport";
 import { createRoot } from "react-dom/client";
 import superjson from "superjson";
 import App from "./App";
@@ -72,7 +72,7 @@ queryClient.getMutationCache().subscribe(event => {
 
 const trpcClient = trpc.createClient({
   links: [
-    httpBatchLink({
+    criarLinkLeiturasDemonstrativo({
       url: "/api/trpc",
       transformer: superjson,
       fetch(input, init) {

@@ -1,4 +1,8 @@
 import Decimal from "decimal.js";
+import {
+  montarRecorteRecursoGlosaDemonstrativoSql,
+  type RecursoGlosaDemonstrativoRecorteNormalizado,
+} from "../shared/recursoGlosaDemonstrativoFiltros";
 
 /** Catálogo fechado, sem trim, normalização de travessão ou busca por substring.
  * Referência P1: forma curta de 1–50 caracteres ASCII alfanuméricos, ponto, barra,
@@ -82,8 +86,15 @@ const dataValida = (iso: string) => `(${iso} REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}
  * Data/código obrigatórios confirmam a própria linha, mas não permitem fugir de
  * uma segunda referência à mesma guia+sequencial com código/data alterados.
  * Reimportações são excluídas INTEGRALMENTE: sem escolher PK, MAX ou somar notas.
+ * O recorte limita apenas candidatos dn, nunca as testemunhas o/c_outro.
+ * Sem prefixo reconhecido a ausência do join preserva o fallback manual.
+ * LOCATE > 0 mantém menções embedded inválidas/conflitantes; não exige nota válida.
+ * Sem recorte mantém compatibilidade global, inclusive hospitais inválidos e glosa <= 0.
  */
-export function sqlGlosaAcatadaOrientacaoJoin(): string {
+export function sqlGlosaAcatadaOrientacaoJoin(recorte?: RecursoGlosaDemonstrativoRecorteNormalizado): string {
+  // Revalidação também de recortes tipados: nunca aceitar WHERE livre ou trocar aliases.
+  const recorteDn = recorte === undefined ? "" : `${montarRecorteRecursoGlosaDemonstrativoSql("dn", recorte)} AND `;
+  const candidatosDn = `${recorteDn}(LOCATE(${literal(PREFIXO_P1)}, dn.classificacao_motivo) > 0 OR LOCATE(${literal(PREFIXO_P2)}, dn.classificacao_motivo) > 0)`;
   // CHAR(10) torna CONCAT binário no TiDB: CHAR_LENGTH contaria 15 bytes,
   // não os 13 caracteres do delimitador, truncando os dois primeiros da cauda.
   const wrapper = literal(ORIENTACAO_WRAPPER);
@@ -142,6 +153,7 @@ export function sqlGlosaAcatadaOrientacaoJoin(): string {
           CASE WHEN LOCATE(${wrapper}, dn.classificacao_motivo) > 0 THEN
             SUBSTRING(dn.classificacao_motivo, LOCATE(${wrapper}, dn.classificacao_motivo) + CHAR_LENGTH(${wrapper})) ELSE NULL END as cauda
         FROM demonstrativo dn LEFT JOIN convenios cn ON cn.id = dn.convenio_id
+        WHERE ${candidatosDn}
       ) n
     ) x
   ) go_ac ON go_ac.id = d.id`;
