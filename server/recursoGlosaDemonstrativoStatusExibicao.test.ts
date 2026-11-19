@@ -139,8 +139,14 @@ describe("SQL do demonstrativo preservando recorte, joins e projeções de aceit
       expect(sql).toContain("d.estabelecimentoId = 7");
       expect(sql).toContain("d.convenio_id = 8");
       expect(sql).toContain("AND d.classificacao_glosa = 'aceitar'");
-      expect(sql).toContain("COALESCE(d.glosa_aceita, 0) = 1 OR COALESCE(d.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar')");
     }
+    // Count preserva filtros, mas não precisa projetar os cálculos financeiros.
+    // Lista e resumo continuam obrigados à expressão unificada de aceite.
+    for (const index of [0, 2]) {
+      expect(queries()[index]).toContain("COALESCE(d.glosa_aceita, 0) = 1 OR COALESCE(d.classificacao_glosa, 'pendente') IN ('aceitar', 'auto_aceitar')");
+    }
+    expect(queries()[1]).toContain("FROM demonstrativo d WHERE");
+    expect(queries()[1]).not.toMatch(/\bJOIN\b|glosaAcatada|rg_ac/);
     expect(queries()[0]).toContain("qtdDecisaoRecursar");
     expect(queries()[0]).toContain("qtdDecisaoAceitar");
     expect(queries()[0]).toContain("qtdSemDecisao");
