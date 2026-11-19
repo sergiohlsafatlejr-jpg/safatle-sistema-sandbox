@@ -88,13 +88,36 @@ describe("Issue168: identidade volátil das buscas da Recepção", () => {
   });
 
   it("recibo restrito é confirmado sem exigir itens ou valores do novo setor", () => {
-    const inicio = page.indexOf("const sincronizarContaBancoEsteiraMutation");
-    const fim = page.indexOf("const sincronizarContaBanco =", inicio);
+    const inicio = page.indexOf("const sincronizarContaBanco =");
+    const fim = page.indexOf("const handleBuscarContaNoBancoRecepcao", inicio);
     const retorno = page.slice(inicio, fim);
+    expect(inicio).toBeGreaterThan(0);
+    expect(fim).toBeGreaterThan(inicio);
     expect(retorno).toContain('"reconciliacaoRestrita" in res && res.reconciliacaoRestrita');
     expect(retorno.indexOf("res.reconciliacaoRestrita")).toBeLessThan(retorno.indexOf("res.possuiItensBaixados"));
     expect(retorno).toContain("toast.success(res.mensagem)");
     expect(retorno).not.toMatch(/res\.valor|res\.itens|res\.comparativo|setLocation/);
+  });
+
+  it("recepção prioriza atendimento antes da guia na busca e não fabrica numeroContaHospital com numeroGuia", () => {
+    const buscaRecepcao = page.slice(
+      page.indexOf("const handleBuscarContaNoBancoRecepcao"),
+      page.indexOf("buscarContaBancoRecepcaoMutation.mutate", page.indexOf("const handleBuscarContaNoBancoRecepcao"))
+    );
+    expect(buscaRecepcao).toContain("(recNumeroContaHospital || recNumeroAtendimento || recNumeroGuia).trim()");
+
+    const handler = page.slice(page.indexOf("const handleCadastrarRecepcao"), page.indexOf("const fileToBase64"));
+    expect(handler).toContain("numeroContaHospital: recNumeroContaHospital.trim() || null");
+    expect(handler).not.toContain("recNumeroContaHospital || recNumeroGuia");
+  });
+
+  it("setor de faturamento abre vínculo quando falta conta e envia numeroContaOverride na sincronização", () => {
+    const inicio = page.indexOf("const sincronizarContaBanco =");
+    const fim = page.indexOf("const handleBuscarContaNoBancoRecepcao", inicio);
+    const sync = page.slice(inicio, fim);
+    expect(sync).toContain("abrirModalVincularContaBanco(conta)");
+    expect(sync).toContain("numeroContaOverride: contaVinculada ? undefined : contaAlvo");
+    expect(page).toContain("sincronizarContaBanco(contaAlvoVinculoBanco, numeroContaVinculoInput.trim())");
   });
 
   it("controle não persiste dados no navegador", () => {

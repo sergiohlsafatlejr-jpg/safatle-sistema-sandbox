@@ -75,9 +75,22 @@ function headerRow(row: any) {
   };
 }
 export type ColecaoBanco = Awaited<ReturnType<typeof prepararColecaoBanco>>;
-export async function prepararColecaoBanco(db: any, hospitalId: number, numeroConta: string, rows: any[]) {
-  numeroConta = numeroConta.trim();
-  if (!rows.length) return { encontrada: false as const, hospitalId, numeroConta, hash: hashBanco([hospitalId, numeroConta, "AUSENTE"]), cabecalho: null, itens: [], valorTotal: "0.00" };
+export type PreCadastroRecepcaoBanco = Awaited<ReturnType<typeof prepararPreCadastroRecepcaoBanco>>;
+
+async function validarOrigemBanco(db: any, hospitalId: number, identificador: string, rows: any[], exigirContaReal: boolean) {
+  identificador = identificador.trim();
+  if (!rows.length) {
+    return {
+      encontrada: false as const,
+      somenteAtendimento: false as const,
+      hospitalId,
+      numeroConta: identificador,
+      cabecalho: null,
+      itens: [],
+      valorTotal: "0.00",
+      hash: hashBanco([hospitalId, identificador, "AUSENTE"]),
+    };
+  }
   const headers = rows.map(headerRow);
   // Uma busca por atendimento só resolve UMA conta real. Não escolher MAX, a
   // primeira conta ou um subconjunto de um resultado ambíguo, nem renumerá-la.
@@ -88,12 +101,23 @@ export async function prepararColecaoBanco(db: any, hospitalId: number, numeroCo
     return values[0] ?? null;
   };
   const header = Object.fromEntries(Object.keys(headers[0]).map(key => [key, unique(key as keyof typeof headers[0])])) as ReturnType<typeof headerRow>;
-  if (headers.some(h => !h.numeroContaHospital || !h.nomePaciente || (!h.convenioNome && !h.convenioCodigo && !h.convenioRegistroAns))
-    || (!header.numeroAtendimento && !header.numeroGuia)) {
-    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "O hospital não retornou uma identidade completa da conta (conta, atendimento/guia, paciente e convênio)." });
-  }
-  if (!numeroConta || (header.numeroContaHospital !== numeroConta && header.numeroAtendimento !== numeroConta)) {
-    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "A conta real ou o atendimento retornado deve corresponder ao identificador solicitado." });
+  const temAlgumaConta = headers.some(h => h.numeroContaHospital != null);
+  const somenteAtendimento = !exigirContaReal && !temAlgumaConta;
+  if (somenteAtendimento) {
+    if (headers.some(h => !h.numeroAtendimento || !h.nomePaciente || (!h.convenioNome && !h.convenioCodigo && !h.convenioRegistroAns))) {
+      throw new TRPCError({ code: "PRECONDITION_FAILED", message: "O hospital não retornou uma identidade completa do atendimento (atendimento, paciente e convênio)." });
+    }
+    if (!identificador || header.numeroAtendimento !== identificador) {
+      throw new TRPCError({ code: "PRECONDITION_FAILED", message: "O atendimento retornado deve corresponder ao identificador solicitado." });
+    }
+  } else {
+    if (headers.some(h => !h.numeroContaHospital || !h.nomePaciente || (!h.convenioNome && !h.convenioCodigo && !h.convenioRegistroAns))
+      || (!header.numeroAtendimento && !header.numeroGuia)) {
+      throw new TRPCError({ code: "PRECONDITION_FAILED", message: "O hospital não retornou uma identidade completa da conta (conta, atendimento/guia, paciente e convênio)." });
+    }
+    if (!identificador || (header.numeroContaHospital !== identificador && header.numeroAtendimento !== identificador)) {
+      throw new TRPCError({ code: "PRECONDITION_FAILED", message: "A conta real ou o atendimento retornado deve corresponder ao identificador solicitado." });
+    }
   }
   if (header.competencia && !/^\d{4}[-/](0[1-9]|1[0-2])$/.test(header.competencia)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Competência inválida na origem." });
   const conveniosHospital = await db.select().from(convenios).where(and(or(eq(convenios.estabelecimentoId, hospitalId), isNull(convenios.estabelecimentoId)), eq(convenios.ativo, "sim")));
@@ -140,8 +164,30 @@ export async function prepararColecaoBanco(db: any, hospitalId: number, numeroCo
       profissionalExecutante: text(get("nomeprest", "prestexe", "nome_prest", "prof_exec")),
       setor: text(get("setor", "nomecc", "nome_cc", "centro_custo", "ds_setor_atendimento", "ds_unid_int")), statusAnalise: "pendente" });
   }
+  if (somenteAtendimento && itens.length > 0) {
+    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "A consulta retornou itens financeiros sem Nº da Conta hospitalar." });
+  }
   itens.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-  return { encontrada: true as const, hospitalId, numeroConta: cabecalho.numeroContaHospital!, cabecalho, itens, valorTotal: total.toFixed(2), hash: hashBanco([hospitalId, cabecalho, itens]) };
+  return {
+    encontrada: true as const,
+    somenteAtendimento,
+    hospitalId,
+    numeroConta: cabecalho.numeroContaHospital || null,
+    cabecalho,
+    itens,
+    valorTotal: total.toFixed(2),
+    hash: hashBanco([hospitalId, cabecalho, itens]),
+  };
+}
+
+export async function prepararColecaoBanco(db: any, hospitalId: number, numeroConta: string, rows: any[]) {
+  const res = await validarOrigemBanco(db, hospitalId, numeroConta, rows, true);
+  if (!res.encontrada) return { encontrada: false as const, hospitalId, numeroConta: res.numeroConta, hash: res.hash, cabecalho: null, itens: [], valorTotal: "0.00" };
+  return { encontrada: true as const, hospitalId, numeroConta: res.numeroConta!, cabecalho: res.cabecalho, itens: res.itens, valorTotal: res.valorTotal, hash: res.hash };
+}
+
+export async function prepararPreCadastroRecepcaoBanco(db: any, hospitalId: number, identificador: string, rows: any[]) {
+  return validarOrigemBanco(db, hospitalId, identificador, rows, false);
 }
 
 export function exigirEstadoBanco(conta: any, snapshot?: any) {
@@ -159,6 +205,31 @@ export function exigirIdentidadeContaBanco(conta: any, colecao: ColecaoBanco) {
   if (Number(conta.convenioId) !== h.convenioId || (conta.numeroGuia || null) !== h.numeroGuia
     || (conta.numeroAtendimento || null) !== h.numeroAtendimento || norm(conta.nomePaciente) !== norm(h.nomePaciente)) {
     throw new TRPCError({ code: "CONFLICT", message: "Conta, atendimento/guia, paciente ou convênio diferem da identidade persistida. Use revisão cadastral; sincronização não revincula identidades." });
+  }
+}
+
+/** Vínculo inicial na esteira quando a Recepção abriu sem Nº da Conta (somente pré-cadastro). */
+export function exigirIdentidadeVinculoInicialBanco(conta: any, colecao: ColecaoBanco) {
+  if (Number(conta.hospitalEstabelecimentoId) !== colecao.hospitalId) {
+    throw new TRPCError({ code: "CONFLICT", message: "A origem não pertence ao hospital proprietário da conta." });
+  }
+  if (!colecao.encontrada || !colecao.numeroConta) {
+    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "A conta hospitalar real deve existir na origem antes de vincular." });
+  }
+  const h = colecao.cabecalho;
+  if (norm(conta.nomePaciente) !== norm(h.nomePaciente)) {
+    throw new TRPCError({ code: "CONFLICT", message: "O paciente da origem difere da conta cadastrada na esteira." });
+  }
+  if (conta.convenioId != null && Number(conta.convenioId) !== h.convenioId) {
+    throw new TRPCError({ code: "CONFLICT", message: "O convênio da origem difere do convênio cadastrado na esteira." });
+  }
+  if (conta.numeroAtendimento && (conta.numeroAtendimento || null) !== h.numeroAtendimento) {
+    throw new TRPCError({ code: "CONFLICT", message: "O atendimento da origem difere do atendimento cadastrado na esteira." });
+  }
+  // Guia já cadastrada é identidade imutável, mesmo com atendimento igual.
+  // O vínculo só enriquece campos ausentes; divergências exigem revisão cadastral.
+  if (conta.numeroGuia && conta.numeroGuia !== h.numeroGuia) {
+    throw new TRPCError({ code: "CONFLICT", message: "A guia da origem difere da guia cadastrada na esteira." });
   }
 }
 

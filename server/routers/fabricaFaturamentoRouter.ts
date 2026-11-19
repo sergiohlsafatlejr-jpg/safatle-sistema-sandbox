@@ -40,8 +40,14 @@ import { OracleConnector } from "../connectors/OracleConnector";
 import { SqlServerConnector } from "../connectors/SqlServerConnector";
 import { MysqlConnector } from "../connectors/MysqlConnector";
 import { lerContaFabricaBanco, configuracaoFabricaBanco } from "../fabricaBancoOrigem";
-import { prepararColecaoBanco, versaoContaBanco, exigirEstadoBanco, hashBanco } from "../fabricaBancoSnapshot";
+import { prepararColecaoBanco, prepararPreCadastroRecepcaoBanco, versaoContaBanco, exigirEstadoBanco, hashBanco } from "../fabricaBancoSnapshot";
 import { cadastrarRecepcaoBanco, sincronizarEsteiraBanco, tentarReplayEsteiraBanco } from "../fabricaBancoEsteira";
+import {
+  gerarReuniaoMatinalEquipeEscopo,
+  obterReuniaoMatinalConsolidada,
+  obterReuniaoMatinalIndividual,
+} from "../services/agentes/fabricaReuniaoMatinalService";
+import { dataReferenciaReuniaoSchema } from "../../shared/fabricaReuniaoMatinal";
 import { parseXML } from "../parsers";
 import {
   normalizarTextoConvenio,
@@ -72,6 +78,7 @@ import {
   confirmarArquivoXmlFabrica,
   decodificarXmlFabricaBase64,
 } from "../fabricaXmlSeguro";
+import { carregarIntegridadeSadt, manifestoXmlSadt, mesmoConjuntoSadt, gravarEvidenciaSadt, hashSadt, revisaoContaSadt, atualizarContaSadtCas, exigirRetiradaSadt, affectedSadt, codigoTabelaSadt, conflitoSadt, validarPrestadorContextoSadt, snapshotsAdicionaisSadtBloqueados, criarProvaRetiradaSadt, detalhesSnapshotSadt, atualizarMetadadosRetiradaSadtCas, gravarTratamentoRetiradaSadt, hashXmlSadt } from "../fabricaSadtIntegridade";
 import { indexarHonorariosFabricaCanonicos } from "../fabricaContextoMedico";
 
 function extrairLinhasSql(res: any): any[] {
@@ -693,18 +700,51 @@ function mapearTipoAtendimentoFabrica(raw: any): (typeof fabricaTipoAtendimentoE
   return "internacao";
 }
 
+function montarRetornoBuscaBancoFabrica<T extends { encontrada: boolean; cabecalho: any; itens: any[]; valorTotal: string; somenteAtendimento?: boolean }>(
+  remote: { fonteDados: "BANCO_REMOTO"; configSource: string },
+  colecao: T,
+) {
+  if (!colecao.encontrada) return { encontrada: false as const, mensagem: "Conta não encontrada na origem hospitalar.", ...remote, colecao };
+  return {
+    encontrada: true as const,
+    somenteAtendimento: Boolean(colecao.somenteAtendimento),
+    fonteDados: remote.fonteDados,
+    configSource: remote.configSource,
+    colecao,
+    cabecalho: { ...colecao.cabecalho, tipoAtendimento: mapearTipoAtendimentoFabrica(colecao.cabecalho.tipoAtendimento) },
+    itensInfo: {
+      possuiItensBaixados: colecao.itens.length > 0,
+      totalItens: colecao.itens.length,
+      valorTotal: Number(colecao.valorTotal),
+      contaConvenioResumoId: null as number | null,
+      statusAuditoriaRegras: "pendente" as const,
+      totalDivergenciasRegras: 0,
+      scoreRiscoAuditoria: 0,
+      comparativo: null,
+      amostraItens: colecao.itens.slice(0, 8).map(item => ({
+        codigo: item.codigoItem || item.codigoItemTuss || "-",
+        descricao: item.descricaoItem || "Item",
+        quantidade: item.quantidade == null ? 0 : Number(item.quantidade),
+        valorTotal: Number(item.valorTotal),
+      })),
+    },
+  };
+}
+
 async function executarBuscaContaBancoHospitalFabrica(params: {
   db: any; usuario: UsuarioHospital; hospitalEstabelecimentoId: number; numeroContaInput: string;
 }) {
   const remote = await lerContaFabricaBanco(params.db, params.hospitalEstabelecimentoId, params.numeroContaInput, params.usuario);
   const colecao = await prepararColecaoBanco(params.db, params.hospitalEstabelecimentoId, params.numeroContaInput.trim(), remote.dados);
-  if (!colecao.encontrada) return { encontrada: false as const, mensagem: "Conta não encontrada na origem hospitalar.", ...remote, colecao };
-  return { encontrada: true as const, fonteDados: remote.fonteDados, configSource: remote.configSource, colecao,
-    cabecalho: { ...colecao.cabecalho, tipoAtendimento: mapearTipoAtendimentoFabrica(colecao.cabecalho.tipoAtendimento) },
-    itensInfo: { possuiItensBaixados: colecao.itens.length > 0, totalItens: colecao.itens.length, valorTotal: Number(colecao.valorTotal),
-      contaConvenioResumoId: null as number | null, statusAuditoriaRegras: "pendente" as const, totalDivergenciasRegras: 0,
-      scoreRiscoAuditoria: 0, comparativo: null, amostraItens: colecao.itens.slice(0, 8).map(item => ({ codigo: item.codigoItem || item.codigoItemTuss || "-",
-        descricao: item.descricaoItem || "Item", quantidade: item.quantidade == null ? 0 : Number(item.quantidade), valorTotal: Number(item.valorTotal) })) } };
+  return montarRetornoBuscaBancoFabrica(remote, colecao);
+}
+
+async function executarPreCadastroRecepcaoBancoFabrica(params: {
+  db: any; usuario: UsuarioHospital; hospitalEstabelecimentoId: number; numeroContaInput: string;
+}) {
+  const remote = await lerContaFabricaBanco(params.db, params.hospitalEstabelecimentoId, params.numeroContaInput, params.usuario);
+  const colecao = await prepararPreCadastroRecepcaoBanco(params.db, params.hospitalEstabelecimentoId, params.numeroContaInput.trim(), remote.dados);
+  return montarRetornoBuscaBancoFabrica(remote, colecao);
 }
 export const fabricaFaturamentoRouter = router({
   // ============================================================
@@ -989,14 +1029,31 @@ export const fabricaFaturamentoRouter = router({
         eq(fabricaContas.hospitalEstabelecimentoId, input.hospitalEstabelecimentoId), eq(fabricaContas.numeroContaHospital, numLimpo),
       ));
       if (existentes.length > 1) throw new TRPCError({ code: "CONFLICT", message: "Há mais de uma conta hospitalar cadastrada. Revise a identidade." });
-      const contaExistente = existentes[0] || null;
+      let contaExistente = existentes[0] || null;
 
-      const resultado = await executarBuscaContaBancoHospitalFabrica({
+      const resultado = await executarPreCadastroRecepcaoBancoFabrica({
         db,
         usuario,
         hospitalEstabelecimentoId: input.hospitalEstabelecimentoId,
         numeroContaInput: numLimpo,
       });
+
+      if (resultado.encontrada && !contaExistente) {
+        if (resultado.cabecalho?.numeroContaHospital && resultado.cabecalho.numeroContaHospital !== numLimpo) {
+          const porContaReal = await db.select().from(fabricaContas).where(and(
+            eq(fabricaContas.hospitalEstabelecimentoId, input.hospitalEstabelecimentoId),
+            eq(fabricaContas.numeroContaHospital, resultado.cabecalho.numeroContaHospital),
+          )).limit(1);
+          contaExistente = porContaReal[0] || null;
+        }
+        if (!contaExistente && resultado.cabecalho?.numeroAtendimento) {
+          const porAtendimento = await db.select().from(fabricaContas).where(and(
+            eq(fabricaContas.hospitalEstabelecimentoId, input.hospitalEstabelecimentoId),
+            eq(fabricaContas.numeroAtendimento, resultado.cabecalho.numeroAtendimento),
+          )).limit(1);
+          contaExistente = porAtendimento[0] || null;
+        }
+      }
 
       if (!resultado.encontrada) {
         return {
@@ -1016,6 +1073,7 @@ export const fabricaFaturamentoRouter = router({
 
       return {
         encontrada: true as const,
+        somenteAtendimento: resultado.somenteAtendimento,
         fonteDados: resultado.fonteDados,
         configSource: resultado.configSource,
         cabecalho: resultado.cabecalho,
@@ -1046,22 +1104,28 @@ export const fabricaFaturamentoRouter = router({
       const [conta] = await db.select().from(fabricaContas).where(eq(fabricaContas.id, input.fabricaContaId)).limit(1);
       if (!conta) throw new TRPCError({ code: "NOT_FOUND", message: "Conta não encontrada na esteira." });
       await exigirHospitalProprietario(usuario, conta.hospitalEstabelecimentoId, "editar", db);
-      if (input.numeroContaOverride?.trim() && input.numeroContaOverride.trim() !== conta.numeroContaHospital) throw new TRPCError({ code: "CONFLICT", message: "Sincronização não permite trocar a identidade da conta." });
+      const numeroContaOverride = input.numeroContaOverride?.trim() || null;
+      if (conta.numeroContaHospital && numeroContaOverride && numeroContaOverride !== conta.numeroContaHospital) throw new TRPCError({ code: "CONFLICT", message: "Sincronização não permite trocar a identidade da conta." });
       const replay = await tentarReplayEsteiraBanco({ db, usuario, hospitalId: conta.hospitalEstabelecimentoId,
-        contaId: conta.id, expectedVersion: input.expectedVersion, idempotencyKey: input.idempotencyKey, avancar: input.avancarParaAuditoriaInterna });
+        contaId: conta.id, expectedVersion: input.expectedVersion, idempotencyKey: input.idempotencyKey, avancar: input.avancarParaAuditoriaInterna, numeroContaOverride });
       if (replay) return replay;
       await exigirSetoresLoteColaborador(db, usuario, [conta]);
       exigirEstadoBanco(conta);
-      if (!conta.numeroContaHospital) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Informe o número canônico da conta hospitalar." });
+      const vinculoInicial = !conta.numeroContaHospital && !conta.contaConvenioResumoId && !conta.arquivoXmlFaturamentoId && !conta.arquivoXmlFinalId;
+      const numeroBusca = conta.numeroContaHospital || (vinculoInicial ? numeroContaOverride : null);
+      if (!numeroBusca) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Informe o número canônico da conta hospitalar." });
       const snapshotsAntesRede = conta.contaConvenioResumoId ? await db.select().from(contasConvenioResumo).where(eq(contasConvenioResumo.id, conta.contaConvenioResumoId)) : [];
       if (conta.contaConvenioResumoId && snapshotsAntesRede.length !== 1) throw new TRPCError({ code: "CONFLICT", message: "Snapshot ativo não encontrado." });
       exigirEstadoBanco(conta, snapshotsAntesRede[0]);
       const expectedSnapshotHash = hashBanco(snapshotsAntesRede[0] || null);
       // Rede antes da transação. Estado, origem, identidade, versão e autorização são revalidados sob lock.
-      const remote = await executarBuscaContaBancoHospitalFabrica({ db, usuario, hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId, numeroContaInput: conta.numeroContaHospital });
+      const remote = await executarBuscaContaBancoHospitalFabrica({ db, usuario, hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId, numeroContaInput: numeroBusca });
+      if (vinculoInicial && (!remote.encontrada || !remote.colecao.encontrada)) {
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: `Conta #${numeroBusca} não localizada com registro de conta no banco do hospital. Gere a conta no ERP do hospital antes de vincular.` });
+      }
       const result = await sincronizarEsteiraBanco({ db, usuario, usuarioNome: ctx.user.name || `Usuário #${usuario.id}`,
         contaId: conta.id, expectedVersion: input.expectedVersion, expectedSnapshotHash, idempotencyKey: input.idempotencyKey,
-        avancar: input.avancarParaAuditoriaInterna, colecao: remote.colecao });
+        avancar: input.avancarParaAuditoriaInterna, colecao: remote.colecao, numeroContaOverride });
       return { ...result, configSource: remote.configSource };
     }),
 
@@ -1263,8 +1327,10 @@ export const fabricaFaturamentoRouter = router({
           tipoAtendimento: z.enum(fabricaTipoAtendimentoEnum).optional(),
           excluirTipoAtendimento: z.enum(fabricaTipoAtendimentoEnum).optional(),
           numeroLote: z.string().optional(),
+          apenasSemLote: z.boolean().optional(),
           competenciaAmbulatorial: competenciaAmbulatorialSchema.optional(),
           arquivoXmlFinalId: z.number().int().positive().optional(),
+          apenasSemArquivoXmlFinal: z.boolean().optional(),
           statusAuditoriaRegras: z.enum(["pendente", "conforme", "divergente", "revisado"]).optional(),
           apenasComDivergencia: z.boolean().optional(),
           incluirComparativoContratual: z.boolean().optional(),
@@ -1322,6 +1388,12 @@ export const fabricaFaturamentoRouter = router({
       }
       if (input?.arquivoXmlFinalId) {
         whereSql = sql`${whereSql} AND fc.arquivo_xml_final_id = ${input.arquivoXmlFinalId}`;
+      }
+      if (input?.apenasSemLote) {
+        whereSql = sql`${whereSql} AND (fc.numero_lote IS NULL OR TRIM(fc.numero_lote) = '')`;
+      }
+      if (input?.apenasSemArquivoXmlFinal) {
+        whereSql = sql`${whereSql} AND fc.arquivo_xml_final_id IS NULL`;
       }
       if (input?.competenciaAmbulatorial) {
         whereSql = sql`${whereSql} AND EXISTS (
@@ -4173,5 +4245,1139 @@ export const fabricaFaturamentoRouter = router({
         metas,
       };
     }),
+
+  // ============================================================
+  // 15. AGENTE DE REUNIÃO MATINAL DA ESTEIRA (MANUAL ASSISTIDA; AUTOMÁTICO INDISPONÍVEL)
+  // ============================================================
+  obterMinhaReuniaoMatinal: fabricaProcedure
+    .input(
+      z
+        .object({
+          dataReferencia: dataReferenciaReuniaoSchema.optional(),
+          targetUsuarioId: z.number().int().positive().optional(),
+          hospitalEstabelecimentoId: z.number().int().positive().optional(),
+          forcarRegeracao: z.boolean().optional(),
+        })
+        .optional()
+    )
+    .query(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      return obterReuniaoMatinalIndividual({
+        usuario: {
+          ...usuario,
+          name: ctx.user?.name ?? null,
+          email: ctx.user?.email ?? null,
+        },
+        targetUsuarioId: input?.targetUsuarioId,
+        hospitalEstabelecimentoId: input?.hospitalEstabelecimentoId,
+        dataReferencia: input?.dataReferencia,
+        forcarRegeracao: input?.forcarRegeracao,
+        origemGeracao: input?.forcarRegeracao ? "manual" : "tempo_real",
+      });
+    }),
+
+  obterReuniaoMatinalConsolidada: fabricaProcedure
+    .input(
+      z
+        .object({
+          dataReferencia: dataReferenciaReuniaoSchema.optional(),
+          hospitalEstabelecimentoId: z.number().int().positive().optional(),
+          forcarRegeracao: z.boolean().optional(),
+        })
+        .optional()
+    )
+    .query(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      return obterReuniaoMatinalConsolidada({
+        usuario: {
+          ...usuario,
+          name: ctx.user?.name ?? null,
+          email: ctx.user?.email ?? null,
+        },
+        hospitalEstabelecimentoId: input?.hospitalEstabelecimentoId,
+        dataReferencia: input?.dataReferencia,
+        forcarRegeracao: input?.forcarRegeracao,
+        origemGeracao: input?.forcarRegeracao ? "manual" : "tempo_real",
+      });
+    }),
+
+  gerarReuniaoMatinalEquipeAgora: fabricaProcedure
+    .input(
+      z
+        .object({
+          dataReferencia: dataReferenciaReuniaoSchema.optional(),
+          hospitalEstabelecimentoId: z.number().int().positive().optional(),
+        })
+        .optional()
+    )
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      return gerarReuniaoMatinalEquipeEscopo({
+        usuario: {
+          ...usuario,
+          name: ctx.user?.name ?? null,
+          email: ctx.user?.email ?? null,
+        },
+        hospitalEstabelecimentoId: input?.hospitalEstabelecimentoId,
+        dataReferencia: input?.dataReferencia,
+      });
+    }),
+
+  // ============================================================
+  // 20. SETOR 5 (LIMPEZA / ENVIO): LOTES SADT — RESUMO, UPLOAD ÚNICO PÓS-LIMPEZA,
+  //     TRATAMENTO DE GUIAS RETIRADAS E ENVIO FINAL UNIFICADO DO LOTE
+  // ============================================================
+  resumoLotesSadtLimpeza: fabricaProcedure
+    .input(
+      z
+        .object({
+          hospitalEstabelecimentoId: z.number().optional(),
+          convenioId: z.number().optional(),
+          competenciaFaturamento: z.string().optional(),
+        })
+        .optional()
+    )
+    .query(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      const hospitalIds = await resolverEscopoFabrica(
+        usuario,
+        input?.hospitalEstabelecimentoId,
+        "visualizar"
+      );
+      const db = await obterDbFabrica();
+      const escopo = await resolverEscopoLeituraFabrica(
+        db,
+        usuario,
+        hospitalIds,
+        "limpeza_prontuario"
+      );
+
+      let whereSql = sql`${filtroEscopoLeituraSql("fc.hospital_estabelecimento_id", "fc.setor_atual", escopo)}
+        AND fc.setor_atual = 'limpeza_prontuario'
+        AND fc.tipo_atendimento = 'ambulatorio_sadt'`;
+      if (input?.convenioId) {
+        whereSql = sql`${whereSql} AND fc.convenio_id = ${input.convenioId}`;
+      }
+      if (input?.competenciaFaturamento && /^\d{4}-\d{2}$/.test(input.competenciaFaturamento)) {
+        const compFat = input.competenciaFaturamento;
+        whereSql = sql`${whereSql} AND DATE_FORMAT(fc.data_recebimento_safatle, '%Y-%m') = ${compFat}`;
+      }
+
+      const [rowsResult] = await db.execute(sql`
+        SELECT
+          fc.id,
+          fc.hospital_estabelecimento_id as hospitalEstabelecimentoId,
+          e.nome as hospitalNome,
+          fc.convenio_id as convenioId,
+          COALESCE(fc.convenio_nome, c.nome, 'Não informado') as convenioNome,
+          fc.numero_lote as numeroLote,
+          fc.arquivo_xml_faturamento_id as arquivoXmlFaturamentoId,
+          fc.arquivo_xml_final_id as arquivoXmlFinalId,
+          fc.limpeza_por_id as limpezaPorId,
+          fc.status_auditoria_regras as statusAuditoriaRegras,
+          fc.total_divergencias_regras as totalDivergenciasRegras,
+          fc.total_itens_xml as totalItensXml,
+          fc.valor_faturado_inicial as valorFaturadoInicial,
+          fc.valor_faturado_final as valorFaturadoFinal,
+          fc.updated_at as updatedAt
+        FROM fabrica_contas fc
+        LEFT JOIN estabelecimentos e ON e.id = fc.hospital_estabelecimento_id
+        LEFT JOIN convenios c ON c.id = fc.convenio_id
+        WHERE ${whereSql}
+        ORDER BY fc.id DESC
+      `);
+
+      interface GrupoSadtAcumulado {
+        chaveGrupo: string;
+        hospitalEstabelecimentoId: number;
+        hospitalNome: string;
+        convenioId: number | null;
+        convenioNome: string;
+        numeroLote: string | null;
+        possuiLoteDefinido: boolean;
+        arquivoXmlFinalId: number | null;
+        possuiXmlDisponivelEnvio: boolean;
+        xmlLimpoReconciliado: boolean;
+        totalGuias: number;
+        guiasConformes: number;
+        guiasDivergentes: number;
+        guiasRevisadas: number;
+        guiasPendentesRegras: number;
+        totalItens: number;
+        valorTotal: number;
+        contaIds: number[];
+        ultimaAtualizacao: string | null;
+      }
+
+      const mapaGrupos = new Map<string, GrupoSadtAcumulado>();
+      for (const r of extrairLinhasSql(rowsResult)) {
+        const hospId = Number(r.hospitalEstabelecimentoId);
+        const convId = r.convenioId ? Number(r.convenioId) : null;
+        const numLoteRaw = String(r.numeroLote || "").trim();
+        const numeroLote = numLoteRaw.length > 0 ? numLoteRaw : null;
+        const arqFinalId = r.arquivoXmlFinalId ? Number(r.arquivoXmlFinalId) : null;
+        const arqFatId = r.arquivoXmlFaturamentoId ? Number(r.arquivoXmlFaturamentoId) : null;
+        const chaveGrupo = `${hospId}:${convId ?? 0}:${numeroLote || "__SEM_LOTE__"}:${arqFinalId ?? 0}`;
+
+        let grupo = mapaGrupos.get(chaveGrupo);
+        if (!grupo) {
+          grupo = {
+            chaveGrupo,
+            hospitalEstabelecimentoId: hospId,
+            hospitalNome: r.hospitalNome || `Hospital #${hospId}`,
+            convenioId: convId,
+            convenioNome: String(r.convenioNome || "Não informado"),
+            numeroLote,
+            possuiLoteDefinido: Boolean(numeroLote),
+            arquivoXmlFinalId: arqFinalId,
+            possuiXmlDisponivelEnvio: Boolean(arqFinalId && numeroLote && convId),
+            xmlLimpoReconciliado: false,
+            totalGuias: 0,
+            guiasConformes: 0,
+            guiasDivergentes: 0,
+            guiasRevisadas: 0,
+            guiasPendentesRegras: 0,
+            totalItens: 0,
+            valorTotal: 0,
+            contaIds: [],
+            ultimaAtualizacao: r.updatedAt ? new Date(r.updatedAt).toISOString() : null,
+          };
+          mapaGrupos.set(chaveGrupo, grupo);
+        }
+
+        const valorGuia =
+          Number(r.valorFaturadoFinal) > 0
+            ? Number(r.valorFaturadoFinal)
+            : Number(r.valorFaturadoInicial) || 0;
+        const statusRegras = String(r.statusAuditoriaRegras || "pendente");
+        const foiLimpoNaEtapa = Boolean(
+          arqFinalId &&
+            (r.limpezaPorId || (arqFatId && arqFinalId !== arqFatId))
+        );
+
+        grupo.totalGuias += 1;
+        grupo.contaIds.push(Number(r.id));
+        grupo.totalItens += Number(r.totalItensXml) || 0;
+        grupo.valorTotal += valorGuia;
+        if (foiLimpoNaEtapa) grupo.xmlLimpoReconciliado = true;
+        if (statusRegras === "conforme") grupo.guiasConformes += 1;
+        else if (statusRegras === "divergente") grupo.guiasDivergentes += 1;
+        else if (statusRegras === "revisado") grupo.guiasRevisadas += 1;
+        else grupo.guiasPendentesRegras += 1;
+
+        const isoUpd = r.updatedAt ? new Date(r.updatedAt).toISOString() : null;
+        if (isoUpd && (!grupo.ultimaAtualizacao || isoUpd > grupo.ultimaAtualizacao)) {
+          grupo.ultimaAtualizacao = isoUpd;
+        }
+      }
+
+      const lotes = Array.from(mapaGrupos.values()).map((g) => ({
+        ...g,
+        valorTotal: Number(g.valorTotal.toFixed(2)),
+      }));
+
+      return {
+        lotes,
+        totalLotes: lotes.length,
+        totalGuiasSadtLimpeza: lotes.reduce((acc, l) => acc + l.totalGuias, 0),
+        valorTotalSadtLimpeza: Number(
+          lotes.reduce((acc, l) => acc + l.valorTotal, 0).toFixed(2)
+        ),
+      };
+    }),
+
+  importarXmlLimpoLoteSadt: fabricaProcedure
+    .input(
+      z.object({
+        hospitalEstabelecimentoId: z.number().int().positive("Selecione o hospital do lote"),
+        convenioId: z.number().int().positive().optional().nullable(),
+        convenioNome: z.string().optional().nullable(),
+        nomeArquivo: z.string().min(1, "Informe o nome do arquivo XML"),
+        conteudoBase64: z.string().min(1, "Selecione o arquivo XML limpo do lote SADT"),
+        numeroLoteManual: z
+          .string()
+          .trim()
+          .max(20, "Nº do lote deve ter no máximo 20 caracteres.")
+          .optional()
+          .nullable(),
+        numeroLoteOrigem: z.string().trim().optional().nullable(),
+        arquivoXmlFinalIdOrigem: z.number().int().positive().optional().nullable(),
+        contaIdsEsperadasLimpeza: z.array(z.number().int().positive()).default([]),
+        revisaoOrigemEsperada: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        contasAdicionaisEsperadas: z.array(z.object({ id: z.number().int().positive(), revisao: z.string().regex(/^[a-f0-9]{64}$/) })).default([]),
+        exigirSenhaSadt: z.boolean().default(false),
+      })
+    )
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+      const dbOuter = await obterDbFabrica();
+      await exigirSetorColaborador(
+        dbOuter,
+        usuario,
+        ["limpeza_prontuario", "recursos"],
+        [input.hospitalEstabelecimentoId]
+      );
+
+      const xmlBuffer = decodificarXmlFabricaBase64(input.conteudoBase64);
+      const parseResult = await parseXML(xmlBuffer);
+      if (!parseResult.success || parseResult.procedimentos.length === 0) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            "Não foi possível extrair guias/procedimentos deste XML TISS. Verifique se o arquivo é um lote SADT / Ambulatorial válido.",
+        });
+      }
+
+      const manifestoNovo = manifestoXmlSadt(parseResult, input.numeroLoteManual);
+      return dbOuter.transaction(async (db: any) => {
+        const hospitalEstabId = input.hospitalEstabelecimentoId;
+        const todosProcs = parseResult.procedimentos;
+        const primeiroProcGeral = todosProcs[0];
+
+        if (input.convenioId) {
+          await exigirConvenioDoEstabelecimento(
+            usuario.id,
+            input.convenioId,
+            hospitalEstabId,
+            "editar",
+            db
+          );
+        }
+
+        const registrosAnsDistintos: string[] = [];
+        for (const p of todosProcs) {
+          const rAns = String(p.registroANS || "").trim();
+          if (!rAns) continue;
+          if (!registrosAnsDistintos.some((existente) => registrosAnsEquivalentes(existente, rAns))) {
+            registrosAnsDistintos.push(rAns);
+          }
+        }
+        if (registrosAnsDistintos.length > 1) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              "O arquivo XML contém guias de operadoras/registros ANS distintos no mesmo lote. Separe as operadoras antes de persistir, inclusive com seleção manual.",
+          });
+        }
+        const registroAnsXml = manifestoNovo.registroAns;
+
+        const convenioResolvido = await resolverConvenioDoHospital(
+          db,
+          usuario.id,
+          hospitalEstabId,
+          input.convenioId,
+          input.convenioNome,
+          registroAnsXml,
+          db
+        );
+        const convenioIdFinal = convenioResolvido.id;
+        const convenioNomeFinal = convenioResolvido.nome || input.convenioNome || "CONVÊNIO";
+
+        const codigoPrestadorPadrao = await validarPrestadorContextoSadt(db, parseResult, hospitalEstabId, convenioIdFinal);
+
+        const mapaGuias = new Map<string, typeof todosProcs>();
+        for (let i = 0; i < todosProcs.length; i++) {
+          const p = todosProcs[i];
+          const chaveGuia =
+            String(
+              p.guiaNumero || p.numeroGuiaOperadora || p.sequencialTransacao || `GUIA-${i + 1}`
+            ).trim() || `GUIA-${i + 1}`;
+          const lista = mapaGuias.get(chaveGuia) || [];
+          lista.push(p);
+          mapaGuias.set(chaveGuia, lista);
+        }
+
+        const numeroLoteFinal = manifestoNovo.numeroLote;
+        exigirNumeroAmbulatorial(numeroLoteFinal, "Nº do lote");
+        for (const numeroGuia of mapaGuias.keys()) {
+          exigirNumeroAmbulatorial(numeroGuia, "Nº da guia");
+        }
+
+        // Bloqueia todas as contas pré-envio do hospital para casamento determinístico sem race condition
+        const setoresPreEnvio = [
+          "recepcao",
+          "faturamento",
+          "auditoria_interna",
+          "auditoria_externa",
+          "limpeza_prontuario",
+        ] as const;
+        const contasHospitalPreEnvio = await selecionarContasAmbulatoriaisBloqueadas(
+          db,
+          and(
+            eq(fabricaContas.hospitalEstabelecimentoId, hospitalEstabId),
+            inArray(fabricaContas.setorAtual, [...setoresPreEnvio])
+          )
+        );
+
+        const jaEnviadasMesmoLote = await selecionarContasAmbulatoriaisBloqueadas(
+          db,
+          and(
+            eq(fabricaContas.hospitalEstabelecimentoId, hospitalEstabId),
+            eq(fabricaContas.convenioId, convenioIdFinal),
+            eq(fabricaContas.tipoAtendimento, "ambulatorio_sadt"),
+            eq(fabricaContas.numeroLote, numeroLoteFinal),
+            inArray(fabricaContas.setorAtual, ["enviado_convenio", "recursos", "finalizado"]),
+            inArray(fabricaContas.numeroGuia, [...mapaGuias.keys()])
+          )
+        );
+        if (jaEnviadasMesmoLote.length > 0) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: `Encontrada(s) ${jaEnviadasMesmoLote.length} guia(s) deste Lote SADT #${numeroLoteFinal} que já constam como Enviadas ao Convênio.`,
+          });
+        }
+
+        const origem = input.arquivoXmlFinalIdOrigem ? await carregarIntegridadeSadt(db, {
+          hospitalEstabelecimentoId: hospitalEstabId, convenioId: convenioIdFinal,
+          numeroLote: input.numeroLoteOrigem || "", arquivoXmlFinalId: input.arquivoXmlFinalIdOrigem,
+        }, { exigirEvidencia: false }) : null;
+        if (origem) {
+          if (!input.revisaoOrigemEsperada || input.revisaoOrigemEsperada !== origem.revisao || !mesmoConjuntoSadt(input.contaIdsEsperadasLimpeza, origem.contas.map((c: any) => Number(c.id)))) conflitoSadt();
+          if (origem.contas.some((c: any) => c.setorAtual !== "limpeza_prontuario")) conflitoSadt("A composição de origem não está integralmente na Limpeza.");
+          await exigirSetoresLoteColaborador(db, usuario, origem.contas);
+        } else if (input.contaIdsEsperadasLimpeza.length || input.numeroLoteOrigem || input.revisaoOrigemEsperada) conflitoSadt("IDs esperados exigem arquivo e revisão de origem completos.");
+        const adicionais = input.contasAdicionaisEsperadas;
+        if (new Set(adicionais.map(c => c.id)).size !== adicionais.length) conflitoSadt("IDs adicionais duplicados.");
+        const idsReivindicados = new Set<number>();
+        const matchPorGuiaXml = new Map<string, any>();
+        const loteOrigemLimpo = input.numeroLoteOrigem?.trim() || null;
+        const elegiveisConvenio = contasHospitalPreEnvio.filter((c: any) => c.tipoAtendimento === "ambulatorio_sadt" && Number(c.convenioId) === convenioIdFinal);
+        const refs = (c: any, num: string, oper: string) => [c.numeroGuia, c.numeroContaHospital, c.numeroAtendimento].filter(Boolean).some(v => String(v).trim() === num || (oper && String(v).trim() === oper));
+        for (const [numeroGuia, procsGuia] of mapaGuias.entries()) {
+          const oper = String(procsGuia[0].numeroGuiaOperadora || "").trim();
+          const todasHom = contasHospitalPreEnvio.filter((c: any) => refs(c, numeroGuia, oper));
+          const candidatas = elegiveisConvenio.filter((c: any) => !idsReivindicados.has(c.id) && refs(c, numeroGuia, oper) && (origem?.contas.some((o: any) => o.id === c.id) || adicionais.some(a => a.id === c.id)));
+          if (candidatas.length > 1 || (todasHom.length && candidatas.length !== 1)) conflitoSadt("Guia homônima ou identidade/setor/arquivo sem IDs e revisão autorizados explícitos. Nenhuma conta foi convertida ou escolhida pelo maior ID.");
+          if (candidatas.length === 1) {
+            const c = candidatas[0];
+            await exigirSetoresLoteColaborador(db, usuario, [c]);
+            if (!origem?.contas.some((o: any) => o.id === c.id)) {
+              await autorizarContasAmbulatoriais(db, usuario, [c]);
+              const adicionaisAtuais = await snapshotsAdicionaisSadtBloqueados(db, [c], snapshotsAmbulatoriaisBloqueados, { manifesto: manifestoNovo, xmlHash: hashXmlSadt(xmlBuffer) });
+              if (adicionaisAtuais.revisoes.get(c.id) !== adicionais.find(a => a.id === c.id)?.revisao) conflitoSadt();
+            }
+            exigirEstadoAmbulatorial(c, "reimportar");
+            idsReivindicados.add(c.id); matchPorGuiaXml.set(numeroGuia, c);
+          }
+        }
+        if (adicionais.some(a => !idsReivindicados.has(a.id))) conflitoSadt("Composição adicional esperada não foi integralmente encontrada no XML.");
+        // Identificar guias do grupo de origem em Limpeza que NÃO vieram neste XML limpo
+        const idsEsperadosSet = new Set(input.contaIdsEsperadasLimpeza);
+        const guiasForaDoXml = elegiveisConvenio
+          .filter((c: any) => {
+            if (c.setorAtual !== "limpeza_prontuario") return false;
+            if (c.tipoAtendimento !== "ambulatorio_sadt") return false;
+            if (idsReivindicados.has(Number(c.id))) return false;
+            if (idsEsperadosSet.size > 0) {
+              return idsEsperadosSet.has(Number(c.id));
+            }
+            if (loteOrigemLimpo) {
+              const mesmoLote = String(c.numeroLote || "").trim() === loteOrigemLimpo;
+              const mesmoArquivo =
+                !input.arquivoXmlFinalIdOrigem ||
+                Number(c.arquivoXmlFinalId) === Number(input.arquivoXmlFinalIdOrigem);
+              return mesmoLote && mesmoArquivo;
+            }
+            return false;
+          })
+          .map((c: any) => ({
+            id: Number(c.id),
+            numeroGuia: c.numeroGuia || c.numeroContaHospital || c.numeroAtendimento || `#${c.id}`,
+            numeroAtendimento: c.numeroAtendimento || null,
+            nomePaciente: c.nomePaciente || "Beneficiário",
+            valor:
+              Number(c.valorFaturadoFinal) > 0
+                ? Number(c.valorFaturadoFinal)
+                : Number(c.valorFaturadoInicial) || 0,
+            numeroLoteAnterior: c.numeroLote || null,
+          }));
+
+        const dataRecepcao = new Date();
+        const dataRefBase =
+          dataExecucaoItemAmbulatorial(primeiroProcGeral.dataExecucao) || dataRecepcao;
+        const dataMetadadosGuia = (procs: typeof todosProcs) =>
+          procs
+            .map((p) => dataExecucaoItemAmbulatorial(p.dataExecucao))
+            .find((data): data is Date => data !== null) || dataRecepcao;
+
+        // Salva 1 único arquivo XML no cofre para todo o lote SADT limpo
+        const arquivoId = await criarArquivoXmlFabricaProtegido(db, {
+          xml: xmlBuffer,
+          nome: input.nomeArquivo || "lote_sadt_limpo.xml",
+          fabricaContaId: hospitalEstabId,
+          estabelecimentoId: hospitalEstabId,
+          convenioId: convenioIdFinal,
+          usuarioId: usuario.id,
+          dataReferencia: dataRefBase,
+        });
+
+        const contextoRegras = await carregarContextoRegrasConvenioAmbulatorial(db, {
+          hospitalEstabId,
+          convenioId: convenioIdFinal,
+          convenioNome: convenioNomeFinal,
+          exigirSenhaSadt: input.exigirSenhaSadt,
+        });
+
+        const lotePossuiGuiasComSenha = Array.from(mapaGuias.values()).some((procs) =>
+          procs.some((p) => Boolean(p.senha && String(p.senha).trim().length > 0))
+        );
+
+        const todosTissValues: any[] = [];
+        const todosCcItensValues: any[] = [];
+
+        interface GuiaLimpaProcessada {
+          numeroGuia: string;
+          nomePaciente: string;
+          carteiraBeneficiario: string | null;
+          senhaAutorizacao: string | null;
+          numeroGuiaOperadora: string | null;
+          dataAtendimentoStr: string;
+          competenciaStr: string;
+          valorTotalGuia: number;
+          qtdItensGuia: number;
+          contaConvenioResumoId: number;
+          validacao: Awaited<ReturnType<typeof validarGuiaAmbulatorial>>;
+        }
+
+        const guiasProcessadas: GuiaLimpaProcessada[] = [];
+        let valorTotalLote = 0;
+
+        for (const [numeroGuia, procsGuia] of mapaGuias.entries()) {
+          const p0 = procsGuia[0];
+          const contaExistente = matchPorGuiaXml.get(numeroGuia);
+          const nomePaciente =
+            (p0.pacienteNome && p0.pacienteNome.trim()) ||
+            (contaExistente?.nomePaciente && String(contaExistente.nomePaciente).trim()) ||
+            `Beneficiário Cart. ${p0.pacienteCarteirinha || numeroGuia}`;
+          const carteira = p0.pacienteCarteirinha ? String(p0.pacienteCarteirinha).trim() : null;
+          const senha =
+            (p0.senha ? String(p0.senha).trim() : null) ||
+            contaExistente?.senhaAutorizacao ||
+            null;
+          const guiaOperadora = p0.numeroGuiaOperadora
+            ? String(p0.numeroGuiaOperadora).trim()
+            : null;
+          const dataExecGuia = dataMetadadosGuia(procsGuia);
+          const dataAtendimentoStr = dataExecGuia.toISOString().slice(0, 10);
+          const competenciaStr = dataAtendimentoStr.slice(0, 7).replace("-", "/");
+
+          let valorTotalGuia = 0;
+          const itensPadronizadosGuia: any[] = [];
+
+          procsGuia.forEach((p, idx) => {
+            const qtd = Number(p.quantidade) || 1;
+            const vu = Number(p.valorUnitario) || 0;
+            const vt = Number(p.valorTotal) || qtd * vu;
+            valorTotalGuia += vt;
+
+            const tipoItemPadronizado = mapTipoDespesaParaTipoItemFabrica(p.tipoDespesa);
+            const codPrestador =
+              p.codigoPrestadorExecutante ||
+              p.codigoPrestadorOperadora ||
+              codigoPrestadorPadrao;
+
+            todosTissValues.push({
+              arquivoId,
+              convenioId: convenioIdFinal,
+              estabelecimentoId: hospitalEstabId,
+              numeroLote: numeroLoteFinal,
+              sequencialTransacao: p.sequencialTransacao ? String(p.sequencialTransacao) : null,
+              registroAns: p.registroANS || null,
+              numeroGuiaPrestador: numeroGuia,
+              numeroGuiaOperadora: guiaOperadora,
+              senha,
+              carteiraBeneficiario: carteira,
+              sequencialItem: idx + 1,
+              dataExecucao: dataExecucaoItemAmbulatorial(p.dataExecucao),
+              tipoItem: tipoItemPadronizado,
+              codigoDespesa: p.codigoDespesa || null,
+              codigoTabela: codigoTabelaSadt(p),
+              codigoItem: p.codigo || "00000000",
+              descricaoItem: p.descricao || "Item XML Ambulatorial",
+              quantidade: String(qtd),
+              valorUnitario: String(vu.toFixed(2)),
+              valorFaturado: String(vt.toFixed(2)),
+              nomeProf: p.nomeMedico || null,
+              conselhoProf: p.crmMedico || null,
+              numeroConselhoProf: p.crmMedico || null,
+              competencia: competenciaStr,
+              dataReferencia: dataExecGuia,
+              codigoPrestadorExecutante: codPrestador,
+            });
+
+            const itemCc = {
+              origem: "XML" as const,
+              numeroConta: numeroGuia,
+              numeroGuia,
+              numeroGuiaOperadora: guiaOperadora,
+              numeroLote: numeroLoteFinal,
+              senha,
+              convenio: convenioNomeFinal,
+              convenioId: convenioIdFinal,
+              estabelecimentoId: hospitalEstabId,
+              pacienteNome: nomePaciente,
+              carteiraBeneficiario: carteira,
+              dataInternacao: dataExecGuia,
+              dataAlta: dataExecGuia,
+              dataReferencia: dataExecGuia,
+              competencia: competenciaStr,
+              tipoItem: tipoItemPadronizado,
+              codigoItem: p.codigo || "00000000",
+              codigoItemTuss: p.codigo || "00000000",
+              codigoTabela: codigoTabelaSadt(p),
+              descricaoItem: p.descricao || "Item XML Ambulatorial",
+              quantidade: String(qtd),
+              valorUnitario: String(vu.toFixed(2)),
+              valorTotal: String(vt.toFixed(2)),
+              dataExecucao: dataExecucaoItemAmbulatorial(p.dataExecucao),
+              profissionalExecutante: p.nomeMedico || null,
+              codigoPrestadorExecutante: codPrestador,
+              setor: "AMBULATÓRIO",
+              arquivoId,
+              statusAnalise: "pendente" as const,
+            };
+            todosCcItensValues.push(itemCc);
+            itensPadronizadosGuia.push(itemCc);
+          });
+
+          valorTotalLote += valorTotalGuia;
+
+          const validacao = await validarGuiaAmbulatorial(db, contextoRegras, {
+            numeroGuia,
+            nomePaciente,
+            carteiraBeneficiario: carteira,
+            senhaAutorizacao: senha,
+            numeroGuiaOperadora: guiaOperadora,
+            procedimentos: procsGuia,
+            itensPadronizados: itensPadronizadosGuia,
+            lotePossuiGuiasComSenha,
+          });
+
+          if (
+            !Number.isSafeInteger(validacao.totalDivergencias) ||
+            validacao.totalDivergencias < 0 ||
+            (validacao.statusAuditoriaRegras === "conforme" &&
+              (validacao.totalDivergencias !== 0 || validacao.erros.length !== 0)) ||
+            (validacao.statusAuditoriaRegras === "divergente" &&
+              validacao.totalDivergencias === 0) ||
+            !["conforme", "divergente"].includes(validacao.statusAuditoriaRegras)
+          ) {
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Validação ambulatorial incompleta. Nenhuma guia foi atualizada.",
+            });
+          }
+
+          for (const item of itensPadronizadosGuia) {
+            item.statusAnalise = validacao.statusAuditoriaRegras;
+          }
+
+          const [resumoInsert] = await db.insert(contasConvenioResumo).values({
+            numeroConta: numeroGuia,
+            numeroLote: numeroLoteFinal,
+            estabelecimentoId: hospitalEstabId,
+            origem: "XML",
+            arquivoHospitalId: arquivoId,
+            convenio: convenioNomeFinal,
+            convenioId: convenioIdFinal,
+            pacienteNome: nomePaciente,
+            carteiraBeneficiario: carteira,
+            dataInternacao: dataExecGuia,
+            dataAlta: dataExecGuia,
+            competencia: competenciaStr,
+            totalItens: procsGuia.length,
+            valorTotal: String(valorTotalGuia.toFixed(2)),
+            statusAnalise: validacao.statusAuditoriaRegras,
+            totalDivergencias: validacao.totalDivergencias,
+            totalAlertas: validacao.erros.filter((e) => e.severidade !== "critico").length,
+            scoreRisco: validacao.scoreRisco,
+            divergenciasGerais:
+              validacao.divergenciasPadrao.length > 0 ? validacao.divergenciasPadrao : null,
+            buscadoPor: usuario.id,
+          });
+
+          guiasProcessadas.push({
+            numeroGuia,
+            nomePaciente,
+            carteiraBeneficiario: carteira,
+            senhaAutorizacao: senha,
+            numeroGuiaOperadora: guiaOperadora,
+            dataAtendimentoStr,
+            competenciaStr,
+            valorTotalGuia,
+            qtdItensGuia: procsGuia.length,
+            contaConvenioResumoId: Number((resumoInsert as any).insertId),
+            validacao,
+          });
+        }
+
+        const BATCH_SIZE = 200;
+        for (let i = 0; i < todosTissValues.length; i += BATCH_SIZE) {
+          await db.insert(faturamentoTiss).values(todosTissValues.slice(i, i + BATCH_SIZE) as any);
+        }
+        for (let i = 0; i < todosCcItensValues.length; i += BATCH_SIZE) {
+          await db
+            .insert(contasConvenioItens)
+            .values(todosCcItensValues.slice(i, i + BATCH_SIZE) as any);
+        }
+
+        for (const g of guiasProcessadas) {
+          await popularDeXmlTissArquivoRestrito(
+            {
+              estabelecimentoId: hospitalEstabId,
+              convenioId: convenioIdFinal,
+              arquivoId,
+              numeroGuia: g.numeroGuia,
+              numeroLote: numeroLoteFinal,
+              competencia: g.competenciaStr,
+              pacienteNome: g.nomePaciente,
+              setor: "AMBULATÓRIO",
+            },
+            db
+          );
+        }
+
+        await confirmarArquivoXmlFabrica(
+          db,
+          arquivoId,
+          hospitalEstabId,
+          convenioIdFinal,
+          todosTissValues.length
+        );
+
+        const now = new Date();
+        const nowStr = toMysqlDateTime(now);
+        const usuarioNome = ctx.user.name || ctx.user.email || `Usuário #${usuario.id}`;
+
+        let qtdConciliadasLimpeza = 0;
+        let qtdPuxadasSetorAnterior = 0;
+        let qtdNovasCriadas = 0;
+        const contaIdsDoLoteLimpo: number[] = [];
+
+        for (const g of guiasProcessadas) {
+          const existente = matchPorGuiaXml.get(g.numeroGuia);
+          const isDivergente = g.validacao.statusAuditoriaRegras === "divergente";
+          const statusSetorAlvo = isDivergente ? "em_andamento" : "concluido";
+          let contaId: number;
+          let setorAnteriorRegistro = "limpeza_prontuario";
+
+          if (existente && existente.id) {
+            contaId = Number(existente.id);
+            setorAnteriorRegistro = existente.setorAtual;
+            if (existente.setorAtual === "limpeza_prontuario") {
+              qtdConciliadasLimpeza += 1;
+            } else {
+              qtdPuxadasSetorAnterior += 1;
+            }
+
+            const updates: Record<string, any> = {
+              convenioId: convenioIdFinal,
+              convenioNome: convenioNomeFinal,
+              tipoAtendimento: "ambulatorio_sadt",
+              numeroGuia: g.numeroGuia,
+              numeroLote: numeroLoteFinal,
+              senhaAutorizacao: g.senhaAutorizacao,
+              nomePaciente: g.nomePaciente,
+              setorAtual: "limpeza_prontuario",
+              statusSetor: statusSetorAlvo,
+              entradaSetorAtualEm:
+                existente.setorAtual !== "limpeza_prontuario"
+                  ? now
+                  : existente.entradaSetorAtualEm || now,
+              responsavelAtualId: usuario.id,
+              responsavelAtualNome: usuarioNome,
+              limpezaPorId: usuario.id,
+              limpezaPorNome: usuarioNome,
+              faturistaId: existente.faturistaId || usuario.id,
+              faturistaNome: existente.faturistaNome || usuarioNome,
+              valorFaturadoInicial:
+                Number(existente.valorFaturadoInicial) > 0
+                  ? String(existente.valorFaturadoInicial)
+                  : String(g.valorTotalGuia.toFixed(2)),
+              valorFaturadoFinal: String(g.valorTotalGuia.toFixed(2)),
+              totalItensXml: g.qtdItensGuia,
+              arquivoXmlFaturamentoId: existente.arquivoXmlFaturamentoId || arquivoId,
+              arquivoXmlFinalId: arquivoId,
+              contaConvenioResumoId: g.contaConvenioResumoId,
+              statusAuditoriaRegras: g.validacao.statusAuditoriaRegras,
+              totalDivergenciasRegras: g.validacao.totalDivergencias,
+              scoreRiscoAuditoria: g.validacao.scoreRisco,
+              ultimoMotivoRetorno: g.validacao.resumoMotivoRetorno,
+            };
+
+            await atualizarContaSadtCas(db, existente, updates);
+
+            await db
+              .update(fabricaErrosConta)
+              .set({ corrigido: "sim", dataCorrecao: nowStr })
+              .where(
+                and(
+                  eq(fabricaErrosConta.fabricaContaId, contaId),
+                  eq(fabricaErrosConta.hospitalEstabelecimentoId, hospitalEstabId),
+                  eq(fabricaErrosConta.corrigido, "nao")
+                )
+              );
+          } else {
+            qtdNovasCriadas += 1;
+            const [insConta] = await db.insert(fabricaContas).values({
+              hospitalEstabelecimentoId: hospitalEstabId,
+              convenioId: convenioIdFinal,
+              convenioNome: convenioNomeFinal,
+              numeroAtendimento: g.numeroGuia,
+              numeroContaHospital: g.numeroGuia,
+              numeroGuia: g.numeroGuia,
+              numeroLote: numeroLoteFinal,
+              senhaAutorizacao: g.senhaAutorizacao,
+              nomePaciente: g.nomePaciente,
+              tipoAtendimento: "ambulatorio_sadt",
+              dataEntrada: g.dataAtendimentoStr,
+              dataAlta: g.dataAtendimentoStr,
+              dataRecebimentoSafatle: nowStr,
+              setorAtual: "limpeza_prontuario",
+              statusSetor: statusSetorAlvo,
+              recepcionadoPorId: usuario.id,
+              recepcionadoPorNome: usuarioNome,
+              responsavelAtualId: usuario.id,
+              responsavelAtualNome: usuarioNome,
+              faturistaId: usuario.id,
+              faturistaNome: usuarioNome,
+              limpezaPorId: usuario.id,
+              limpezaPorNome: usuarioNome,
+              valorFaturadoInicial: String(g.valorTotalGuia.toFixed(2)),
+              valorFaturadoFinal: String(g.valorTotalGuia.toFixed(2)),
+              totalItensXml: g.qtdItensGuia,
+              arquivoXmlFaturamentoId: arquivoId,
+              arquivoXmlFinalId: arquivoId,
+              contaConvenioResumoId: g.contaConvenioResumoId,
+              statusAuditoriaRegras: g.validacao.statusAuditoriaRegras,
+              totalDivergenciasRegras: g.validacao.totalDivergencias,
+              scoreRiscoAuditoria: g.validacao.scoreRisco,
+              observacoes: `Incluída pelo XML Limpo do Lote SADT #${numeroLoteFinal} (${input.nomeArquivo})`,
+              ultimoMotivoRetorno: g.validacao.resumoMotivoRetorno,
+            });
+            contaId = Number((insConta as any).insertId);
+          }
+
+          contaIdsDoLoteLimpo.push(contaId);
+
+          if (g.validacao.erros.length > 0) {
+            const errosValues = g.validacao.erros.map((erro) => ({
+              fabricaContaId: contaId,
+              hospitalEstabelecimentoId: hospitalEstabId,
+              convenioId: convenioIdFinal,
+              faturistaId: existente?.faturistaId || usuario.id,
+              faturistaNome: existente?.faturistaNome || usuarioNome,
+              auditorId: usuario.id,
+              auditorNome: "Motor de Regras Ambulatorial (Limpeza)",
+              setorOrigemErro: "limpeza_prontuario" as const,
+              tipoErro: erro.tipoErro,
+              codigoItem: erro.codigoItem,
+              descricaoErro: erro.descricaoErro,
+              impactoFinanceiro: String((erro.impactoFinanceiro || 0).toFixed(2)),
+              corrigido: "nao" as const,
+            }));
+            await db.insert(fabricaErrosConta).values(errosValues);
+          }
+
+          await db.insert(fabricaHistoricoFluxo).values({
+            fabricaContaId: contaId,
+            hospitalEstabelecimentoId: hospitalEstabId,
+            setorOrigem: setorAnteriorRegistro as any,
+            setorDestino: "limpeza_prontuario",
+            acao: "xml_importado",
+            usuarioId: usuario.id,
+            usuarioNome,
+            dataEntradaSetor: nowStr,
+            dataSaidaSetor: nowStr,
+            duracaoSegundos: 0,
+            valorMovimentado: String(g.valorTotalGuia.toFixed(2)),
+            observacao: `XML Limpo do Lote SADT #${numeroLoteFinal} conciliado na Limpeza (arquivo #${arquivoId}, ${g.qtdItensGuia} itens, R$ ${g.valorTotalGuia.toFixed(2)}).`,
+          });
+        }
+
+        const lotePersistido = await carregarIntegridadeSadt(db, { hospitalEstabelecimentoId: hospitalEstabId, convenioId: convenioIdFinal, numeroLote: numeroLoteFinal, arquivoXmlFinalId: arquivoId }, { exigirEvidencia: false });
+        await gravarEvidenciaSadt(db, lotePersistido);
+        for (const retirada of guiasForaDoXml) {
+          const conta = origem!.contas.find((c: any) => c.id === retirada.id);
+          const snap = origem!.snapshots.find((s: any) => s.id === conta.contaConvenioResumoId);
+          const detalhes = { ...detalhesSnapshotSadt(snap), sadtRetirada: await criarProvaRetiradaSadt(db, conta, snap, origem!, lotePersistido) };
+          await atualizarMetadadosRetiradaSadtCas(db, snap, detalhes);
+        }
+        const vigente = await carregarIntegridadeSadt(db, { hospitalEstabelecimentoId: hospitalEstabId, convenioId: convenioIdFinal, numeroLote: numeroLoteFinal, arquivoXmlFinalId: arquivoId });
+        const retiradasComRevisao = [];
+        for (const retirada of guiasForaDoXml) {
+          const conta = origem!.contas.find((c: any) => c.id === retirada.id);
+          const [snap] = await db.select().from(contasConvenioResumo).where(eq(contasConvenioResumo.id, conta.contaConvenioResumoId)).for("update");
+          retiradasComRevisao.push({ ...retirada, revisaoEsperada: revisaoContaSadt(conta, snap) });
+        }
+        const guiasConformes = guiasProcessadas.filter(
+          (g) => g.validacao.statusAuditoriaRegras === "conforme"
+        );
+        const guiasDivergentes = guiasProcessadas.filter(
+          (g) => g.validacao.statusAuditoriaRegras === "divergente"
+        );
+
+        return {
+          sucesso: true,
+          arquivoId,
+          hospitalEstabelecimentoId: hospitalEstabId,
+          convenioId: convenioIdFinal,
+          convenioNome: convenioNomeFinal,
+          numeroLote: numeroLoteFinal,
+          totalGuiasXml: guiasProcessadas.length,
+          qtdConciliadasLimpeza,
+          qtdPuxadasSetorAnterior,
+          qtdNovasCriadas,
+          guiasConformes: guiasConformes.length,
+          guiasDivergentes: guiasDivergentes.length,
+          totalItensLote: todosTissValues.length,
+          valorTotalLote: Number(valorTotalLote.toFixed(2)),
+          contaIdsDoLoteLimpo,
+          guiasForaDoXml: retiradasComRevisao,
+          revisaoEsperada: vigente.revisao,
+          revisaoOrigemEsperada: origem?.revisao || null,
+          guiasComDivergenciaResumo: guiasDivergentes.slice(0, 30).map((g) => ({
+            numeroGuia: g.numeroGuia,
+            nomePaciente: g.nomePaciente,
+            valorTotal: g.valorTotalGuia,
+            totalDivergencias: g.validacao.totalDivergencias,
+            resumoErro: g.validacao.resumoMotivoRetorno,
+          })),
+          mensagem:
+            guiasForaDoXml.length > 0
+              ? `XML Limpo do Lote SADT #${numeroLoteFinal} conciliado (${guiasProcessadas.length} guias no arquivo, R$ ${valorTotalLote.toFixed(2)})! Atenção: ${guiasForaDoXml.length} guia(s) que estavam na Limpeza não constam neste XML — escolha abaixo como tratá-las.`
+              : `XML Limpo do Lote SADT #${numeroLoteFinal} conciliado com sucesso (${guiasProcessadas.length} guias, R$ ${valorTotalLote.toFixed(2)}) — confirme manualmente somente após envio assistido e revisão elegível!`,
+        };
+      });
+    }),
+
+  tratarGuiasRetiradasLoteSadt: fabricaProcedure
+    .input(
+      z.object({
+        contaIds: z.array(z.number().int().positive()).min(1),
+        arquivoConciliadoId: z.number().int().positive(),
+        revisaoOrigemEsperada: z.string().regex(/^[a-f0-9]{64}$/),
+        revisoesEsperadas: z.array(z.object({ id: z.number().int().positive(), revisao: z.string().regex(/^[a-f0-9]{64}$/) })).min(1),
+        acao: z.enum(["manter_limpeza_sem_lote", "devolver_faturamento"]),
+        tipoErro: z
+          .enum([
+            "regra_gabarito",
+            "item_faltante",
+            "quantidade_divergente",
+            "preco_divergente",
+            "falha_prontuario",
+            "dados_cadastrais",
+            "autorizacao_senha",
+            "outro",
+          ])
+          .default("autorizacao_senha"),
+        motivo: z.string().trim().max(2000).optional().nullable(),
+      })
+    )
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await exigirAcessoFabrica(usuario);
+      const dbOuter = await obterDbFabrica();
+      return dbOuter.transaction(async (db: any) => {
+        const contaIds = [...new Set(input.contaIds)];
+        const contas = await selecionarContasAmbulatoriaisBloqueadas(
+          db,
+          inArray(fabricaContas.id, contaIds)
+        );
+        if (contaIds.length !== input.contaIds.length) conflitoSadt("IDs de retirada duplicados.");
+        if (contas.length !== contaIds.length) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Uma ou mais guias selecionadas não foram encontradas.",
+          });
+        }
+
+        const hospIds = [...new Set(contas.map((c: any) => Number(c.hospitalEstabelecimentoId)))];
+        for (const hId of hospIds) {
+          await exigirHospitalProprietario(usuario, hId, "editar", db);
+        }
+        await exigirSetorColaborador(db, usuario, ["limpeza_prontuario", "recursos"], hospIds);
+
+        for (const c of contas) {
+          if (c.tipoAtendimento !== "ambulatorio_sadt" || c.setorAtual !== "limpeza_prontuario") {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Apenas guias SADT que estão no Setor de Limpeza podem receber este tratamento.",
+            });
+          }
+        }
+
+        await autorizarContasAmbulatoriais(db, usuario, contas);
+        if (!mesmoConjuntoSadt(contaIds, input.revisoesEsperadas.map(r => r.id))) conflitoSadt();
+        for (const c of contas) await exigirRetiradaSadt(db, c, input.arquivoConciliadoId, input.revisaoOrigemEsperada, input.revisoesEsperadas.find(r => r.id === c.id)!.revisao);
+        const now = new Date();
+        const nowStr = toMysqlDateTime(now);
+        const usuarioNome = ctx.user.name || ctx.user.email || `Usuário #${usuario.id}`;
+        const motivoFinal =
+          input.motivo?.trim() ||
+          (input.acao === "devolver_faturamento"
+            ? "Guia retirada do arquivo XML final do Lote SADT durante a limpeza — verificar pendência/autorização."
+            : "Guia desvinculada do lote enviado e mantida na fila de Limpeza para próxima remessa SADT.");
+
+        for (const conta of contas) {
+          const loteAntigo = conta.numeroLote ? `#${conta.numeroLote}` : "anterior";
+          const valorMov =
+            Number(conta.valorFaturadoFinal) > 0
+              ? String(conta.valorFaturadoFinal)
+              : String(conta.valorFaturadoInicial || "0.00");
+
+          let historicoResult: any;
+          if (input.acao === "manter_limpeza_sem_lote") {
+            await atualizarContaSadtCas(db, conta, {
+                numeroLote: null,
+                arquivoXmlFinalId: null,
+                statusSetor: "fila",
+                limpezaPorId: usuario.id,
+                limpezaPorNome: usuarioNome,
+                observacoes: `${conta.observacoes ? `${conta.observacoes} | ` : ""}Retirada do Lote SADT ${loteAntigo} na limpeza (${motivoFinal})`,
+              });
+
+            historicoResult = await db.insert(fabricaHistoricoFluxo).values({
+              fabricaContaId: conta.id,
+              hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId,
+              setorOrigem: "limpeza_prontuario",
+              setorDestino: "limpeza_prontuario",
+              acao: "assumido",
+              usuarioId: usuario.id,
+              usuarioNome,
+              dataEntradaSetor: nowStr,
+              dataSaidaSetor: nowStr,
+              duracaoSegundos: 0,
+              valorMovimentado: valorMov,
+              observacao: `Guia SADT retirada do Lote ${loteAntigo} e mantida em Limpeza aguardando próximo lote: ${motivoFinal}`,
+            });
+          } else {
+            await atualizarContaSadtCas(db, conta, {
+                numeroLote: null,
+                arquivoXmlFinalId: null,
+                setorAtual: "faturamento",
+                statusSetor: "devolvido_erro",
+                entradaSetorAtualEm: now,
+                responsavelAtualId: conta.faturistaId || null,
+                responsavelAtualNome: conta.faturistaNome || null,
+                limpezaPorId: usuario.id,
+                limpezaPorNome: usuarioNome,
+                qtdRetrabalhos: (Number(conta.qtdRetrabalhos) || 0) + 1,
+                ultimoMotivoRetorno: motivoFinal,
+              });
+
+            await db.insert(fabricaErrosConta).values({
+              fabricaContaId: conta.id,
+              hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId,
+              convenioId: conta.convenioId,
+              faturistaId: conta.faturistaId,
+              faturistaNome: conta.faturistaNome || "Não atribuído",
+              auditorId: usuario.id,
+              auditorNome: usuarioNome,
+              setorOrigemErro: "limpeza_prontuario",
+              tipoErro: input.tipoErro,
+              codigoItem: null,
+              descricaoErro: motivoFinal,
+              impactoFinanceiro: "0.00",
+              corrigido: "nao",
+            });
+
+            historicoResult = await db.insert(fabricaHistoricoFluxo).values({
+              fabricaContaId: conta.id,
+              hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId,
+              setorOrigem: "limpeza_prontuario",
+              setorDestino: "faturamento",
+              acao: "devolvido_erro",
+              usuarioId: usuario.id,
+              usuarioNome,
+              dataEntradaSetor: nowStr,
+              dataSaidaSetor: nowStr,
+              duracaoSegundos: 0,
+              valorMovimentado: valorMov,
+              observacao: `Guia SADT fora do XML limpo do Lote ${loteAntigo} — devolvida ao Faturamento: ${motivoFinal}`,
+            });
+          }
+          affectedSadt(historicoResult);
+          const historicoId = Number((Array.isArray(historicoResult) ? historicoResult[0] : historicoResult)?.insertId);
+          if (!Number.isSafeInteger(historicoId) || historicoId <= 0) conflitoSadt("Histórico da retirada SADT não confirmado.");
+          await gravarTratamentoRetiradaSadt(db, conta, input.acao, usuario.id, now, historicoId);
+        }
+
+        return {
+          sucesso: true,
+          totalProcessadas: contas.length,
+          contaIdsProcessadas: contaIds,
+          acao: input.acao,
+          mensagem:
+            input.acao === "manter_limpeza_sem_lote"
+              ? `${contas.length} guia(s) desvinculada(s) do lote e mantida(s) na fila de Limpeza para próxima remessa.`
+              : `${contas.length} guia(s) devolvida(s) ao Setor de Faturamento para correção.`,
+        };
+      });
+    }),
+
+  revisoesGuiasAdicionaisSadt: fabricaProcedure.input(z.object({ hospitalEstabelecimentoId: z.number().int().positive(), convenioId: z.number().int().positive(), contaIds: z.array(z.number().int().positive()).min(1) })).query(async ({ input, ctx }) => {
+    const usuario = usuarioFabrica(ctx);
+    await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+    const dbOuter = await obterDbFabrica();
+    return dbOuter.transaction(async (db: any) => {
+      const contas = await selecionarContasAmbulatoriaisBloqueadas(db, inArray(fabricaContas.id, input.contaIds));
+      if (!mesmoConjuntoSadt(input.contaIds, contas.map((c: any) => Number(c.id))) || contas.some((c: any) => c.tipoAtendimento !== "ambulatorio_sadt" || Number(c.hospitalEstabelecimentoId) !== input.hospitalEstabelecimentoId || Number(c.convenioId) !== input.convenioId)) conflitoSadt("IDs adicionais não correspondem a SADT autorizado deste hospital/convênio.");
+      await autorizarContasAmbulatoriais(db, usuario, contas);
+      const adicionaisAtuais = await snapshotsAdicionaisSadtBloqueados(db, contas, snapshotsAmbulatoriaisBloqueados);
+      for (const c of contas) exigirEstadoAmbulatorial(c, "reimportar");
+      return contas.map((c: any) => ({ id: Number(c.id), revisao: adicionaisAtuais.revisoes.get(c.id)! }));
+    });
+  }),
+
+  // Revisão lida do produto, nunca de IDs/fingerprints inventados pelo cliente.
+  revisaoLoteSadt: fabricaProcedure.input(z.object({ hospitalEstabelecimentoId: z.number().int().positive(), convenioId: z.number().int().positive(), numeroLote: z.string().trim().min(1), arquivoXmlFinalId: z.number().int().positive() })).query(async ({ input, ctx }) => {
+    const usuario = usuarioFabrica(ctx);
+    await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+    const dbOuter = await obterDbFabrica();
+    return dbOuter.transaction(async (db: any) => {
+      await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, input.hospitalEstabelecimentoId, "editar", db);
+      const lote = await carregarIntegridadeSadt(db, input, { exigirEvidencia: false });
+      await autorizarContasAmbulatoriais(db, usuario, lote.contas);
+      return { revisaoEsperada: lote.revisao, contaIds: lote.contas.map((c: any) => Number(c.id)) };
+    });
+  }),
+
+  enviarLoteSadtConvenio: fabricaProcedure.input(z.object({
+    hospitalEstabelecimentoId: z.number().int().positive(), convenioId: z.number().int().positive(),
+    numeroLote: z.string().trim().min(1), arquivoXmlFinalId: z.number().int().positive(),
+    contaIds: z.array(z.number().int().positive()).min(1), revisaoEsperada: z.string().regex(/^[a-f0-9]{64}$/),
+    metodoEnvioConvenio: z.enum(["manual", "rpa_portal", "webservice_tiss"]).default("manual"),
+    protocoloEnvio: z.string().max(120).optional().nullable(), confirmarEnvioManual: z.boolean().default(false),
+    permitirComDivergenciaRegra: z.boolean().default(false), justificativaDivergencia: z.string().max(2000).optional().nullable(),
+  })).mutation(async ({ input, ctx }) => {
+    // Este endpoint NÃO transmite. O único adapter existente é assistido (RPA portal).
+    if (input.metodoEnvioConvenio !== "manual") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Método não implementado neste endpoint. Use o modo assistido existente no portal e, após envio externo, confirme manualmente com protocolo. Não há autodispatch/SOAP." });
+    const protocolo = input.protocoloEnvio?.trim();
+    if (!input.confirmarEnvioManual || !protocolo || protocolo.length < 4 || /^PROT-SADT-/i.test(protocolo) || /[\u0000-\u001f]/.test(protocolo)) throw new TRPCError({ code: "BAD_REQUEST", message: "Confirme explicitamente que o arquivo foi enviado externamente e informe o protocolo fornecido pelo convênio; o sistema não gera protocolo." });
+    const usuario = usuarioFabrica(ctx);
+    await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+    const dbOuter = await obterDbFabrica();
+    return dbOuter.transaction(async (db: any) => {
+      await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, input.hospitalEstabelecimentoId, "editar", db);
+      const lote = await carregarIntegridadeSadt(db, input);
+      await autorizarContasAmbulatoriais(db, usuario, lote.contas);
+      if (!mesmoConjuntoSadt(input.contaIds, lote.contas.map((c: any) => Number(c.id))) || input.revisaoEsperada !== lote.revisao) conflitoSadt();
+      // Justificativa no envio não altera apenas a conta: sem homologação coerente, falha sem DML.
+      await carregarIntegridadeSadt(db, input, { exigirElegivel: true });
+      const now = new Date(); const nowStr = toMysqlDateTime(now);
+      const usuarioNome = ctx.user.name || `Usuário #${usuario.id}`;
+      let valorTotalEnviado = 0;
+      for (const conta of lote.contas) {
+        const valor = Number(conta.valorFaturadoFinal || conta.valorFaturadoInicial || 0); valorTotalEnviado += valor;
+        await atualizarContaSadtCas(db, conta, { setorAtual: "enviado_convenio", statusSetor: "concluido", entradaSetorAtualEm: now, limpezaPorId: usuario.id, limpezaPorNome: usuarioNome, protocoloEnvioConvenio: protocolo, metodoEnvioConvenio: "manual", dataEnvioConvenio: nowStr });
+        affectedSadt(await db.insert(fabricaHistoricoFluxo).values({ fabricaContaId: conta.id, hospitalEstabelecimentoId: input.hospitalEstabelecimentoId, setorOrigem: "limpeza_prontuario", setorDestino: "enviado_convenio", acao: "enviado_convenio", usuarioId: usuario.id, usuarioNome, dataEntradaSetor: nowStr, dataSaidaSetor: nowStr, duracaoSegundos: 0, valorMovimentado: valor.toFixed(2), observacao: `Confirmação declarada pelo operador após envio manual assistido; arquivo #${lote.arquivo.id}, revisão ${lote.revisao}, protocolo externo informado: ${protocolo}. Este endpoint não transmitiu XML.` }));
+      }
+      const publicadas = await selecionarContasAmbulatoriaisBloqueadas(db, inArray(fabricaContas.id, input.contaIds));
+      if (!mesmoConjuntoSadt(input.contaIds, publicadas.map((c: any) => Number(c.id))) || publicadas.some((c: any) => c.setorAtual !== "enviado_convenio" || c.statusSetor !== "concluido" || c.protocoloEnvioConvenio !== protocolo)) conflitoSadt("Readback das guias SADT não confirmou publicação manual; operação desfeita.");
+      return { sucesso: true, numeroLote: input.numeroLote, protocoloEnvio: protocolo, totalGuiasEnviadas: lote.contas.length, valorTotalEnviado: Number(valorTotalEnviado.toFixed(2)), mensagem: `Confirmação manual registrada para ${lote.contas.length} guias. Não houve transmissão por este endpoint.` };
+    });
+  }),
 
 });

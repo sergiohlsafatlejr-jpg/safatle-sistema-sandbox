@@ -4,9 +4,15 @@ import EsteiraAmbulatorialPanel from "@/components/EsteiraAmbulatorialPanel";
 import { useAuth } from "@/_core/hooks/useAuth";
 
 import { FabricaBuscaBancoState } from "@/lib/fabricaBuscaBancoState";
+import { FabricaVinculoBancoState } from "@/lib/fabricaVinculoBancoState";
 import { identidadeBuscaRecepcao, podeImportarItensBuscaRecepcao } from "@/lib/fabricaRecepcaoManual";
 
 import FabricaPainelTvModal from "@/components/faturamento/FabricaPainelTvModal";
+import FabricaReuniaoMatinalPanel from "@/components/faturamento/FabricaReuniaoMatinalPanel";
+import PainelLotesSadtLimpeza, {
+  type AcaoLinhaSadtLimpeza,
+  type FiltroLoteSadtLimpezaAtivo,
+} from "@/components/faturamento/PainelLotesSadtLimpeza";
 
 import {
   criarEscopoPainelTv,
@@ -22,7 +28,7 @@ import {
   PRAZO_FATURAMENTO_SAFATLE_HORAS,
   PRAZO_VENCIMENTO_GUIA_DIAS,
 } from "@/lib/fabricaPrazosAlertas";
-import { Database, Tv, Zap } from "lucide-react";
+import { Database, Layers, Tv, Zap } from "lucide-react";
 import { podeAcessarSetorVisivelFabrica, resolverAcessoFabrica, resolverAbaFabrica, resolverSelecaoSetorFabrica } from "@/lib/fabricaSetoresVisiveis";
 import type { SetorConsultaFabrica } from "@shared/fabricaSetores";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -236,7 +242,29 @@ export default function FabricaFaturamento() {
   const [previewBuscaBanco, setPreviewBuscaBanco] = useState<any | null>(null);
   const identidadePreviewBanco = useRef<string | null>(null);
   const buscaBancoState = useRef(new FabricaBuscaBancoState());
-  const tentativasSyncBanco = useRef(new Map<number, { version: string; key: string }>());
+  const tentativasSyncBanco = useRef(new Map<number, { version: string; key: string; contaAlvo?: string }>());
+  const [modalVincularContaBancoOpen, setModalVincularContaBancoOpen] = useState(false);
+  const [contaAlvoVinculoBanco, setContaAlvoVinculoBanco] = useState<any | null>(null);
+  const [numeroContaVinculoInput, setNumeroContaVinculoInput] = useState("");
+  const [previewVinculoBanco, setPreviewVinculoBanco] = useState<any | null>(null);
+  const [erroVinculoBanco, setErroVinculoBanco] = useState<string | null>(null);
+  const vinculoBancoState = useRef(new FabricaVinculoBancoState());
+  const [consultaVinculoPendente, setConsultaVinculoPendente] = useState(false);
+  const [syncVinculoPendente, setSyncVinculoPendente] = useState(false);
+  const invalidarOperacaoVinculoBanco = () => {
+    vinculoBancoState.current.invalidate();
+    setConsultaVinculoPendente(false);
+    setSyncVinculoPendente(false);
+    setPreviewVinculoBanco(null);
+    setErroVinculoBanco(null);
+  };
+  const fecharModalVincularContaBanco = () => {
+    vinculoBancoState.current.close();
+    invalidarOperacaoVinculoBanco();
+    setModalVincularContaBancoOpen(false);
+    setContaAlvoVinculoBanco(null);
+    setNumeroContaVinculoInput("");
+  };
   const [recTipoAtendimento, setRecTipoAtendimento] = useState<
     "internacao" | "pronto_socorro" | "ambulatorio_sadt" | "hospital_dia" | "cirurgico"
   >("internacao");
@@ -328,6 +356,10 @@ export default function FabricaFaturamento() {
     "rpa_portal"
   );
   const [protocoloEnvio, setProtocoloEnvio] = useState<string>("");
+  const [filtroLoteSadtLimpeza, setFiltroLoteSadtLimpeza] =
+    useState<FiltroLoteSadtLimpezaAtivo | null>(null);
+  const [acaoLinhaSadtLimpeza, setAcaoLinhaSadtLimpeza] =
+    useState<AcaoLinhaSadtLimpeza | null>(null);
 
   // Filtros e Estado dos Relatórios SAFATLE
   const [competenciaRelatorio, setCompetenciaRelatorio] = useState<string>(
@@ -377,6 +409,10 @@ export default function FabricaFaturamento() {
     setSelecionadas([]);
   }, [setorSelecionado, perfilValido]);
 
+  useEffect(() => {
+    setFiltroLoteSadtLimpeza(null);
+  }, [setorSelecionado, hospitalFiltro, convenioFiltro]);
+
   // Sugestões de autocompletar pacientes recorrentes na Recepção
   const { data: sugestoesPacientes } = trpc.fabricaFaturamento.buscarPacientesSugestao.useQuery(
     {
@@ -414,11 +450,34 @@ export default function FabricaFaturamento() {
     search: buscaTexto || undefined,
     page: 1,
     pageSize: LIMITE_AMOSTRA_SETOR,
+    ...(setorSelecionado === "limpeza_prontuario" && filtroLoteSadtLimpeza
+      ? {
+          tipoAtendimento: "ambulatorio_sadt" as const,
+          hospitalEstabelecimentoId: filtroLoteSadtLimpeza.hospitalEstabelecimentoId,
+          convenioId: filtroLoteSadtLimpeza.convenioId ?? undefined,
+          numeroLote: filtroLoteSadtLimpeza.numeroLote ?? undefined,
+          apenasSemLote: !filtroLoteSadtLimpeza.possuiLoteDefinido ? true : undefined,
+          arquivoXmlFinalId: filtroLoteSadtLimpeza.arquivoXmlFinalId ?? undefined,
+          apenasSemArquivoXmlFinal: !filtroLoteSadtLimpeza.arquivoXmlFinalId
+            ? true
+            : undefined,
+        }
+      : {}),
   }, { ...permissaoConsultaContas, placeholderData: () => undefined });
   const listagemAtual = dadosConsultaPainelTv(listagemConsulta, podeListarContas);
   const listagemData = listagemAtual.data;
   const loadingContas = listagemAtual.estado === "carregando";
   const refetchContas = listagemConsulta.refetch;
+
+  useEffect(() => {
+    fecharModalVincularContaBanco();
+  }, [hospitalFiltro, setorSelecionado, perfilValido]);
+  useEffect(() => {
+    if (!contaAlvoVinculoBanco) return;
+    const atual = listagemData?.contas?.find((c: any) => c.id === contaAlvoVinculoBanco.id);
+    if (atual && !vinculoBancoState.current.matches(atual)) fecharModalVincularContaBanco();
+  }, [listagemData, contaAlvoVinculoBanco]);
+  useEffect(() => () => vinculoBancoState.current.close(), []);
 
   // TV e relatórios compartilham hospital/competência. A esteira operacional
   // continua com filtros independentes; nenhum deles é um fallback para a TV.
@@ -496,40 +555,111 @@ export default function FabricaFaturamento() {
     },
   });
 
+  const buscarContaVinculoMutation =
+    trpc.fabricaFaturamento.buscarContaNoBancoHospital.useMutation();
+
   const buscarContaBancoRecepcaoMutation =
     trpc.fabricaFaturamento.buscarContaNoBancoHospital.useMutation();
 
-  const sincronizarContaBancoEsteiraMutation =
-    trpc.fabricaFaturamento.sincronizarContaDoBancoNaEsteira.useMutation({
-      onSuccess: (res) => {
-        tentativasSyncBanco.current.delete(res.fabricaContaId);
-        if ("reconciliacaoRestrita" in res && res.reconciliacaoRestrita) {
-          toast.success(res.mensagem);
-        } else if ("possuiItensBaixados" in res && res.possuiItensBaixados) {
-          toast.success(res.mensagem);
-        } else {
-          toast.warning(res.mensagem);
-        }
-        recarregarTudo();
-      },
-      onError: (err) => toast.error(err.message),
-    });
+  const consultarPorAtendimentoNoVinculo = (conta: any) => {
+    const numAtend = String(conta?.numeroAtendimento || "").trim();
+    if (!numAtend) return;
+    invalidarOperacaoVinculoBanco();
+    const ticket = vinculoBancoState.current.begin(conta);
+    if (!ticket) return;
+    setConsultaVinculoPendente(true);
+    buscarContaVinculoMutation.mutate(
+      { hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId, numeroConta: numAtend },
+      {
+        onSuccess: (res) => {
+          if (!vinculoBancoState.current.consume(ticket)) return;
+          setConsultaVinculoPendente(false);
+          if (!res.encontrada || !res.cabecalho) {
+            setErroVinculoBanco(res.mensagem || "Atendimento não localizado no banco do hospital.");
+            return;
+          }
+          setPreviewVinculoBanco(res);
+          if (!res.somenteAtendimento && res.cabecalho.numeroContaHospital) {
+            setNumeroContaVinculoInput(res.cabecalho.numeroContaHospital);
+          } else {
+            setErroVinculoBanco(
+              `O atendimento #${numAtend} ainda não possui Nº da Conta gerado no sistema do hospital. Fature no ERP do hospital ou digite o Nº da Conta manualmente abaixo.`
+            );
+          }
+        },
+        onError: (err) => {
+          if (!vinculoBancoState.current.consume(ticket)) return;
+          setConsultaVinculoPendente(false);
+          setErroVinculoBanco(err.message || "Erro ao consultar atendimento no banco do hospital.");
+        },
+      }
+    );
+  };
 
-  const sincronizarContaBanco = (conta: { id: number; expectedVersion?: string }) => {
+  const abrirModalVincularContaBanco = (conta: any) => {
+    vinculoBancoState.current.open(conta);
+    invalidarOperacaoVinculoBanco();
+    setContaAlvoVinculoBanco(conta);
+    setNumeroContaVinculoInput("");
+    setPreviewVinculoBanco(null);
+    setErroVinculoBanco(null);
+    setModalVincularContaBancoOpen(true);
+    // Abrir não autoriza consulta remota: somente clique explícito.
+  };
+
+  const sincronizarContaBancoEsteiraMutation =
+    trpc.fabricaFaturamento.sincronizarContaDoBancoNaEsteira.useMutation();
+
+  const sincronizarContaBanco = (conta: any, numeroContaOverride?: string) => {
     if (!conta.expectedVersion || !/^[a-f0-9]{64}$/.test(conta.expectedVersion)) {
       toast.error("Atualize a Esteira para obter a revisão vigente antes de sincronizar.");
       return;
     }
+    const contaVinculada = String(conta.numeroContaHospital || "").trim();
+    const contaAlvo = contaVinculada || String(numeroContaOverride || "").trim();
+    if (!contaAlvo) {
+      abrirModalVincularContaBanco(conta);
+      return;
+    }
+    const peloModal = !contaVinculada;
+    const ticket = peloModal ? vinculoBancoState.current.begin(conta) : null;
+    if (peloModal && !ticket) return;
+    if (peloModal) {
+      setConsultaVinculoPendente(false);
+      setSyncVinculoPendente(true);
+    }
     const anterior = tentativasSyncBanco.current.get(conta.id);
-    const tentativa = anterior?.version === conta.expectedVersion
-      ? anterior
-      : { version: conta.expectedVersion, key: crypto.randomUUID() };
+    const tentativa =
+      anterior?.version === conta.expectedVersion && anterior?.contaAlvo === contaAlvo
+        ? anterior
+        : { version: conta.expectedVersion, key: crypto.randomUUID(), contaAlvo };
     tentativasSyncBanco.current.set(conta.id, tentativa);
     sincronizarContaBancoEsteiraMutation.mutate({
       fabricaContaId: conta.id,
+      numeroContaOverride: contaVinculada ? undefined : contaAlvo,
       expectedVersion: tentativa.version,
       idempotencyKey: tentativa.key,
       avancarParaAuditoriaInterna: false,
+    }, {
+      onSuccess: (res) => {
+        if (ticket ? !vinculoBancoState.current.consume(ticket) : vinculoBancoState.current.isOpen) return;
+        // Não remover uma tentativa nova quando a antiga retorna.
+        if (tentativasSyncBanco.current.get(conta.id) === tentativa) tentativasSyncBanco.current.delete(conta.id);
+        if (("reconciliacaoRestrita" in res && res.reconciliacaoRestrita) || ("possuiItensBaixados" in res && res.possuiItensBaixados)) {
+          toast.success(res.mensagem);
+        } else {
+          toast.warning(res.mensagem);
+        }
+        if (ticket) fecharModalVincularContaBanco();
+        recarregarTudo();
+      },
+      onError: (err) => {
+        if (ticket ? !vinculoBancoState.current.consume(ticket) : vinculoBancoState.current.isOpen) return;
+        if (ticket) {
+          setSyncVinculoPendente(false);
+          setErroVinculoBanco(err.message);
+        } else toast.error(err.message);
+      },
     });
   };
 
@@ -538,7 +668,7 @@ export default function FabricaFaturamento() {
       toast.error("Selecione primeiro o Hospital (Estabelecimento) para buscar a conta no banco.");
       return;
     }
-    const num = (recNumeroContaHospital || recNumeroGuia || recNumeroAtendimento).trim();
+    const num = (recNumeroContaHospital || recNumeroAtendimento || recNumeroGuia).trim();
     if (!num) {
       toast.error("Digite o Nº da Conta do Hospital para buscar.");
       return;
@@ -735,7 +865,7 @@ export default function FabricaFaturamento() {
       hospitalEstabelecimentoId: Number(recHospitalId),
       convenioId: recConvenioId && recConvenioId !== "nenhum" ? Number(recConvenioId) : null,
       convenioNome: recConvenioNomeBanco || null,
-      numeroContaHospital: recNumeroContaHospital || recNumeroGuia || null,
+      numeroContaHospital: recNumeroContaHospital.trim() || null,
       sincronizarItensDoBanco,
       numeroAtendimento: recNumeroAtendimento || null,
       numeroGuia: recNumeroGuia || null,
@@ -1039,6 +1169,16 @@ export default function FabricaFaturamento() {
                 Esteira Ambulatorial (Lotes XML)
               </Button>
             )}
+            {podeConsultarSetores && (
+              <Button
+                variant={abaPrincipal === "reuniao" ? "default" : "outline"}
+                onClick={() => setAbaPrincipal("reuniao")}
+                className="gap-2 border-indigo-400 text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300"
+              >
+                <Bot className="h-4 w-4" />
+                Reunião Matinal (07:30)
+              </Button>
+            )}
             {podeVerRelatorios && (
               <Button
                 variant={abaPrincipal === "relatorios" ? "default" : "outline"}
@@ -1282,11 +1422,11 @@ export default function FabricaFaturamento() {
                       </div>
 
                       <div className="sm:col-span-4 space-y-1">
-                        <Label className="text-xs font-medium">2º Nº da Conta no Hospital</Label>
+                        <Label className="text-xs font-medium">2º Nº da Conta ou Atendimento no Hospital</Label>
                         <Input
                           value={recNumeroContaHospital}
                           onChange={(e) => alterarNumeroContaRecepcao(e.target.value)}
-                          placeholder="Ex: 584920"
+                          placeholder="Ex: 3267455 ou 147314"
                           className="bg-background h-9 font-mono"
                         />
                       </div>
@@ -1336,7 +1476,9 @@ export default function FabricaFaturamento() {
                               <>
                                 <Clock className="h-4 w-4 text-amber-600 shrink-0" />
                                 <span>
-                                  Conta #{previewBuscaBanco.cabecalho?.numeroContaHospital} localizada apenas com{" "}
+                                  {previewBuscaBanco.somenteAtendimento
+                                    ? `Atendimento #${previewBuscaBanco.cabecalho?.numeroAtendimento} localizado sem conta faturada no hospital ainda — `
+                                    : `Conta #${previewBuscaBanco.cabecalho?.numeroContaHospital} localizada apenas com `}
                                   <strong>cabeçalho (sem itens baixados ainda)</strong>
                                 </span>
                               </>
@@ -1365,7 +1507,9 @@ export default function FabricaFaturamento() {
                           </div>
                         ) : (
                           <p className="text-[11px] opacity-90">
-                            Como o sistema do hospital ainda não possui as baixas de farmácia/setores para esta conta, ela será aberta no{" "}
+                            {previewBuscaBanco.somenteAtendimento
+                              ? "Os dados do atendimento foram preenchidos para criar a conta no portal da Safatle (sem Nº da Conta ainda). Após faturar no sistema do hospital, clique em \"Buscar Conta no Banco\" no "
+                              : "Como o sistema do hospital ainda não possui as baixas de farmácia/setores para esta conta, ela será aberta no "}
                             <strong>Setor 2 (Faturamento)</strong> com os dados do paciente preenchidos para lançamento no ERP.
                           </p>
                         )}
@@ -2094,6 +2238,28 @@ export default function FabricaFaturamento() {
                 </Select>
               </div>
 
+              {setorSelecionado === "limpeza_prontuario" && (
+                <PainelLotesSadtLimpeza
+                  hospitais={hospitais}
+                  convenios={listaConvenios}
+                  hospitalFiltro={hospitalFiltro}
+                  convenioFiltro={convenioFiltro}
+                  competenciaFiltro="todas"
+                  filtroLoteAtivo={filtroLoteSadtLimpeza}
+                  onChangeFiltroLote={setFiltroLoteSadtLimpeza}
+                  onRecarregarEsteira={recarregarTudo}
+                  acaoExternaLinha={acaoLinhaSadtLimpeza}
+                  onLimparAcaoExternaLinha={() => setAcaoLinhaSadtLimpeza(null)}
+                  onAbrirUploadIndividualFallback={(contaIndividual) => {
+                    setContaAlvoXml(contaIndividual);
+                    setEtapaXml("limpeza_final");
+                    setArquivoXmlFile(null);
+                    setArquivoXmlHonorariosFile(null);
+                    setModalXmlOpen(true);
+                  }}
+                />
+              )}
+
               {/* Barra de Ações em Lote quando há contas selecionadas */}
               {selecionadas.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3 bg-primary/10 border border-primary/30 rounded-lg px-4 py-2.5 mt-3">
@@ -2266,6 +2432,11 @@ export default function FabricaFaturamento() {
                                   {TIPO_ATENDIMENTO_LABELS[conta.tipoAtendimento] ||
                                     conta.tipoAtendimento}
                                 </Badge>
+                                {conta.numeroContaHospital && (
+                                  <span className="font-mono text-indigo-700 dark:text-indigo-300">
+                                    Conta: #{conta.numeroContaHospital}
+                                  </span>
+                                )}
                                 {conta.numeroAtendimento && (
                                   <span>Atend: #{conta.numeroAtendimento}</span>
                                 )}
@@ -2491,6 +2662,14 @@ export default function FabricaFaturamento() {
                                       <AlertTriangle className="h-3 w-3 mr-1" />
                                       {conta.totalDivergenciasRegras} divergência(s) na regra
                                     </Badge>
+                                  ) : conta.statusAuditoriaRegras === "revisado" ? (
+                                    <Badge
+                                      variant="outline"
+                                      className="bg-indigo-50 text-indigo-700 border-indigo-200 text-[10px]"
+                                    >
+                                      <CheckCircle2 className="h-3 w-3 mr-1" />
+                                      Revisado / Justificado
+                                    </Badge>
                                   ) : conta.statusAuditoriaRegras === "conforme" ? (
                                     <Badge
                                       variant="outline"
@@ -2582,7 +2761,7 @@ export default function FabricaFaturamento() {
                                     <Button
                                       size="sm"
                                       variant="outline"
-                                      disabled={sincronizarContaBancoEsteiraMutation.isPending}
+                                      disabled={Boolean(conta.numeroContaHospital) && sincronizarContaBancoEsteiraMutation.isPending}
                                       onClick={() => sincronizarContaBanco(conta)}
                                       className="h-8 gap-1 text-xs border-indigo-300 text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100"
                                       title="Busca ou atualiza os itens da conta diretamente no banco de dados do hospital (sem precisar exportar XML)"
@@ -2705,7 +2884,7 @@ export default function FabricaFaturamento() {
                                     <Button
                                       size="sm"
                                       variant="outline"
-                                      disabled={sincronizarContaBancoEsteiraMutation.isPending}
+                                      disabled={Boolean(conta.numeroContaHospital) && sincronizarContaBancoEsteiraMutation.isPending}
                                       onClick={() => sincronizarContaBanco(conta)}
                                       className="h-8 gap-1 text-xs border-indigo-300 text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100"
                                       title="Reimportar itens diretamente do banco do hospital para conferir se os ajustes foram realizados"
@@ -2856,7 +3035,44 @@ export default function FabricaFaturamento() {
                                 )}
 
                                 {/* AÇÕES DO SETOR 5: LIMPEZA DE PRONTUÁRIOS E ENVIO */}
-                                {conta.setorAtual === "limpeza_prontuario" && (
+                                {conta.setorAtual === "limpeza_prontuario" &&
+                                  conta.tipoAtendimento === "ambulatorio_sadt" && (
+                                    <>
+                                      <Button
+                                        size="sm"
+                                        variant="outline"
+                                        onClick={() =>
+                                          setAcaoLinhaSadtLimpeza({
+                                            nonce: Date.now(),
+                                            tipo: "upload_xml_limpo",
+                                            conta,
+                                          })
+                                        }
+                                        className="h-8 gap-1 text-xs border-indigo-200 text-indigo-700 hover:bg-indigo-50"
+                                        title="Importar 1 único arquivo XML SADT limpo para conciliar todas as guias deste lote"
+                                      >
+                                        <Layers className="h-3.5 w-3.5" />
+                                        XML Limpo (Lote SADT)
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        onClick={() =>
+                                          setAcaoLinhaSadtLimpeza({
+                                            nonce: Date.now(),
+                                            tipo: "enviar_lote",
+                                            conta,
+                                          })
+                                        }
+                                        className="h-8 gap-1 text-xs bg-cyan-600 hover:bg-cyan-700"
+                                        title="Enviar todas as guias deste Lote SADT juntas em um único envio/protocolo"
+                                      >
+                                        <Send className="h-3.5 w-3.5" />
+                                        Enviar Lote SADT
+                                      </Button>
+                                    </>
+                                  )}
+                                {conta.setorAtual === "limpeza_prontuario" &&
+                                  conta.tipoAtendimento !== "ambulatorio_sadt" && (
                                   <>
                                     <Button
                                       size="sm"
@@ -2984,6 +3200,25 @@ export default function FabricaFaturamento() {
         {/* ====
             ABA 3: RELATÓRIOS GERENCIAIS SAFATLE (PRODUÇÃO, METAS, ERROS, SLA)
            ==== */}
+        {abaPrincipal === "reuniao" && podeConsultarSetores && (
+          <FabricaReuniaoMatinalPanel
+            podeConsultarSetores={podeConsultarSetores}
+            podeVerRelatorios={podeVerRelatorios}
+            hospitais={hospitais.filter((h: any) => h.id !== 2160001)}
+            colaboradores={colaboradores}
+            meuUsuarioId={meuPerfil?.usuarioId ?? null}
+            onAbrirContaNaEsteira={({ setorAtual, busca }) => {
+              const destino =
+                setorAtual === "recursos" || setorAtual === "finalizado"
+                  ? "enviado_convenio"
+                  : setorAtual;
+              setSetorSelecionado(destino);
+              setBuscaTexto(busca);
+              setAbaPrincipal("esteira");
+            }}
+          />
+        )}
+
         {abaPrincipal === "relatorios" && (
           <div className="space-y-6">
             <Card>
@@ -4177,6 +4412,138 @@ export default function FabricaFaturamento() {
               disabled={salvarMetaMutation.isPending}
             >
               Salvar Meta
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ====
+          MODAL 6: VINCULAR Nº DA CONTA DO HOSPITAL E IMPORTAR ITENS (SETOR 2)
+         ==== */}
+      <Dialog
+        open={modalVincularContaBancoOpen}
+        onOpenChange={(open) => {
+          if (!open) fecharModalVincularContaBanco();
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Database className="h-5 w-5 text-indigo-600" />
+              Buscar Itens no Banco do Hospital
+            </DialogTitle>
+            <DialogDescription>
+              Esta conta foi criada pela Recepção apenas com os dados do atendimento. Informe o{" "}
+              <strong>Nº da Conta</strong> gerado após o faturamento no sistema do hospital (ou consulte explicitamente pelo atendimento).
+            </DialogDescription>
+          </DialogHeader>
+
+          {contaAlvoVinculoBanco && (
+            <div className="space-y-4 py-2">
+              <div className="rounded-lg border bg-muted/40 p-3 text-xs space-y-1">
+                <div className="font-semibold text-sm">{contaAlvoVinculoBanco.nomePaciente}</div>
+                <div className="text-muted-foreground">
+                  {contaAlvoVinculoBanco.hospitalNome} • {contaAlvoVinculoBanco.convenioNome}
+                </div>
+                {contaAlvoVinculoBanco.numeroAtendimento && (
+                  <div className="font-mono text-foreground">
+                    Atendimento: #{contaAlvoVinculoBanco.numeroAtendimento}
+                  </div>
+                )}
+              </div>
+
+              {contaAlvoVinculoBanco.numeroAtendimento && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-muted-foreground">
+                    Consultar atendimento #{contaAlvoVinculoBanco.numeroAtendimento} no banco do hospital:
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => consultarPorAtendimentoNoVinculo(contaAlvoVinculoBanco)}
+                    disabled={consultaVinculoPendente || syncVinculoPendente}
+                    className="h-8 gap-1.5 text-xs shrink-0"
+                  >
+                    {consultaVinculoPendente ? (
+                      <>
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                        Consultando...
+                      </>
+                    ) : (
+                      <>
+                        <Search className="h-3.5 w-3.5" />
+                        Localizar pelo Atendimento
+                      </>
+                    )}
+                  </Button>
+                </div>
+              )}
+
+              {previewVinculoBanco && !previewVinculoBanco.somenteAtendimento && previewVinculoBanco.cabecalho?.numeroContaHospital && (
+                <div className="rounded-lg border border-emerald-300 bg-emerald-50/90 dark:bg-emerald-950/30 p-3 text-xs text-emerald-950 dark:text-emerald-100 space-y-1">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                    Conta #{previewVinculoBanco.cabecalho.numeroContaHospital} localizada no hospital
+                  </div>
+                  <div>
+                    <strong>{previewVinculoBanco.itensInfo?.totalItens || 0} itens</strong> • Valor total:{" "}
+                    <strong>{formatCurrency(previewVinculoBanco.itensInfo?.valorTotal || 0)}</strong>
+                  </div>
+                </div>
+              )}
+
+              {erroVinculoBanco && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50/90 dark:bg-amber-950/30 p-3 text-xs text-amber-950 dark:text-amber-100 flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>{erroVinculoBanco}</span>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium">
+                  Nº da Conta gerado no sistema do hospital *
+                </Label>
+                <Input
+                  value={numeroContaVinculoInput}
+                  onChange={(e) => {
+                    invalidarOperacaoVinculoBanco();
+                    setNumeroContaVinculoInput(e.target.value);
+                  }}
+                  placeholder="Ex: 147320"
+                  className="font-mono"
+                />
+              </div>
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button variant="outline" onClick={fecharModalVincularContaBanco}>
+              Cancelar
+            </Button>
+            <Button
+              onClick={() => {
+                if (!contaAlvoVinculoBanco) return;
+                if (!numeroContaVinculoInput.trim()) {
+                  toast.error("Informe o Nº da Conta gerado no hospital.");
+                  return;
+                }
+                sincronizarContaBanco(contaAlvoVinculoBanco, numeroContaVinculoInput.trim());
+              }}
+              disabled={syncVinculoPendente || !numeroContaVinculoInput.trim()}
+              className="gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white"
+            >
+              {syncVinculoPendente ? (
+                <>
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  Importando...
+                </>
+              ) : (
+                <>
+                  <Zap className="h-3.5 w-3.5" />
+                  Vincular e Importar Itens
+                </>
+              )}
             </Button>
           </DialogFooter>
         </DialogContent>

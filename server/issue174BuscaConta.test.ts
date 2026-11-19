@@ -7,7 +7,7 @@ vi.mock("./connectors/SqlServerConnector", () => ({ SqlServerConnector: class { 
 vi.mock("./connectors/OracleConnector", () => ({ OracleConnector: class { conectar = m.connect; executarQuerySomenteLeitura = m.remote; desconectar = m.disconnect; } }));
 vi.mock("./connectors/EasyVisionConnector", () => ({ EasyVisionConnector: class { conectar = m.connect; executarQuerySomenteLeitura = m.remote; desconectar = m.disconnect; } }));
 import { configuracaoFabricaBanco, lerContaFabricaBanco } from "./fabricaBancoOrigem";
-import { exigirIdentidadeContaBanco, prepararColecaoBanco } from "./fabricaBancoSnapshot";
+import { exigirIdentidadeContaBanco, exigirIdentidadeVinculoInicialBanco, prepararColecaoBanco, prepararPreCadastroRecepcaoBanco } from "./fabricaBancoSnapshot";
 import { compileReadOnlyAccountQuery } from "./connectors/sqlQuerySafety";
 
 const conv = { id: 41, nome: "CONVENIO SINTETICO", codigo: "CODE-SYN", registroAns: "123456", ativo: "sim", estabelecimentoId: 20 };
@@ -173,5 +173,46 @@ describe("Issue174 B3 — convênio canônico, global NULL ou proprietário, ati
   });
   it.each([{}, { codconv: conv.codigo }, { registro_ans: conv.registroAns }])("global + local equivalente é ambíguo, sem preferência: %j", async fields => {
     await expect(prepare([{ ...row, ...fields }], [conv, { ...conv, id: 42, estabelecimentoId: null } as any])).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+  });
+});
+
+describe("Recepção pré-cadastro por atendimento sem conta gerada e vínculo inicial", () => {
+  it("prepararPreCadastroRecepcaoBanco aceita atendimento sem numconta e sem itens", async () => {
+    const db = dbFixture([[conv]]);
+    const r = await prepararPreCadastroRecepcaoBanco(db, 20, "3267455", [
+      { ...row, numconta: null, numatend: "3267455", procdisco: null, descricao: null, quantidade: null, vl_unitario: "0", vl_faturado: "0" },
+    ]);
+    expect(r.encontrada).toBe(true);
+    expect(r.somenteAtendimento).toBe(true);
+    expect(r.numeroConta).toBeNull();
+    expect(r.cabecalho?.numeroContaHospital).toBeNull();
+    expect(r.cabecalho?.numeroAtendimento).toBe("3267455");
+    expect(r.itens).toHaveLength(0);
+  });
+
+  it("prepararPreCadastroRecepcaoBanco rejeita itens financeiros sem numconta", async () => {
+    const db = dbFixture([[conv]]);
+    await expect(prepararPreCadastroRecepcaoBanco(db, 20, "3267455", [
+      { ...row, numconta: null, numatend: "3267455", vl_faturado: "100.00" },
+    ])).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+  });
+
+  it("exigirIdentidadeVinculoInicialBanco valida paciente, convênio e atendimento antes de vincular conta", async () => {
+    const col = await prepare([row], [conv], "700");
+    expect(() => exigirIdentidadeVinculoInicialBanco({
+      hospitalEstabelecimentoId: 20, numeroContaHospital: null, numeroAtendimento: "800", numeroGuia: null, nomePaciente: row.nomepaciente, convenioId: 41,
+    }, col)).not.toThrow();
+    expect(() => exigirIdentidadeVinculoInicialBanco({
+      hospitalEstabelecimentoId: 20, numeroContaHospital: null, numeroAtendimento: "999", nomePaciente: row.nomepaciente, convenioId: 41,
+    }, col)).toThrow();
+    expect(() => exigirIdentidadeVinculoInicialBanco({
+      hospitalEstabelecimentoId: 20, numeroContaHospital: null, numeroAtendimento: "800", nomePaciente: "Outro Paciente", convenioId: 41,
+    }, col)).toThrow();
+    expect(() => exigirIdentidadeVinculoInicialBanco({
+      hospitalEstabelecimentoId: 20, numeroContaHospital: null, numeroAtendimento: "800", numeroGuia: "GUIA-DIVERGENTE", nomePaciente: row.nomepaciente, convenioId: 41,
+    }, col)).toThrow();
+    expect(() => exigirIdentidadeVinculoInicialBanco({
+      hospitalEstabelecimentoId: 21, numeroContaHospital: null, numeroAtendimento: "800", nomePaciente: row.nomepaciente, convenioId: 41,
+    }, col)).toThrow();
   });
 });
