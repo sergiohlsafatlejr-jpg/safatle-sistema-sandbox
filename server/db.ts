@@ -4124,21 +4124,28 @@ export async function getEstabelecimentoById(id: number) {
   return result[0] || null;
 }
 
-export async function createEstabelecimento(data: { nome: string; cnpj?: string | null; endereco?: string | null }) {
+export async function createEstabelecimento(data: { nome: string; cnpj?: string | null; cnes?: string | null; endereco?: string | null; uf?: string | null }) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
+  const uf = data.uf ? data.uf.trim().toUpperCase().slice(0, 2) : "GO";
   const result = await db.insert(estabelecimentos).values({
     nome: data.nome,
     cnpj: data.cnpj,
+    cnes: data.cnes ?? null,
+    uf,
     endereco: data.endereco,
   });
-  return { id: Number(result[0].insertId), ...data };
+  return { id: Number(result[0].insertId), ...data, uf };
 }
 
-export async function updateEstabelecimento(id: number, data: Partial<{ nome: string; cnpj: string; endereco: string; ativo: "sim" | "nao" }>) {
+export async function updateEstabelecimento(id: number, data: Partial<{ nome: string; cnpj: string; cnes: string; endereco: string; uf: string; ativo: "sim" | "nao" }>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  await db.update(estabelecimentos).set(data).where(eq(estabelecimentos.id, id));
+  const normalized = { ...data };
+  if (normalized.uf !== undefined) {
+    normalized.uf = normalized.uf.trim().toUpperCase().slice(0, 2) || "GO";
+  }
+  await db.update(estabelecimentos).set(normalized).where(eq(estabelecimentos.id, id));
 }
 
 export async function deleteEstabelecimento(id: number): Promise<{ success: boolean; message: string }> {
@@ -5132,7 +5139,12 @@ export async function getTabelasPreco(filtros: {
       );
     }
     if (filtros.codigo) {
-      conditions.push(like(tabelasPreco.codigo, `%${filtros.codigo}%`));
+      conditions.push(
+        or(
+          like(tabelasPreco.codigo, `%${filtros.codigo}%`),
+          like(tabelasPreco.codigoAlternativo, `%${filtros.codigo}%`),
+        )!,
+      );
     }
     if (filtros.nome) {
       conditions.push(like(tabelasPreco.nome, `%${filtros.nome}%`));
@@ -5285,7 +5297,12 @@ export async function deleteTabelaPreco(id: number): Promise<boolean> {
 /**
  * Desativa todos os itens de uma tabela de preços por convênio e tipo
  */
-export async function desativarTabelasPreco(convenioId: number, tipo: string, procedimentoFonte?: ProcedimentoFonte): Promise<boolean> {
+export async function desativarTabelasPreco(
+  convenioId: number,
+  tipo: string,
+  procedimentoFonte?: ProcedimentoFonte,
+  estabelecimentoId?: number | null,
+): Promise<boolean> {
   const dbConn = await getDb();
   if (!dbConn) return false;
 
@@ -5297,9 +5314,16 @@ export async function desativarTabelasPreco(convenioId: number, tipo: string, pr
     if (procedimentoFonte) {
       conditions.push(
         procedimentoFonte === "site"
-          ? or(eq(tabelasPreco.procedimentoFonte, "site"), isNull(tabelasPreco.procedimentoFonte))
+          ? or(eq(tabelasPreco.procedimentoFonte, "site"), isNull(tabelasPreco.procedimentoFonte))!
           : eq(tabelasPreco.procedimentoFonte, procedimentoFonte),
       );
+    }
+    if (estabelecimentoId !== undefined) {
+      if (typeof estabelecimentoId === "number" && estabelecimentoId > 0) {
+        conditions.push(eq(tabelasPreco.estabelecimentoId, estabelecimentoId));
+      } else if (estabelecimentoId === null) {
+        conditions.push(isNull(tabelasPreco.estabelecimentoId));
+      }
     }
     await dbConn.update(tabelasPreco)
       .set({ ativo: "nao" })

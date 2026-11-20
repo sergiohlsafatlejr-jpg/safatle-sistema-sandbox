@@ -542,6 +542,8 @@ export async function gerarXmlRecurso(params: {
   valorTotalFaturado: number;
   valorTotalGlosado: number;
   registroId: number;
+  loteRecursoId: number | null;
+  numeroLote: string | null;
 }> {
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
@@ -554,6 +556,7 @@ export async function gerarXmlRecurso(params: {
     SET xmlRecursoGerado = 0, xmlRecursoData = NULL, xmlRecursoLoteId = NULL
     WHERE estabelecimentoId = ${params.estabelecimentoId}
       AND numeroGuia IN (${guiasStrReset})
+      AND (xmlRecursoLoteId IS NULL OR xmlRecursoLoteId NOT IN (SELECT id FROM lotesRecurso WHERE status IN ('enviado', 'em_analise', 'respondido', 'finalizado')))
   `));
 
   // 1. Buscar TODOS os dados das guias (pagos + glosados)
@@ -671,26 +674,92 @@ export async function gerarXmlRecurso(params: {
   const insertData = Array.isArray(insertResult) ? insertResult[0] : insertResult;
   const registroId = (insertData as any)?.insertId || 0;
 
-  // 10. Marcar as guias como XML gerado na conciliados_automatico
-  const idsItens: number[] = [];
+  // 10. Marcar as guias como XML gerado e registrar Lote Unificado oficial em lotesRecurso (Etapa 3/4)
+  const idsTodosItens: number[] = [];
+  const idsItensGlosados: number[] = [];
   for (const guia of guiasData) {
     for (const item of guia.itens) {
-      idsItens.push(item.id);
+      idsTodosItens.push(item.id);
+      if (
+        item.valorGlosa > 0 ||
+        item.statusConciliacao === 'glosado' ||
+        item.statusConciliacao === 'glosa_total' ||
+        item.statusConciliacao === 'glosa_parcial'
+      ) {
+        idsItensGlosados.push(item.id);
+      }
     }
   }
 
-  if (idsItens.length > 0) {
-    // Atualizar em lotes de 100
-    for (let i = 0; i < idsItens.length; i += 100) {
-      const batch = idsItens.slice(i, i + 100);
+  if (idsTodosItens.length > 0) {
+    for (let i = 0; i < idsTodosItens.length; i += 100) {
+      const batch = idsTodosItens.slice(i, i + 100);
       await db.execute(sql.raw(`
         UPDATE conciliados_automatico 
         SET xmlRecursoGerado = 1, 
-            xmlRecursoData = NOW(),
-            xmlRecursoLoteId = ${registroId}
+            xmlRecursoData = NOW()
         WHERE id IN (${batch.join(',')})
       `));
     }
+  }
+
+  let loteRecursoId: number | null = null;
+  let numeroLoteUnificado: string | null = null;
+  try {
+    let convenioIdFinal = params.convenioId || null;
+    if (!convenioIdFinal && idsItensGlosados.length > 0) {
+      const [convRows] = await db.execute(sql.raw(`
+        SELECT MAX(convenioId) as convenioId
+        FROM conciliados_automatico
+        WHERE id IN (${idsItensGlosados.slice(0, 200).join(',')})
+          AND convenioId IS NOT NULL
+      `));
+      const cid = Number((convRows as unknown as any[])?.[0]?.convenioId || 0);
+      if (cid > 0) convenioIdFinal = cid;
+    }
+
+    if (convenioIdFinal && idsItensGlosados.length > 0) {
+      const justFallback = "Solicitamos revisão e pagamento do item glosado conforme execução comprovada e tabela contratual vigente.";
+      try {
+        for (let i = 0; i < idsItensGlosados.length; i += 100) {
+          const batch = idsItensGlosados.slice(i, i + 100);
+          const vals = batch.map(id => `(${id}, '${justFallback}')`).join(',');
+          await db.execute(sql.raw(`
+            INSERT IGNORE INTO recursos_glosa_justificativas (conciliadoId, justificativa)
+            VALUES ${vals}
+          `));
+        }
+      } catch {
+        // Ignorado caso tabela legada recursos_glosa_justificativas não exista no ambiente
+      }
+
+      const agora = new Date();
+      numeroLoteUnificado = `L${agora.getFullYear()}${String(agora.getMonth() + 1).padStart(2, '0')}${String(agora.getDate()).padStart(2, '0')}${String(agora.getHours()).padStart(2, '0')}${String(agora.getMinutes()).padStart(2, '0')}${String(Math.floor(Math.random() * 1000)).padStart(3, '0')}`;
+      const descLote = `Lote XML Conciliação - ${(convenioNome || 'Convênio').replace(/'/g, "''")} (${guiasData.length} guia(s))`;
+      const protSql = params.numeroProtocolo ? `'${params.numeroProtocolo.replace(/'/g, "''")}'` : 'NULL';
+      const [resLote] = await db.execute(sql.raw(`
+        INSERT INTO lotesRecurso
+          (convenioId, estabelecimentoId, userId, numeroLote, descricao, valorTotalGlosado, valorTotalRecursado, valorTotalRecuperado, quantidadeItens, status, protocoloEnvio, xmlUrl, xmlKey, xmlGeradoEm, createdAt, updatedAt)
+        VALUES
+          (${convenioIdFinal}, ${params.estabelecimentoId}, ${params.userId || 1}, '${numeroLoteUnificado}', '${descLote}', ${valorTotalGlosado.toFixed(2)}, ${valorTotalGlosado.toFixed(2)}, 0, ${idsItensGlosados.length}, 'pendente_envio', ${protSql}, '${(xmlUrl || '').replace(/'/g, "''")}', '${(xmlKey || '').replace(/'/g, "''")}', NOW(), NOW(), NOW())
+      `));
+      const idGerado = Number((resLote as any)?.insertId || 0);
+      if (idGerado > 0) {
+        loteRecursoId = idGerado;
+        for (let i = 0; i < idsItensGlosados.length; i += 100) {
+          const batch = idsItensGlosados.slice(i, i + 100);
+          await db.execute(sql.raw(`
+            UPDATE conciliados_automatico
+            SET statusRecursoItem = COALESCE(NULLIF(TRIM(statusRecursoItem), ''), 'iniciado'),
+                xmlRecursoLoteId = COALESCE(xmlRecursoLoteId, ${loteRecursoId})
+            WHERE id IN (${batch.join(',')})
+              AND COALESCE(glosaAceita, 0) = 0
+          `));
+        }
+      }
+    }
+  } catch (errLote: any) {
+    console.warn("[XmlRecurso] Aviso ao vincular em lotesRecurso:", errLote?.message);
   }
 
   return {
@@ -703,6 +772,8 @@ export async function gerarXmlRecurso(params: {
     valorTotalFaturado,
     valorTotalGlosado,
     registroId,
+    loteRecursoId,
+    numeroLote: numeroLoteUnificado,
   };
 }
 

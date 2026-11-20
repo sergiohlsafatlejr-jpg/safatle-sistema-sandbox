@@ -25,6 +25,12 @@ import { statusDecisaoAgrupada, statusDecisaoIndividual, type StatusDecisaoExibi
 import { aceiteValorRecursoExibicao } from "@/lib/aceiteValorRecursoExibicao";
 import { detalheGlosaAcatadaExibicao, grupoGlosaAcatadaExibicao, resumoGlosaAcatadaExibicao, GLOSA_ACATADA_COBERTURA } from "@/lib/glosaAcatadaExibicao";
 import { RecursoGlosaMultiSelect } from "@/components/recurso-glosa/RecursoGlosaMultiSelect";
+import {
+  BarraSeparacaoTipoGlosa,
+  CelulaTipoGlosaBadge,
+  EsteiraRecursoGlosaNav,
+} from "@/components/recurso-glosa/EsteiraRecursoGlosaNav";
+import type { NaturezaOperacionalGlosa } from "@shared/classificacaoTipoGlosa";
 import { MAX_RECEBIMENTO_IDS_DEMONSTRATIVO, type DecisaoDemonstrativo } from "@shared/recursoGlosaDemonstrativoFiltros";
 import {
   fontesJustificativaSalvaDemonstrativo, previaReplicarJustificativaDemonstrativo,
@@ -54,6 +60,7 @@ import {
 } from "@/components/recurso-glosa/recursoGlosaContrato";
 
 export default function RecursoGlosaDemonstrativo() {
+  const [filtroTipoGlosa, setFiltroTipoGlosa] = useState<NaturezaOperacionalGlosa | "todas">("todas");
   const { estabelecimentoAtual } = useEstabelecimento();
   const { user } = useAuth();
   const estabelecimentoId = estabelecimentoAtual?.id || 0;
@@ -921,6 +928,7 @@ export default function RecursoGlosaDemonstrativo() {
 
   return (
     <div className="space-y-4">
+      <EsteiraRecursoGlosaNav etapaAtiva="triagem_demonstrativo" />
       <div className="flex flex-col items-start gap-2 md:flex-row md:items-center md:justify-between">
         <div className="flex items-center gap-3">
           <Button variant="ghost" size="icon" onClick={() => navigate('/analise-glosa')} title="Voltar">
@@ -1448,6 +1456,7 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-left w-8"></th>
                       <th className="p-2 text-left">Código Glosa</th>
                       <th className="p-2 text-left">Motivo</th>
+              <th className="p-2 text-left">Tipo de Glosa</th>
                       <th className="p-2 text-left">Justificativa</th>
                       <th className="p-2 text-left">Convênio</th>
                       <th className="p-2 text-right">Itens Glosados</th>
@@ -1856,6 +1865,11 @@ export default function RecursoGlosaDemonstrativo() {
           {ui ? (
             <div className="flex flex-col items-start gap-0.5">
               <Badge variant="outline" className={`text-[10px] ${ui.className}`} title={ui.descricao}>{ui.label}</Badge>
+              {row.tabelaContratual && (
+                <span className="text-[10px] text-muted-foreground max-w-[140px] truncate" title={row.tabelaContratual}>
+                  {row.tabelaContratual}
+                </span>
+              )}
               {contestavelPorContrato(row) && (
                 <button
                   type="button"
@@ -1881,7 +1895,8 @@ export default function RecursoGlosaDemonstrativo() {
     if (carregando) return <p className="text-sm text-muted-foreground">Carregando detalhes...</p>;
     if (comErro) return <p role="alert" className="text-sm text-destructive">Não foi possível carregar os detalhes deste item.</p>;
     if (!data || data.length === 0) return <p className="text-sm text-muted-foreground">Nenhum item encontrado</p>;
-    const idsVisiveis = idsRecebimentosVisiveis(data);
+    const dataExibida = filtroTipoGlosa === "todas" ? data : data.filter((row: any) => row.naturezaGlosa === filtroTipoGlosa);
+    const idsVisiveis = idsRecebimentosVisiveis(dataExibida);
     const totalMarcados = detalheAtivoInformativo ? 0 : idsVisiveis.filter((id) => selectedDetalheIds.has(id)).length;
     const todosMarcados = idsVisiveis.length > 0 && totalMarcados === idsVisiveis.length;
     const algunsMarcados = totalMarcados > 0 && !todosMarcados;
@@ -1890,7 +1905,12 @@ export default function RecursoGlosaDemonstrativo() {
     return (
       <div className="overflow-x-auto">
         {excedeLimiteAcoes(data) && <p role="status" className="mb-2 text-xs text-amber-700">As ações em lote aceitam até {MAX_RECEBIMENTO_IDS_DEMONSTRATIVO} registros. Reduza o período ou selecione um motivo para continuar; nenhuma linha será omitida automaticamente.</p>}
-        {renderResumoContratual(data, acoesBloqueadas || operacaoBloqueada)}
+        <BarraSeparacaoTipoGlosa
+          itens={data}
+          filtroAtivo={filtroTipoGlosa}
+          onChangeFiltro={setFiltroTipoGlosa}
+        />
+        {renderResumoContratual(dataExibida, acoesBloqueadas || operacaoBloqueada)}
         <table className="w-full text-xs" aria-label={tipo === 'item' ? 'Guias do item' : undefined}>
           <thead className="bg-background border-b">
             <tr>
@@ -1899,7 +1919,7 @@ export default function RecursoGlosaDemonstrativo() {
                   aria-label="Selecionar todos os itens visíveis"
                   checked={todosMarcados ? true : algunsMarcados ? "indeterminate" : false}
                   disabled={checkboxDesabilitado || idsVisiveis.length === 0}
-                  onCheckedChange={() => toggleSelecionarTodosDetalhe(data)}
+                  onCheckedChange={() => toggleSelecionarTodosDetalhe(dataExibida)}
                 />
               </th>
               {tipo !== 'guia' && <th className="p-2 text-left">Guia</th>}
@@ -1926,7 +1946,7 @@ export default function RecursoGlosaDemonstrativo() {
             </tr>
           </thead>
           <tbody>
-            {data.map((row: any, index: number) => {
+            {dataExibida.map((row: any, index: number) => {
               const exibicao = aceiteValorRecursoExibicao(row);
               const pagamento = detalheGlosaAcatadaExibicao(row);
               const selecionado = !detalheAtivoInformativo && selectedDetalheIds.has(row.id);
@@ -1963,6 +1983,7 @@ export default function RecursoGlosaDemonstrativo() {
                 {renderCelulasContrato(row, acoesBloqueadas)}
                 <td className="p-2 font-mono" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.textoFormatado || ""}>{row.codigoGlosa || '-'}</td>
                 <td className="p-2 max-w-[180px] truncate" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa || ""}>{resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa}</td>
+                <td className="p-2"><CelulaTipoGlosaBadge row={row} /></td>
                 <td className="p-2 text-right" data-valor-recurso-exibicao>
                   {exibicao.aceita ? (
                     <span className="text-muted-foreground">{formatCurrency(exibicao.valorRecurso)}</span>

@@ -30,6 +30,7 @@ import {
   Hash
 } from "lucide-react";
 import { formatDateBR } from "@/lib/dateUtils";
+import { EsteiraRecursoGlosaNav } from "@/components/recurso-glosa/EsteiraRecursoGlosaNav";
 import {
   agruparItensLotePorGuia,
   chaveRecursoLote,
@@ -317,7 +318,8 @@ export default function EnvioRecursosLote() {
 
   return (
     <DashboardLayout>
-    <div className="space-y-6">
+    <div className="space-y-4">
+      <EsteiraRecursoGlosaNav etapaAtiva="lotes" />
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div>

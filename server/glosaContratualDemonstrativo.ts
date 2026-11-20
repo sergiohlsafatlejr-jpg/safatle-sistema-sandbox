@@ -12,6 +12,19 @@ import {
   montarFiltroDecisaoDemonstrativoSql,
 } from "../shared/recursoGlosaDemonstrativoFiltros";
 import {
+  classificarTipoOperacionalGlosa,
+  type ClassificacaoOperacionalGlosa,
+} from "../shared/classificacaoTipoGlosa";
+import { inferirFontePorCodigoTabelaTiss } from "./catalogoBrasindiceSimproService";
+import {
+  buscarReferenciaMatMedNoMapa,
+  obterRegraAuditoriaPorConvenioHospital,
+  resolverReferenciasMatMedParaItens,
+  type ReferenciaPrecoResolvida,
+  type RegraAuditoriaContratoConfig,
+} from "./contratoRegrasAuditoriaService";
+import {
+  buscarPrecosPorItens,
   ehLinhaTabelaPrecoPorte,
   normalizarDataExecucao,
   type BancoContratosPreco,
@@ -19,11 +32,8 @@ import {
 } from "./contratosPrecoAplicavel";
 
 /**
- * Comparativo contratual por item glosado do Demonstrativo.
- *
- * Cruza cada glosa com o preço vigente da tabela contratual (hospital + convênio +
- * data de execução, somente com contrato ativo/vencendo/renovado na data) e
- * classifica se a glosa é contestável pelo contrato.
+ * Comparativo contratual e classificação operacional por item glosado
+ * (compartilhado entre Recurso Glosa Demonstrativo e Recurso Glosa Conciliação Cruzada).
  */
 
 export type ClassificacaoGlosaContrato =
@@ -33,7 +43,7 @@ export type ClassificacaoGlosaContrato =
   | "glosa_contratual_legitima"
   /** Pago acima do contratado: a glosa não é explicada por preço (analisar motivo). */
   | "conforme_contrato"
-  /** Contrato vigente, mas o código não consta na tabela de preços. */
+  /** Contrato vigente, mas o código não consta na tabela de preços nem no catálogo aplicável. */
   | "sem_preco_tabela"
   /** Faltam dados (convênio, data, código ou quantidade) para comparar com segurança. */
   | "indeterminado"
@@ -50,15 +60,27 @@ export type CamposGlosaContratual = {
   valorRecursoSugeridoContrato: number;
   tabelaContratual: string | null;
   vigenciaTabelaContratual: string | null;
+  origemPrecoContratual?: "tabela_propria" | "catalogo_global" | null;
 };
 
 export type ItemGlosaDemonstrativo = {
   convenioId?: unknown;
   dataExecucao?: unknown;
   codigo?: unknown;
+  codigoItemTuss?: unknown;
+  tipo?: unknown;
+  codigoTabela?: unknown;
+  codigoGlosa?: unknown;
+  motivoGlosa?: unknown;
   qtde?: unknown;
   valorPago?: unknown;
   valorGlosa?: unknown;
+};
+
+export type PrecoReferenciaGlosa = PrecoAplicavel & {
+  tabelaContratualCustom?: string | null;
+  vigenciaIsoCustom?: string | null;
+  origemPrecoContratual?: "tabela_propria" | "catalogo_global";
 };
 
 type LinhaGlosaContratual = ItemGlosaDemonstrativo & Record<string, unknown> & { id: number };
@@ -99,6 +121,7 @@ function campos(
     valorRecursoSugeridoContrato: 0,
     tabelaContratual: null,
     vigenciaTabelaContratual: null,
+    origemPrecoContratual: null,
   };
 }
 
@@ -112,17 +135,21 @@ function contextoValido(item: ItemGlosaDemonstrativo): boolean {
 /** Classificação pura (sem I/O) de uma glosa frente ao preço contratual aplicável. */
 export function classificarGlosaContratual(
   item: ItemGlosaDemonstrativo,
-  preco: PrecoAplicavel | undefined,
+  preco: PrecoReferenciaGlosa | undefined,
 ): CamposGlosaContratual {
   if (!contextoValido(item)) return campos("indeterminado", "indeterminado");
   if (!preco) return campos("disponivel", "sem_preco_tabela");
 
   const unitario = decimalNaoNegativo(preco.valor);
   if (!unitario) return campos("indeterminado", "indeterminado");
+  const maxUnitDecimais = preco.origemPrecoContratual === "catalogo_global" ? 4 : 2;
   const resultado = campos("indeterminado", "indeterminado");
   resultado.valorContratadoUnitario = unitario.toNumber();
-  resultado.tabelaContratual = `Tabela ${String(preco.tipo || "").toUpperCase()}`.trim();
-  resultado.vigenciaTabelaContratual = normalizarDataExecucao(preco.vigenciaInicio) ?? null;
+  resultado.tabelaContratual =
+    preco.tabelaContratualCustom || `Tabela ${String(preco.tipo || "").toUpperCase()}`.trim();
+  resultado.vigenciaTabelaContratual =
+    preco.vigenciaIsoCustom ?? normalizarDataExecucao(preco.vigenciaInicio) ?? null;
+  resultado.origemPrecoContratual = preco.origemPrecoContratual ?? "tabela_propria";
 
   // Não substituir quantidade ausente/zero por 1: sem quantidade não há total confiável.
   const quantidade = decimalNaoNegativo(item.qtde);
@@ -130,7 +157,7 @@ export function classificarGlosaContratual(
   const glosa = decimalNaoNegativo(item.valorGlosa);
   if (!quantidade || quantidade.isZero() || quantidade.decimalPlaces() > 3 ||
       quantidade.gt("999999999.999") || !pago || !glosa ||
-      pago.decimalPlaces() > 2 || glosa.decimalPlaces() > 2 || unitario.decimalPlaces() > 2) return resultado;
+      pago.decimalPlaces() > 2 || glosa.decimalPlaces() > 2 || unitario.decimalPlaces() > maxUnitDecimais) return resultado;
 
   const total = unitario.mul(quantidade).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
   if (total.gt(MAX_MOEDA)) return resultado;
@@ -163,7 +190,8 @@ export function selecionarPrecoHistoricoSeguro(
 ): PrecoAplicavel | undefined {
   const elegiveis = precos.filter(p => Number(p.convenioId) === convenioId &&
     (p.estabelecimentoId === null || Number(p.estabelecimentoId) === estabelecimentoId) &&
-    String(p.codigo).trim() === codigo && normalizarDataExecucao(p.vigenciaInicio) !== undefined &&
+    (String(p.codigo).trim() === codigo || String(p.codigoAlternativo ?? "").trim() === codigo) &&
+    normalizarDataExecucao(p.vigenciaInicio) !== undefined &&
     normalizarDataExecucao(p.vigenciaInicio)! <= data && !ehLinhaTabelaPrecoPorte(p));
   const especificos = elegiveis.filter(p => Number(p.estabelecimentoId) === estabelecimentoId);
   const base = especificos.length ? especificos : elegiveis;
@@ -173,6 +201,161 @@ export function selecionarPrecoHistoricoSeguro(
   // também não autoriza regressão silenciosa a preço antigo.
   if (candidatos.length !== 1 || candidatos[0].ativo !== "sim") return undefined;
   return candidatos[0];
+}
+
+function converterRefCatalogoParaPrecoAplicavel(
+  ref: ReferenciaPrecoResolvida,
+  convenioId: number,
+  estabelecimentoId: number,
+  codigo: string,
+  dataIso: string,
+): PrecoReferenciaGlosa {
+  const vigMatch = ref.fonteTexto.match(/vigência\s+(\d{4}-\d{2}-\d{2})/);
+  const vigenciaIso = vigMatch ? vigMatch[1] : dataIso;
+  const rotuloSemVig = ref.fonteTexto.replace(/;\s*vigência\s+\d{4}-\d{2}-\d{2}/, "");
+  return {
+    id: 0,
+    convenioId,
+    estabelecimentoId,
+    codigo,
+    nome: ref.descricao,
+    valor: Number(ref.valorUnitarioBase).toFixed(4),
+    tipo: "mat_med",
+    porte: null,
+    vigenciaInicio: new Date(`${vigenciaIso}T00:00:00.000Z`),
+    ativo: "sim",
+    tabelaContratualCustom: rotuloSemVig,
+    vigenciaIsoCustom: vigenciaIso,
+    origemPrecoContratual: "catalogo_global",
+  };
+}
+
+async function enriquecerViaSelectComCatalogoGlobal<T extends ItemGlosaDemonstrativo>(
+  db: BancoContratosPreco,
+  estabelecimentoId: number,
+  itens: readonly T[],
+  atuais: Array<T & CamposGlosaContratual>,
+): Promise<Array<T & CamposGlosaContratual>> {
+  if (typeof (db as any).select !== "function") return atuais;
+  const candidatosIdx = atuais
+    .map((it, idx) => ({ it, idx }))
+    .filter(({ it }) =>
+      contextoValido(it) &&
+      (it.classificacaoContrato === "sem_preco_tabela" ||
+        (it.classificacaoContrato === "indeterminado" && it.valorContratadoUnitario === null)),
+    );
+  if (!candidatosIdx.length) return atuais;
+
+  try {
+    const subItens = candidatosIdx.map(({ it }) => it);
+    const precosTabela = await buscarPrecosPorItens(
+      db,
+      estabelecimentoId,
+      subItens.map(item => ({
+        convenioId: item.convenioId,
+        dataExecucao: item.dataExecucao,
+        codigoItem: item.codigo,
+        codigoItemTuss: item.codigoItemTuss,
+      })),
+    );
+    const resultado: Array<PrecoReferenciaGlosa | undefined> = precosTabela.map(p =>
+      p ? { ...p, origemPrecoContratual: "tabela_propria" as const } : undefined,
+    );
+
+    const porConvenio = new Map<
+      number,
+      Array<{ subIdx: number; codigo: string; dataIso: string; tipoItem: string | null; codigoTabela: string | null }>
+    >();
+    subItens.forEach((item, subIdx) => {
+      const convId = Number(item.convenioId);
+      const dataIso = normalizarDataExecucao(item.dataExecucao)!;
+      const codigo = String(item.codigo ?? "").trim();
+      const lista = porConvenio.get(convId) ?? [];
+      lista.push({
+        subIdx,
+        codigo,
+        dataIso,
+        tipoItem: item.tipo ? String(item.tipo) : null,
+        codigoTabela: item.codigoTabela ? String(item.codigoTabela) : null,
+      });
+      porConvenio.set(convId, lista);
+    });
+
+    for (const [convenioId, entradas] of Array.from(porConvenio.entries())) {
+      const entradasMatMed = entradas.filter(e => {
+        const atualTabela = precosTabela[e.subIdx];
+        return (
+          !atualTabela ||
+          atualTabela.tipo === "mat_med" ||
+          inferirFontePorCodigoTabelaTiss(e.codigoTabela, e.tipoItem) !== undefined
+        );
+      });
+      if (!entradasMatMed.length) continue;
+
+      const regra: RegraAuditoriaContratoConfig | null = await obterRegraAuditoriaPorConvenioHospital(db, {
+        estabelecimentoId,
+        convenioId,
+        dataReferencia: entradasMatMed[0]?.dataIso ?? null,
+      });
+      if (!regra) continue;
+      const modo = regra.tipoTabelaMatMed ?? "hibrida";
+      if (modo === "tabela_propria") continue;
+
+      const mapaCatalogo = await resolverReferenciasMatMedParaItens(db, {
+        estabelecimentoId,
+        regra,
+        itens: entradasMatMed.map(e => ({
+          codigoItem: e.codigo,
+          dataExecucao: e.dataIso,
+          codigoTabela: e.codigoTabela,
+          tipoItem: e.tipoItem,
+        })),
+      });
+      if (!mapaCatalogo.size) continue;
+
+      for (const e of entradasMatMed) {
+        const refCat = buscarReferenciaMatMedNoMapa(mapaCatalogo, {
+          codigoItem: e.codigo,
+          dataExecucao: e.dataIso,
+          codigoTabela: e.codigoTabela,
+          tipoItem: e.tipoItem,
+        });
+        const atualTabela = resultado[e.subIdx];
+        const ehMatMed =
+          Boolean(refCat) ||
+          atualTabela?.tipo === "mat_med" ||
+          inferirFontePorCodigoTabelaTiss(e.codigoTabela, e.tipoItem) !== undefined;
+        if (modo === "brasindice_simpro" || modo === "somente_brasindice" || modo === "somente_simpro") {
+          if (ehMatMed) {
+            resultado[e.subIdx] = refCat
+              ? converterRefCatalogoParaPrecoAplicavel(refCat, convenioId, estabelecimentoId, e.codigo, e.dataIso)
+              : undefined;
+          }
+          continue;
+        }
+        if (refCat && (!atualTabela || regra.priorizarTabelaFixaSobreCatalogo === "nao")) {
+          resultado[e.subIdx] = converterRefCatalogoParaPrecoAplicavel(
+            refCat,
+            convenioId,
+            estabelecimentoId,
+            e.codigo,
+            e.dataIso,
+          );
+        }
+      }
+    }
+
+    const saida = [...atuais];
+    candidatosIdx.forEach(({ idx }, subIdx) => {
+      const precoResolvido = resultado[subIdx];
+      if (precoResolvido) {
+        saida[idx] = { ...itens[idx], ...classificarGlosaContratual(itens[idx], precoResolvido) };
+      }
+    });
+    return saida;
+  } catch {
+    return atuais;
+  }
 }
 
 async function compararItens<T extends ItemGlosaDemonstrativo>(
@@ -209,15 +392,32 @@ async function compararItens<T extends ItemGlosaDemonstrativo>(
       });
       base = campos("indeterminado", "indeterminado");
       if (validos.length === 1) {
-        const [precos] = await db.execute(sql`
-          SELECT id, convenioId, estabelecimentoId, codigo, nome, valor, tipo,
-                 procedimentoFonte, porte, vigenciaInicio, ativo
-          FROM tabelasPreco
-          WHERE convenioId = ${convenioId}
-            AND (estabelecimentoId = ${estabelecimentoId} OR estabelecimentoId IS NULL)
-            AND codigo = ${codigo} AND DATE(vigenciaInicio) <= ${data}
-          ORDER BY id ${bloquear ? sql`FOR UPDATE` : sql``}
-        `);
+        let precos: unknown;
+        try {
+          [precos] = await db.execute(sql`
+            SELECT id, convenioId, estabelecimentoId, codigo, codigoAlternativo, nome, valor, tipo,
+                   procedimentoFonte, porte, vigenciaInicio, ativo
+            FROM tabelasPreco
+            WHERE convenioId = ${convenioId}
+              AND (estabelecimentoId = ${estabelecimentoId} OR estabelecimentoId IS NULL)
+              AND (codigo = ${codigo} OR codigoAlternativo = ${codigo}) AND DATE(vigenciaInicio) <= ${data}
+            ORDER BY id ${bloquear ? sql`FOR UPDATE` : sql``}
+          `);
+        } catch (err: any) {
+          if (/Unknown column ['`](?:[a-zA-Z_]+\.)?codigoAlternativo['`]/i.test(String(err?.sqlMessage || err?.message || ""))) {
+            [precos] = await db.execute(sql`
+              SELECT id, convenioId, estabelecimentoId, codigo, nome, valor, tipo,
+                     procedimentoFonte, porte, vigenciaInicio, ativo
+              FROM tabelasPreco
+              WHERE convenioId = ${convenioId}
+                AND (estabelecimentoId = ${estabelecimentoId} OR estabelecimentoId IS NULL)
+                AND codigo = ${codigo} AND DATE(vigenciaInicio) <= ${data}
+              ORDER BY id ${bloquear ? sql`FOR UPDATE` : sql``}
+            `);
+          } else {
+            throw err;
+          }
+        }
         const linhas = linhasDoDriver<PrecoAplicavel>(precos);
         const preco = selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, convenioId, codigo, data);
         // Nenhuma linha e empate/inativo são situações diferentes.
@@ -234,23 +434,45 @@ async function compararItens<T extends ItemGlosaDemonstrativo>(
     }
     if (base.valorContratadoUnitario !== null) {
       const p = { valor: String(base.valorContratadoUnitario), tipo: base.tabelaContratual?.replace("Tabela ", "").toLowerCase(),
-        vigenciaInicio: base.vigenciaTabelaContratual } as unknown as PrecoAplicavel;
+        vigenciaInicio: base.vigenciaTabelaContratual } as unknown as PrecoReferenciaGlosa;
       base = classificarGlosaContratual(item, p);
     }
     result.push({ ...item, ...base });
   }
+  if (!bloquear && typeof (db as any).select === "function") {
+    return enriquecerViaSelectComCatalogoGlobal(db as BancoContratosPreco, estabelecimentoId, itens, result);
+  }
   return result;
+}
+
+function anexarTipoOperacionalGlosa<T extends ItemGlosaDemonstrativo & CamposGlosaContratual>(
+  itens: readonly T[],
+): Array<T & ClassificacaoOperacionalGlosa> {
+  return itens.map(item => ({
+    ...item,
+    ...classificarTipoOperacionalGlosa({
+      codigoGlosa: item.codigoGlosa,
+      motivoGlosa: item.motivoGlosa,
+      tipoItem: item.tipo,
+      classificacaoContrato: item.classificacaoContrato,
+      valorRecursoSugeridoContrato: item.valorRecursoSugeridoContrato,
+    }),
+  }));
 }
 
 /** Complemento somente leitura: nunca altera decisões, justificativas ou valores originais. */
 export async function enriquecerGlosaContratualDemonstrativo<T extends ItemGlosaDemonstrativo>(
   db: BancoContratosPreco, estabelecimentoId: number, itens: readonly T[],
-): Promise<Array<T & CamposGlosaContratual>> {
+): Promise<Array<T & CamposGlosaContratual & ClassificacaoOperacionalGlosa>> {
   if (!Number.isSafeInteger(estabelecimentoId) || estabelecimentoId <= 0) {
-    return itens.map(item => ({ ...item, ...campos("indeterminado", "indeterminado") }));
+    return anexarTipoOperacionalGlosa(itens.map(item => ({ ...item, ...campos("indeterminado", "indeterminado") })));
   }
-  try { return await compararItens(db, estabelecimentoId, itens); }
-  catch { return itens.map(item => ({ ...item, ...campos("indisponivel", "auditoria_indisponivel") })); }
+  try {
+    const comparados = await compararItens(db, estabelecimentoId, itens);
+    return anexarTipoOperacionalGlosa(comparados);
+  } catch {
+    return anexarTipoOperacionalGlosa(itens.map(item => ({ ...item, ...campos("indisponivel", "auditoria_indisponivel") })));
+  }
 }
 
 const moeda = new Intl.NumberFormat("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -408,5 +630,73 @@ export async function aplicarSugestaoContratualDemonstrativo(
       total = total.plus(valor);
     }
     return { aplicados: plano.length, valorTotalSugerido: total.toNumber(), ignorados };
+  });
+}
+
+/**
+ * Enriquece linhas de glosa vindas da Conciliação Cruzada (`conciliados_automatico`)
+ * com Tabela Própria + Base Global Brasíndice/Simpro + Classificação por Tipo de Glosa.
+ */
+export async function enriquecerGlosasConciliacaoComTabelasETipo<
+  T extends {
+    id: number;
+    convenioId?: number | null;
+    codigoItem?: string | null;
+    codigoItemTuss?: string | null;
+    descricaoItem?: string | null;
+    tipoItem?: string | null;
+    dataExecucao?: string | null;
+    quantidade?: number | null;
+    valorPago?: number | null;
+    valorGlosa?: number | null;
+    codigoGlosa?: string | null;
+    motivoGlosa?: string | null;
+  },
+>(db: BancoContratosPreco, estabelecimentoId: number, itens: readonly T[]) {
+  if (!itens.length) return [];
+  const adaptados = itens.map(it => ({
+    convenioId: it.convenioId,
+    codigo: it.codigoItem,
+    codigoItemTuss: it.codigoItemTuss,
+    descricao: it.descricaoItem,
+    tipo: it.tipoItem,
+    dataExecucao: it.dataExecucao,
+    qtde: it.quantidade,
+    valorPago: it.valorPago,
+    valorGlosa: it.valorGlosa,
+    codigoGlosa: it.codigoGlosa,
+    motivoGlosa: it.motivoGlosa,
+  }));
+
+  const enriquecidos = await enriquecerGlosaContratualDemonstrativo(db, estabelecimentoId, adaptados);
+
+  return itens.map((orig, idx) => {
+    const enr = enriquecidos[idx];
+    const justificativaContratualSugerida =
+      enr.classificacaoContrato === "glosa_indevida" && enr.valorRecursoSugeridoContrato > 0
+        ? montarJustificativaContratual(adaptados[idx], enr)
+        : null;
+
+    return {
+      ...orig,
+      statusAuditoriaContrato: enr.statusAuditoriaContrato,
+      classificacaoContrato: enr.classificacaoContrato,
+      valorContratadoUnitario: enr.valorContratadoUnitario,
+      valorContratadoTabela: enr.valorContratadoTotal ?? undefined,
+      valorContratadoTotal: enr.valorContratadoTotal,
+      nomeTabelaNegociada: enr.tabelaContratual,
+      tabelaContratual: enr.tabelaContratual,
+      vigenciaTabelaContratual: enr.vigenciaTabelaContratual,
+      origemPrecoContratual: enr.origemPrecoContratual ?? null,
+      valorRecursoSugeridoContrato: enr.valorRecursoSugeridoContrato,
+      justificativaContratualSugerida,
+      naturezaGlosa: enr.naturezaGlosa,
+      naturezaLabel: enr.naturezaLabel,
+      naturezaCurta: enr.naturezaCurta,
+      setorResponsavel: enr.setorResponsavel,
+      exigeProntuario: enr.exigeProntuario,
+      documentosSugeridos: enr.documentosSugeridos,
+      orientacaoOperacional: enr.orientacaoOperacional,
+    };
   });
 }

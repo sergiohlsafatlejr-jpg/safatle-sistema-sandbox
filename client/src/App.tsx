@@ -110,6 +110,8 @@ const RpaManager = lazy(() => import("./pages/RpaManager"));
 const VinculacaoInteligente = lazy(() => import("./pages/VinculacaoInteligente"));
 const RelatorioFisioterapia = lazy(() => import("./pages/RelatorioFisioterapia"));
 const ComparativoMesAMes = lazy(() => import("./pages/ComparativoMesAMes"));
+const DashboardLayout = lazy(() => import("./components/DashboardLayout"));
+const EsteiraRecursoGlosa = lazy(() => import("./pages/EsteiraRecursoGlosa"));
 const RecursoGlosaConciliacao = lazy(() => import("./pages/RecursoGlosaConciliacao"));
 const RecursoGlosaDemonstrativo = lazy(() => import("./pages/RecursoGlosaDemonstrativo"));
 const AceiteAutomaticoGlosa = lazy(() => import("./pages/AceiteAutomaticoGlosa"));
@@ -199,8 +201,15 @@ function Router() {
         <Route path={"/motor-regras"} component={DashboardMotorRegras} />
         <Route path={"/conciliacao-cruzada"} component={ConciliacaoCruzada} />
         <Route path={"/vinculacoes-padrao"} component={VinculacoesPadrao} />
+        <Route path={"/esteira-recurso-glosa"} component={EsteiraRecursoGlosa} />
         <Route path={"/recurso-glosa-conciliacao"} component={RecursoGlosaConciliacao} />
-        <Route path={"/recurso-glosa-demonstrativo"} component={RecursoGlosaDemonstrativo} />
+        <Route path={"/recurso-glosa-demonstrativo"}>
+          {() => (
+            <DashboardLayout>
+              <RecursoGlosaDemonstrativo />
+            </DashboardLayout>
+          )}
+        </Route>
         <Route path={"/contas-faturadas"} component={ConciliacaoContasFaturadas} />
         <Route path={"/contas-faturadas/:conta"} component={DetalhesContaFaturada} />
         <Route path={"/recebimentos-xml"} component={RecebimentosXml} />

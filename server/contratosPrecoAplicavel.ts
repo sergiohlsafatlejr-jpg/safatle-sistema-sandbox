@@ -8,6 +8,7 @@ export type PrecoAplicavel = Pick<TabelaPreco,
   "tipo" | "porte" | "vigenciaInicio" | "ativo"
 > & {
   procedimentoFonte?: string | null;
+  codigoAlternativo?: string | null;
 };
 
 const FONTES_TABELA_PORTES = new Set(["preco_portes", "porte_anestesico"]);
@@ -92,11 +93,14 @@ export function selecionarPrecosAplicaveis(
   const codigos = new Set(params.codigos.map(codigo => codigo.trim()).filter(Boolean));
   const elegiveis = precos.filter(preco => {
     const inicio = normalizarDataExecucao(preco.vigenciaInicio);
+    const codPrincipal = preco.codigo.trim();
+    const codAlt = String(preco.codigoAlternativo ?? "").trim();
     return preco.ativo === "sim" && preco.convenioId === params.convenioId &&
       !ehLinhaTabelaPrecoPorte(preco) &&
       parseValorTabelaPreco(preco.valor) !== null &&
       (preco.estabelecimentoId === params.estabelecimentoId || preco.estabelecimentoId === null) &&
-      codigos.has(preco.codigo.trim()) && inicio !== undefined && inicio <= params.dataReferencia;
+      (codigos.has(codPrincipal) || (Boolean(codAlt) && codigos.has(codAlt))) &&
+      inicio !== undefined && inicio <= params.dataReferencia;
   }).sort((a, b) => {
     const da = normalizarDataExecucao(a.vigenciaInicio) || "";
     const db = normalizarDataExecucao(b.vigenciaInicio) || "";
@@ -106,8 +110,11 @@ export function selecionarPrecosAplicaveis(
   const vistos = new Set<string>();
   return elegiveis.filter(preco => {
     const codigo = preco.codigo.trim();
-    if (vistos.has(codigo)) return false;
+    const codAlt = String(preco.codigoAlternativo ?? "").trim();
+    const chaveUnica = `${codigo}::${codAlt}`;
+    if (vistos.has(codigo) || vistos.has(chaveUnica)) return false;
     vistos.add(codigo);
+    vistos.add(chaveUnica);
     return true;
   });
 }
@@ -119,6 +126,7 @@ export type LinhaTabelaPrecoConvenio = {
   tipo: "diarias" | "mat_med" | "taxas" | "procedimentos";
   procedimentoFonte: string | null;
   codigo: string;
+  codigoAlternativo?: string | null;
   nome: string;
   valor: string;
   vigenciaInicio: Date | string;
@@ -137,7 +145,7 @@ export function erroColunaOpcionalTabelaPrecoAusente(err: unknown): boolean {
     const msg = String(e.sqlMessage || e.message || "");
     if (
       (e.code === "ER_BAD_FIELD_ERROR" || e.errno === 1054 || /Unknown column/i.test(msg)) &&
-      /Unknown column ['`](?:[a-zA-Z_]+\.)?(?:procedimentoFonte|porte|numeroAuxiliares|tipoBeneficiario|valorPorteAnestesico)['`]/i.test(msg)
+      /Unknown column ['`](?:[a-zA-Z_]+\.)?(?:procedimentoFonte|porte|numeroAuxiliares|tipoBeneficiario|valorPorteAnestesico|codigoAlternativo|tipo_tabela_mat_med|categoria_hospital_padrao|uf)['`]/i.test(msg)
     ) {
       return true;
     }
@@ -154,7 +162,8 @@ async function consultarComMetadadosDisponiveis(
     id: tabelasPreco.id, convenioId: tabelasPreco.convenioId,
     estabelecimentoId: tabelasPreco.estabelecimentoId, tipo: tabelasPreco.tipo,
     procedimentoFonte: tabelasPreco.procedimentoFonte, porte: tabelasPreco.porte,
-    codigo: tabelasPreco.codigo, nome: tabelasPreco.nome, valor: tabelasPreco.valor,
+    codigo: tabelasPreco.codigo, codigoAlternativo: tabelasPreco.codigoAlternativo,
+    nome: tabelasPreco.nome, valor: tabelasPreco.valor,
     vigenciaInicio: tabelasPreco.vigenciaInicio, ativo: tabelasPreco.ativo,
   };
   for (;;) {
@@ -166,9 +175,10 @@ async function consultarComMetadadosDisponiveis(
       let ausente: string | undefined;
       for (let i = 0; i < 4 && atual && typeof atual === "object"; i++) {
         const e = atual as { message?: unknown; sqlMessage?: unknown; cause?: unknown };
-        const match = String(e.sqlMessage || e.message || "").match(/Unknown column ['`](?:[a-zA-Z_]+\.)?(procedimentoFonte|porte)['`]/i);
+        const match = String(e.sqlMessage || e.message || "").match(/Unknown column ['`](?:[a-zA-Z_]+\.)?(procedimentoFonte|porte|codigoAlternativo)['`]/i);
         if (match && erroColunaOpcionalTabelaPrecoAusente(atual)) {
-          ausente = match[1].toLowerCase() === "porte" ? "porte" : "procedimentoFonte";
+          const col = match[1].toLowerCase();
+          ausente = col === "porte" ? "porte" : col === "codigoalternativo" ? "codigoAlternativo" : "procedimentoFonte";
           break;
         }
         atual = e.cause;
@@ -183,7 +193,12 @@ async function consultarComMetadadosDisponiveis(
       // Sem fonte não é possível distinguir preço unitário de porte: requer schema/integração próprios.
       throw new Error("fonte_preco_procedimento_indisponivel");
     }
-    return rows.map(row => ({ ...row, procedimentoFonte: row.procedimentoFonte ?? null, porte: row.porte ?? null }));
+    return rows.map(row => ({
+      ...row,
+      procedimentoFonte: row.procedimentoFonte ?? null,
+      porte: row.porte ?? null,
+      codigoAlternativo: row.codigoAlternativo ?? null,
+    }));
   }
 }
 
@@ -213,7 +228,10 @@ export async function buscarPrecosAplicaveis(
     or(eq(tabelasPreco.estabelecimentoId, params.estabelecimentoId), isNull(tabelasPreco.estabelecimentoId)),
     eq(tabelasPreco.ativo, "sim"),
     sql`DATE(${tabelasPreco.vigenciaInicio}) <= ${params.dataReferencia}`,
-    inArray(tabelasPreco.codigo, codigos),
+    or(
+      inArray(tabelasPreco.codigo, codigos),
+      inArray(tabelasPreco.codigoAlternativo, codigos),
+    ),
     sql`EXISTS (
       SELECT 1 FROM ${contratosConvenios}
       WHERE ${contratosConvenios.estabelecimentoId} = ${params.estabelecimentoId}
@@ -264,7 +282,14 @@ export async function buscarPrecosPorItens(
   const precosPorGrupo = new Map<string, Map<string, PrecoAplicavel>>();
   for (const [chave, grupo] of grupos) {
     const precos = await buscarPrecosAplicaveis(db, { estabelecimentoId, ...grupo });
-    precosPorGrupo.set(chave, new Map(precos.map(preco => [preco.codigo.trim(), preco])));
+    const mapa = new Map<string, PrecoAplicavel>();
+    for (const preco of precos) {
+      const codPrincipal = preco.codigo.trim();
+      if (codPrincipal && !mapa.has(codPrincipal)) mapa.set(codPrincipal, preco);
+      const codAlt = String(preco.codigoAlternativo ?? "").trim();
+      if (codAlt && !mapa.has(codAlt)) mapa.set(codAlt, preco);
+    }
+    precosPorGrupo.set(chave, mapa);
   }
   return itens.map(item => {
     const grupo = precosPorGrupo.get(`${Number(item.convenioId)}:${normalizarDataExecucao(item.dataExecucao)}`);

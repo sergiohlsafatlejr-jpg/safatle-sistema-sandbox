@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
@@ -48,6 +48,7 @@ import {
   Power,
   RefreshCw,
   Search,
+  ShieldAlert,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -62,6 +63,36 @@ const FONTES_LABEL: Record<FonteCatalogo, string> = {
   tnumm: "TNUMM / TUSS",
 };
 
+const UFS_ORDENADAS = [
+  "GO",
+  "DF",
+  "SP",
+  "MG",
+  "MT",
+  "MS",
+  "TO",
+  "RJ",
+  "BA",
+  "PR",
+  "SC",
+  "RS",
+  "ES",
+  "PA",
+  "PE",
+  "CE",
+  "MA",
+  "PI",
+  "RN",
+  "PB",
+  "AL",
+  "SE",
+  "AM",
+  "RO",
+  "AC",
+  "AP",
+  "RR",
+];
+
 function formatarMoeda(valor: string | number | null | undefined, casas = 4): string {
   if (valor === null || valor === undefined || valor === "") return "—";
   const num = typeof valor === "string" ? Number(valor) : valor;
@@ -74,26 +105,15 @@ function formatarMoeda(valor: string | number | null | undefined, casas = 4): st
   }).format(num);
 }
 
-function lerArquivoComoBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const res = typeof reader.result === "string" ? reader.result : "";
-      const idx = res.indexOf(",");
-      resolve(idx >= 0 ? res.slice(idx + 1) : res);
-    };
-    reader.onerror = () => reject(new Error("Falha ao ler o arquivo selecionado"));
-    reader.readAsDataURL(file);
-  });
-}
-
 export function CatalogoBrasindiceSimproSection() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const { estabelecimentoAtual } = useEstabelecimento();
+  const ufHospitalAtual = ((estabelecimentoAtual as any)?.uf || "GO").toUpperCase();
 
   const [escopoFiltro, setEscopoFiltro] = useState<"todos" | "global" | "hospital">("todos");
   const [fonteFiltro, setFonteFiltro] = useState<string>("todas");
+  const [ufFiltro, setUfFiltro] = useState<string>("todas");
   const [edicaoFiltro, setEdicaoFiltro] = useState<string>("");
   const [busca, setBusca] = useState<string>("");
   const [dataReferenciaFiltro, setDataReferenciaFiltro] = useState<string>("");
@@ -104,14 +124,17 @@ export function CatalogoBrasindiceSimproSection() {
 
   // Estado do formulário de importação
   const [impFonte, setImpFonte] = useState<FonteCatalogo>("brasindice");
+  const [impUf, setImpUf] = useState<string>(ufHospitalAtual);
+  const [impAliquotaIcms, setImpAliquotaIcms] = useState<string>("19");
   const [impTipoItem, setImpTipoItem] = useState<TipoItemCatalogo>("medicamento");
-  const [impEscopoGlobal, setImpEscopoGlobal] = useState<boolean>(false);
+  const [impEscopoGlobal, setImpEscopoGlobal] = useState<boolean>(true);
   const [impEdicao, setImpEdicao] = useState<string>("");
   const [impVigenciaInicio, setImpVigenciaInicio] = useState<string>(() =>
     new Date().toISOString().slice(0, 10),
   );
   const [impVigenciaFim, setImpVigenciaFim] = useState<string>("");
   const [impArquivo, setImpArquivo] = useState<File | null>(null);
+  const [isUploading, setIsUploading] = useState<boolean>(false);
   const [ultimoResultadoImport, setUltimoResultadoImport] = useState<{
     inseridos: number;
     atualizados: number;
@@ -126,6 +149,7 @@ export function CatalogoBrasindiceSimproSection() {
   const [simDataExecucao, setSimDataExecucao] = useState(() =>
     new Date().toISOString().slice(0, 10),
   );
+  const [simUfHospital, setSimUfHospital] = useState<string>(ufHospitalAtual);
   const [simCodigoTabela, setSimCodigoTabela] = useState("auto");
   const [simBasePreco, setSimBasePreco] = useState<BasePrecoMatMed>("pf");
   const [simFatorConversao, setSimFatorConversao] = useState("100");
@@ -134,12 +158,29 @@ export function CatalogoBrasindiceSimproSection() {
   const [simParamsAtivos, setSimParamsAtivos] = useState<{
     codigoItem: string;
     dataExecucao: string;
+    ufHospital?: string | null;
     codigoTabela?: string | null;
     basePreco: BasePrecoMatMed;
     fatorConversaoPercentual: number;
     margemOuDeflatorPercentual: number;
     quantidade: number;
   } | null>(null);
+
+  const { data: aliquotasPadraoUf } = trpc.catalogoMatMed.aliquotasPadraoUf.useQuery();
+
+  useEffect(() => {
+    setImpUf(ufHospitalAtual);
+    setSimUfHospital(ufHospitalAtual);
+  }, [ufHospitalAtual]);
+
+  useEffect(() => {
+    if (impFonte === "brasindice") {
+      const padrao = aliquotasPadraoUf?.[impUf];
+      if (padrao !== undefined) {
+        setImpAliquotaIcms(String(padrao));
+      }
+    }
+  }, [impUf, impFonte, aliquotasPadraoUf]);
 
   const estabelecimentoIdQuery = useMemo(() => {
     if (escopoFiltro === "global") return null;
@@ -161,6 +202,7 @@ export function CatalogoBrasindiceSimproSection() {
     estabelecimentoId: estabelecimentoIdQuery,
     incluirGlobais: escopoFiltro === "todos",
     fonte: fonteFiltro === "todas" ? undefined : (fonteFiltro as FonteCatalogo),
+    uf: ufFiltro === "todas" ? undefined : ufFiltro,
     edicao: edicaoFiltro || undefined,
     busca: busca.trim() || undefined,
     dataReferencia: dataReferenciaFiltro || undefined,
@@ -173,6 +215,7 @@ export function CatalogoBrasindiceSimproSection() {
     trpc.catalogoMatMed.simularCalculo.useQuery(
       {
         estabelecimentoId: estabelecimentoAtual?.id ?? null,
+        ufHospital: simParamsAtivos?.ufHospital ?? null,
         codigoItem: simParamsAtivos?.codigoItem || "",
         dataExecucao: simParamsAtivos?.dataExecucao || simDataExecucao,
         codigoTabela: simParamsAtivos?.codigoTabela,
@@ -185,22 +228,6 @@ export function CatalogoBrasindiceSimproSection() {
         enabled: !!simParamsAtivos?.codigoItem && !!simParamsAtivos?.dataExecucao,
       },
     );
-
-  const importarMutation = trpc.catalogoMatMed.importar.useMutation({
-    onSuccess: (res) => {
-      setUltimoResultadoImport(res);
-      toast.success(
-        `Importação concluída: ${res.inseridos} inserido(s), ${res.atualizados} atualizado(s)${
-          res.totalErros > 0 ? `, ${res.totalErros} linha(s) com erro` : ""
-        }.`,
-      );
-      refetchLista();
-      refetchResumo();
-    },
-    onError: (err) => {
-      toast.error(err.message);
-    },
-  });
 
   const desativarMutation = trpc.catalogoMatMed.desativarItem.useMutation({
     onSuccess: () => {
@@ -221,9 +248,37 @@ export function CatalogoBrasindiceSimproSection() {
     onError: (err) => toast.error(err.message),
   });
 
+  const handleSelecionarArquivoImport = (file: File | null) => {
+    setImpArquivo(file);
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+
+    if (lower.includes("simpro") || lower.includes("msg_banco") || lower.endsWith(".dbf") || lower.endsWith(".zip")) {
+      setImpFonte("simpro");
+      setImpTipoItem("material");
+      const mData = file.name.match(/(\d{2})(\d{2})(\d{2,4})/);
+      if (mData && !impEdicao) {
+        const dd = mData[1];
+        const mm = mData[2];
+        const yyyy = mData[3].length === 2 ? `20${mData[3]}` : mData[3];
+        setImpEdicao(`${yyyy}-${mm}-${dd}`);
+        setImpVigenciaInicio(`${yyyy}-${mm}-${dd}`);
+      }
+    } else if (lower.includes("brasindice") || lower.includes("brasíndice") || lower.endsWith(".txt")) {
+      setImpFonte("brasindice");
+      if (lower.includes("mat")) setImpTipoItem("material");
+      else if (lower.includes("sol")) setImpTipoItem("dieta");
+      else setImpTipoItem("medicamento");
+      const mEd = file.name.match(/edi[cç][aã]o\s*(\d{3,5})/i) || file.name.match(/\b(\d{4})\b/);
+      if (mEd && !impEdicao) {
+        setImpEdicao(mEd[1]);
+      }
+    }
+  };
+
   const handleImportSubmit = async () => {
     if (!impEdicao.trim()) {
-      toast.error("Informe o número ou competência da edição (ex: 1042 ou 2026-04).");
+      toast.error("Informe o número ou competência da edição (ex: 1102 ou 2026-10-30).");
       return;
     }
     if (!impVigenciaInicio) {
@@ -231,30 +286,62 @@ export function CatalogoBrasindiceSimproSection() {
       return;
     }
     if (!impArquivo) {
-      toast.error("Selecione um arquivo CSV, TXT ou Excel (.xlsx).");
+      toast.error("Selecione o arquivo oficial (.txt Brasíndice, .dbf/.zip Simpro, .csv ou .xlsx).");
       return;
     }
 
-    const escopoFinal = impEscopoGlobal ? null : estabelecimentoAtual?.id ?? null;
+    const escopoFinal = isAdmin && impEscopoGlobal ? null : estabelecimentoAtual?.id ?? null;
     if (!isAdmin && escopoFinal === null) {
       toast.error("Selecione um estabelecimento para importar o catálogo.");
       return;
     }
 
+    setIsUploading(true);
+    setUltimoResultadoImport(null);
     try {
-      const conteudoBase64 = await lerArquivoComoBase64(impArquivo);
-      await importarMutation.mutateAsync({
-        estabelecimentoId: escopoFinal,
-        fonte: impFonte,
-        edicao: impEdicao.trim(),
-        vigenciaInicio: impVigenciaInicio,
-        vigenciaFim: impVigenciaFim || null,
-        tipoItemPadrao: impTipoItem,
-        nomeArquivo: impArquivo.name,
-        conteudoBase64,
+      const formData = new FormData();
+      formData.append("file", impArquivo);
+      formData.append("fonte", impFonte);
+      formData.append("edicao", impEdicao.trim());
+      formData.append("vigenciaInicio", impVigenciaInicio);
+      if (impVigenciaFim) formData.append("vigenciaFim", impVigenciaFim);
+      formData.append("tipoItemPadrao", impTipoItem);
+      if (escopoFinal !== null) {
+        formData.append("estabelecimentoId", String(escopoFinal));
+      }
+      if (impFonte === "brasindice") {
+        formData.append("uf", impUf);
+        if (impAliquotaIcms.trim()) {
+          formData.append("aliquotaIcms", impAliquotaIcms.trim().replace(",", "."));
+        }
+      } else {
+        formData.append("uf", "BR");
+      }
+
+      const resp = await fetch("/api/catalogo-matmed/upload", {
+        method: "POST",
+        body: formData,
+        credentials: "include",
       });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(json?.error || `Falha na importação (HTTP ${resp.status})`);
+      }
+
+      setUltimoResultadoImport(json);
+      toast.success(
+        `Importação concluída: ${Number(json.inseridos || 0).toLocaleString("pt-BR")} inserido(s), ${Number(
+          json.atualizados || 0,
+        ).toLocaleString("pt-BR")} atualizado(s)${
+          json.totalErros > 0 ? `, ${json.totalErros} linha(s) ignorada(s)` : ""
+        }.`,
+      );
+      refetchLista();
+      refetchResumo();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Erro ao processar arquivo");
+    } finally {
+      setIsUploading(false);
     }
   };
 
@@ -270,6 +357,7 @@ export function CatalogoBrasindiceSimproSection() {
     setSimParamsAtivos({
       codigoItem: simCodigo.trim(),
       dataExecucao: simDataExecucao,
+      ufHospital: simUfHospital || null,
       codigoTabela: simCodigoTabela === "auto" ? null : simCodigoTabela,
       basePreco: simBasePreco,
       fatorConversaoPercentual: Number(simFatorConversao) || 100,
@@ -287,11 +375,11 @@ export function CatalogoBrasindiceSimproSection() {
       {migrationPendente && (
         <Alert variant="destructive">
           <AlertTriangle className="h-4 w-4" />
-          <AlertTitle>Migration 0148 pendente no banco de dados</AlertTitle>
+          <AlertTitle>Migration 0148/0152 pendente no banco de dados</AlertTitle>
           <AlertDescription>
             A tabela <code>catalogo_brasindice_simpro</code> ainda não foi aplicada neste ambiente.
-            Execute <code>drizzle/0148_catalogo_brasindice_simpro_tiss.sql</code> para habilitar a
-            importação e consulta de edições Brasíndice, Simpro e TNUMM.
+            Execute <code>drizzle/0148_catalogo_brasindice_simpro_tiss.sql</code> e{" "}
+            <code>drizzle/0152_tabelas_preco_multiconvenio_uf.sql</code>.
           </AlertDescription>
         </Alert>
       )}
@@ -302,12 +390,12 @@ export function CatalogoBrasindiceSimproSection() {
           <div>
             <CardTitle className="flex items-center gap-2">
               <Database className="h-5 w-5 text-primary" />
-              Catálogo Versionado Brasíndice / Simpro / TNUMM
+              Base Global Safatle — Brasíndice (por UF/ICMS) &amp; Simpro
             </CardTitle>
             <CardDescription>
-              Base referencial com histórico por edição e vigência temporal (PF, PMC, PMVG e
-              fracionamento) para auditoria contratual de Mat/Med pela data de execução do item no
-              XML.
+              Importação quinzenal oficial (<code>.txt</code> Brasíndice separado por Estado/ICMS e{" "}
+              <code>.dbf</code> / <code>.zip</code> Simpro). Todos os hospitais do mesmo estado
+              compartilham a base global, aplicando o <code>%</code> de margem/deflator de cada contrato.
             </CardDescription>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -318,12 +406,13 @@ export function CatalogoBrasindiceSimproSection() {
             <Button
               onClick={() => {
                 setUltimoResultadoImport(null);
-                setImpEscopoGlobal(isAdmin && !estabelecimentoAtual?.id);
+                setImpEscopoGlobal(isAdmin);
+                setImpUf(ufHospitalAtual);
                 setImportDialogOpen(true);
               }}
             >
               <Upload className="h-4 w-4 mr-2" />
-              Importar Edição (CSV/Excel)
+              Importar Edição (.TXT / .DBF / .ZIP)
             </Button>
           </div>
         </CardHeader>
@@ -334,11 +423,12 @@ export function CatalogoBrasindiceSimproSection() {
               {resumoData.edicoes.map((ed: any) => {
                 const selecionado =
                   edicaoFiltro === ed.edicao &&
-                  (fonteFiltro === "todas" || fonteFiltro === ed.fonte);
+                  (fonteFiltro === "todas" || fonteFiltro === ed.fonte) &&
+                  (ufFiltro === "todas" || ufFiltro === ed.uf);
                 const podeExcluir = ed.estabelecimentoId !== null || isAdmin;
                 return (
                   <div
-                    key={`${ed.fonte}-${ed.edicao}-${ed.estabelecimentoId ?? "global"}`}
+                    key={`${ed.fonte}-${ed.uf || "BR"}-${ed.edicao}-${ed.estabelecimentoId ?? "global"}`}
                     className={`flex items-center gap-3 rounded-lg border px-3 py-2 text-sm transition-colors ${
                       selecionado ? "border-primary bg-primary/5" : "bg-muted/30"
                     }`}
@@ -349,18 +439,28 @@ export function CatalogoBrasindiceSimproSection() {
                       onClick={() => {
                         if (selecionado) {
                           setEdicaoFiltro("");
+                          setUfFiltro("todas");
                         } else {
                           setFonteFiltro(ed.fonte);
+                          setUfFiltro(ed.uf || "todas");
                           setEdicaoFiltro(ed.edicao);
                           setPage(1);
                         }
                       }}
                     >
-                      <div className="flex items-center gap-1.5 font-medium">
+                      <div className="flex flex-wrap items-center gap-1.5 font-medium">
                         <span>{FONTES_LABEL[ed.fonte as FonteCatalogo] || ed.fonte}</span>
                         <Badge variant="secondary">Ed. {ed.edicao}</Badge>
+                        {ed.uf && ed.uf !== "BR" ? (
+                          <Badge variant="outline" className="border-emerald-400 text-emerald-700 dark:text-emerald-300">
+                            UF {ed.uf}
+                            {ed.aliquotaIcms ? ` · ICMS ${Number(ed.aliquotaIcms)}%` : ""}
+                          </Badge>
+                        ) : (
+                          <Badge variant="outline">Nacional</Badge>
+                        )}
                         <Badge variant={ed.estabelecimentoId ? "default" : "outline"}>
-                          {ed.estabelecimentoId ? "Hospital" : "Global"}
+                          {ed.estabelecimentoId ? "Hospital" : "Base Global"}
                         </Badge>
                       </div>
                       <div className="text-xs text-muted-foreground mt-0.5">
@@ -380,6 +480,7 @@ export function CatalogoBrasindiceSimproSection() {
                           excluirEdicaoMutation.mutate({
                             estabelecimentoId: ed.estabelecimentoId ?? null,
                             fonte: ed.fonte,
+                            uf: ed.uf ?? null,
                             edicao: ed.edicao,
                           });
                         }}
@@ -393,8 +494,8 @@ export function CatalogoBrasindiceSimproSection() {
             </div>
           ) : (
             <p className="text-sm text-muted-foreground">
-              Nenhuma edição Brasíndice, Simpro ou TNUMM importada ainda para este escopo. Clique em{" "}
-              <strong>Importar Edição (CSV/Excel)</strong> para carregar a primeira tabela.
+              Nenhuma edição Brasíndice, Simpro ou TNUMM importada ainda. Clique em{" "}
+              <strong>Importar Edição (.TXT / .DBF / .ZIP)</strong> para carregar a Base Global Safatle.
             </p>
           )}
         </CardContent>
@@ -404,13 +505,13 @@ export function CatalogoBrasindiceSimproSection() {
       <Card>
         <CardContent className="pt-6 space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-            <div className="md:col-span-4 space-y-1">
-              <Label>Buscar por código, TUSS, EAN ou descrição</Label>
+            <div className="md:col-span-3 space-y-1">
+              <Label>Buscar código, TUSS, EAN, ANVISA ou nome</Label>
               <div className="relative">
                 <Search className="h-4 w-4 text-muted-foreground absolute left-2.5 top-2.5" />
                 <Input
                   className="pl-8"
-                  placeholder="Ex: 12345, 789..., Dipirona"
+                  placeholder="Ex: 90001, 789..., Dipirona"
                   value={busca}
                   onChange={(e) => {
                     setBusca(e.target.value);
@@ -442,6 +543,30 @@ export function CatalogoBrasindiceSimproSection() {
             </div>
 
             <div className="md:col-span-2 space-y-1">
+              <Label>Estado / UF (ICMS)</Label>
+              <Select
+                value={ufFiltro}
+                onValueChange={(v) => {
+                  setUfFiltro(v);
+                  setPage(1);
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="todas">Todas as UFs</SelectItem>
+                  <SelectItem value="BR">Nacional (Simpro)</SelectItem>
+                  {UFS_ORDENADAS.map((uf) => (
+                    <SelectItem key={uf} value={uf}>
+                      {uf} {aliquotasPadraoUf?.[uf] ? `(${aliquotasPadraoUf[uf]}%)` : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="md:col-span-2 space-y-1">
               <Label>Escopo</Label>
               <Select
                 value={escopoFiltro}
@@ -454,17 +579,17 @@ export function CatalogoBrasindiceSimproSection() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="todos">Hospital + Global</SelectItem>
-                  <SelectItem value="hospital">Somente Hospital</SelectItem>
+                  <SelectItem value="todos">Global + Hospital</SelectItem>
                   <SelectItem value="global">Somente Global</SelectItem>
+                  <SelectItem value="hospital">Somente Hospital</SelectItem>
                 </SelectContent>
               </Select>
             </div>
 
-            <div className="md:col-span-2 space-y-1">
+            <div className="md:col-span-1 space-y-1">
               <Label>Edição</Label>
               <Input
-                placeholder="Ex: 1042"
+                placeholder="1102"
                 value={edicaoFiltro}
                 onChange={(e) => {
                   setEdicaoFiltro(e.target.value);
@@ -495,7 +620,7 @@ export function CatalogoBrasindiceSimproSection() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Fonte / Edição</TableHead>
+                  <TableHead>Fonte / Edição / UF</TableHead>
                   <TableHead>Códigos (Item / TUSS / EAN)</TableHead>
                   <TableHead>Descrição / Apresentação</TableHead>
                   <TableHead>Unid. / Fator</TableHead>
@@ -520,20 +645,26 @@ export function CatalogoBrasindiceSimproSection() {
                     </TableCell>
                   </TableRow>
                 ) : (
-                  listaData.itens.map((item) => {
+                  listaData.itens.map((item: any) => {
                     const podeEditar = item.estabelecimentoId !== null || isAdmin;
                     return (
                       <TableRow key={item.id}>
                         <TableCell>
                           <div className="flex flex-col gap-1">
-                            <div className="flex items-center gap-1">
+                            <div className="flex flex-wrap items-center gap-1">
                               <Badge variant="outline">
                                 {FONTES_LABEL[item.fonte as FonteCatalogo] || item.fonte}
                               </Badge>
                               <Badge variant="secondary">Ed. {item.edicao}</Badge>
+                              {item.uf && item.uf !== "BR" && (
+                                <Badge variant="outline" className="font-mono text-[10px]">
+                                  {item.uf}
+                                  {item.aliquotaIcms ? ` ${Number(item.aliquotaIcms)}%` : ""}
+                                </Badge>
+                              )}
                             </div>
                             <span className="text-xs text-muted-foreground">
-                              {item.estabelecimentoId ? "Override Hospital" : "Global"} · {item.tipoItem}
+                              {item.estabelecimentoId ? "Override Hospital" : "Base Global"} · {item.tipoItem}
                             </span>
                           </div>
                         </TableCell>
@@ -545,10 +676,25 @@ export function CatalogoBrasindiceSimproSection() {
                           {item.codigoEan && (
                             <div className="text-muted-foreground">EAN: {item.codigoEan}</div>
                           )}
+                          {item.registroAnvisa && (
+                            <div className="text-muted-foreground">ANVISA: {item.registroAnvisa}</div>
+                          )}
                         </TableCell>
                         <TableCell className="max-w-[320px]">
-                          <div className="font-medium truncate" title={item.descricao}>
-                            {item.descricao}
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-medium truncate" title={item.descricao}>
+                              {item.descricao}
+                            </span>
+                            {item.restritoHospitalar === "sim" && (
+                              <Badge
+                                variant="outline"
+                                className="shrink-0 text-[10px] border-amber-400 text-amber-700 dark:text-amber-300"
+                                title="Restrito Hospitalar (CMED: somente PF permitido)"
+                              >
+                                <ShieldAlert className="h-3 w-3 mr-0.5" />
+                                Restr. Hosp.
+                              </Badge>
+                            )}
                           </div>
                           {(item.apresentacao || item.laboratorio) && (
                             <div className="text-xs text-muted-foreground truncate">
@@ -648,20 +794,34 @@ export function CatalogoBrasindiceSimproSection() {
       </Card>
 
       {/* Dialog de Importação de Catálogo */}
-      <Dialog open={importDialogOpen} onOpenChange={setImportDialogOpen}>
+      <Dialog open={importDialogOpen} onOpenChange={(open) => !isUploading && setImportDialogOpen(open)}>
         <DialogContent className="max-w-xl">
           <DialogHeader>
-            <DialogTitle>Importar Edição Brasíndice / Simpro / TNUMM</DialogTitle>
+            <DialogTitle>Importar Edição — Base Global Safatle</DialogTitle>
             <DialogDescription>
-              Aceita arquivos <code>.csv</code>, <code>.txt</code> (separados por <code>;</code>, tab
-              ou vírgula) e <code>.xlsx</code> com colunas como <code>codigo</code>,{" "}
-              <code>codigo_tuss</code>, <code>ean</code>, <code>descricao</code>,{" "}
-              <code>fator_fracionamento</code>, <code>pf</code>, <code>pmc</code>, <code>pmvg</code>{" "}
-              ou <code>pf_unitario</code>.
+              Aceita o <code>.txt</code> oficial quinzenal do <strong>Brasíndice</strong> (separado
+              por Estado/ICMS), o <code>.dbf</code> ou <code>.zip</code> oficial da{" "}
+              <strong>Simpro</strong> (ex: <code>MSG_BANCO_COMPLETO_301026.zip</code>), além de{" "}
+              <code>.csv</code>, <code>.xlsx</code> e <code>.xml</code>.
             </DialogDescription>
           </DialogHeader>
 
           <div className="grid grid-cols-2 gap-4">
+            <div className="col-span-2 space-y-1.5">
+              <Label>Arquivo Oficial (.txt, .dbf, .zip, .csv, .xlsx)</Label>
+              <Input
+                type="file"
+                accept=".txt,.dbf,.zip,.csv,.xlsx,.xls,.xml"
+                onChange={(e) => handleSelecionarArquivoImport(e.target.files?.[0] ?? null)}
+              />
+              {impArquivo && (
+                <p className="text-xs text-muted-foreground">
+                  Selecionado: <strong>{impArquivo.name}</strong> (
+                  {(impArquivo.size / (1024 * 1024)).toFixed(2)} MB)
+                </p>
+              )}
+            </div>
+
             <div className="space-y-1.5">
               <Label>Fonte da Tabela</Label>
               <Select
@@ -676,8 +836,8 @@ export function CatalogoBrasindiceSimproSection() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="brasindice">Brasíndice (TISS 20)</SelectItem>
-                  <SelectItem value="simpro">Simpro (TISS 18/19)</SelectItem>
+                  <SelectItem value="brasindice">Brasíndice (.TXT / TISS 20)</SelectItem>
+                  <SelectItem value="simpro">Simpro (.DBF / .ZIP / TISS 18-19)</SelectItem>
                   <SelectItem value="tnumm">TNUMM / TUSS</SelectItem>
                 </SelectContent>
               </Select>
@@ -695,24 +855,55 @@ export function CatalogoBrasindiceSimproSection() {
                 <SelectContent>
                   <SelectItem value="medicamento">Medicamento</SelectItem>
                   <SelectItem value="material">Material / OPME</SelectItem>
-                  <SelectItem value="dieta">Dieta</SelectItem>
+                  <SelectItem value="dieta">Solução / Dieta</SelectItem>
                   <SelectItem value="gas">Gás Medicinal</SelectItem>
                   <SelectItem value="outros">Outros</SelectItem>
                 </SelectContent>
               </Select>
             </div>
 
+            {impFonte === "brasindice" && (
+              <>
+                <div className="space-y-1.5">
+                  <Label>Estado / UF da Edição (ICMS)</Label>
+                  <Select value={impUf} onValueChange={setImpUf}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {UFS_ORDENADAS.map((uf) => (
+                        <SelectItem key={uf} value={uf}>
+                          {uf} — ICMS padrão {aliquotasPadraoUf?.[uf] ?? 18}%
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label>Alíquota ICMS (%)</Label>
+                  <Input
+                    type="number"
+                    step="0.5"
+                    value={impAliquotaIcms}
+                    onChange={(e) => setImpAliquotaIcms(e.target.value)}
+                    placeholder="Ex: 19"
+                  />
+                </div>
+              </>
+            )}
+
             <div className="space-y-1.5">
-              <Label>Edição / Competência</Label>
+              <Label>Edição / Competência *</Label>
               <Input
-                placeholder="Ex: 1042 ou 2026-04"
+                placeholder="Ex: 1102 ou 2026-10-30"
                 value={impEdicao}
                 onChange={(e) => setImpEdicao(e.target.value)}
               />
             </div>
 
             <div className="space-y-1.5">
-              <Label>Escopo</Label>
+              <Label>Escopo de Aplicação</Label>
               {isAdmin ? (
                 <Select
                   value={impEscopoGlobal ? "global" : "hospital"}
@@ -722,12 +913,12 @@ export function CatalogoBrasindiceSimproSection() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
+                    <SelectItem value="global">Base Global Safatle (Recomendado)</SelectItem>
                     {estabelecimentoAtual?.id && (
                       <SelectItem value="hospital">
-                        Hospital: {estabelecimentoAtual.nome}
+                        Exclusivo: {estabelecimentoAtual.nome}
                       </SelectItem>
                     )}
-                    <SelectItem value="global">Global (todos os hospitais)</SelectItem>
                   </SelectContent>
                 </Select>
               ) : (
@@ -743,7 +934,7 @@ export function CatalogoBrasindiceSimproSection() {
             </div>
 
             <div className="space-y-1.5">
-              <Label>Vigência Início</Label>
+              <Label>Vigência Início *</Label>
               <Input
                 type="date"
                 value={impVigenciaInicio}
@@ -759,28 +950,34 @@ export function CatalogoBrasindiceSimproSection() {
                 onChange={(e) => setImpVigenciaFim(e.target.value)}
               />
             </div>
-
-            <div className="col-span-2 space-y-1.5">
-              <Label>Arquivo da Tabela (.csv, .txt, .xlsx)</Label>
-              <Input
-                type="file"
-                accept=".csv,.txt,.xlsx,.xls"
-                onChange={(e) => setImpArquivo(e.target.files?.[0] ?? null)}
-              />
-            </div>
           </div>
+
+          {isUploading && (
+            <Alert>
+              <RefreshCw className="h-4 w-4 animate-spin" />
+              <AlertTitle>Processando catálogo oficial em lote...</AlertTitle>
+              <AlertDescription className="text-xs">
+                Arquivos grandes como o <code>MSG_BANCO_COMPLETO.dbf/.zip</code> (~262 mil itens)
+                podem levar de 30 a 90 segundos. Aguarde até a conclusão.
+              </AlertDescription>
+            </Alert>
+          )}
 
           {ultimoResultadoImport && (
             <Alert>
               <AlertTitle>Resumo da Importação</AlertTitle>
               <AlertDescription className="text-xs space-y-1 mt-1">
                 <div>
-                  Linhas lidas: <strong>{ultimoResultadoImport.totalLidas}</strong> · Inseridos:{" "}
-                  <strong>{ultimoResultadoImport.inseridos}</strong> · Atualizados:{" "}
-                  <strong>{ultimoResultadoImport.atualizados}</strong> · Erros:{" "}
-                  <strong>{ultimoResultadoImport.totalErros}</strong>
+                  Linhas lidas:{" "}
+                  <strong>{ultimoResultadoImport.totalLidas.toLocaleString("pt-BR")}</strong> ·
+                  Inseridos:{" "}
+                  <strong>{ultimoResultadoImport.inseridos.toLocaleString("pt-BR")}</strong> ·
+                  Atualizados:{" "}
+                  <strong>{ultimoResultadoImport.atualizados.toLocaleString("pt-BR")}</strong> ·
+                  Ignorados/Erros:{" "}
+                  <strong>{ultimoResultadoImport.totalErros.toLocaleString("pt-BR")}</strong>
                 </div>
-                {ultimoResultadoImport.errosAmostra.slice(0, 3).map((e, i) => (
+                {ultimoResultadoImport.errosAmostra?.slice(0, 3).map((e, i) => (
                   <div key={i} className="text-destructive">
                     Linha {e.linha}: {e.motivo}
                   </div>
@@ -790,11 +987,15 @@ export function CatalogoBrasindiceSimproSection() {
           )}
 
           <DialogFooter>
-            <Button variant="outline" onClick={() => setImportDialogOpen(false)}>
+            <Button
+              variant="outline"
+              onClick={() => setImportDialogOpen(false)}
+              disabled={isUploading}
+            >
               Fechar
             </Button>
-            <Button onClick={handleImportSubmit} disabled={importarMutation.isPending}>
-              {importarMutation.isPending ? "Importando..." : "Importar Edição"}
+            <Button onClick={handleImportSubmit} disabled={isUploading}>
+              {isUploading ? "Importando catálogo..." : "Importar Edição"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -806,8 +1007,8 @@ export function CatalogoBrasindiceSimproSection() {
           <DialogHeader>
             <DialogTitle>Simulador de Preço Vigente (Brasíndice / Simpro)</DialogTitle>
             <DialogDescription>
-              Testa qual edição e valor unitário o motor aplicará na auditoria para uma data de
-              execução e regra contratual (PF/PMC/PMVG + margem ou deflator).
+              Testa qual edição estadual (UF/ICMS) e valor unitário o motor aplicará na auditoria
+              para uma data de execução e margem/deflator do contrato.
             </DialogDescription>
           </DialogHeader>
 
@@ -815,7 +1016,7 @@ export function CatalogoBrasindiceSimproSection() {
             <div className="space-y-1">
               <Label>Código (Item / TUSS / EAN)</Label>
               <Input
-                placeholder="Ex: 00012345"
+                placeholder="Ex: 90001234"
                 value={simCodigo}
                 onChange={(e) => setSimCodigo(e.target.value)}
               />
@@ -827,6 +1028,21 @@ export function CatalogoBrasindiceSimproSection() {
                 value={simDataExecucao}
                 onChange={(e) => setSimDataExecucao(e.target.value)}
               />
+            </div>
+            <div className="space-y-1">
+              <Label>UF do Hospital (ICMS)</Label>
+              <Select value={simUfHospital} onValueChange={setSimUfHospital}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {UFS_ORDENADAS.map((uf) => (
+                    <SelectItem key={uf} value={uf}>
+                      {uf} ({aliquotasPadraoUf?.[uf] ?? 18}%)
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
             <div className="space-y-1">
               <Label>Tabela TISS</Label>
@@ -860,15 +1076,6 @@ export function CatalogoBrasindiceSimproSection() {
               </Select>
             </div>
             <div className="space-y-1">
-              <Label>Fator Conversão (%)</Label>
-              <Input
-                type="number"
-                step="0.01"
-                value={simFatorConversao}
-                onChange={(e) => setSimFatorConversao(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1">
               <Label>Margem (+) ou Deflator (-)%</Label>
               <Input
                 type="number"
@@ -878,7 +1085,16 @@ export function CatalogoBrasindiceSimproSection() {
                 onChange={(e) => setSimMargemDeflator(e.target.value)}
               />
             </div>
-            <div className="col-span-2 space-y-1">
+            <div className="space-y-1">
+              <Label>Fator Conversão (%)</Label>
+              <Input
+                type="number"
+                step="0.01"
+                value={simFatorConversao}
+                onChange={(e) => setSimFatorConversao(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
               <Label>Quantidade Executada</Label>
               <Input
                 type="number"
@@ -902,8 +1118,11 @@ export function CatalogoBrasindiceSimproSection() {
                   <div className="flex flex-wrap gap-1.5 text-xs">
                     <Badge>{FONTES_LABEL[simResultado.item.fonte as FonteCatalogo]}</Badge>
                     <Badge variant="secondary">Ed. {simResultado.item.edicao}</Badge>
+                    {(simResultado.item as any).uf && (
+                      <Badge variant="outline">UF {(simResultado.item as any).uf}</Badge>
+                    )}
                     <Badge variant="outline">
-                      {simResultado.item.estabelecimentoId ? "Override Hospital" : "Global"}
+                      {simResultado.item.estabelecimentoId ? "Override Hospital" : "Base Global"}
                     </Badge>
                     <Badge variant="outline">Match: {simResultado.matchTipo}</Badge>
                   </div>

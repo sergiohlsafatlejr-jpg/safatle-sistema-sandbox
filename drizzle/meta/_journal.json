@@ -470,6 +470,13 @@
       "when": 1795218448268,
       "tag": "0148_central_relatorios_e_catalogo_tiss",
       "breakpoints": true
+    },
+    {
+      "idx": 149,
+      "version": "5",
+      "when": 1795218755190,
+      "tag": "0149_tabelas_convenios_uf_recurso_glosa",
+      "breakpoints": true
     }
   ]
 }
