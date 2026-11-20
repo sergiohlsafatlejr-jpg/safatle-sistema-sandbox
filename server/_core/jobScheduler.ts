@@ -6,6 +6,7 @@ import { arquivos } from "../../drizzle/schema";
 import { WarleineConnector } from "../connectors/WarleineConnector";
 import { ehIntegracaoLegadaHup } from "../hupLegacyCutover";
 import { assertInternalProcessingReady, dispatchInternalFileProcessing, INTERNAL_DISPATCH_REVIEW_MARKER } from "../internalFileDispatch";
+import { processarAssinaturasRelatoriosAgendadas } from "../services/relatoriosInteligentes/assinaturasSchedulerService";
 
 const activeJobs: Map<number, ReturnType<typeof cron.schedule>> = new Map();
 const runningJobs: Set<number> = new Set();
@@ -31,6 +32,11 @@ export async function initializeJobScheduler() {
     // Inicializar watchdog de arquivos travados (a cada 3 minutos)
     initializeFileWatchdog();
 
+    // Disparo automático de Relatórios Inteligentes desligado nominalmente por padrão até autorização explícita
+    if (process.env.RELATORIOS_INTELIGENTES_CRON_ENABLED === "true") {
+      initializeRelatoriosInteligentesCron();
+    }
+
     console.log("[JobScheduler] Jobs agendados com sucesso!");
   } catch (error) {
     console.error("[JobScheduler] Erro ao inicializar:", error);
@@ -43,6 +49,19 @@ export async function initializeJobScheduler() {
  * é resetado para "pendente" e o reprocessamento é disparado automaticamente.
  * Limite de 3 tentativas (baseado em process_logs) para evitar loops infinitos.
  */
+function initializeRelatoriosInteligentesCron() {
+  cron.schedule(
+    "5 * * * *",
+    async () => {
+      await processarAssinaturasRelatoriosAgendadas(new Date());
+    },
+    { timezone: "America/Sao_Paulo" },
+  );
+  console.log(
+    "[RelatoriosAssinaturas] Agendador de relatórios automáticos inicializado (verificação horária)",
+  );
+}
+
 let watchdogRunning = false;
 
 function initializeFileWatchdog() {

@@ -29,6 +29,17 @@ export interface ParsedProcedimento {
   numeroLote?: string; // Número do lote do cabeçalho TISS
   sequencialTransacao?: string; // Sequencial da transação da guia
   codigoPrestadorOperadora?: string; // Código do prestador na operadora (CNPJ do hospital etc)
+  codigoTabela?: string; // Código da tabela TISS (18=Mat Simpro, 19=Med Simpro, 20=Brasíndice, 22=TUSS)
+  reducaoAcrescimo?: number; // Fator de redução ou acréscimo (ex: 1.00, 1.30 urgência, 0.70 segunda via)
+  horaInicial?: string;
+  horaFinal?: string;
+  viaAcesso?: string;
+  tecnicaUtilizada?: string;
+  unidadeMedida?: string;
+  caraterAtendimento?: string; // 1=Eletiva, 2=Urgência/Emergência
+  dataInicioFaturamento?: string; // YYYY-MM-DD
+  dataFinalFaturamento?: string; // YYYY-MM-DD (alta / fechamento do atendimento)
+  dataRegistroTransacao?: string; // YYYY-MM-DD (data de emissão/envio no cabeçalho XML)
 }
 
 /** Cabeçalhos TISS independentes dos itens: guias vazias também participam do preflight. */
@@ -212,6 +223,7 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
         } else {
           // Process regular guias (prestadorParaOperadora) com guiasTISS
           const guiasComSequencial = findGuiasComSequencial(result);
+          const dataRegistroTransacao = extractCabecalhoTransacaoData(result);
           const registroAnsHeader = extractRegistroAnsHeader(result);
         
           for (const { guia, sequencialTransacao } of guiasComSequencial) {
@@ -219,7 +231,15 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
             const pacienteCarteirinha = extractPacienteCarteirinha(guia);
             const pacienteNome = extractPacienteNome(guia);
             const codigoPrestadorExecutante = extractCodigoPrestadorExecutante(guia);
-            const { registroANS, senha, numeroGuiaOperadora } = extractDadosGuia(guia);
+            const {
+              registroANS,
+              senha,
+              numeroGuiaOperadora,
+              caraterAtendimento,
+              dataInicioFaturamento,
+              dataFinalFaturamento,
+              codigoTabelaConsulta,
+            } = extractDadosGuia(guia);
             const metadadosGuia: ParsedGuia = {
               guiaNumero,
               numeroGuiaOperadora,
@@ -246,6 +266,11 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
                 numeroLote,
                 sequencialTransacao,
                 codigoPrestadorOperadora,
+                codigoTabela: proc.codigoTabela || codigoTabelaConsulta,
+                caraterAtendimento: proc.caraterAtendimento || caraterAtendimento,
+                dataInicioFaturamento: proc.dataInicioFaturamento || dataInicioFaturamento,
+                dataFinalFaturamento: proc.dataFinalFaturamento || dataFinalFaturamento,
+                dataRegistroTransacao: proc.dataRegistroTransacao || dataRegistroTransacao,
               });
             }
             
@@ -264,6 +289,10 @@ export async function parseXML(content: Buffer | string): Promise<ParseResult> {
                 numeroLote,
                 sequencialTransacao,
                 codigoPrestadorOperadora,
+                caraterAtendimento: proc.caraterAtendimento || caraterAtendimento,
+                dataInicioFaturamento: proc.dataInicioFaturamento || dataInicioFaturamento,
+                dataFinalFaturamento: proc.dataFinalFaturamento || dataFinalFaturamento,
+                dataRegistroTransacao: proc.dataRegistroTransacao || dataRegistroTransacao,
               });
             }
           }
@@ -855,7 +884,15 @@ function extractGuiaNumero(guia: unknown): string | undefined {
 /**
  * Extract registroANS, senha and numeroGuiaOperadora from guia object
  */
-function extractDadosGuia(guia: unknown): { registroANS?: string; senha?: string; numeroGuiaOperadora?: string } {
+function extractDadosGuia(guia: unknown): {
+  registroANS?: string;
+  senha?: string;
+  numeroGuiaOperadora?: string;
+  caraterAtendimento?: string;
+  dataInicioFaturamento?: string;
+  dataFinalFaturamento?: string;
+  codigoTabelaConsulta?: string;
+} {
   if (!guia || typeof guia !== "object") return {};
   
   const record = guia as Record<string, unknown>;
@@ -875,8 +912,15 @@ function extractDadosGuia(guia: unknown): { registroANS?: string; senha?: string
     senha = getTextValue(autorizacao["senha"]);
     numeroGuiaOperadora = getTextValue(autorizacao["numeroGuiaOperadora"]);
   }
+
+  const metadados = extrairMetadadosGuiaTiss(guia);
   
-  return { registroANS, senha, numeroGuiaOperadora };
+  return {
+    registroANS,
+    senha,
+    numeroGuiaOperadora,
+    ...metadados,
+  };
 }
 
 function stripXmlNamespace(chave: string): string {
@@ -1249,7 +1293,10 @@ function extractProcedimentoFromNode(node: unknown): ParsedProcedimento | null {
     }
   }
   
+  const camposTiss = extrairCamposItemTiss(record);
+
   return {
+    ...camposTiss,
     codigo,
     descricao,
     quantidade,
@@ -1389,6 +1436,11 @@ function extractServicoFromNode(node: unknown, codigoDespesa?: string): ParsedPr
   // Extrair codigoDespesa do próprio nó se não foi passado
   const despesaCodigo = codigoDespesa || getTextValue(record["codigoDespesa"]);
   const tipoDespesa = codigoDespesaParaTipo(despesaCodigo);
+  const camposTiss = extrairCamposItemTiss(record);
+  const codigoTabelaFinal = lerTextoXmlSimples(codigoTabela) || camposTiss.codigoTabela;
+  const unidadeMedidaFinal = lerTextoXmlSimples(unidadeMedida) || camposTiss.unidadeMedida;
+  const reducaoAcrescimoFinal =
+    parseNumeroTissDecimal(reducaoAcrescimo) ?? camposTiss.reducaoAcrescimo;
   
   return {
     codigo,
@@ -1399,15 +1451,258 @@ function extractServicoFromNode(node: unknown, codigoDespesa?: string): ParsedPr
     dataExecucao,
     codigoDespesa: despesaCodigo,
     tipoDespesa,
+    codigoTabela: codigoTabelaFinal,
+    unidadeMedida: unidadeMedidaFinal,
+    reducaoAcrescimo: reducaoAcrescimoFinal,
+    horaInicial: camposTiss.horaInicial,
+    horaFinal: camposTiss.horaFinal,
+    viaAcesso: camposTiss.viaAcesso,
+    tecnicaUtilizada: camposTiss.tecnicaUtilizada,
     dadosExtras: {
       ...record,
-      codigoTabela,
-      unidadeMedida,
-      reducaoAcrescimo,
+      codigoTabela: codigoTabelaFinal,
+      unidadeMedida: unidadeMedidaFinal,
+      reducaoAcrescimo: reducaoAcrescimoFinal,
       registroANVISA,
       codigoRefFabricante,
       autorizacaoFuncionamento,
     },
+  };
+}
+
+
+function lerTextoXmlSimples(valor: unknown): string | undefined {
+  if (Array.isArray(valor)) {
+    return valor.length > 0 ? lerTextoXmlSimples(valor[0]) : undefined;
+  }
+  if (typeof valor === "string") {
+    const trimmed = valor.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  if (typeof valor === "number" && Number.isFinite(valor)) {
+    return String(valor);
+  }
+  if (valor && typeof valor === "object") {
+    const obj = valor as Record<string, unknown>;
+    if ("_" in obj) return lerTextoXmlSimples(obj["_"]);
+  }
+  return undefined;
+}
+
+function parseNumeroTissDecimal(valor: unknown): number | undefined {
+  const texto = lerTextoXmlSimples(valor);
+  if (!texto) return undefined;
+  let norm = texto.replace(/\s+/g, "");
+  if (norm.includes(",") && norm.includes(".")) {
+    if (norm.lastIndexOf(",") > norm.lastIndexOf(".")) {
+      norm = norm.replace(/\./g, "").replace(",", ".");
+    } else {
+      norm = norm.replace(/,/g, "");
+    }
+  } else if (norm.includes(",")) {
+    norm = norm.replace(",", ".");
+  }
+  const num = Number(norm);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function normalizarDataIsoTiss(valor: unknown): string | undefined {
+  const texto = lerTextoXmlSimples(valor);
+  if (!texto) return undefined;
+
+  let year: number | undefined;
+  let month: number | undefined;
+  let day: number | undefined;
+
+  const isoMatch = texto.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    year = Number(isoMatch[1]);
+    month = Number(isoMatch[2]);
+    day = Number(isoMatch[3]);
+  } else {
+    const brMatch = texto.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+    if (brMatch) {
+      day = Number(brMatch[1]);
+      month = Number(brMatch[2]);
+      year = Number(brMatch[3]);
+    } else {
+      const compactMatch = texto.match(/^(\d{4})(\d{2})(\d{2})$/);
+      if (compactMatch) {
+        year = Number(compactMatch[1]);
+        month = Number(compactMatch[2]);
+        day = Number(compactMatch[3]);
+      }
+    }
+  }
+
+  if (year && month && day) {
+    const valid = dataLocalEstrita(year, month - 1, day);
+    if (!valid) return undefined;
+    return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  }
+  return undefined;
+}
+
+function extractCabecalhoTransacaoData(obj: unknown): string | undefined {
+  let encontrada: string | undefined;
+
+  function search(node: unknown, depth: number): void {
+    if (encontrada || !node || typeof node !== "object" || depth > 7) return;
+    if (Array.isArray(node)) {
+      for (const el of node) {
+        search(el, depth + 1);
+        if (encontrada) return;
+      }
+      return;
+    }
+
+    const record = node as Record<string, unknown>;
+    for (const [k, v] of Object.entries(record)) {
+      if (k === "$") continue;
+      const lower = stripXmlNamespace(k);
+      if (lower === "dataregistrotransacao") {
+        const data = normalizarDataIsoTiss(v);
+        if (data) {
+          encontrada = data;
+          return;
+        }
+      }
+    }
+
+    for (const [k, v] of Object.entries(record)) {
+      if (k === "$" || typeof v !== "object" || v === null) continue;
+      const lower = stripXmlNamespace(k);
+      if (
+        lower === "mensagemtiss" ||
+        lower === "cabecalho" ||
+        lower === "identificacaotransacao"
+      ) {
+        search(v, depth + 1);
+        if (encontrada) return;
+      }
+    }
+
+    if (depth < 3) {
+      for (const [k, v] of Object.entries(record)) {
+        if (k === "$" || typeof v !== "object" || v === null) continue;
+        search(v, depth + 1);
+        if (encontrada) return;
+      }
+    }
+  }
+
+  search(obj, 0);
+  return encontrada;
+}
+
+function extrairMetadadosGuiaTiss(guia: unknown): {
+  caraterAtendimento?: string;
+  dataInicioFaturamento?: string;
+  dataFinalFaturamento?: string;
+  codigoTabelaConsulta?: string;
+} {
+  let caraterAtendimento: string | undefined;
+  let dataInicioFaturamento: string | undefined;
+  let dataFinalFaturamento: string | undefined;
+  let dataAtendimentoFallback: string | undefined;
+  let codigoTabelaConsulta: string | undefined;
+
+  const IGNORAR_SUBNOS = new Set([
+    "$",
+    "procedimentosexecutados",
+    "outrasdespesas",
+    "despesas",
+    "equipeprofissional",
+    "identequipe",
+  ]);
+
+  function walk(node: unknown, depth: number): void {
+    if (!node || typeof node !== "object" || depth > 5) return;
+    if (Array.isArray(node)) {
+      for (const el of node) walk(el, depth + 1);
+      return;
+    }
+
+    const record = node as Record<string, unknown>;
+    for (const [k, v] of Object.entries(record)) {
+      if (k === "$") continue;
+      const lower = stripXmlNamespace(k);
+      if (IGNORAR_SUBNOS.has(lower)) continue;
+
+      if (lower === "carateratendimento" && !caraterAtendimento) {
+        caraterAtendimento = lerTextoXmlSimples(v);
+      } else if (lower === "datainiciofaturamento" && !dataInicioFaturamento) {
+        dataInicioFaturamento = normalizarDataIsoTiss(v);
+      } else if (lower === "datafinalfaturamento" && !dataFinalFaturamento) {
+        dataFinalFaturamento = normalizarDataIsoTiss(v);
+      } else if (lower === "dataatendimento" && !dataAtendimentoFallback) {
+        dataAtendimentoFallback = normalizarDataIsoTiss(v);
+      } else if (lower === "dadosatendimento" && v && typeof v === "object" && !Array.isArray(v)) {
+        const procConsulta = findKeyCaseInsensitive(v as Record<string, unknown>, "procedimento");
+        if (procConsulta && typeof procConsulta === "object" && !Array.isArray(procConsulta)) {
+          const codTab = findKeyCaseInsensitive(
+            procConsulta as Record<string, unknown>,
+            "codigotabela",
+          );
+          if (!codigoTabelaConsulta) {
+            codigoTabelaConsulta = lerTextoXmlSimples(codTab);
+          }
+        }
+        walk(v, depth + 1);
+      } else if (typeof v === "object" && v !== null) {
+        walk(v, depth + 1);
+      }
+    }
+  }
+
+  walk(guia, 0);
+
+  return {
+    caraterAtendimento,
+    dataInicioFaturamento: dataInicioFaturamento || dataAtendimentoFallback,
+    dataFinalFaturamento: dataFinalFaturamento || dataAtendimentoFallback,
+    codigoTabelaConsulta,
+  };
+}
+
+function extrairCamposItemTiss(record: Record<string, unknown>): {
+  codigoTabela?: string;
+  reducaoAcrescimo?: number;
+  horaInicial?: string;
+  horaFinal?: string;
+  viaAcesso?: string;
+  tecnicaUtilizada?: string;
+  unidadeMedida?: string;
+} {
+  const campos = new Map<string, unknown>();
+
+  const coletarNivel = (obj: unknown) => {
+    if (!obj || typeof obj !== "object") return;
+    const alvo = Array.isArray(obj) ? obj[0] : obj;
+    if (!alvo || typeof alvo !== "object") return;
+    for (const [k, v] of Object.entries(alvo as Record<string, unknown>)) {
+      if (k === "$") continue;
+      const lower = stripXmlNamespace(k);
+      if (!campos.has(lower)) {
+        campos.set(lower, v);
+      }
+    }
+  };
+
+  coletarNivel(record);
+  const procSub = findKeyCaseInsensitive(record, "procedimento");
+  coletarNivel(procSub);
+
+  return {
+    codigoTabela: lerTextoXmlSimples(campos.get("codigotabela") ?? campos.get("codtabela")),
+    reducaoAcrescimo:
+      parseNumeroTissDecimal(campos.get("reducaoacrescimo")) ??
+      parseNumeroTissDecimal(campos.get("fatorreducaoacrescimo")),
+    horaInicial: lerTextoXmlSimples(campos.get("horainicial")),
+    horaFinal: lerTextoXmlSimples(campos.get("horafinal")),
+    viaAcesso: lerTextoXmlSimples(campos.get("viaacesso")),
+    tecnicaUtilizada: lerTextoXmlSimples(campos.get("tecnicautilizada")),
+    unidadeMedida: lerTextoXmlSimples(campos.get("unidademedida")),
   };
 }
 

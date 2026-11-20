@@ -12,6 +12,7 @@ import { useState, useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import * as XLSX from "xlsx";
 import DashboardLayout from "@/components/DashboardLayout";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import {
   Download, Loader2, Search, DollarSign, Calendar, Users, Activity,
   ChevronDown, ChevronRight, FileText
@@ -184,6 +185,7 @@ export default function RelatorioFisioterapia() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <BotaoRelatorioInteligente tipoRelatorio="fisioterapia" />
             <Button variant="outline" size="sm" onClick={handleExportExcel} disabled={!pacientesFiltrados?.length}>
               <Download className="h-4 w-4 mr-1" />
               Exportar Excel

@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import DashboardCustos from "@/components/DashboardCustos";
 import DashboardSamaritano from "@/components/DashboardSamaritano";
 import ComparacaoCustoConvenio from "@/components/ComparacaoCustoConvenio";
@@ -279,6 +280,7 @@ export default function RelatorioCustos() {
             </p>
           </div>
 
+          <div className="md:ml-auto"><BotaoRelatorioInteligente tipoRelatorio="custos_bi" /></div>
           {/* Sync status + button - apenas para Hemolabor/Warleine */}
           {!isSamaritano && (
           <div className="flex items-center gap-3">

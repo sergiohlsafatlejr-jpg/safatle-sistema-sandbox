@@ -9,6 +9,7 @@ import { Download, Search, Users, Calendar, DollarSign } from 'lucide-react';
 import { useEstabelecimento } from '@/contexts/EstabelecimentoContext';
 import { useBiAutoRefresh } from '@/hooks/useBiAutoRefresh';
 import { BiAutoRefreshBar } from '@/components/bi/BiAutoRefreshBar';
+import { BotaoRelatorioInteligente } from '@/components/relatorios-inteligentes/BotaoRelatorioInteligente';
 
 function formatCurrency(value: number) {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -142,7 +143,7 @@ export default function ResumoPacienteOxUti() {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="text-xl sm:text-2xl md:text-3xl font-bold tracking-tight">Resumo Paciente Ox UTI</h1>
+          <div className="flex flex-wrap items-center gap-3"><h1 className="text-xl sm:text-2xl md:text-3xl font-bold tracking-tight">Resumo Paciente Ox UTI</h1><BotaoRelatorioInteligente tipoRelatorio="ox_uti" /></div>
           <p className="text-sm text-muted-foreground mt-1">Faturado e Recebido por paciente — separados por Guia, Lote e Protocolo</p>
         </div>
       </div>

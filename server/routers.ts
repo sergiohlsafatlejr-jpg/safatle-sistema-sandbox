@@ -133,6 +133,8 @@ import { previsaoPagamentosImecRouter } from "./routers/previsaoPagamentosImecRo
 import { faturadoRecebidoUnificadoRouter } from "./routers/faturadoRecebidoUnificadoRouter";
 import { warleineFaturamentoRouter } from "./routers/warleineFaturamentoRouter";
 import { painelBiPersonalizadoRouter } from "./routers/painelBiPersonalizadoRouter";
+import { relatoriosInteligentesRouter } from "./routers/relatoriosInteligentesRouter";
+import { catalogoMatMedRouter } from "./routers/catalogoMatMedRouter";
 import { atendimentosBiRouter } from "./routers/atendimentosBiRouter";
 import { relatorioVisitaRouter } from "./routers/relatorioVisitaRouter";
 import { passwordAuthRouter } from "./routers/passwordAuthRouter";
@@ -392,6 +394,8 @@ export const appRouter = router({
   faturadoRecebidoUnificado: faturadoRecebidoUnificadoRouter,
   warleineFaturamento: warleineFaturamentoRouter,
   painelBiPersonalizado: painelBiPersonalizadoRouter,
+  relatoriosInteligentes: relatoriosInteligentesRouter,
+  catalogoMatMed: catalogoMatMedRouter,
   atendimentosBi: atendimentosBiRouter,
   relatorioVisita: relatorioVisitaRouter,
   passwordAuth: passwordAuthRouter,
