@@ -33,6 +33,7 @@ import { decisaoAnaliseDemonstrativoSchema } from "../../shared/recursoGlosaDemo
 import { aplicarContratoDemonstrativoSchema, aplicarSugestaoContratualDemonstrativo } from "../glosaContratualDemonstrativo";
 import { lerDemonstrativoComDecisao } from "../recursoGlosaDemonstrativoDecisaoLeitura";
 import { recursarItensMarcadosDemonstrativoSchema, recursarItensMarcadosDemonstrativo } from "../recursarItensMarcadosDemonstrativo";
+import { replicarJustificativaItensMarcadosDemonstrativoSchema, replicarJustificativaItensMarcadosDemonstrativo } from "../replicarJustificativaItensMarcadosDemonstrativo";
 
 const filtrosDemonstrativoSchema = recursoGlosaDemonstrativoRecorteSchema.pick({
   estabelecimentoId: true,
@@ -1110,6 +1111,28 @@ export const faturamentoUnificadoRouter = router({
     .mutation(async ({ input, ctx }) => {
       await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await faturamentoService.replicarJustificativasDemonstrativo(input);
+    }),
+
+  replicarJustificativaItensMarcadosDemonstrativo: publicProcedure.use(async opts => {
+    // Envolve a permissão automática do protectedProcedure, inclusive driver.
+    const result = await opts.next();
+    if (!result.ok) {
+      const code = result.error.code;
+      throw new TRPCError({ code, message: code === "INTERNAL_SERVER_ERROR"
+        ? "Não foi possível confirmar a replicação. Atualize os dados antes de tentar novamente"
+        : code === "BAD_REQUEST" ? "Recorte, fonte ou seleção inválidos para replicação"
+        : "Sem acesso à replicação no escopo informado" });
+    }
+    return result;
+  }).concat(protectedProcedure)
+    .input(replicarJustificativaItensMarcadosDemonstrativoSchema)
+    .mutation(async ({ input, ctx }) => {
+      if (input.convenioId !== undefined) {
+        await exigirConvenioDoEstabelecimento(ctx.user.id, input.convenioId, input.estabelecimentoId, "editar");
+      } else await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      const db = await getDb();
+      if (!db) throw new Error("Banco indisponível");
+      return await replicarJustificativaItensMarcadosDemonstrativo(db, { ...input, userId: ctx.user.id });
     }),
 
   recursarItensMarcadosDemonstrativo: recursarMarcadosProcedure

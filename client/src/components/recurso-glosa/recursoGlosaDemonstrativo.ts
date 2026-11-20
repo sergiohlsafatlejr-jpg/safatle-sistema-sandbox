@@ -145,15 +145,28 @@ export interface RecursarItemDemonstrativo {
   glosaAcatadaSituacao?: unknown;
   glosaAcatadaValor?: unknown;
   glosaAcatadaManualValor?: unknown;
+  valorGlosa?: unknown;
 }
 
 /** A ausência do contrato de pagamento não é prova de que o item não foi pago. */
 export function isItemRecursavelDemonstrativo(row: RecursarItemDemonstrativo): boolean {
   const pagamento = detalheGlosaAcatadaExibicao(row);
+  const classificacaoConhecida = [null, "pendente", "aceitar", "auto_aceitar", "recursar", "auto_recursar"].includes(row.classificacaoGlosa as any);
+  const aceiteConhecido = [null, false, true, 0, 1, "0", "1"].includes(row.glosaAceita as any);
+  const pendente = (row.classificacaoGlosa === null || row.classificacaoGlosa === "pendente") &&
+    [null, false, 0, "0"].includes(row.glosaAceita as any);
+  // Já A recursar sem aceite é noop. Se ainda houver aceite operacional,
+  // preservar a reversão legada e o mesmo critério revalidado pelo servidor.
+  const jaRecursar = (row.classificacaoGlosa === "recursar" || row.classificacaoGlosa === "auto_recursar") && !isItemAceitoDemonstrativo(row);
+  const valorGlosa = typeof row.valorGlosa === "number" ? row.valorGlosa :
+    typeof row.valorGlosa === "string" && /^\d+(\.\d{1,2})?$/.test(row.valorGlosa) ? Number(row.valorGlosa) : NaN;
   return Number.isSafeInteger(row.id) && row.id > 0 && row.fonte === "demo" &&
-    !row.somenteLeitura && isItemAceitoDemonstrativo(row) && row.recursoId === null &&
-    (row.recursoStatus == null || row.recursoStatus === "sem_recurso" || row.recursoStatus === "recurso_criado") &&
-    pagamento.disponivel && !pagamento.paga && row.glosaAcatadaSituacao === "sem_comprovacao";
+    (row.somenteLeitura === undefined || row.somenteLeitura === false) && classificacaoConhecida && aceiteConhecido && !jaRecursar &&
+    (isItemAceitoDemonstrativo(row) || pendente) && row.recursoId === null &&
+    (row.recursoStatus === null || row.recursoStatus === "sem_recurso" || row.recursoStatus === "recurso_criado") &&
+    Number.isFinite(valorGlosa) && valorGlosa > 0 && valorGlosa <= 9999999999.99 &&
+    pagamento.disponivel && !pagamento.paga && row.glosaAcatadaSituacao === "sem_comprovacao" &&
+    (row.glosaAcatadaManualValor === undefined || row.glosaAcatadaManualValor === "0.00");
 }
 
 export function idsRecursaveisDemonstrativo(rows: RecursarItemDemonstrativo[]): number[] {
