@@ -15,8 +15,11 @@ const DINHEIRO_BR = "(0|[1-9][0-9]{0,7}|[1-9][0-9]{0,2}[.][0-9]{3}|[1-9][0-9]{0,
 export const ORIENTACAO_P1_REGEX = `^LIMPEZA – Recurso ACATADO TOTAL pelo [^()\r\n]{1,255} [(]prot[.] (Orizon [0-9]{1,30}|[A-Za-z0-9_./-]{1,50})[)] em [0-9]{2}/[0-9]{2}/[0-9]{4}: R[$] ${DINHEIRO_BR} recuperado[.] Glosa resolvida – baixar do pendente[.]$`;
 export const ORIENTACAO_P2_REGEX = `^Recurso acatado – R[$] ${DINHEIRO_BR} recuperado[.]$`;
 export const ORIENTACAO_P3_REGEX = `^LIMPEZA – Recurso ACATADO pela Amil [(]portal Amil – recurso [0-9]{1,30} – pago em [0-9]{2}/[0-9]{2}/[0-9]{4}[)]: R[$] ${DINHEIRO_BR} recuperado[.] Saldo R[$] ${DINHEIRO_BR} sem direito contratual [(]recomendado já atingido[)][.] Glosa resolvida – baixar do pendente[.]$`;
-// Exclusiva da composição P3: não amplia P2 nem aceita Julgado como pagamento.
+export const ORIENTACAO_P4_REGEX = `^LIMPEZA – Recurso ACATADO pela Amil [(]portal Amil – recurso [0-9]{1,30} – pago em [0-9]{2}/[0-9]{2}/[0-9]{4}[)]: R[$] ${DINHEIRO_BR} recuperado[.] Glosa resolvida – baixar do pendente[.]$`;
+// Cauda Total exclusiva de P3/P4; Parcial exclusiva de P3 COM Saldo.
+// Não amplia P2 nem aceita Julgado isolado como pagamento.
 export const ORIENTACAO_P3_CAUDA_REGEX = `^Recurso acatado – R[$] ${DINHEIRO_BR} recuperado[.] Situação no portal: Julgado: Acatado Total [(]100%[)][.]$`;
+export const ORIENTACAO_P3_CAUDA_PARCIAL_REGEX = `^Recurso acatado – R[$] ${DINHEIRO_BR} recuperado[.] Situação no portal: Julgado: Acatado Parcial[.]$`;
 export const ORIENTACAO_WRAPPER = "\nOrientação: ";
 const PREFIXO_P1 = "LIMPEZA – Recurso ACATADO TOTAL pelo ";
 const PREFIXO_P2 = "Recurso acatado – R$ ";
@@ -40,12 +43,14 @@ export function dataCivilOrientacao(data: string): boolean {
  */
 export function interpretarGlosaAcatadaOrientacao(texto: unknown, convenioNome: string | null, valorGlosa: string): OrientacaoLegada {
   if (typeof texto !== "string" || texto === "") return resultado("ausente");
-  function analisar(segmento: string, caudaP3 = false): OrientacaoLegada {
+  function analisar(segmento: string, caudaAmil: "p3" | "p4" | null = null): OrientacaoLegada {
     const p1 = new RegExp(ORIENTACAO_P1_REGEX).exec(segmento);
-    const p2 = new RegExp(caudaP3 ? ORIENTACAO_P3_CAUDA_REGEX : ORIENTACAO_P2_REGEX).exec(segmento);
-    const p3 = caudaP3 ? null : new RegExp(ORIENTACAO_P3_REGEX).exec(segmento);
+    const p2 = new RegExp(caudaAmil ? ORIENTACAO_P3_CAUDA_REGEX : ORIENTACAO_P2_REGEX).exec(segmento)
+      ?? (caudaAmil === "p3" ? new RegExp(ORIENTACAO_P3_CAUDA_PARCIAL_REGEX).exec(segmento) : null);
+    const p3 = caudaAmil ? null : new RegExp(ORIENTACAO_P3_REGEX).exec(segmento);
+    const p4 = caudaAmil ? null : new RegExp(ORIENTACAO_P4_REGEX).exec(segmento);
     // O $ de alguns engines aceita LF final: comprimento e controle fecham esse escape.
-    if ((!p1 || p1[0] !== segmento) && (!p2 || p2[0] !== segmento) && (!p3 || p3[0] !== segmento) || /[\x00-\x1f\x7f]/.test(segmento)) return resultado("invalida");
+    if ((!p1 || p1[0] !== segmento) && (!p2 || p2[0] !== segmento) && (!p3 || p3[0] !== segmento) && (!p4 || p4[0] !== segmento) || /[\x00-\x1f\x7f]/.test(segmento)) return resultado("invalida");
     const moeda = (p3 ? segmento.split(" Saldo R$ ")[0] : segmento).split("R$ ").at(-1)!.split(" recuperado.")[0];
     const valor = new Moeda(moeda.replaceAll(".", "").replace(",", "."));
     if (!/^[0-9]+(?:[.][0-9]{1,2})?$/.test(valorGlosa) || !valor.gt(0) || valor.gt("99999999.99") || valor.gt(valorGlosa)) return resultado("invalida");
@@ -57,11 +62,13 @@ export function interpretarGlosaAcatadaOrientacao(texto: unknown, convenioNome: 
       dataTextual = `${br.slice(6)}-${br.slice(3, 5)}-${br.slice(0, 2)}`;
       if (!dataCivilOrientacao(dataTextual)) return resultado("invalida");
     }
-    if (p3) {
+    if (p3 || p4) {
       if (convenioNome !== "Amil" || /[\x00-\x1f\x7f]/.test(valorGlosa)) return resultado("invalida");
-      const saldoBr = segmento.split(" Saldo R$ ")[1].split(" sem direito contratual ")[0];
-      const saldo = new Moeda(saldoBr.replaceAll(".", "").replace(",", "."));
-      if (saldo.lt(0) || !valor.plus(saldo).eq(valorGlosa)) return resultado("invalida");
+      if (p3) {
+        const saldoBr = segmento.split(" Saldo R$ ")[1].split(" sem direito contratual ")[0];
+        const saldo = new Moeda(saldoBr.replaceAll(".", "").replace(",", "."));
+        if (saldo.lt(0) || !valor.plus(saldo).eq(valorGlosa)) return resultado("invalida");
+      } else if (!valor.eq(valorGlosa)) return resultado("invalida");
       const br = segmento.split(" – pago em ")[1].split("): R$ ")[0];
       dataTextual = `${br.slice(6)}-${br.slice(3, 5)}-${br.slice(0, 2)}`;
       if (!dataCivilOrientacao(dataTextual)) return resultado("invalida");
@@ -70,7 +77,8 @@ export function interpretarGlosaAcatadaOrientacao(texto: unknown, convenioNome: 
   }
   const partes = texto.split(ORIENTACAO_WRAPPER);
   if (partes.length === 2 && (partes[0].startsWith(PREFIXO_P1) || partes[0].startsWith(PREFIXO_P3)) && partes[1].startsWith(PREFIXO_P2)) {
-    const p1 = analisar(partes[0]); const p2 = analisar(partes[1], partes[0].startsWith(PREFIXO_P3));
+    const caudaAmil = partes[0].startsWith(PREFIXO_P3) ? (new RegExp(ORIENTACAO_P3_REGEX).test(partes[0]) ? "p3" : "p4") : null;
+    const p1 = analisar(partes[0]); const p2 = analisar(partes[1], caudaAmil);
     if (p1.estado !== "valida" || p2.estado !== "valida") return resultado("invalida");
     return p1.valor === p2.valor ? p1 : resultado("conflito");
   }
@@ -110,7 +118,8 @@ export function sqlGlosaAcatadaOrientacaoJoin(recorte?: RecursoGlosaDemonstrativ
   const recorteDn = recorte === undefined ? "" : `${montarRecorteRecursoGlosaDemonstrativoSql("dn", recorte)} AND `;
   const legadosDn = `LOCATE(${literal(PREFIXO_P1)}, dn.classificacao_motivo) > 0 OR LOCATE(${literal(PREFIXO_P2)}, dn.classificacao_motivo) > 0`;
   const amilDn = `LOCATE(${literal(PREFIXO_P3)}, dn.classificacao_motivo) > 0`;
-  // Mantém o agrupamento global legado; com recorte, a guarda cobre P1/P2/P3.
+  // P3/P4 compartilham prefixo: uma única menção/testemunha, sem dupla contagem.
+  // Mantém o agrupamento global legado; com recorte, a guarda cobre P1/P2/P3/P4.
   const candidatosDn = recorte === undefined ? `(${legadosDn}) OR ${amilDn}` : `${recorteDn}(${legadosDn} OR ${amilDn})`;
   // CHAR(10) torna CONCAT binário no TiDB: CHAR_LENGTH contaria 15 bytes,
   // não os 13 caracteres do delimitador, truncando os dois primeiros da cauda.
@@ -118,8 +127,10 @@ export function sqlGlosaAcatadaOrientacaoJoin(recorte?: RecursoGlosaDemonstrativ
   const p1 = completo("n.nota", ORIENTACAO_P1_REGEX);
   const p2 = completo("n.nota", ORIENTACAO_P2_REGEX);
   const p3 = completo("n.nota", ORIENTACAO_P3_REGEX);
+  const p4 = completo("n.nota", ORIENTACAO_P4_REGEX);
   const tail = completo("n.cauda", ORIENTACAO_P2_REGEX);
-  const tail3 = completo("n.cauda", ORIENTACAO_P3_CAUDA_REGEX);
+  const tail4 = completo("n.cauda", ORIENTACAO_P3_CAUDA_REGEX);
+  const tail3 = `(${tail4} OR ${completo("n.cauda", ORIENTACAO_P3_CAUDA_PARCIAL_REGEX)})`;
   const money = (col: string) => `CAST(REPLACE(REPLACE(SUBSTRING_INDEX(SUBSTRING_INDEX(${col}, 'R$ ', -1), ' recuperado.', 1), '.', ''), ',', '.') AS DECIMAL(10,2))`;
   // P3 contém duas moedas; a primeira é o recuperado, nunca o saldo/percentual.
   const recuperado = `CASE WHEN ${p3} THEN ${money("SUBSTRING_INDEX(n.nota, ' Saldo R$ ', 1)")} ELSE ${money("n.nota")} END`;
@@ -150,19 +161,20 @@ export function sqlGlosaAcatadaOrientacaoJoin(recorte?: RecursoGlosaDemonstrativ
         ELSE 'valida' END as estado_nota
     FROM (
       SELECT n.*,
-        CASE WHEN ${p1} OR ${p2} OR ${p3} THEN ${recuperado} ELSE NULL END as valor_nota,
-        CASE WHEN ${p1} THEN ${iso} WHEN ${p3} THEN ${iso3} ELSE NULL END as data_nota,
+        CASE WHEN ${p1} OR ${p2} OR ${p3} OR ${p4} THEN ${recuperado} ELSE NULL END as valor_nota,
+        CASE WHEN ${p1} THEN ${iso} WHEN ${p3} OR ${p4} THEN ${iso3} ELSE NULL END as data_nota,
         CASE
-          WHEN (${p1} OR ${p2} OR ${p3}) AND (n.cauda IS NULL OR (${p1} AND ${tail}) OR (${p3} AND ${tail3})) THEN
+          WHEN (${p1} OR ${p2} OR ${p3} OR ${p4}) AND (n.cauda IS NULL OR (${p1} AND ${tail}) OR (${p3} AND ${tail3}) OR (${p4} AND ${tail4})) THEN
             CASE WHEN NOT COALESCE((${recuperado}) > 0 AND (${recuperado}) <= n.valor_glosa
                 AND (${recuperado}) <= 99999999.99, FALSE) THEN 'invalida'
               WHEN ${p1} AND (NOT COALESCE(${exato(nome, "n.convenio_nome")}, FALSE)
                 OR NOT COALESCE(${dataValida(iso)}, FALSE)) THEN 'invalida'
-              WHEN ${p3} AND (NOT COALESCE(${exato("n.convenio_nome", literal("Amil"))}, FALSE)
+              WHEN (${p3} OR ${p4}) AND (NOT COALESCE(${exato("n.convenio_nome", literal("Amil"))}, FALSE)
                 OR NOT COALESCE(${completo("CAST(n.valor_glosa AS CHAR)", "^[0-9]+([.][0-9]{1,2}){0,1}$")}, FALSE)
-                OR NOT COALESCE(${dataValida(iso3)}, FALSE)
-                OR NOT COALESCE(${saldo} >= 0 AND
-                  CAST((${recuperado}) + ${saldo} AS DECIMAL(12,2)) = CAST(n.valor_glosa AS DECIMAL(12,2)), FALSE)) THEN 'invalida'
+                OR NOT COALESCE(${dataValida(iso3)}, FALSE)) THEN 'invalida'
+              WHEN ${p3} AND NOT COALESCE(${saldo} >= 0 AND
+                CAST((${recuperado}) + ${saldo} AS DECIMAL(12,2)) = CAST(n.valor_glosa AS DECIMAL(12,2)), FALSE) THEN 'invalida'
+              WHEN ${p4} AND NOT COALESCE(CAST((${recuperado}) AS DECIMAL(12,2)) = CAST(n.valor_glosa AS DECIMAL(12,2)), FALSE) THEN 'invalida'
               WHEN n.cauda IS NOT NULL AND NOT COALESCE(${money("n.cauda")} > 0
                 AND ${money("n.cauda")} <= n.valor_glosa AND ${money("n.cauda")} <= 99999999.99, FALSE) THEN 'invalida'
               WHEN n.cauda IS NOT NULL AND (${recuperado}) <> ${money("n.cauda")} THEN 'conflito'
