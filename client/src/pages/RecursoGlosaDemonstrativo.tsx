@@ -27,6 +27,11 @@ import { detalheGlosaAcatadaExibicao, grupoGlosaAcatadaExibicao, resumoGlosaAcat
 import { RecursoGlosaMultiSelect } from "@/components/recurso-glosa/RecursoGlosaMultiSelect";
 import { MAX_RECEBIMENTO_IDS_DEMONSTRATIVO, type DecisaoDemonstrativo } from "@shared/recursoGlosaDemonstrativoFiltros";
 import {
+  fontesJustificativaSalvaDemonstrativo, previaReplicarJustificativaDemonstrativo,
+  MAX_REPLICAR_JUSTIFICATIVA_MARCADOS,
+  type ReplicarJustificativaItensMarcadosInput,
+} from "@/components/recurso-glosa/replicarJustificativaDemonstrativo";
+import {
   criarEscopoDemonstrativo,
   derivarOpcoesMotivoGlosa,
   filtrarDetalhePorMotivos,
@@ -106,6 +111,10 @@ export default function RecursoGlosaDemonstrativo() {
   const [aceiteAutoMotivo, setAceiteAutoMotivo] = useState("");
   const [aceiteAutoAplicarDemais, setAceiteAutoAplicarDemais] = useState(false);
   const [recursarConfirmacao, setRecursarConfirmacao] = useState<{ token: string; ids: number[] } | null>(null);
+  const [replicarConfirmacao, setReplicarConfirmacao] = useState<{
+    tokenBase: string; fonteId: number | null; justificativaEsperada: string | null; sobrescreverExistentes: boolean;
+  } | null>(null);
+  const replicarEmCurso = useRef(false);
   const utils = trpc.useUtils();
   const clienteRecursar = utils.client;
   const { data: motivosGlosaDb } = trpc.motivosGlosa.list.useQuery();
@@ -134,7 +143,7 @@ export default function RecursoGlosaDemonstrativo() {
   operacaoVigenteBloqueada.current = operacaoBloqueada;
   const acoesVigentesPermitidas = useRef(false);
   const detalheInformativoVigente = useRef(false);
-  const assinaturaAcao = JSON.stringify([scopeKey, detailScope, expandedGuia, expandedItem, expandedMotivo, motivosInternosSelecionados]);
+  const assinaturaAcao = JSON.stringify([scopeKey, user?.id, detailScope, expandedGuia, expandedItem, expandedMotivo, motivosInternosSelecionados]);
   const cicloAcao = useRef({ assinatura: assinaturaAcao, geracao: 0 });
   if (cicloAcao.current.assinatura !== assinaturaAcao) {
     cicloAcao.current = { assinatura: assinaturaAcao, geracao: cicloAcao.current.geracao + 1 };
@@ -156,6 +165,7 @@ export default function RecursoGlosaDemonstrativo() {
     setSelectedDetalheIds(new Set());
     setAceiteAutoModalOpen(false);
     setRecursarConfirmacao(null);
+    setReplicarConfirmacao(null);
   };
 
   // Hospital e URI são incorporados juntos. Não há effects concorrentes que
@@ -197,7 +207,7 @@ export default function RecursoGlosaDemonstrativo() {
     },
     { enabled: !!estabelecimentoId }
   );
-  const { data: itensGlosados, isLoading, isFetching: listaAtualizando, isError: listaComErro, isPlaceholderData: listaPlaceholder, refetch } = trpc.faturamentoUnificado.itensGlosadosDemonstrativo.useQuery(
+  const { data: itensGlosados, dataUpdatedAt: listaRevisao, isLoading, isFetching: listaAtualizando, isError: listaComErro, isPlaceholderData: listaPlaceholder, refetch } = trpc.faturamentoUnificado.itensGlosadosDemonstrativo.useQuery(
     {
       estabelecimentoId,
       ...(protocolo !== "" ? { protocolo } : {}),
@@ -215,7 +225,7 @@ export default function RecursoGlosaDemonstrativo() {
   );
 
   const isScopeAtual = !incorporacaoPendente && !entradaBloqueada && !!estabelecimentoId && detailScope === scopeKey;
-  const { data: detalheGuia, refetch: refetchDetalheGuia, isLoading: detalheGuiaCarregando, isFetching: detalheGuiaAtualizando, isError: detalheGuiaComErro, isPlaceholderData: detalheGuiaPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalheGuiaDemonstrativo.useQuery(
+  const { data: detalheGuia, dataUpdatedAt: detalheGuiaRevisao, refetch: refetchDetalheGuia, isLoading: detalheGuiaCarregando, isFetching: detalheGuiaAtualizando, isError: detalheGuiaComErro, isPlaceholderData: detalheGuiaPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalheGuiaDemonstrativo.useQuery(
     {
       estabelecimentoId,
       ...(protocolo !== "" ? { protocolo } : {}),
@@ -229,7 +239,7 @@ export default function RecursoGlosaDemonstrativo() {
     { enabled: !!expandedGuia && agrupamento === 'guia' && isScopeAtual, placeholderData: undefined }
   );
 
-  const { data: detalheItem, refetch: refetchDetalheItem, isLoading: detalheItemCarregando, isFetching: detalheItemAtualizando, isError: detalheItemComErro, isPlaceholderData: detalheItemPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorItemDemonstrativo.useQuery(
+  const { data: detalheItem, dataUpdatedAt: detalheItemRevisao, refetch: refetchDetalheItem, isLoading: detalheItemCarregando, isFetching: detalheItemAtualizando, isError: detalheItemComErro, isPlaceholderData: detalheItemPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorItemDemonstrativo.useQuery(
     {
       estabelecimentoId,
       ...(protocolo !== "" ? { protocolo } : {}),
@@ -243,7 +253,7 @@ export default function RecursoGlosaDemonstrativo() {
     { enabled: !!expandedItem && agrupamento === 'item' && isScopeAtual, placeholderData: undefined }
   );
 
-  const { data: detalheMotivo, refetch: refetchDetalheMotivo, isLoading: detalheMotivoCarregando, isFetching: detalheMotivoAtualizando, isError: detalheMotivoComErro, isPlaceholderData: detalheMotivoPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.useQuery(
+  const { data: detalheMotivo, dataUpdatedAt: detalheMotivoRevisao, refetch: refetchDetalheMotivo, isLoading: detalheMotivoCarregando, isFetching: detalheMotivoAtualizando, isError: detalheMotivoComErro, isPlaceholderData: detalheMotivoPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.useQuery(
     {
       estabelecimentoId,
       ...(protocolo !== "" ? { protocolo } : {}),
@@ -426,23 +436,6 @@ export default function RecursoGlosaDemonstrativo() {
     },
   });
 
-  const replicarMutation = trpc.faturamentoUnificado.replicarJustificativasDemonstrativo.useMutation({
-    onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
-    onSuccess: (data, _variables, origem) => {
-      if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
-      toast.success(`Justificativa replicada para ${data.affected} itens!`);
-      setSelectedDetalheIds(new Set());
-      refetchDetalheGuia();
-      refetchDetalheItem();
-      refetchDetalheMotivo();
-      refetch();
-    },
-    onError: (_err, _variables, origem) => {
-      if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
-      toast.error("Não foi possível concluir a operação. Atualize o detalhe e confira o resultado antes de tentar novamente.");
-    },
-  });
-
   const aplicarContratoMutation = trpc.faturamentoUnificado.aplicarSugestaoContratualDemonstrativo.useMutation({
     onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
     onSuccess: (res, _variables, origem) => {
@@ -507,34 +500,6 @@ export default function RecursoGlosaDemonstrativo() {
   const handleGerarIA = (ids: number[]) => {
     if (ids.length === 0 || !podeAgirNoDetalhe()) return;
     gerarIAMutation.mutate({ estabelecimentoId, recebimentoIds: ids });
-  };
-
-  const handleReplicar = ({
-    justificativa,
-    item,
-    codigoGlosa,
-    recebimentoIds,
-  }: {
-    justificativa: string;
-    item?: string;
-    codigoGlosa?: string;
-    recebimentoIds: number[];
-  }) => {
-    if (!podeAgirNoDetalhe()) return;
-    if (!justificativa || recebimentoIds.length === 0) {
-      toast.error("Preencha uma justificativa antes de replicar");
-      return;
-    }
-    replicarMutation.mutate({
-      estabelecimentoId,
-      competencias: competenciasSelecionadas,
-      datasPagto: datasPagtoSelecionadas,
-      convenioId: convenioIdNumero,
-      item,
-      codigoGlosa,
-      justificativa,
-      recebimentoIds,
-    });
   };
 
   const handleAceitarTodas = (items: Array<{id: number; fonte: string}>) => {
@@ -710,12 +675,16 @@ export default function RecursoGlosaDemonstrativo() {
     [selectedVisibleRows],
   );
   const assinaturaRecursar = JSON.stringify([scopeKey, geracaoAcaoRender, selectedUniqueIds,
-    selectedRecursaveisIds, listaAtualizando, listaComErro, listaPlaceholder,
+    selectedRecursaveisIds, user?.id, isLoading, listaAtualizando, listaComErro, listaPlaceholder,
+    itensGlosados, detalheGuia, detalheItem, detalheMotivo,
+    listaRevisao, detalheGuiaRevisao, detalheItemRevisao, detalheMotivoRevisao,
     detalheGuiaCarregando, detalheGuiaAtualizando, detalheGuiaComErro, detalheGuiaPlaceholder,
     detalheItemCarregando, detalheItemAtualizando, detalheItemComErro, detalheItemPlaceholder,
     detalheMotivoCarregando, detalheMotivoAtualizando, detalheMotivoComErro, detalheMotivoPlaceholder,
     salvarJustificativaMutation.isPending, salvarValorRecursoMutation.isPending, marcarGlosaAceitaMutation.isPending,
-    aceitarEmLoteMutation.isPending, colocarEmAceiteAutomaticoMutation.isPending, gerarIAMutation.isPending, replicarMutation.isPending, aplicarContratoMutation.isPending]);
+    aceitarEmLoteMutation.isPending, colocarEmAceiteAutomaticoMutation.isPending, gerarIAMutation.isPending, aplicarContratoMutation.isPending]);
+  // Recursar/copiar têm travas próprias, não integram sua própria assinatura com
+  // isPending: iniciar a mutação não pode tornar sua resposta automaticamente velha.
   const cicloRecursar = useRef({ assinatura: assinaturaRecursar, geracao: 0 });
   if (cicloRecursar.current.assinatura !== assinaturaRecursar) {
     cicloRecursar.current = { assinatura: assinaturaRecursar, geracao: cicloRecursar.current.geracao + 1 };
@@ -736,19 +705,63 @@ export default function RecursoGlosaDemonstrativo() {
       utils.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.invalidate(escopo),
     ]).catch(() => {});
   };
+  const fontesReplicacao = fontesJustificativaSalvaDemonstrativo(detalheAtivoRows, estabelecimentoId, editingJustificativa?.id);
+  const assinaturaReplicarBase = JSON.stringify([tokenRecursar, editingJustificativa]);
+  const cicloReplicarBase = useRef({ assinatura: assinaturaReplicarBase, geracao: 0 });
+  if (cicloReplicarBase.current.assinatura !== assinaturaReplicarBase) {
+    cicloReplicarBase.current = { assinatura: assinaturaReplicarBase, geracao: cicloReplicarBase.current.geracao + 1 };
+  }
+  const tokenReplicarBase = JSON.stringify([assinaturaReplicarBase, cicloReplicarBase.current.geracao]);
+  const previaReplicacao = previaReplicarJustificativaDemonstrativo(detalheAtivoRows, selectedUniqueIds,
+    replicarConfirmacao?.fonteId ?? null, estabelecimentoId, replicarConfirmacao?.sobrescreverExistentes ?? false);
+  const assinaturaReplicar = JSON.stringify([tokenReplicarBase, replicarConfirmacao, previaReplicacao]);
+  const cicloReplicar = useRef({ assinatura: assinaturaReplicar, geracao: 0 });
+  if (cicloReplicar.current.assinatura !== assinaturaReplicar) {
+    cicloReplicar.current = { assinatura: assinaturaReplicar, geracao: cicloReplicar.current.geracao + 1 };
+  }
+  const tokenReplicar = JSON.stringify([assinaturaReplicar, cicloReplicar.current.geracao]);
+  const tokenReplicarVigente = useRef(tokenReplicar);
+  tokenReplicarVigente.current = tokenReplicar;
+  const replicarItensMutation = useMutation({
+    retry: false,
+    mutationFn: ({ input }: { input: ReplicarJustificativaItensMarcadosInput; token: string }) =>
+      clienteRecursar.faturamentoUnificado.replicarJustificativaItensMarcadosDemonstrativo.mutate(input),
+    onSuccess: (res, origem) => {
+      if (tokenReplicarVigente.current !== origem.token || !renderVigente()) return;
+      if (res.success !== true) {
+        toast.error("Não foi possível confirmar a cópia. Atualize o detalhe e confira o resultado antes de tentar novamente.");
+      } else if (res.aplicados > 0) toast.success(`Justificativa replicada em ${res.aplicados} item(ns). Somente o texto foi alterado.`);
+      else toast.info("Nenhuma justificativa foi alterada; o servidor revalidou os itens e manteve os destinos inelegíveis ou com texto existente.");
+      const ignorados = Object.values(res.ignorados).reduce((total, qtd) => total + qtd, 0);
+      if (ignorados > 0) toast.info(`${ignorados} item(ns) ignorado(s) pelo servidor. A fonte foi preservada.`);
+      setSelectedDetalheIds(new Set());
+      setReplicarConfirmacao(null);
+    },
+    onError: (_err, origem) => {
+      if (tokenReplicarVigente.current !== origem.token || !renderVigente()) return;
+      toast.error("Não foi possível confirmar a cópia. O resultado pode ser incerto; atualize o detalhe e confira os itens antes de tentar novamente. Não houve repetição automática.");
+      setSelectedDetalheIds(new Set());
+      setReplicarConfirmacao(null);
+    },
+    onSettled: (_res, _err, origem) => {
+      // Invalidar a ORIGEM mesmo em resposta tardia, unmount ou COMMIT incerto.
+      invalidarCachesRecursarOrigem(origem.input);
+      replicarEmCurso.current = false;
+    },
+  });
   const recursarItensMutation = useMutation({
     retry: false,
     mutationFn: ({ input }: { input: RecursarItensMarcadosDemonstrativoInput; token: string }) =>
       clienteRecursar.faturamentoUnificado.recursarItensMarcadosDemonstrativo.mutate(input),
     onSuccess: (res, origem) => {
       if (tokenRecursarVigente.current !== origem.token || !renderVigente()) {
-        invalidarCachesRecursarOrigem(origem.input);
+        // onSettled invalida a origem uma única vez, mesmo em resposta tardia.
         return;
       }
       if (res.aplicados > 0) toast.success(`${res.aplicados} item(ns) retornado(s) para A recursar.`);
       else toast.info("Nenhum item foi alterado; o servidor revalidou a elegibilidade e o recorte.");
       const ignorados = Object.values(res.ignorados).reduce((total, qtd) => total + qtd, 0);
-      if (ignorados > 0) toast.info(`${ignorados} item(ns) ignorado(s): fora do recorte, não aceitos, pagos/conflitantes ou vinculados.`);
+      if (ignorados > 0) toast.info(`${ignorados} item(ns) ignorado(s): fora do recorte, já A recursar, decisão inelegível, pagos/conflitantes ou vinculados.`);
       setSelectedDetalheIds(new Set());
       setRecursarConfirmacao(null);
       // Sem atualização otimista de valores ou Glosa acatada: leitura do servidor.
@@ -760,7 +773,7 @@ export default function RecursoGlosaDemonstrativo() {
     onError: (_err, origem) => {
       if (tokenRecursarVigente.current !== origem.token || !renderVigente()) {
         // COMMIT incerto exige releitura da origem, nunca retry da mutação.
-        invalidarCachesRecursarOrigem(origem.input);
+        // A releitura por invalidação é centralizada em onSettled.
         return;
       }
       toast.error("Não foi possível confirmar a operação. O resultado pode ser incerto; atualize o detalhe e confira os itens antes de tentar novamente. Não houve repetição automática.");
@@ -772,7 +785,10 @@ export default function RecursoGlosaDemonstrativo() {
       else if (agrupamento === "item") void refetchDetalheItem();
       else void refetchDetalheMotivo();
     },
-    onSettled: () => { recursarEmCurso.current = false; },
+    onSettled: (_res, _err, origem) => {
+      invalidarCachesRecursarOrigem(origem.input);
+      recursarEmCurso.current = false;
+    },
   });
   const previewAceiteAutomatico = useMemo(
     () => resumirCodigosAceiteAutomatico(selectedVisibleRows, aceiteAutoEscopoConvenio),
@@ -782,26 +798,27 @@ export default function RecursoGlosaDemonstrativo() {
   const acoesGuiaBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || detalheGuiaPlaceholder || !detalheGuia || detalheGuiaCarregando || detalheGuiaAtualizando || detalheGuiaComErro || excedeLimiteAcoes(detalheGuiaAtual);
   const acoesItemBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || detalheItemPlaceholder || !detalheItem || detalheItemCarregando || detalheItemAtualizando || detalheItemComErro || excedeLimiteAcoes(detalheItemFiltrado);
   const acoesMotivoBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || detalheMotivoPlaceholder || !detalheMotivo || detalheMotivoCarregando || detalheMotivoAtualizando || detalheMotivoComErro || excedeLimiteAcoes(detalheMotivoAtual);
-  acoesVigentesPermitidas.current = !operacaoBloqueada && !recursarItensMutation.isPending &&
+  acoesVigentesPermitidas.current = !!user?.id && !operacaoBloqueada && !recursarItensMutation.isPending && !replicarItensMutation.isPending &&
     !(agrupamento === 'guia' ? acoesGuiaBloqueadas : agrupamento === 'item' ? acoesItemBloqueadas : acoesMotivoBloqueadas);
   const podeAgirNoDetalhe = () => {
     if (detalheInformativoVigente.current) {
       toast.warning(avisoDetalheInformativo);
       return false;
     }
-    return renderVigente() && acoesVigentesPermitidas.current;
+    return renderVigente() && acoesVigentesPermitidas.current && !recursarEmCurso.current && !replicarEmCurso.current;
   };
   const podeOperar = () => renderVigente() && !operacaoVigenteBloqueada.current;
 
   const mutacaoDetalhePendente = recursarItensMutation.isPending || salvarJustificativaMutation.isPending ||
     salvarValorRecursoMutation.isPending || marcarGlosaAceitaMutation.isPending || aceitarEmLoteMutation.isPending ||
-    colocarEmAceiteAutomaticoMutation.isPending || gerarIAMutation.isPending || replicarMutation.isPending || aplicarContratoMutation.isPending;
+    colocarEmAceiteAutomaticoMutation.isPending || gerarIAMutation.isPending || replicarItensMutation.isPending || aplicarContratoMutation.isPending;
   const recursarHabilitado = acoesVigentesPermitidas.current && !mutacaoDetalhePendente &&
     selectedRecursaveisIds.length > 0 && selectedUniqueIds.length <= MAX_RECURSAR_MARCADOS_DEMONSTRATIVO;
   const recursarPermissaoVigente = useRef(recursarHabilitado);
   recursarPermissaoVigente.current = recursarHabilitado;
   const abrirConfirmacaoRecursar = () => {
     if (!podeAgirNoDetalhe() || !recursarHabilitado || !recursarPermissaoVigente.current || recursarEmCurso.current || tokenRecursarVigente.current !== tokenRecursar) return;
+    setReplicarConfirmacao(null);
     setRecursarConfirmacao({ token: tokenRecursar, ids: [...selectedRecursaveisIds] });
   };
   const confirmarRecursar = () => {
@@ -814,6 +831,41 @@ export default function RecursoGlosaDemonstrativo() {
       estabelecimentoId, convenioId: convenioIdNumero, competencias: competenciasSelecionadas,
       datasPagto: datasPagtoSelecionadas, ...(protocolo !== "" ? { protocolo } : {}),
       recebimentoIds: [...selectedRecursaveisIds],
+      guia: agrupamento === "guia" ? expandedGuia || undefined : undefined,
+      item: agrupamento === "item" ? expandedItem || undefined : undefined,
+      codigoGlosa: agrupamento === "motivo" ? expandedMotivo || undefined : undefined,
+    } });
+  };
+  const replicarHabilitado = acoesVigentesPermitidas.current && !mutacaoDetalhePendente && !editingJustificativa &&
+    selectedUniqueIds.length > 0 && selectedUniqueIds.length <= MAX_REPLICAR_JUSTIFICATIVA_MARCADOS;
+  const replicarPermissaoVigente = useRef(replicarHabilitado);
+  replicarPermissaoVigente.current = replicarHabilitado;
+  const replicarDialogVigente = !!replicarConfirmacao && replicarConfirmacao.tokenBase === tokenReplicarBase &&
+    (!replicarConfirmacao.fonteId || replicarConfirmacao.justificativaEsperada === previaReplicacao.justificativaEsperada);
+  const podeAlterarDialogReplicar = () => podeAgirNoDetalhe() && replicarHabilitado && replicarPermissaoVigente.current &&
+    tokenReplicarVigente.current === tokenReplicar && replicarDialogVigente;
+  const abrirConfirmacaoReplicar = () => {
+    if (!podeAgirNoDetalhe() || !replicarHabilitado || !replicarPermissaoVigente.current || tokenReplicarVigente.current !== tokenReplicar) return;
+    setRecursarConfirmacao(null);
+    // Não escolhe o primeiro texto; a fonte precisa ser indicada pelo usuário.
+    setReplicarConfirmacao({ tokenBase: tokenReplicarBase, fonteId: null, justificativaEsperada: null, sobrescreverExistentes: false });
+  };
+  const escolherFonteReplicar = (idTexto: string) => {
+    if (!podeAlterarDialogReplicar()) return;
+    const fonte = fontesReplicacao.find(row => String(row.id) === idTexto);
+    if (!fonte || typeof fonte.justificativa !== "string") return;
+    setReplicarConfirmacao({ ...replicarConfirmacao!, fonteId: fonte.id, justificativaEsperada: fonte.justificativa });
+  };
+  const confirmarReplicarJustificativa = () => {
+    if (!podeAlterarDialogReplicar() || !previaReplicacao.fonte || !previaReplicacao.justificativaEsperada ||
+      previaReplicacao.destinosIds.length === 0 || selectedUniqueIds.length > MAX_REPLICAR_JUSTIFICATIVA_MARCADOS) return;
+    replicarEmCurso.current = true;
+    // Mantém a identidade do diálogo enquanto pending, sem auto-invalidar callbacks.
+    replicarItensMutation.mutate({ token: tokenReplicar, input: {
+      estabelecimentoId, convenioId: convenioIdNumero, competencias: competenciasSelecionadas,
+      datasPagto: datasPagtoSelecionadas, decisao, ...(protocolo !== "" ? { protocolo } : {}),
+      fonteRecebimentoId: previaReplicacao.fonte.id, justificativaEsperada: previaReplicacao.justificativaEsperada,
+      recebimentoIds: [...selectedUniqueIds], sobrescreverExistentes: replicarConfirmacao!.sobrescreverExistentes,
       guia: agrupamento === "guia" ? expandedGuia || undefined : undefined,
       item: agrupamento === "item" ? expandedItem || undefined : undefined,
       codigoGlosa: agrupamento === "motivo" ? expandedMotivo || undefined : undefined,
@@ -942,7 +994,7 @@ export default function RecursoGlosaDemonstrativo() {
       </div>
 
       <div className="text-xs text-muted-foreground">
-        <p>Itens marcados como aceitos (manual, automático ou pela decisão da análise) representam <strong>não recorrer</strong>: têm o valor somado em <strong>Aceite</strong> e <strong>Vlr Aceita</strong>, mas isso não significa dinheiro pago. Você pode marcar itens específicos para Aceite Automático ou clicar em <strong>Recursar marcados</strong> para desfazer o aceite dos itens elegíveis. A ação não estorna pagamentos, não usa IA e não cria nem envia recurso no portal. <strong>Glosa acatada</strong> significa pagamento ao hospital informado pelo servidor, inclusive recuperação na orientação legada reconhecida, separado da decisão da análise. O item pago é marcado como <strong>Recurso acatado</strong>; sua origem não comprova conciliação bancária.</p>
+        <p>Itens marcados como aceitos (manual, automático ou pela decisão da análise) representam <strong>não recorrer</strong>: têm o valor somado em <strong>Aceite</strong> e <strong>Vlr Aceita</strong>, mas isso não significa dinheiro pago. Você pode marcar itens específicos para Aceite Automático ou clicar em <strong>Recursar marcados</strong> para marcar pendentes como <strong>A recursar</strong> e desfazer aceite dos elegíveis. <strong>Replicar justificativa</strong> copia somente um texto já salvo para os outros marcados da mesma operadora; não muda a classificação. São ações separadas, não estornam pagamentos, não usam IA e não criam nem enviam recurso no portal. <strong>Glosa acatada</strong> significa pagamento ao hospital informado pelo servidor, inclusive recuperação na orientação legada reconhecida, separado da decisão da análise. O item pago é marcado como <strong>Recurso acatado</strong>; sua origem não comprova conciliação bancária.</p>
       </div>
 
       {/* Filtros */}
@@ -1468,15 +1520,18 @@ export default function RecursoGlosaDemonstrativo() {
         abaInicial={dossieAbaInicial}
       />}
 
+      {replicarItensMutation.isPending && <p role="status" className="text-sm text-muted-foreground">Replicando justificativa; aguarde a confirmação do servidor. Nenhuma repetição automática será feita.</p>}
+      {recursarItensMutation.isPending && <p role="status" className="text-sm text-muted-foreground">Marcando elegíveis como A recursar; aguarde a confirmação do servidor.</p>}
+
       <Dialog open={!!recursarConfirmacao && recursarConfirmacao.token === tokenRecursar && recursarHabilitado}
         onOpenChange={open => { if (!open) setRecursarConfirmacao(null); }}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Recursar itens marcados?</DialogTitle>
-            <DialogDescription>Confirmar o retorno de {recursarConfirmacao?.ids.length ?? 0} item(ns) elegível(is) para A recursar.</DialogDescription>
+            <DialogDescription>Marcar pendentes como A recursar e desfazer aceite em {recursarConfirmacao?.ids.length ?? 0} item(ns) elegível(is).</DialogDescription>
           </DialogHeader>
           <div className="space-y-2 text-sm">
-            <p>Desfaz o aceite da equipe (Glosa aceita / Não recorrer) e restaura o valor a recursar. <strong>Não é estorno de pagamento.</strong></p>
+            <p>Marca pendentes como <strong>A recursar</strong> e desfaz o aceite da equipe (Glosa aceita / Não recorrer) nos aceitos elegíveis, restaurando o valor a recursar. <strong>Não é estorno de pagamento.</strong></p>
             <p>Recebimentos e orientações de pagamento são preservados. Não usa IA, não cria recurso nem envia ao portal e não altera regras de aceite automático para futuras importações.</p>
             <p>Somente itens reais do demonstrativo, sem pagamento, conflito ou recurso vinculado. O servidor revalida o recorte antes de aplicar.</p>
             {selectedVisibleRows.length > selectedRecursaveisIds.length && <p className="text-amber-700">{selectedVisibleRows.length - selectedRecursaveisIds.length} item(ns) marcado(s) excluído(s) por inelegibilidade.</p>}
@@ -1484,6 +1539,51 @@ export default function RecursoGlosaDemonstrativo() {
           <DialogFooter>
             <Button variant="outline" onClick={() => setRecursarConfirmacao(null)}>Cancelar</Button>
             <Button onClick={confirmarRecursar} disabled={!recursarHabilitado}>Confirmar recursar</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={replicarDialogVigente && replicarHabilitado}
+        onOpenChange={open => { if (!open && podeAlterarDialogReplicar()) setReplicarConfirmacao(null); }}>
+        <DialogContent className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Replicar justificativa nos itens marcados</DialogTitle>
+            <DialogDescription>Escolha explicitamente uma justificativa já salva de um item visível. A cópia modifica somente a justificativa, não marca A recursar.</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-sm">
+            <label className="block space-y-1">
+              <span className="font-medium">Fonte da justificativa salva (obrigatória)</span>
+              <Select value={replicarConfirmacao?.fonteId ? String(replicarConfirmacao.fonteId) : ""} onValueChange={escolherFonteReplicar}>
+                <SelectTrigger aria-label="Fonte da justificativa salva"><SelectValue placeholder="Escolha um item fonte" /></SelectTrigger>
+                <SelectContent>
+                  {fontesReplicacao.map(row => <SelectItem key={row.id} value={String(row.id)}>
+                    Recebimento {row.id} · Operadora {String(row.convenioId)}
+                  </SelectItem>)}
+                </SelectContent>
+              </Select>
+            </label>
+            {fontesReplicacao.length === 0 && <p role="status" className="text-amber-700">Nenhum item visível possui justificativa salva e elegível. Orientação da análise e rascunhos não podem ser usados como fonte.</p>}
+            {previaReplicacao.fonte && <>
+              <p>Fonte: recebimento <strong>{previaReplicacao.fonte.id}</strong> (preservado). Destinos somente deste hospital e da mesma operadora <strong>{String(previaReplicacao.fonte.convenioId)}</strong>, na fonte demonstrativo.</p>
+              <div className="max-h-48 overflow-y-auto rounded border bg-muted/30 p-3 whitespace-pre-wrap break-words" aria-label="Prévia da justificativa salva">{previaReplicacao.justificativaEsperada}</div>
+              <p role="status">{selectedUniqueIds.length} marcado(s) · {previaReplicacao.destinosIds.length} destino(s) elegível(is) · {previaReplicacao.mantidosExistentes} justificativa(s) existente(s) mantida(s) · {previaReplicacao.excluidos} excluído(s), incluindo a fonte se marcada.</p>
+              <p className="max-h-20 overflow-y-auto break-words text-xs">IDs dos destinos previstos: {previaReplicacao.destinosIds.join(", ") || "Nenhum"}.</p>
+            </>}
+            <label className="flex items-start gap-2">
+              <Checkbox aria-label="Sobrescrever justificativas existentes" checked={replicarConfirmacao?.sobrescreverExistentes ?? false}
+                onCheckedChange={valor => {
+                  if (!podeAlterarDialogReplicar()) return;
+                  setReplicarConfirmacao({ ...replicarConfirmacao!, sobrescreverExistentes: valor === true });
+                }} />
+              <span>Sobrescrever justificativas existentes nos destinos elegíveis (opcional; desmarcado por padrão).</span>
+            </label>
+            <p className="text-xs text-muted-foreground">Pagos, conflitos, vínculos, aceitos e dados desconhecidos são excluídos. O servidor confere novamente fonte, texto salvo exato, seleção e recorte. Classificação, valores, pagamento e status são preservados. Não usa IA, não cria nem envia recurso ao portal.</p>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => { if (podeAlterarDialogReplicar()) setReplicarConfirmacao(null); }}>Cancelar</Button>
+            <Button onClick={confirmarReplicarJustificativa} disabled={!replicarHabilitado || !previaReplicacao.fonte || previaReplicacao.destinosIds.length === 0}>
+              Confirmar replicar justificativa ({previaReplicacao.destinosIds.length})
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1614,18 +1714,11 @@ export default function RecursoGlosaDemonstrativo() {
   function renderAcoesDetalhe(
     rows: any[],
     bloqueadas: boolean,
-    replicarAlvo?: { item?: string; codigoGlosa?: string },
+    _replicarAlvo?: { item?: string; codigoGlosa?: string },
   ) {
     const naoAceitos = rows.filter((d: any) => !isItemAceitoDemonstrativo(d));
-    const aceitos = rows.filter((d: any) => isItemAceitoDemonstrativo(d));
     const idsNaoAceitos = idsRecebimentosVisiveis(naoAceitos);
-    const mutacaoEmCurso =
-      recursarItensMutation.isPending ||
-      aplicarContratoMutation.isPending ||
-      gerarIAMutation.isPending ||
-      aceitarEmLoteMutation.isPending ||
-      replicarMutation.isPending ||
-      colocarEmAceiteAutomaticoMutation.isPending;
+    const mutacaoEmCurso = mutacaoDetalhePendente;
 
     if (selectedVisibleRows.length > 0) {
       return (
@@ -1638,7 +1731,8 @@ export default function RecursoGlosaDemonstrativo() {
             size="sm"
             variant="ghost"
             className="h-7 px-2 text-xs text-muted-foreground"
-            onClick={() => setSelectedDetalheIds(new Set())}
+            disabled={mutacaoDetalhePendente}
+            onClick={() => { if (podeAgirNoDetalhe() && !mutacaoDetalhePendente) setSelectedDetalheIds(new Set()); }}
           >
             Limpar
           </Button>
@@ -1678,26 +1772,15 @@ export default function RecursoGlosaDemonstrativo() {
           >
             <Sparkles className="h-3 w-3 mr-1" /> Gerar IA ({selectedUniqueIds.length})
           </Button>
-          {replicarAlvo && (
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 text-xs bg-white"
-              onClick={() => {
-                const firstWithJustificativa = selectedVisibleRows.find((d: any) => d.justificativa) || rows.find((d: any) => d.justificativa);
-                if (firstWithJustificativa) handleReplicar({
-                  justificativa: firstWithJustificativa.justificativa,
-                  item: replicarAlvo.item,
-                  codigoGlosa: replicarAlvo.codigoGlosa,
-                  recebimentoIds: selectedUniqueIds,
-                });
-                else toast.error("Preencha ao menos uma justificativa antes de replicar");
-              }}
-              disabled={bloqueadas || selectedUniqueIds.length === 0 || mutacaoEmCurso}
-            >
-              <Copy className="h-3 w-3 mr-1" /> Replicar ({selectedUniqueIds.length})
-            </Button>
-          )}
+          <Button size="sm" variant="outline" className="h-7 text-xs bg-white"
+            onClick={abrirConfirmacaoReplicar} disabled={bloqueadas || !replicarHabilitado}>
+            <Copy className="h-3 w-3 mr-1" /> Replicar justificativa ({selectedUniqueIds.length})
+          </Button>
+          {selectedUniqueIds.length !== selectedRecursaveisIds.length && <p role="status" className="w-full text-xs text-amber-700">
+            {selectedUniqueIds.length} marcado(s), {selectedRecursaveisIds.length} elegível(is) para A recursar. Já A recursar, pagos, conflitos, vinculados, dados desconhecidos ou sem comprovação são excluídos.
+          </p>}
+          {selectedRecursaveisIds.length === 0 && <p role="status" className="w-full text-xs text-muted-foreground">Nenhum marcado pode mudar para A recursar neste recorte. Itens já A recursar não precisam desta ação; pendentes e aceitos exigem comprovação válida de ausência de pagamento e vínculo.</p>}
+          {editingJustificativa && <p role="status" className="w-full text-xs text-amber-700">Salve ou feche a edição antes de replicar. Rascunhos não são justificativas salvas.</p>}
         </div>
       );
     }
@@ -1708,27 +1791,13 @@ export default function RecursoGlosaDemonstrativo() {
         <Button size="sm" variant="outline" onClick={() => handleGerarIA(idsNaoAceitos)} disabled={bloqueadas || idsNaoAceitos.length === 0 || mutacaoEmCurso}>
           <Sparkles className="h-3 w-3 mr-1" /> Gerar IA ({idsNaoAceitos.length} filtradas)
         </Button>
-        {replicarAlvo && (
-          <Button size="sm" variant="outline" onClick={() => {
-            const firstWithJustificativa = rows.find((d: any) => d.justificativa);
-            if (firstWithJustificativa) handleReplicar({
-              justificativa: firstWithJustificativa.justificativa,
-              item: replicarAlvo.item,
-              codigoGlosa: replicarAlvo.codigoGlosa,
-              recebimentoIds: idsNaoAceitos,
-            });
-            else toast.error("Preencha ao menos uma justificativa antes de replicar");
-          }} disabled={bloqueadas || idsNaoAceitos.length === 0 || mutacaoEmCurso}>
-            <Copy className="h-3 w-3 mr-1" /> Replicar filtradas ({idsNaoAceitos.length})
-          </Button>
-        )}
         <Button size="sm" variant="outline" onClick={() => handleAceitarTodas(naoAceitos.map((d: any) => ({ id: d.id, fonte: d.fonte || 'demo' })))} disabled={bloqueadas || naoAceitos.length === 0 || mutacaoEmCurso}>
           <Ban className="h-3 w-3 mr-1" /> Aceitar filtradas ({naoAceitos.length})
         </Button>
         <Button size="sm" variant="outline" className="border-blue-300 text-blue-700 hover:bg-blue-50" disabled>
           <RotateCcw className="h-3 w-3 mr-1" /> Recursar marcados (0)
         </Button>
-        {aceitos.length > 0 && <p className="w-full text-xs text-muted-foreground">Marque os itens aceitos para recursar; pagos, vinculados ou sem cobertura válida são excluídos.</p>}
+        <p className="w-full text-xs text-muted-foreground">Marque itens pendentes ou aceitos para A recursar, ou marque destinos para replicar justificativa salva. Pagos, vinculados, conflitos ou sem cobertura válida são excluídos.</p>
       </div>
     );
   }
@@ -1816,7 +1885,7 @@ export default function RecursoGlosaDemonstrativo() {
     const totalMarcados = detalheAtivoInformativo ? 0 : idsVisiveis.filter((id) => selectedDetalheIds.has(id)).length;
     const todosMarcados = idsVisiveis.length > 0 && totalMarcados === idsVisiveis.length;
     const algunsMarcados = totalMarcados > 0 && !todosMarcados;
-    const checkboxDesabilitado = operacaoBloqueada || acoesBloqueadas;
+    const checkboxDesabilitado = operacaoBloqueada || acoesBloqueadas || mutacaoDetalhePendente;
 
     return (
       <div className="overflow-x-auto">

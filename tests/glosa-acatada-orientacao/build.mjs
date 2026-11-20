@@ -31,7 +31,7 @@ const bundle = await build({
       // inclusive closures retidas, sem reimplementar guard nem executar mutation.
       const probe = `  (globalThis as any).fallbackProbe = {
         handleAplicarContrato, handleAplicarContratoItem, handleSalvarJustificativa, handleSalvarValorRecurso,
-        handleGerarIA, handleReplicar, handleAceitarTodas, handleVoltarParaRecursoEmLote,
+        handleGerarIA, handleReplicar: abrirConfirmacaoReplicar, handleAceitarTodas, handleVoltarParaRecursoEmLote,
         toggleSelecionarItem, toggleSelecionarTodosDetalhe, abrirModalAceiteAutomatico, confirmarAceiteAutomatico,
         state: { selected: [...selectedDetalheIds], selectedVisible: selectedVisibleRows.length,
           selectedIds: selectedUniqueIds, editingJustificativa, editingValorRecurso, aceiteAutoModalOpen,
