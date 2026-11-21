@@ -71,7 +71,7 @@ export function normalizarUfCatalogo(uf?: string | null, fonte?: CatalogoFonte):
   if (clean && ALIQUOTAS_ICMS_UF_PADRAO[clean] !== undefined) {
     return clean;
   }
-  return fonte === "brasindice" ? "GO" : "BR";
+  throw new Error("UF do catálogo deve ser explicitamente informada e válida");
 }
 
 export function obterAliquotaIcmsPadraoUf(uf?: string | null): number | null {
@@ -1099,6 +1099,10 @@ async function persistirLoteCatalogoMerge(
     importadoPorNome?: string;
   },
 ): Promise<{ inseridos: number; atualizados: number }> {
+  // Não existe unique físico/snapshot de publicação que assegure identidade
+  // entre os importadores herdados e o novo fluxo. Sem nova SQL autorizada,
+  // rejeitar antes de ler/inserir é a única garantia honesta contra duplicação.
+  throw new Error("Publicação de catálogo bloqueada: exclusividade/identidade física e snapshot de edição ainda não homologados");
   if (!lote.length) return { inseridos: 0, atualizados: 0 };
 
   const edicoesLote = Array.from(new Set(lote.map((item) => item.edicao)));
@@ -1490,7 +1494,8 @@ export async function importarCatalogoBrasindiceSimpro(
   const extNome = path.extname(params.nomeArquivo ?? "").toLowerCase();
   if ((params.conteudoBuffer || params.conteudoBase64) && (extNome === ".dbf" || extNome === ".zip")) {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "cat-b64-dbf-"));
-    const tmpFile = path.join(tmpDir, params.nomeArquivo || `catalogo${extNome}`);
+    const tmpFile = path.resolve(tmpDir, `catalogo${extNome}`);
+    if (path.dirname(tmpFile) !== path.resolve(tmpDir)) throw new Error("Arquivo fora do diretório temporário");
     try {
       const buf =
         params.conteudoBuffer ??
@@ -1848,16 +1853,19 @@ export function selecionarReferenciaMatMedAplicavel(
 
       // Isolamento estadual de ICMS: se o item pertence a uma UF específica (ex: GO vs SP),
       // não cruzar com hospital de outra UF quando ufAlvo for informada.
-      const itemUf = (item.uf || "BR").toUpperCase();
-      if (ufAlvo && itemUf !== "BR" && itemUf !== ufAlvo && item.estabelecimentoId === null) {
+      const itemUf = String(item.uf ?? "").trim().toUpperCase();
+      if (!ufAlvo || ALIQUOTAS_ICMS_UF_PADRAO[ufAlvo] === undefined || ALIQUOTAS_ICMS_UF_PADRAO[itemUf] === undefined || (itemUf !== "BR" && itemUf !== ufAlvo)) {
         return null;
       }
 
+      // Alíquota cadastrada é requisito, não inferência fiscal hardcoded.
+      if (item.fonte === "brasindice" && (item.aliquotaIcms == null || !Number.isFinite(Number(item.aliquotaIcms)) ||
+          Number(item.aliquotaIcms) < 0 || Number(item.aliquotaIcms) > 100)) return null;
       const vigIni = normalizarDataExecucao(item.vigenciaInicio);
       if (!vigIni || vigIni > dataRef) return null;
       if (item.vigenciaFim) {
         const vigFim = normalizarDataExecucao(item.vigenciaFim);
-        if (vigFim && vigFim < dataRef) return null;
+        if (!vigFim || vigFim < dataRef) return null;
       }
 
       let matchRank = 0;
@@ -1895,6 +1903,11 @@ export function selecionarReferenciaMatMedAplicavel(
     );
 
   if (!avaliados.length) return null;
+  const primeiro = avaliados[0];
+  if (avaliados.slice(1).some(a => a.matchRank === primeiro.matchRank && a.fonteMatch === primeiro.fonteMatch &&
+      a.estabMatch === primeiro.estabMatch && a.ufMatch === primeiro.ufMatch && a.vigMs === primeiro.vigMs)) {
+    throw new Error("Referência catalogal ambígua");
+  }
   return {
     item: avaliados[0].item,
     matchTipo: avaliados[0].matchTipo,
@@ -1980,33 +1993,15 @@ export function calcularValorUnitarioReferenciaMatMed(
   };
 }
 
-async function resolverUfHospitalSilencioso(
-  db: BancoCatalogoTiss,
-  estabelecimentoId?: number | null,
-): Promise<string | null> {
-  if (!estabelecimentoId || estabelecimentoId <= 0) return null;
-  try {
-    const rows = (await db
-      .select({ uf: estabelecimentos.uf, endereco: estabelecimentos.endereco })
-      .from(estabelecimentos)
-      .where(eq(estabelecimentos.id, estabelecimentoId))) as Array<{
-      uf?: string | null;
-      endereco?: string | null;
-    }>;
-    const row = rows?.[0];
-    if (!row) return "GO";
-    const ufExplicita = String(row.uf ?? "").trim().toUpperCase();
-    if (ufExplicita && ALIQUOTAS_ICMS_UF_PADRAO[ufExplicita] !== undefined) {
-      return ufExplicita;
-    }
-    const end = String(row.endereco ?? "").toUpperCase();
-    const ufMatch = end.match(/\b(GO|DF|MT|MS|TO|SP|MG|RJ|BA|PR|SC|RS)\b/);
-    return ufMatch ? ufMatch[1] : "GO";
-  } catch {
-    return null;
-  }
+async function resolverUfHospitalSilencioso(db: BancoCatalogoTiss, estabelecimentoId?: number | null): Promise<string> {
+  if (!Number.isSafeInteger(estabelecimentoId) || Number(estabelecimentoId) <= 0) throw new Error("Hospital obrigatório para confirmar UF");
+  const rows = await db.select({ uf: estabelecimentos.uf }).from(estabelecimentos)
+    .where(eq(estabelecimentos.id, estabelecimentoId!));
+  if (!Array.isArray(rows) || rows.length !== 1) throw new Error("UF do hospital indisponível");
+  const uf = String(rows[0].uf ?? "").trim().toUpperCase();
+  if (!uf || uf === "BR" || ALIQUOTAS_ICMS_UF_PADRAO[uf] === undefined) throw new Error("UF do hospital inválida");
+  return uf;
 }
-
 export async function buscarReferenciasMatMedPorItens(
   db: BancoCatalogoTiss,
   params: {
@@ -2032,9 +2027,9 @@ export async function buscarReferenciasMatMedPorItens(
   if (!codigosUnicos.length) return resultado;
 
   try {
-    const ufResolvida =
-      params.ufHospital?.trim().toUpperCase() ||
-      (await resolverUfHospitalSilencioso(db, params.estabelecimentoId));
+    const ufBanco = await resolverUfHospitalSilencioso(db, params.estabelecimentoId);
+    if (params.ufHospital && params.ufHospital.trim().toUpperCase() !== ufBanco) throw new Error("UF informada diverge do hospital");
+    const ufResolvida = ufBanco;
 
     const escopo =
       params.estabelecimentoId && params.estabelecimentoId > 0
@@ -2109,12 +2104,8 @@ export async function buscarReferenciasMatMedPorItens(
       });
     }
   } catch (error) {
-    if (isMissingCatalogoTissTableError(error)) {
-      return resultado;
-    }
     throw error;
   }
-
   return resultado;
 }
 

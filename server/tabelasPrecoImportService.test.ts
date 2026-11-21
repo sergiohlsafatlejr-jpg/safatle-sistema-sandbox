@@ -75,7 +75,7 @@ describe("tabelasPrecoImportService — IPASGO, Vivacom e Seleção Multi-Convê
     expect(catC.itens[2].valor).toBe("260.00");
   });
 
-  it("importa IPASGO TGE pulando aba 0 vazia, lendo cabeçalho na linha 5 e priorizando Internação no modo auto_hospitalar", async () => {
+  it("importa IPASGO TGE pulando aba 0 vazia, lendo cabeçalho na linha 5 e exigindo modalidade explícita sem fallback ambulatorial", async () => {
     const buffer = criarBufferWorkbook([
       { nome: "CAPA VAZIA", linhas: [] },
       {
@@ -100,23 +100,25 @@ describe("tabelasPrecoImportService — IPASGO, Vivacom e Seleção Multi-Convê
       },
     ]);
 
+    await expect(parsePlanilhaTabelaPrecoConvenio({ buffer, formatoArquivo: "excel", tipoSelecionado: "procedimentos",
+      modalidadeProcedimentoIpasgo: "auto_hospitalar", vigenciaPadrao: "2026-09-01" })).rejects.toThrow("modalidade");
     const parsedAuto = await parsePlanilhaTabelaPrecoConvenio({
       buffer,
       formatoArquivo: "excel",
       tipoSelecionado: "procedimentos",
-      modalidadeProcedimentoIpasgo: "auto_hospitalar",
+      modalidadeProcedimentoIpasgo: "internacao",
       vigenciaPadrao: "2026-09-01",
     });
 
     expect(parsedAuto.layoutDetectado).toBe("ipasgo_procedimentos_tge");
     expect(parsedAuto.abaUtilizada).toBe("TGE IPASGO");
     expect(parsedAuto.linhaCabecalho).toBe(5);
-    expect(parsedAuto.itens).toHaveLength(2);
+    expect(parsedAuto.itens).toHaveLength(1);
     expect(parsedAuto.itens[0].codigo).toBe("31001017");
     expect(parsedAuto.itens[0].codigoAlternativo).toBe("00010030");
     expect(parsedAuto.itens[0].valor).toBe("1240.00");
     expect(parsedAuto.itens[0].numeroAuxiliares).toBe(2);
-    expect(parsedAuto.itens[1].valor).toBe("135.00");
+    expect(parsedAuto.itens.some(i => i.codigo === "10101012")).toBe(false); // não cai em ambulatorial
 
     const parsedAmb = await parsePlanilhaTabelaPrecoConvenio({
       buffer,

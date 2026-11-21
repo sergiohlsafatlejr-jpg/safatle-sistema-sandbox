@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import {
-  contasConvenioItens, contasConvenioResumo, convenios, convenioMapeamento,
+  contasConvenioItens, contasConvenioResumo, convenios, convenioMapeamento, contratosConvenios, contratoRegrasAuditoria,
   tabelasPreco, padroesCobranca, padraoPrecoConvenio, padraoQuantidadeItem,
   padraoGlosaConvenio, vinculacaoCodigos, regrasNegocio, itensRegraNegocio,
 } from "../../drizzle/schema";
@@ -10,10 +10,11 @@ vi.mock("../db", () => ({ getDb: mocks.getDb }));
 vi.mock("../_core/logger", () => ({ logger: { warn: mocks.warn, info: mocks.info, error: mocks.error } }));
 import { compararItensComPadroes, executarComparacaoESalvar, resolverConvenioIdParaConta } from "./comparadorPadroes";
 import { carregarContextoRegrasConvenioAmbulatorial, validarGuiaAmbulatorial } from "./esteiraAmbulatorialService";
+import { construirRegraPadrao } from "../contratoRegrasAuditoriaService";
 
 const hospital = 101;
 const convenioId = 77;
-const convenio = { id: convenioId, nome: "OPERADORA TESTE", estabelecimentoId: hospital, ativo: "sim" };
+const convenio = { id: convenioId, nome: "OPERADORA TESTE", estabelecimentoId: hospital, ativo: "sim", tipoTabelaMatMed: "tabela_propria" };
 const dialect = new MySqlDialect();
 function preco(id: number, inicio: string, valor: number, estabelecimentoId: number | null = hospital, extra = {}) {
   return { id, convenioId, estabelecimentoId, codigo: "40304361", nome: "Item sintético", valor: String(valor),
@@ -24,7 +25,9 @@ function item(dataExecucao: string | null | undefined, valor = 999) {
     quantidade: "1", valorUnitario: String(valor), valorTotal: String(valor), setor: "AMBULATÓRIO", dataExecucao };
 }
 function criarBanco(overrides = new Map<unknown, unknown>(), falha?: unknown) {
-  const rows = new Map<unknown, unknown>([[convenios, [convenio]], [convenioMapeamento, []], ...overrides]);
+  const rows = new Map<unknown, unknown>([[convenios, [convenio]], [convenioMapeamento, []],
+    [contratosConvenios, [{ id: 1, estabelecimentoId: hospital, convenioId, dataInicio: "2025-01-01", dataFim: "2027-12-31", status: "ativo" }]],
+    [contratoRegrasAuditoria, [{ ...construirRegraPadrao({ contratoId: 1, estabelecimentoId: hospital, convenioId }), origemConfiguracao: "manual" }]], ...overrides]);
   const where = vi.fn(async (table: unknown, _condition: unknown) => {
     if (table === falha) throw new Error("senha=segredo paciente=SINTETICO sql=SELECT_PRIVADO");
     return rows.get(table) ?? [];
@@ -32,7 +35,10 @@ function criarBanco(overrides = new Map<unknown, unknown>(), falha?: unknown) {
   const set = vi.fn(() => ({ where: vi.fn(async () => undefined) }));
   const insertValues = vi.fn(async () => undefined);
   const db = {
-    select: vi.fn(() => ({ from: (table: unknown) => ({ where: (condition: unknown) => where(table, condition) }) })),
+    select: vi.fn(() => ({ from: (table: unknown) => ({ where: (condition: unknown) => {
+      const result = where(table, condition);
+      return Object.assign(result, { limit: async (n: number) => (await result as any[]).slice(0, n), orderBy: () => result });
+    } }) })),
     update: vi.fn(() => ({ set })), insert: vi.fn(() => ({ values: insertValues })),
   };
   return { db, where, set, insertValues };
@@ -127,12 +133,12 @@ describe("Issue161 — data do item e precedência contratual", () => {
     const resultado = await comparar(db, [item("2026-06-30"), item("2026-07-01"), item("2026-12-31")]);
     expect(resultado.divergencias.filter(d => d.tipo === "PRECO").map(d => [d.padraoId, d.valorEsperado])).toEqual([[1, "100.00"], [2, "200.00"], [2, "200.00"]]);
   });
-  it.each([false, true])("hospital > global; vigência mais recente > ID maior no empate; ordem irrelevante (%s)", async reverso => {
+  it.each([false, true])("R13 empate local bloqueia nos dois ordenamentos, não prefere ID maior (%s)", async reverso => {
     const precos = [preco(1, "2025-01-01", 100), preco(5, "2026-01-01", 150), preco(6, "2026-01-01", 160, hospital, { procedimentoFonte: null }),
       preco(100, "2026-06-01", 900, null), preco(101, "2027-01-01", 999), preco(200, "2026-01-01", 888, 202), preco(201, "2026-01-01", 777, 2160001)];
     const { db, where } = criarBanco(new Map([[tabelasPreco, reverso ? precos.reverse() : precos]]));
-    const resultado = await comparar(db);
-    expect(resultado.divergencias[0]).toMatchObject({ padraoId: 6, valorEsperado: "160.00" });
+    await expect(comparar(db)).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+    expect(db.update).not.toHaveBeenCalled(); expect(db.insert).not.toHaveBeenCalled();
     const consulta = dialect.sqlToQuery(where.mock.calls.find(([table]) => table === tabelasPreco)![1] as any);
     expect(consulta.params).not.toContain(2160001);
   });

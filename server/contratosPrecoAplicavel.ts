@@ -84,7 +84,7 @@ function validarConsulta(params: ConsultaPrecoAplicavel): void {
   validarDataReferenciaIso(params.dataReferencia);
 }
 
-/** Hospital específico > global; início mais recente > maior ID no empate. */
+/** Hospital específico > global; início mais recente; empate/alias colisivo bloqueia. */
 export function selecionarPrecosAplicaveis(
   precos: readonly PrecoAplicavel[],
   params: ConsultaPrecoAplicavel,
@@ -107,16 +107,17 @@ export function selecionarPrecosAplicaveis(
     return Number(b.estabelecimentoId === params.estabelecimentoId) - Number(a.estabelecimentoId === params.estabelecimentoId) ||
       db.localeCompare(da) || b.id - a.id;
   });
-  const vistos = new Set<string>();
-  return elegiveis.filter(preco => {
-    const codigo = preco.codigo.trim();
-    const codAlt = String(preco.codigoAlternativo ?? "").trim();
-    const chaveUnica = `${codigo}::${codAlt}`;
-    if (vistos.has(codigo) || vistos.has(chaveUnica)) return false;
-    vistos.add(codigo);
-    vistos.add(chaveUnica);
-    return true;
-  });
+  const escolhidos = new Set<PrecoAplicavel>();
+  for (const codigo of codigos) {
+    const candidatos = elegiveis.filter(p => p.codigo.trim() === codigo || String(p.codigoAlternativo ?? "").trim() === codigo);
+    if (!candidatos.length) continue;
+    const primeiro = candidatos[0];
+    const empatados = candidatos.filter(p => p.estabelecimentoId === primeiro.estabelecimentoId &&
+      normalizarDataExecucao(p.vigenciaInicio) === normalizarDataExecucao(primeiro.vigenciaInicio));
+    if (empatados.length !== 1 || new Set(candidatos.map(p => p.codigo.trim())).size > 1) throw new Error("Código/alias contratual ambíguo");
+    escolhidos.add(primeiro);
+  }
+  return [...escolhidos];
 }
 
 export type LinhaTabelaPrecoConvenio = {

@@ -193,6 +193,8 @@ export function selecionarPrecoHistoricoSeguro(
     (String(p.codigo).trim() === codigo || String(p.codigoAlternativo ?? "").trim() === codigo) &&
     normalizarDataExecucao(p.vigenciaInicio) !== undefined &&
     normalizarDataExecucao(p.vigenciaInicio)! <= data && !ehLinhaTabelaPrecoPorte(p));
+  if (new Set(elegiveis.map(p => String(p.codigo).trim())).size > 1 ||
+      new Set(elegiveis.map(p => String(p.tipo))).size > 1) return undefined;
   const especificos = elegiveis.filter(p => Number(p.estabelecimentoId) === estabelecimentoId);
   const base = especificos.length ? especificos : elegiveis;
   const inicio = base.map(p => normalizarDataExecucao(p.vigenciaInicio)!).sort().at(-1);
@@ -230,139 +232,18 @@ function converterRefCatalogoParaPrecoAplicavel(
   };
 }
 
-async function enriquecerViaSelectComCatalogoGlobal<T extends ItemGlosaDemonstrativo>(
-  db: BancoContratosPreco,
-  estabelecimentoId: number,
-  itens: readonly T[],
-  atuais: Array<T & CamposGlosaContratual>,
-): Promise<Array<T & CamposGlosaContratual>> {
-  if (typeof (db as any).select !== "function") return atuais;
-  const candidatosIdx = atuais
-    .map((it, idx) => ({ it, idx }))
-    .filter(({ it }) =>
-      contextoValido(it) &&
-      (it.classificacaoContrato === "sem_preco_tabela" ||
-        (it.classificacaoContrato === "indeterminado" && it.valorContratadoUnitario === null)),
-    );
-  if (!candidatosIdx.length) return atuais;
-
-  try {
-    const subItens = candidatosIdx.map(({ it }) => it);
-    const precosTabela = await buscarPrecosPorItens(
-      db,
-      estabelecimentoId,
-      subItens.map(item => ({
-        convenioId: item.convenioId,
-        dataExecucao: item.dataExecucao,
-        codigoItem: item.codigo,
-        codigoItemTuss: item.codigoItemTuss,
-      })),
-    );
-    const resultado: Array<PrecoReferenciaGlosa | undefined> = precosTabela.map(p =>
-      p ? { ...p, origemPrecoContratual: "tabela_propria" as const } : undefined,
-    );
-
-    const porConvenio = new Map<
-      number,
-      Array<{ subIdx: number; codigo: string; dataIso: string; tipoItem: string | null; codigoTabela: string | null }>
-    >();
-    subItens.forEach((item, subIdx) => {
-      const convId = Number(item.convenioId);
-      const dataIso = normalizarDataExecucao(item.dataExecucao)!;
-      const codigo = String(item.codigo ?? "").trim();
-      const lista = porConvenio.get(convId) ?? [];
-      lista.push({
-        subIdx,
-        codigo,
-        dataIso,
-        tipoItem: item.tipo ? String(item.tipo) : null,
-        codigoTabela: item.codigoTabela ? String(item.codigoTabela) : null,
-      });
-      porConvenio.set(convId, lista);
-    });
-
-    for (const [convenioId, entradas] of Array.from(porConvenio.entries())) {
-      const entradasMatMed = entradas.filter(e => {
-        const atualTabela = precosTabela[e.subIdx];
-        return (
-          !atualTabela ||
-          atualTabela.tipo === "mat_med" ||
-          inferirFontePorCodigoTabelaTiss(e.codigoTabela, e.tipoItem) !== undefined
-        );
-      });
-      if (!entradasMatMed.length) continue;
-
-      const regra: RegraAuditoriaContratoConfig | null = await obterRegraAuditoriaPorConvenioHospital(db, {
-        estabelecimentoId,
-        convenioId,
-        dataReferencia: entradasMatMed[0]?.dataIso ?? null,
-      });
-      if (!regra) continue;
-      const modo = regra.tipoTabelaMatMed ?? "hibrida";
-      if (modo === "tabela_propria") continue;
-
-      const mapaCatalogo = await resolverReferenciasMatMedParaItens(db, {
-        estabelecimentoId,
-        regra,
-        itens: entradasMatMed.map(e => ({
-          codigoItem: e.codigo,
-          dataExecucao: e.dataIso,
-          codigoTabela: e.codigoTabela,
-          tipoItem: e.tipoItem,
-        })),
-      });
-      if (!mapaCatalogo.size) continue;
-
-      for (const e of entradasMatMed) {
-        const refCat = buscarReferenciaMatMedNoMapa(mapaCatalogo, {
-          codigoItem: e.codigo,
-          dataExecucao: e.dataIso,
-          codigoTabela: e.codigoTabela,
-          tipoItem: e.tipoItem,
-        });
-        const atualTabela = resultado[e.subIdx];
-        const ehMatMed =
-          Boolean(refCat) ||
-          atualTabela?.tipo === "mat_med" ||
-          inferirFontePorCodigoTabelaTiss(e.codigoTabela, e.tipoItem) !== undefined;
-        if (modo === "brasindice_simpro" || modo === "somente_brasindice" || modo === "somente_simpro") {
-          if (ehMatMed) {
-            resultado[e.subIdx] = refCat
-              ? converterRefCatalogoParaPrecoAplicavel(refCat, convenioId, estabelecimentoId, e.codigo, e.dataIso)
-              : undefined;
-          }
-          continue;
-        }
-        if (refCat && (!atualTabela || regra.priorizarTabelaFixaSobreCatalogo === "nao")) {
-          resultado[e.subIdx] = converterRefCatalogoParaPrecoAplicavel(
-            refCat,
-            convenioId,
-            estabelecimentoId,
-            e.codigo,
-            e.dataIso,
-          );
-        }
-      }
-    }
-
-    const saida = [...atuais];
-    candidatosIdx.forEach(({ idx }, subIdx) => {
-      const precoResolvido = resultado[subIdx];
-      if (precoResolvido) {
-        saida[idx] = { ...itens[idx], ...classificarGlosaContratual(itens[idx], precoResolvido) };
-      }
-    });
-    return saida;
-  } catch {
-    return atuais;
-  }
-}
-
 async function compararItens<T extends ItemGlosaDemonstrativo>(
   db: Pick<BancoContratosPreco, "execute">, estabelecimentoId: number, itens: readonly T[], bloquear = false,
 ): Promise<Array<T & CamposGlosaContratual>> {
-  const cache = new Map<string, CamposGlosaContratual>();
   const result: Array<T & CamposGlosaContratual> = [];
+  const regras = new Map<string, RegraAuditoriaContratoConfig | null>();
+  const obterRegra = async (convenioId: number, data: string) => {
+    const chave = `${convenioId}:${data}`;
+    if (!regras.has(chave)) regras.set(chave, await obterRegraAuditoriaPorConvenioHospital(db, {
+      estabelecimentoId, convenioId, dataReferencia: data,
+    }));
+    return regras.get(chave)!;
+  };
   for (const item of itens) {
     if (!contextoValido(item)) {
       result.push({ ...item, ...campos("indeterminado", "indeterminado") });
@@ -371,80 +252,65 @@ async function compararItens<T extends ItemGlosaDemonstrativo>(
     const convenioId = Number(item.convenioId);
     const data = normalizarDataExecucao(item.dataExecucao)!;
     const codigo = String(item.codigo).trim();
-    const key = JSON.stringify([convenioId, data, codigo]);
-    let base = cache.get(key);
-    if (!base) {
-      const [contratos] = await db.execute(sql`
-        SELECT cc.id, cc.dataInicio, cc.dataFim, cc.status
-        FROM contratos_convenios cc
-        INNER JOIN convenios c ON c.id = cc.convenioId
-        WHERE cc.estabelecimentoId = ${estabelecimentoId} AND cc.convenioId = ${convenioId}
-          AND (c.estabelecimentoId = ${estabelecimentoId} OR c.estabelecimentoId IS NULL)
-          AND cc.status IN ('ativo', 'vencendo', 'renovado', 'vencido')
-          AND cc.dataInicio IS NOT NULL AND cc.dataInicio <= ${data}
-          AND (cc.dataFim >= ${data} OR (cc.dataFim IS NULL AND cc.status IN ('ativo', 'vencendo')))
-        ORDER BY cc.id ${bloquear ? sql`FOR UPDATE` : sql``}
-      `);
-      const validos = linhasDoDriver(contratos).filter(c => {
-        const inicio = normalizarDataExecucao(c.dataInicio);
-        const fim = normalizarDataExecucao(c.dataFim);
-        return inicio && inicio <= data && (fim ? fim >= data : c.dataFim == null && ["ativo", "vencendo"].some(status => status === c.status));
-      });
-      base = campos("indeterminado", "indeterminado");
-      if (validos.length === 1) {
-        let precos: unknown;
-        try {
-          [precos] = await db.execute(sql`
-            SELECT id, convenioId, estabelecimentoId, codigo, codigoAlternativo, nome, valor, tipo,
-                   procedimentoFonte, porte, vigenciaInicio, ativo
-            FROM tabelasPreco
-            WHERE convenioId = ${convenioId}
-              AND (estabelecimentoId = ${estabelecimentoId} OR estabelecimentoId IS NULL)
-              AND (codigo = ${codigo} OR codigoAlternativo = ${codigo}) AND DATE(vigenciaInicio) <= ${data}
-            ORDER BY id ${bloquear ? sql`FOR UPDATE` : sql``}
-          `);
-        } catch (err: any) {
-          if (/Unknown column ['`](?:[a-zA-Z_]+\.)?codigoAlternativo['`]/i.test(String(err?.sqlMessage || err?.message || ""))) {
-            [precos] = await db.execute(sql`
-              SELECT id, convenioId, estabelecimentoId, codigo, nome, valor, tipo,
-                     procedimentoFonte, porte, vigenciaInicio, ativo
-              FROM tabelasPreco
-              WHERE convenioId = ${convenioId}
-                AND (estabelecimentoId = ${estabelecimentoId} OR estabelecimentoId IS NULL)
-                AND codigo = ${codigo} AND DATE(vigenciaInicio) <= ${data}
-              ORDER BY id ${bloquear ? sql`FOR UPDATE` : sql``}
-            `);
-          } else {
-            throw err;
-          }
-        }
-        const linhas = linhasDoDriver<PrecoAplicavel>(precos);
-        const preco = selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, convenioId, codigo, data);
-        // Nenhuma linha e empate/inativo são situações diferentes.
-        base = preco ? classificarGlosaContratual(item, preco) :
-          linhas.length ? campos("indeterminado", "indeterminado") : campos("disponivel", "sem_preco_tabela");
-        if (preco) {
-          // Guardar só metadados do preço no cache; quantidades/valores não se propagam.
-          cache.set(key, { ...base, valorContratadoUnitario: Number(preco.valor) });
-        }
-        result.push({ ...item, ...(preco ? classificarGlosaContratual(item, preco) : base) });
-        continue;
+    const reconhecidoMatMed = inferirFontePorCodigoTabelaTiss(String(item.codigoTabela ?? ""), String(item.tipo ?? "")) !== undefined ||
+      /mat_med|medicamento|material|opme/i.test(String(item.tipo ?? ""));
+    // Modo confirmado antes de selecionar qualquer preço MatMed. Cada data tem sua regra.
+    let regra = !bloquear && reconhecidoMatMed ? await obterRegra(convenioId, data) : null;
+    const [contratos] = await db.execute(sql`
+      SELECT cc.id, cc.dataInicio, cc.dataFim, cc.status
+      FROM contratos_convenios cc INNER JOIN convenios c ON c.id = cc.convenioId
+      WHERE cc.estabelecimentoId = ${estabelecimentoId} AND cc.convenioId = ${convenioId}
+        AND (c.estabelecimentoId = ${estabelecimentoId} OR c.estabelecimentoId IS NULL)
+        AND cc.status IN ('ativo', 'vencendo', 'renovado', 'vencido')
+        AND cc.dataInicio IS NOT NULL AND cc.dataInicio <= ${data}
+        AND (cc.dataFim >= ${data} OR (cc.dataFim IS NULL AND cc.status IN ('ativo', 'vencendo')))
+      ORDER BY cc.id ${bloquear ? sql`FOR UPDATE` : sql``}
+    `);
+    const validos = linhasDoDriver(contratos).filter(c => {
+      const inicio = normalizarDataExecucao(c.dataInicio), fim = normalizarDataExecucao(c.dataFim);
+      return Number.isSafeInteger(Number(c.id)) && Number(c.id) > 0 && inicio && inicio <= data &&
+        (fim ? fim >= data : c.dataFim == null && ["ativo", "vencendo"].includes(String(c.status)));
+    });
+    if (validos.length !== 1) {
+      result.push({ ...item, ...campos("indeterminado", "indeterminado") }); continue;
+    }
+    const [precos] = await db.execute(sql`
+      SELECT id, convenioId, estabelecimentoId, codigo, codigoAlternativo, nome, valor, tipo,
+        procedimentoFonte, porte, vigenciaInicio, ativo FROM tabelasPreco
+      WHERE convenioId = ${convenioId} AND (estabelecimentoId = ${estabelecimentoId} OR estabelecimentoId IS NULL)
+        AND (codigo = ${codigo} OR codigoAlternativo = ${codigo}) AND DATE(vigenciaInicio) <= ${data}
+      ORDER BY id ${bloquear ? sql`FOR UPDATE` : sql``}
+    `);
+    const linhas = linhasDoDriver<PrecoAplicavel>(precos);
+    const matmed = reconhecidoMatMed || linhas.some(p => p.tipo === "mat_med");
+    if (matmed && !bloquear && !regra) regra = await obterRegra(convenioId, data);
+    let preco: PrecoReferenciaGlosa | undefined;
+    if (matmed && !bloquear) {
+      if (!regra || !regra.salvaNoBanco || regra.origemConfiguracao !== "manual" || regra.contratoId !== Number(validos[0].id)) {
+        result.push({ ...item, ...campos("indeterminado", "indeterminado") }); continue;
       }
-      cache.set(key, base);
-    }
-    if (base.valorContratadoUnitario !== null) {
-      const p = { valor: String(base.valorContratadoUnitario), tipo: base.tabelaContratual?.replace("Tabela ", "").toLowerCase(),
-        vigenciaInicio: base.vigenciaTabelaContratual } as unknown as PrecoReferenciaGlosa;
-      base = classificarGlosaContratual(item, p);
-    }
-    result.push({ ...item, ...base });
-  }
-  if (!bloquear && typeof (db as any).select === "function") {
-    return enriquecerViaSelectComCatalogoGlobal(db as BancoContratosPreco, estabelecimentoId, itens, result);
+      const modo = regra.tipoTabelaMatMed;
+      if (!modo) throw new Error("Modo MatMed indisponível");
+      const somenteCatalogo = ["brasindice_simpro", "somente_brasindice", "somente_simpro"].includes(modo);
+      if (!somenteCatalogo) preco = selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, convenioId, codigo, data);
+      if (modo !== "tabela_propria") {
+        const mapa = await resolverReferenciasMatMedParaItens(db, { estabelecimentoId, regra,
+          itens: [{ codigoItem: codigo, dataExecucao: data, codigoTabela: String(item.codigoTabela ?? "") || null,
+            tipoItem: String(item.tipo ?? "") || null }] });
+        const ref = buscarReferenciaMatMedNoMapa(mapa, { codigoItem: codigo, dataExecucao: data,
+          codigoTabela: String(item.codigoTabela ?? "") || null, tipoItem: String(item.tipo ?? "") || null });
+        if (ref && (somenteCatalogo || !preco || regra.priorizarTabelaFixaSobreCatalogo === "nao"))
+          preco = converterRefCatalogoParaPrecoAplicavel(ref, convenioId, estabelecimentoId, codigo, data);
+        if (somenteCatalogo && !ref) {
+          result.push({ ...item, ...campos("indisponivel", "auditoria_indisponivel") }); continue;
+        }
+      }
+    } else preco = selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, convenioId, codigo, data);
+    result.push({ ...item, ...(preco ? classificarGlosaContratual(item, preco) :
+      linhas.length ? campos("indeterminado", "indeterminado") : campos("disponivel", "sem_preco_tabela")) });
   }
   return result;
 }
-
 function anexarTipoOperacionalGlosa<T extends ItemGlosaDemonstrativo & CamposGlosaContratual>(
   itens: readonly T[],
 ): Array<T & ClassificacaoOperacionalGlosa> {
@@ -455,7 +321,6 @@ function anexarTipoOperacionalGlosa<T extends ItemGlosaDemonstrativo & CamposGlo
       motivoGlosa: item.motivoGlosa,
       tipoItem: item.tipo,
       classificacaoContrato: item.classificacaoContrato,
-      valorRecursoSugeridoContrato: item.valorRecursoSugeridoContrato,
     }),
   }));
 }
@@ -645,14 +510,14 @@ export async function enriquecerGlosasConciliacaoComTabelasETipo<
     codigoItemTuss?: string | null;
     descricaoItem?: string | null;
     tipoItem?: string | null;
-    dataExecucao?: string | null;
-    quantidade?: number | null;
-    valorPago?: number | null;
-    valorGlosa?: number | null;
+    dataExecucao?: unknown;
+    quantidade?: unknown;
+    valorPago?: unknown;
+    valorGlosa?: unknown;
     codigoGlosa?: string | null;
     motivoGlosa?: string | null;
   },
->(db: BancoContratosPreco, estabelecimentoId: number, itens: readonly T[]) {
+>(db: BancoContratosPreco, estabelecimentoId: number, itens: readonly T[], bloquear = false) {
   if (!itens.length) return [];
   const adaptados = itens.map(it => ({
     convenioId: it.convenioId,
@@ -668,7 +533,9 @@ export async function enriquecerGlosasConciliacaoComTabelasETipo<
     motivoGlosa: it.motivoGlosa,
   }));
 
-  const enriquecidos = await enriquecerGlosaContratualDemonstrativo(db, estabelecimentoId, adaptados);
+  const enriquecidos = bloquear
+    ? anexarTipoOperacionalGlosa(await compararItens(db, estabelecimentoId, adaptados, true))
+    : await enriquecerGlosaContratualDemonstrativo(db, estabelecimentoId, adaptados);
 
   return itens.map((orig, idx) => {
     const enr = enriquecidos[idx];

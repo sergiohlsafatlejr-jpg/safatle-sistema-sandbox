@@ -14,6 +14,7 @@ import { toast } from "sonner";
 import { formatDateBR } from "@/lib/dateUtils";
 import { Building2, Search, Plus, Pencil, Trash2, FileText, AlertTriangle, Eye, UploadCloud, Mail, Loader2, CheckCircle2, FileSearch, Download, FileWarning, Sparkles, BookOpen, FileCode2, Gavel } from "lucide-react";
 import { adicionarPdfsAoLote, batchIdContratosPdf, chaveArquivoContrato, exigirIdNovoContrato, uploadContratoPdf, validarLoteContratosPdf, type UploadProgress, type UploadResult } from "@/lib/contratosUploadChunks";
+import { RegrasPrecoContrato220 } from "@/components/RegrasPrecoContrato220";
 import { ContratoDossieModal } from "@/components/ContratoDossieModal";
 import { chaveOcr, useContratosOcrIssue188, type OrigemOcr } from "@/lib/contratosOcrIssue188";
 import { documentoPendenteOcrLocal, OCR_LOCAL_AVISO } from "@/lib/contratosOcrLocal";
@@ -40,6 +41,7 @@ function formatarTamanho(bytes: number): string {
 }
 
 export default function ContratosConvenios() {
+  const [regraContrato, setRegraContrato] = useState<{ id: number; estabelecimentoId: number } | null>(null);
   const [modalAberto, setModalAberto] = useState(false);
   const [contratoEditando, setContratoEditando] = useState<any>(null);
   const [busca, setBusca] = useState("");
@@ -73,6 +75,7 @@ export default function ContratosConvenios() {
   const documentosEscopoOrigem = useRef<string | null>(null);
   const [dossieEscopoOrigem, setDossieEscopoOrigem] = useState<string | null>(null);
   useEffect(() => {
+    setRegraContrato(null);
     setDossieModalAberto(false);
     setDossieContratoId(null);
     setDossieEscopoOrigem(null);
@@ -468,6 +471,7 @@ export default function ContratosConvenios() {
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap items-center gap-1.5">
+                          <Button variant="outline" size="sm" onClick={() => setRegraContrato({ id: c.id, estabelecimentoId: c.estabelecimentoId })}>Parâmetros de preço</Button>
                           <Button
                             variant="default"
                             size="sm"
@@ -521,6 +525,7 @@ export default function ContratosConvenios() {
         </CardContent>
       </Card>
 
+      {regraContrato && <RegrasPrecoContrato220 contratoId={regraContrato.id} estabelecimentoId={regraContrato.estabelecimentoId} open onClose={() => setRegraContrato(null)} />}
       <Dialog open={documentosModalAberto} onOpenChange={(open) => {
         if (!open) { uploadAbortRef.current?.abort(); ocr.revogar(); setDocumentoDetalheId(null); }
         setDocumentosModalAberto(open);

@@ -6,6 +6,10 @@
  */
 
 import { getDb, getRawPool } from "./db";
+import Decimal from "decimal.js";
+import { aplicarSugestaoConciliacaoSegura, salvarJustificativaConciliacaoSegura } from "./decisaoConciliacaoContratual220";
+import { preflightJustificativasConciliacao } from "./justificativasConciliacaoCompat";
+import { normalizarDataExecucao } from "./contratosPrecoAplicavel";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { glosasAceiteAutomatico } from "../drizzle/schema";
 import { buscarPrecosPorItens, dataReferenciaUnica } from "./contratosPrecoAplicavel";
@@ -1333,14 +1337,18 @@ export function dentroToleranciaConciliacao(params: {
   toleranciaReais?: number;
   toleranciaPercentual?: number;
 }): boolean {
-  const tetoReais = Math.max(0, params.toleranciaReais ?? TOLERANCIA_CONCILIACAO_REAIS_PADRAO);
-  const limiteEfetivo =
-    params.toleranciaPercentual !== undefined && params.toleranciaPercentual >= 0
-      ? Math.min(tetoReais, Math.max(0, params.valorFaturado) * (params.toleranciaPercentual / 100))
-      : tetoReais;
-  const diffAbs = Math.round(Math.abs(params.valorFaturado - params.valorPago) * 100) / 100;
-  const glosaExplicita = Math.round(Math.max(0, Number(params.valorGlosaExplicita) || 0) * 100) / 100;
-  return diffAbs <= limiteEfetivo && glosaExplicita <= tetoReais;
+  try {
+    const valores = [params.valorFaturado, params.valorPago, params.valorGlosaExplicita ?? 0,
+      params.toleranciaReais ?? TOLERANCIA_CONCILIACAO_REAIS_PADRAO];
+    if (valores.some(v => !Number.isFinite(v) || v < 0) ||
+        (params.toleranciaPercentual !== undefined && (!Number.isFinite(params.toleranciaPercentual) || params.toleranciaPercentual < 0))) return false;
+    const teto = Decimal.min(new Decimal(valores[3]), "0.05");
+    const faturado = new Decimal(params.valorFaturado);
+    const limite = params.toleranciaPercentual === undefined ? teto :
+      Decimal.min(teto, faturado.mul(params.toleranciaPercentual).div(100));
+    // Comparar antes de qualquer arredondamento: 0.054 excede 0.05.
+    return faturado.minus(params.valorPago).abs().lte(limite) && new Decimal(valores[2]).lte(teto);
+  } catch { return false; }
 }
 
 /**
@@ -1475,6 +1483,9 @@ export async function executarConciliacaoAutomatica(params: {
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
 
+  if (params.toleranciaReais !== undefined && (!Number.isFinite(params.toleranciaReais) || params.toleranciaReais < 0 || params.toleranciaReais > 0.05)) {
+    throw new Error("Tolerância deve estar entre zero e R$0,05");
+  }
   const toleranciaReais = params.toleranciaReais ?? TOLERANCIA_CONCILIACAO_REAIS_PADRAO;
   const toleranciaGravada = toleranciaReais;
 
@@ -1510,16 +1521,15 @@ export async function executarConciliacaoAutomatica(params: {
   if (params.convenioId) {
     whereDelete += ` AND convenioId = ${params.convenioId}`;
   }
-  try {
-    await db.execute(sql.raw(montarSqlDeletePreservandoTrabalhados(whereDelete, true)));
-  } catch {
-    await db.execute(sql.raw(montarSqlDeletePreservandoTrabalhados(whereDelete, false)));
-  }
+  const compatDelete = await preflightJustificativasConciliacao(db, params.estabelecimentoId);
+  let protecao = montarCondicaoPreservacaoConciliado(compatDelete.legado);
+  if (compatDelete.oficial) protecao = `(${protecao} OR EXISTS (SELECT 1 FROM recursos_glosa_conciliacao_justificativas j
+    WHERE j.estabelecimentoId = conciliados_automatico.estabelecimentoId AND j.conciliacaoId = conciliados_automatico.id))`;
+  // O DELETE só pode ocorrer após carregar e validar todo o de-para abaixo.
 
   // -------------------------------------------------------
   // PASSO 1: Buscar itens do faturamento_unificado para conciliação
-  // Busca todos os itens (não apenas pendentes) pois a conciliação anterior
-  // foi deletada acima
+  // Busca todos os itens (não apenas pendentes), ainda sem alterar conciliações.
   // -------------------------------------------------------
   let whereFat = `WHERE fu.estabelecimentoId = ${params.estabelecimentoId}`;
   if (params.competencia) {
@@ -1697,38 +1707,58 @@ export async function executarConciliacaoAutomatica(params: {
   ));
   const vinculacoesPadrao = vincPadraoRows as unknown as any[];
 
-  // Criar mapa de vinculação: codigoHospital → codigoConvenio (tabelas_preco codigoAlternativo + padrão + aprendidas)
-  const mapaVinculacao = new Map<string, string>();
-  try {
-    let whereTabAlt = `WHERE tp.ativo = 1 AND tp.codigoAlternativo IS NOT NULL AND TRIM(tp.codigoAlternativo) != '' AND (tp.estabelecimentoId = ${params.estabelecimentoId} OR tp.estabelecimentoId IS NULL)`;
-    if (params.convenioId) {
-      whereTabAlt += ` AND tp.convenioId = ${params.convenioId}`;
-    }
-    const [tabAltRows] = await db.execute(sql.raw(
-      `SELECT tp.codigo, tp.codigoAlternativo FROM tabelas_preco tp ${whereTabAlt}`
-    ));
-    for (const row of tabAltRows as unknown as any[]) {
-      const codPrincipal = normalizarCodigo(String(row.codigo || ''));
-      const codAlternativo = normalizarCodigo(String(row.codigoAlternativo || ''));
-      if (codPrincipal && codAlternativo && codPrincipal !== codAlternativo) {
-        if (!mapaVinculacao.has(codPrincipal)) mapaVinculacao.set(codPrincipal, codAlternativo);
-        if (!mapaVinculacao.has(codAlternativo)) mapaVinculacao.set(codAlternativo, codPrincipal);
-      }
-    }
-  } catch {
-    // Fallback silencioso caso coluna codigoAlternativo ainda não exista no ambiente
+  // Aliases de preço são resolvidos para cada item (hospital + convênio + data), nunca num mapa global.
+  const mapaVinculacao = new Map<string, Set<string>>();
+  const vinculoManual = (codigo: string, convenioId: unknown) => {
+    const conv = Number(convenioId);
+    if (!Number.isSafeInteger(conv) || conv <= 0) return undefined;
+    const valores = new Set([...(mapaVinculacao.get(`${conv}:${codigo}`) ?? []), ...(mapaVinculacao.get(`global:${codigo}`) ?? [])]);
+    if (valores.size > 1) throw new Error("De-para manual/aprendido conflitante");
+    return [...valores][0];
+  };
+  const [tabAltRows] = await db.execute(sql`
+    SELECT tp.id, tp.estabelecimentoId, tp.convenioId, tp.codigo, tp.codigoAlternativo, tp.tipo, tp.vigenciaInicio
+    FROM tabelasPreco tp WHERE tp.ativo = 'sim' AND tp.codigoAlternativo IS NOT NULL
+      AND TRIM(tp.codigoAlternativo) <> ''
+      AND (tp.estabelecimentoId = ${params.estabelecimentoId} OR tp.estabelecimentoId IS NULL)
+      ${params.convenioId ? sql`AND tp.convenioId = ${params.convenioId}` : sql``}
+  `);
+  if (!Array.isArray(tabAltRows)) throw new Error("Aliases de preço indisponíveis");
+  const aliasPreco = (codigo: string, convenioId: unknown, dataExecucao: unknown): string | undefined => {
+    const data = normalizarDataExecucao(dataExecucao);
+    const conv = Number(convenioId);
+    if (!data || !Number.isSafeInteger(conv) || conv <= 0) return;
+    const candidatos = (tabAltRows as unknown as any[]).filter(r => Number(r.convenioId) === conv &&
+      (r.estabelecimentoId === null || Number(r.estabelecimentoId) === params.estabelecimentoId) &&
+      normalizarDataExecucao(r.vigenciaInicio) && normalizarDataExecucao(r.vigenciaInicio)! <= data &&
+      [normalizarCodigo(String(r.codigo)), normalizarCodigo(String(r.codigoAlternativo))].includes(codigo));
+    const locais = candidatos.filter(r => Number(r.estabelecimentoId) === params.estabelecimentoId);
+    const base = locais.length ? locais : candidatos;
+    const inicio = base.map(r => normalizarDataExecucao(r.vigenciaInicio)!).sort().at(-1);
+    const atuais = base.filter(r => normalizarDataExecucao(r.vigenciaInicio) === inicio);
+    if (atuais.length > 1) throw new Error("Alias contratual ambíguo; conciliação bloqueada");
+    if (!atuais.length) return;
+    const r = atuais[0];
+    return normalizarCodigo(String(r.codigo)) === codigo ? normalizarCodigo(String(r.codigoAlternativo)) : normalizarCodigo(String(r.codigo));
+  };
+  // Convênio específico e global compatíveis: divergência não é prioridade silenciosa.
+  for (const v of [...vinculacoesPadrao, ...vinculacoes]) {
+    const codigo = normalizarCodigo(String(v.codigoHospital ?? "")), destino = normalizarCodigo(String(v.codigoConvenio ?? ""));
+    if (!codigo || !destino) continue;
+    const conv = v.convenioId == null ? "global" : Number(v.convenioId);
+    if (conv !== "global" && (!Number.isSafeInteger(conv) || conv <= 0)) throw new Error("Convênio de vínculo inválido");
+    const chave = `${conv}:${codigo}`;
+    const valores = mapaVinculacao.get(chave) ?? new Set<string>(); valores.add(destino); mapaVinculacao.set(chave, valores);
   }
-  // Depois as padrão manuais (sobrescrevem de-para automático de tabela)
-  for (const v of vinculacoesPadrao) {
-    mapaVinculacao.set(v.codigoHospital, v.codigoConvenio);
-    const normHosp = normalizarCodigo(String(v.codigoHospital || ''));
-    if (normHosp) mapaVinculacao.set(normHosp, v.codigoConvenio);
-  }
-  // Depois as aprendidas (sobrescrevem se houver conflito)
-  for (const v of vinculacoes) {
-    mapaVinculacao.set(v.codigoHospital, v.codigoConvenio);
-    const normHosp = normalizarCodigo(String(v.codigoHospital || ''));
-    if (normHosp) mapaVinculacao.set(normHosp, v.codigoConvenio);
+
+  // Validar TODOS os itens antes de qualquer mutação, inclusive os que poderão
+  // encontrar match direto. Conflito detectável não deixa exclusão parcial.
+  for (const fat of itensFaturamento) {
+    const codigo = normalizarCodigo(String(fat.codigoItem ?? ""));
+    if (!codigo) continue;
+    const alias = aliasPreco(codigo, fat.convenioId, fat.dataExecucao);
+    const manual = vinculoManual(codigo, fat.convenioId);
+    if (alias && manual && normalizarCodigo(manual) !== alias) throw new Error("De-para manual/contratual conflitante");
   }
 
   // -------------------------------------------------------
@@ -1742,6 +1772,10 @@ export async function executarConciliacaoAutomatica(params: {
     mapaMotivosGlosa.set(String(m.codigo), String(m.descricao));
   }
   console.log(`[Conciliacao] ${mapaMotivosGlosa.size} motivos de glosa carregados`);
+
+  // Uma única tentativa após preflight. Sem fallback que enfraqueça proteção.
+  // Não é transação integral: falhas posteriores/concorrência seguem gate aberto.
+  await db.execute(sql.raw(`DELETE FROM conciliados_automatico ${whereDelete} AND NOT ${protecao}`));
 
   // -------------------------------------------------------
   // PASSO 3.8: Carregar linhas trabalhadas preservadas pelo PASSO 0.5
@@ -2122,8 +2156,11 @@ export async function executarConciliacaoAutomatica(params: {
     }
 
     // Estratégia 3: Match com vinculação de códigos (de-para)
-    if (!matchEncontrado && codigoItem && mapaVinculacao.has(codigoItem)) {
-      const codigoTraduzido = normalizarCodigo(mapaVinculacao.get(codigoItem)!);
+    const aliasContratual = !matchEncontrado && codigoItem ? aliasPreco(codigoItem, fat.convenioId, fat.dataExecucao) : undefined;
+    const manual = !matchEncontrado && codigoItem ? vinculoManual(codigoItem, fat.convenioId) : undefined;
+    if (!matchEncontrado && codigoItem && (aliasContratual || manual)) {
+      if (aliasContratual && manual && normalizarCodigo(manual) !== aliasContratual) throw new Error("De-para manual/contratual conflitante");
+      const codigoTraduzido = aliasContratual || normalizarCodigo(manual!);
       recMatch = encontrarPorGuiasECodigo(codigoTraduzido);
       if (recMatch) {
         matchEncontrado = true;
@@ -4353,16 +4390,9 @@ export async function itensGlosadosParaRecurso(params: {
   };
 }
 
-let tabelaJustificativasConciliacaoGarantida = false;
-async function garantirTabelaJustificativasConciliacao(db: any) {
-  if (tabelaJustificativasConciliacaoGarantida) return;
-  try {
-    tabelaJustificativasConciliacaoGarantida = true;
-  } catch {
-    // Ignorar se sem permissão DDL em teste/leitura
-  }
+async function garantirTabelaJustificativasConciliacao(db: any, estabelecimentoId: number) {
+  return preflightJustificativasConciliacao(db, estabelecimentoId);
 }
-
 /**
  * Detalha itens glosados de uma guia específica para recurso
  */
@@ -4375,7 +4405,7 @@ export async function itensGlosadosDetalheGuia(params: {
 }): Promise<any[]> {
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  await garantirTabelaJustificativasConciliacao(db);
+  const compatJustificativas = await garantirTabelaJustificativasConciliacao(db, params.estabelecimentoId);
 
   const condicoes = [sql`ca.estabelecimentoId = ${params.estabelecimentoId}`,
     sql`ca.numeroGuia = ${params.numeroGuia}`, sql`ca.statusConciliacao IN ('glosa_parcial', 'glosa_total')`,
@@ -4424,7 +4454,7 @@ export async function itensGlosadosDetalheGuia(params: {
     LEFT JOIN recebimentos_excel re ON ca.recebimentoId = re.id
       AND (ca.recebimentoOrigem = 'excel' OR ca.recebimentoOrigem IS NULL OR ca.recebimentoOrigem = '')
       AND re.estabelecimentoId = ca.estabelecimentoId AND re.convenioId = ca.convenioId
-    LEFT JOIN recursos_glosa_justificativas rj ON rj.conciliadoId = ca.id
+    ${compatJustificativas.join}
     WHERE ${sql.join(condicoes, sql` AND `)}
     ORDER BY ca.dataExecucao, ca.codigoItem
   `;
@@ -4474,7 +4504,7 @@ export async function gerarExcelRecursoConciliacao(params: {
 }): Promise<{ dados: any[]; totais: any }> {
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  await garantirTabelaJustificativasConciliacao(db);
+  const compatJustificativas = await garantirTabelaJustificativasConciliacao(db, params.estabelecimentoId);
 
   const condicoes = [sql`ca.estabelecimentoId = ${params.estabelecimentoId}`,
     sql`ca.statusConciliacao IN ('glosa_parcial', 'glosa_total')`, sql`ca.statusConciliacao != 'absorvido'`];
@@ -4519,7 +4549,7 @@ export async function gerarExcelRecursoConciliacao(params: {
       rj.justificativa as justificativaRecurso
     FROM ${fromConciliadosDemonstrativoSeguro()}
     LEFT JOIN motivosGlosa mg ON ca.codigoGlosa = mg.codigo AND mg.ativo = 'sim'
-    LEFT JOIN recursos_glosa_justificativas rj ON rj.conciliadoId = ca.id
+    ${compatJustificativas.join}
     WHERE ${sql.join(condicoes, sql` AND `)}
     ORDER BY ca.numeroGuia, ca.dataExecucao, ca.codigoItem
   `;
@@ -4605,6 +4635,7 @@ export async function gerarJustificativasIA(params: {
   convenioNome?: string;
   convenioId?: number;
 }) {
+  throw new Error("Fluxo legado de justificativas da conciliação bloqueado: usar edição/sugestão transacional0149; migração deste escritor ainda pendente");
   const db = await getDb();
   if (!db) throw new Error("Contexto de negócio indisponível; geração de IA bloqueada.");
 
@@ -4750,7 +4781,7 @@ Responda APENAS com JSON válido.`
   const resultado = JSON.parse(content);
   if (Array.isArray(resultado?.justificativas) && resultado.justificativas.length > 0) {
     try {
-      await garantirTabelaJustificativasConciliacao(db);
+      const compatJustificativas = await garantirTabelaJustificativasConciliacao(db, params.estabelecimentoId);
       for (const j of resultado.justificativas) {
         const idNum = Number(j?.id);
         const texto = String(j?.justificativa ?? "").trim();
@@ -4911,6 +4942,7 @@ export async function replicarJustificativas(params: {
 }) {
   const { estabelecimentoId, justificativasPorMotivo, justificativasPorItem, guiaOrigem, competencia, convenioId } = params;
   
+  throw new Error("Fluxo legado de justificativas da conciliação bloqueado: usar edição/sugestão transacional0149; migração deste escritor ainda pendente");
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
 
@@ -4957,18 +4989,7 @@ export async function replicarJustificativas(params: {
   // Salvar as justificativas replicadas no banco (tabela recursos_glosa se existir, ou na conciliados_automatico)
   // Por agora, salvar na tabela recursos_glosa_justificativas
   if (idsParaAtualizar.length > 0) {
-    // Criar tabela se não existir
-    await db.execute(sql.raw(`
-      CREATE TABLE IF NOT EXISTS recursos_glosa_justificativas (
-        id INT AUTO_INCREMENT PRIMARY KEY,
-        conciliadoId INT NOT NULL,
-        justificativa TEXT NOT NULL,
-        criadoEm DATETIME DEFAULT CURRENT_TIMESTAMP,
-        atualizadoEm DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        UNIQUE INDEX idx_conciliado_unique (conciliadoId)
-      )
-    `));
-
+    await preflightJustificativasConciliacao(db, estabelecimentoId);
     // Inserir/atualizar justificativas em lote
     const values = idsParaAtualizar.map(i => 
       `(${i.id}, '${i.justificativa.replace(/'/g, "''")}')`
@@ -5131,7 +5152,7 @@ export async function itensGlosadosDetalhePorItem(params: {
 }): Promise<any[]> {
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  await garantirTabelaJustificativasConciliacao(db);
+  const compatJustificativas = await garantirTabelaJustificativasConciliacao(db, params.estabelecimentoId);
 
   const condicoes = [sql`ca.estabelecimentoId = ${params.estabelecimentoId}`];
   condicoes.push(sql`ca.codigoItem = ${params.codigoItem}`);
@@ -5176,7 +5197,7 @@ export async function itensGlosadosDetalhePorItem(params: {
       rj.justificativa as justificativaRecurso
     FROM ${fromConciliadosDemonstrativoSeguro()}
     LEFT JOIN motivosGlosa mg ON ca.codigoGlosa = mg.codigo AND mg.ativo = 'sim'
-    LEFT JOIN recursos_glosa_justificativas rj ON rj.conciliadoId = ca.id
+    ${compatJustificativas.join}
     WHERE ${sql.join(condicoes, sql` AND `)}
     ORDER BY ca.pacienteNome, ca.dataExecucao
   `;
@@ -5222,7 +5243,7 @@ export async function itensGlosadosDetalhePorMotivo(params: {
 }): Promise<any[]> {
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  await garantirTabelaJustificativasConciliacao(db);
+  const compatJustificativas = await garantirTabelaJustificativasConciliacao(db, params.estabelecimentoId);
 
   const condicoes = [sql`ca.estabelecimentoId = ${params.estabelecimentoId}`];
   if (params.codigoGlosa === 'SEM_CODIGO') {
@@ -5271,7 +5292,7 @@ export async function itensGlosadosDetalhePorMotivo(params: {
       rj.justificativa as justificativaRecurso
     FROM ${fromConciliadosDemonstrativoSeguro()}
     LEFT JOIN motivosGlosa mg ON ca.codigoGlosa = mg.codigo AND mg.ativo = 'sim'
-    LEFT JOIN recursos_glosa_justificativas rj ON rj.conciliadoId = ca.id
+    ${compatJustificativas.join}
     WHERE ${sql.join(condicoes, sql` AND `)}
     ORDER BY ca.pacienteNome, ca.dataExecucao
   `;
@@ -5309,156 +5330,19 @@ export async function itensGlosadosDetalhePorMotivo(params: {
  * sobre itens glosados da Conciliação Cruzada (`conciliados_automatico`).
  */
 export async function aplicarSugestaoContratualConciliacao(params: {
-  estabelecimentoId: number;
-  conciliadoIds: number[];
-  sobrescreverJustificativa?: boolean;
+  estabelecimentoId: number; conciliadoIds: number[]; sobrescreverJustificativa?: boolean; userId: number;
 }) {
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-
-  const ids = Array.from(new Set(params.conciliadoIds)).filter(
-    (id) => Number.isSafeInteger(id) && id > 0
-  );
-  if (!ids.length) {
-    return { aplicados: 0, valorTotalSugerido: 0 };
-  }
-
-  const [rows] = await db.execute(sql`
-    SELECT
-      ca.id,
-      ca.convenioId,
-      ca.codigoItem,
-      ca.codigoItemTuss,
-      ca.descricaoItem,
-      ca.tipoItem,
-      DATE_FORMAT(ca.dataExecucao, '%Y-%m-%d') AS dataExecucao,
-      ca.quantidade,
-      COALESCE(ca.valorPago, 0) AS valorPago,
-      COALESCE(ca.valorGlosa, 0) AS valorGlosa,
-      ca.codigoGlosa,
-      ca.motivoGlosa,
-      COALESCE(ca.glosaAceita, 0) AS glosaAceita,
-      COALESCE(ca.xmlRecursoGerado, 0) AS xmlRecursoGerado,
-      rj.justificativa AS justificativaAtual
-    FROM conciliados_automatico ca
-    LEFT JOIN recursos_glosa_justificativas rj ON rj.conciliadoId = ca.id
-    WHERE ca.estabelecimentoId = ${params.estabelecimentoId}
-      AND ca.statusConciliacao IN ('glosa_parcial', 'glosa_total')
-      AND ca.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
-  `);
-
-  const base = (rows as unknown as any[]).map((r: any) => ({
-    id: Number(r.id),
-    convenioId: r.convenioId ? Number(r.convenioId) : null,
-    codigoItem: r.codigoItem,
-    codigoItemTuss: r.codigoItemTuss,
-    descricaoItem: r.descricaoItem,
-    tipoItem: r.tipoItem,
-    dataExecucao: r.dataExecucao || null,
-    quantidade: Number(r.quantidade) || 1,
-    valorPago: Number(r.valorPago) || 0,
-    valorGlosa: Number(r.valorGlosa) || 0,
-    codigoGlosa: r.codigoGlosa,
-    motivoGlosa: r.motivoGlosa,
-    glosaAceita: Number(r.glosaAceita) === 1,
-    xmlRecursoGerado: Number(r.xmlRecursoGerado) === 1,
-    justificativaAtual: String(r.justificativaAtual ?? "").trim(),
-  }));
-
-  const enriquecidas = await enriquecerGlosasConciliacaoComTabelasETipo(
-    db,
-    params.estabelecimentoId,
-    base
-  );
-
-  let aplicados = 0;
-  let valorTotalSugerido = 0;
-  const itensAtualizados: Array<{ id: number; valorRecurso: number; justificativa: string }> = [];
-
-  for (const item of enriquecidas) {
-    if (item.glosaAceita || item.xmlRecursoGerado) continue;
-    if (
-      item.classificacaoContrato !== "glosa_indevida" ||
-      !item.valorRecursoSugeridoContrato ||
-      item.valorRecursoSugeridoContrato <= 0 ||
-      !item.justificativaContratualSugerida
-    ) {
-      continue;
-    }
-    if (item.justificativaAtual && !params.sobrescreverJustificativa) {
-      continue;
-    }
-
-    const vlr = Number(item.valorRecursoSugeridoContrato.toFixed(2));
-    await db.execute(sql`
-      UPDATE conciliados_automatico
-      SET valorRecurso = ${vlr.toFixed(2)},
-          statusRecursoItem = COALESCE(NULLIF(TRIM(statusRecursoItem), ''), 'iniciado')
-      WHERE id = ${item.id} AND estabelecimentoId = ${params.estabelecimentoId}
-    `);
-    await db.execute(sql`
-      INSERT INTO recursos_glosa_justificativas (conciliadoId, justificativa)
-      VALUES (${item.id}, ${item.justificativaContratualSugerida})
-      ON DUPLICATE KEY UPDATE justificativa = VALUES(justificativa), atualizadoEm = CURRENT_TIMESTAMP
-    `);
-
-    aplicados += 1;
-    valorTotalSugerido = Math.round((valorTotalSugerido + vlr) * 100) / 100;
-    itensAtualizados.push({
-      id: item.id,
-      valorRecurso: vlr,
-      justificativa: item.justificativaContratualSugerida,
-    });
-  }
-
-  return {
-    aplicados,
-    valorTotalSugerido,
-    itensAtualizados,
-  };
+  return aplicarSugestaoConciliacaoSegura(db, params);
 }
-
-/**
- * Salva justificativa individual de item da Conciliação Cruzada e marca o item
- * como 'iniciado' para integrar automaticamente com a Etapa 3 (lotesRecurso).
- */
+/** Salva sob lock, com compatibilidade0149/legado e auditoria na mesma transação. */
 export async function salvarJustificativaConciliacao(params: {
-  estabelecimentoId: number;
-  conciliadoId: number;
-  justificativa: string;
+  estabelecimentoId: number; conciliadoId: number; justificativa: string; userId: number;
 }) {
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  await garantirTabelaJustificativasConciliacao(db);
-
-  const texto = params.justificativa.trim();
-  if (texto) {
-    await db.execute(sql`
-      INSERT INTO recursos_glosa_justificativas (conciliadoId, justificativa)
-      VALUES (${params.conciliadoId}, ${texto})
-      ON DUPLICATE KEY UPDATE justificativa = VALUES(justificativa), atualizadoEm = CURRENT_TIMESTAMP
-    `);
-    await db.execute(sql`
-      UPDATE conciliados_automatico
-      SET statusRecursoItem = COALESCE(NULLIF(TRIM(statusRecursoItem), ''), 'iniciado')
-      WHERE id = ${params.conciliadoId}
-        AND estabelecimentoId = ${params.estabelecimentoId}
-        AND COALESCE(glosaAceita, 0) = 0
-        AND xmlRecursoLoteId IS NULL
-    `);
-  } else {
-    await db.execute(sql`
-      DELETE FROM recursos_glosa_justificativas WHERE conciliadoId = ${params.conciliadoId}
-    `);
-    await db.execute(sql`
-      UPDATE conciliados_automatico
-      SET statusRecursoItem = NULL
-      WHERE id = ${params.conciliadoId}
-        AND estabelecimentoId = ${params.estabelecimentoId}
-        AND xmlRecursoLoteId IS NULL
-    `);
-  }
-  return { success: true, statusRecursoItem: texto ? "iniciado" : null };
+  return salvarJustificativaConciliacaoSegura(db, params);
 }
 
 /**
@@ -5475,9 +5359,10 @@ export async function enviarGuiasConciliacaoParaLoteUnificado(params: {
   justificativaPadrao?: string;
   protocoloEnvio?: string;
 }) {
+  throw new Error("Fluxo legado de justificativas da conciliação bloqueado: usar edição/sugestão transacional0149; migração deste escritor ainda pendente");
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  await garantirTabelaJustificativasConciliacao(db);
+  const compatJustificativas = await garantirTabelaJustificativasConciliacao(db, params.estabelecimentoId);
 
   const condicoes = [
     sql`ca.estabelecimentoId = ${params.estabelecimentoId}`,
@@ -5510,7 +5395,7 @@ export async function enviarGuiasConciliacaoParaLoteUnificado(params: {
       ca.descricaoItem,
       rj.justificativa AS justificativaAtual
     FROM conciliados_automatico ca
-    LEFT JOIN recursos_glosa_justificativas rj ON rj.conciliadoId = ca.id
+    ${compatJustificativas.join}
     WHERE ${sql.join(condicoes, sql` AND `)}
     ORDER BY ca.convenioId, ca.numeroGuia, ca.id
   `);
@@ -5609,16 +5494,7 @@ export async function marcarGlosaAceita(conciliadoId: number, aceita: boolean, u
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
 
-  // Criar coluna se não existir
-  await db.execute(sql.raw(`
-    ALTER TABLE conciliados_automatico 
-    ADD COLUMN IF NOT EXISTS glosaAceita TINYINT(1) DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS glosaAceitaPor VARCHAR(255) DEFAULT NULL,
-    ADD COLUMN IF NOT EXISTS glosaAceitaEm DATETIME DEFAULT NULL,
-    ADD COLUMN IF NOT EXISTS valorRecurso DECIMAL(12,2) DEFAULT NULL,
-    ADD COLUMN IF NOT EXISTS statusRecursoItem VARCHAR(50) DEFAULT NULL
-  `));
-
+  await db.execute(sql`SELECT glosaAceita, glosaAceitaPor, glosaAceitaEm, valorRecurso, statusRecursoItem FROM conciliados_automatico LIMIT 0`);
   if (aceita) {
     await db.execute(sql.raw(`
       UPDATE conciliados_automatico 
@@ -5643,13 +5519,7 @@ export async function salvarValorRecurso(conciliadoId: number, valorRecurso: num
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
 
-  // Criar coluna se não existir
-  await db.execute(sql.raw(`
-    ALTER TABLE conciliados_automatico 
-    ADD COLUMN IF NOT EXISTS valorRecurso DECIMAL(12,2) DEFAULT NULL,
-    ADD COLUMN IF NOT EXISTS statusRecursoItem VARCHAR(50) DEFAULT NULL
-  `));
-
+  await db.execute(sql`SELECT valorRecurso, statusRecursoItem FROM conciliados_automatico LIMIT 0`);
   await db.execute(sql.raw(`
     UPDATE conciliados_automatico 
     SET valorRecurso = ${valorRecurso}, statusRecursoItem = COALESCE(statusRecursoItem, 'iniciado')

@@ -277,7 +277,7 @@ export const faturamentoUnificadoRouter = router({
       competencia: z.string().optional(),
       convenioId: z.number().optional(),
       toleranciaPercentual: z.number().optional(),
-      toleranciaReais: z.number().min(0).max(10).optional(),
+      toleranciaReais: z.number().min(0).max(0.05).optional(),
     }))
     .mutation(async ({ input }) => {
       // Verificar se já há um job em andamento
@@ -1185,7 +1185,7 @@ export const faturamentoUnificadoRouter = router({
     }))
     .mutation(async ({ input, ctx }) => {
       await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
-      return await faturamentoService.aplicarSugestaoContratualConciliacao(input);
+      return await faturamentoService.aplicarSugestaoContratualConciliacao({ ...input, userId: ctx.user.id });
     }),
 
   salvarJustificativaConciliacao: protectedProcedure
@@ -1196,7 +1196,7 @@ export const faturamentoUnificadoRouter = router({
     }))
     .mutation(async ({ input, ctx }) => {
       await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
-      return await faturamentoService.salvarJustificativaConciliacao(input);
+      return await faturamentoService.salvarJustificativaConciliacao({ ...input, userId: ctx.user.id });
     }),
 
   enviarParaLoteRecursoUnificado: protectedProcedure

@@ -91,28 +91,27 @@ function parseValorDecimal(val: unknown): Decimal | null {
 }
 
 export function parseDataVigenciaPlanilha(val: unknown, fallback?: Date): Date {
-  if (val instanceof Date && Number.isFinite(val.getTime())) {
-    return val;
-  }
-  if (typeof val === "number" && Number.isFinite(val) && val > 15000 && val < 100000) {
-    return new Date(Date.UTC(1899, 11, 30) + Math.round(val) * 86_400_000);
+  if (val instanceof Date) {
+    if (!Number.isFinite(val.getTime())) throw new Error("Vigência inválida");
+    return new Date(val.getTime());
   }
   const txt = String(val ?? "").trim();
-  if (txt && txt !== "---") {
-    const serial = Number(txt);
-    if (Number.isFinite(serial) && serial > 15000 && serial < 100000 && /^\d+(\.\d+)?$/.test(txt)) {
-      return new Date(Date.UTC(1899, 11, 30) + Math.round(serial) * 86_400_000);
-    }
-    const br = txt.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
-    if (br) {
-      return new Date(Date.UTC(Number(br[3]), Number(br[2]) - 1, Number(br[1]), 12, 0, 0));
-    }
-    const iso = txt.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
-    if (iso) {
-      return new Date(Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]), 12, 0, 0));
-    }
+  if (!txt || txt === "---") {
+    if (fallback && Number.isFinite(fallback.getTime())) return new Date(fallback.getTime());
+    throw new Error("Vigência explícita obrigatória");
   }
-  return fallback ?? new Date();
+  if (/^\d+$/.test(txt)) {
+    const serial = Number(txt);
+    if (Number.isSafeInteger(serial) && serial > 15000 && serial < 100000)
+      return new Date(Date.UTC(1899, 11, 30) + serial * 86_400_000);
+  }
+  const br = txt.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  const iso = txt.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+  if (!br && !iso) throw new Error("Vigência em formato inválido");
+  const ano = Number(br ? br[3] : iso![1]), mes = Number(br ? br[2] : iso![2]), dia = Number(br ? br[1] : iso![3]);
+  const data = new Date(Date.UTC(ano, mes - 1, dia));
+  if (ano < 1000 || data.getUTCFullYear() !== ano || data.getUTCMonth() !== mes - 1 || data.getUTCDate() !== dia) throw new Error("Vigência fora do calendário");
+  return data;
 }
 
 function extrairVigenciaDeBannerTexto(linhasTopo: unknown[][]): Date | undefined {
@@ -126,7 +125,7 @@ function extrairVigenciaDeBannerTexto(linhasTopo: unknown[][]): Date | undefined
     }
     const refMesAno = textoLinha.match(/REFER[EÊ]NCIA\s*(\d{2})\/(\d{4})/i);
     if (refMesAno) {
-      return new Date(Date.UTC(Number(refMesAno[2]), Number(refMesAno[1]) - 1, 1, 12, 0, 0));
+      return parseDataVigenciaPlanilha(`01/${refMesAno[1]}/${refMesAno[2]}`);
     }
   }
   return undefined;
@@ -359,9 +358,9 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
   vigenciaPadrao?: string;
 }): Promise<ResultadoParsePlanilhaConvenio> {
   const abas = await extrairMatrizesPorAba(params.buffer, params.formatoArquivo);
-  const categoriaIpasgo: CategoriaHospitalIpasgo = params.categoriaHospitalIpasgo ?? "A";
+  const categoriaIpasgo: CategoriaHospitalIpasgo = params.categoriaHospitalIpasgo!;
   const modalidadeIpasgo: ModalidadeProcedimentoIpasgo =
-    params.modalidadeProcedimentoIpasgo ?? "auto_hospitalar";
+    params.modalidadeProcedimentoIpasgo!;
   const separarDiariasTaxas = params.separarDiariasETaxas ?? true;
 
   let abaEscolhida: {
@@ -399,9 +398,11 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
   }
 
   const { sheetName, rows, headerIdx, headersNorm, layout } = abaEscolhida;
+  if (layout === "ipasgo_servicos_hospitalares" && !["A", "B", "C", "D"].includes(categoriaIpasgo)) throw new Error("Confirme a categoria IPASGO");
+  if (layout === "ipasgo_procedimentos_tge" && !["internacao", "ambulatorial"].includes(modalidadeIpasgo)) throw new Error("Confirme a modalidade IPASGO: internação ou ambulatorial");
   const fallbackVigencia = params.vigenciaPadrao
     ? parseDataVigenciaPlanilha(params.vigenciaPadrao)
-    : extrairVigenciaDeBannerTexto(rows.slice(0, headerIdx + 1)) ?? new Date();
+    : extrairVigenciaDeBannerTexto(rows.slice(0, headerIdx + 1));
 
   const colIndex = (predicadoOuNomes: string[] | ((h: string) => boolean)): number => {
     if (typeof predicadoOuNomes === "function") {
@@ -703,7 +704,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
         codigoAlternativo: null,
         nome,
         valor: valorDec.toFixed(2),
-        vigenciaInicio: fallbackVigencia,
+        vigenciaInicio: parseDataVigenciaPlanilha(undefined, fallbackVigencia),
         porte: null,
         numeroAuxiliares: auxDec ? Math.max(0, Math.round(auxDec.toNumber())) : null,
         tipoBeneficiario: null,
@@ -742,7 +743,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
         codigoAlternativo: null,
         nome,
         valor: valorDec.toFixed(2),
-        vigenciaInicio: fallbackVigencia,
+        vigenciaInicio: parseDataVigenciaPlanilha(undefined, fallbackVigencia),
         porte: null,
         numeroAuxiliares: null,
         tipoBeneficiario: null,

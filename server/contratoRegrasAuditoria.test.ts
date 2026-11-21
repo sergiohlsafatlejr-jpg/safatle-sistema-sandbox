@@ -26,6 +26,7 @@ import {
   regrasNegocio,
   tabelasPreco,
   xmlItensAuditoriaTiss,
+  estabelecimentos,
 } from "../drizzle/schema";
 
 describe("contratoRegrasAuditoriaService — regras puras e inferência", () => {
@@ -387,7 +388,9 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
           if (table === contratoRegrasAuditoria) return makeChain(store.regrasSalvas);
           if (table === tabelasPreco) return makeChain(dados.tabelas ?? []);
           if (table === catalogoBrasindiceSimpro) return makeChain(dados.catalogo ?? []);
-          if (table === convenios) return makeChain(dados.convenios ?? []);
+          if (table === convenios) return makeChain(dados.convenios?.map(c => ({ tipoTabelaMatMed: "hibrida", ...c })) ??
+            (dados.contratos ?? []).map(c => ({ id: c.convenioId, tipoTabelaMatMed: "hibrida" })));
+          if (table === estabelecimentos) return makeChain([{ uf: "GO" }]);
           if (table === regrasNegocio || table === itensRegraNegocio || table === xmlItensAuditoriaTiss) {
             return makeChain([]);
           }
@@ -399,7 +402,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
           if (table === contratoRegrasAuditoria) {
             store.regrasSalvas.push({ id: store.regrasSalvas.length + 1, ...val });
           }
-          return [{ insertId: 1 }];
+          return [{ insertId: 1, affectedRows: 1 }];
         },
       })),
       update: vi.fn((table: unknown) => ({
@@ -501,6 +504,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
           id: 10,
           estabelecimentoId: null,
           fonte: "brasindice",
+          uf: "GO", aliquotaIcms: "19.00",
           tipoItem: "medicamento",
           edicao: "1060",
           codigo: "90001122",
@@ -524,8 +528,9 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
       convenioNome: "UNIMED TESTE",
     });
 
-    expect(ctx.regraAuditoria?.permiteAcrescimoUrgencia).toBe("sim");
-    expect(ctx.regraAuditoria?.brasindiceMargemDeflator).toBe(-10);
+    expect(ctx.regraAuditoria).toBeNull(); // R04: contexto sem data não escolhe regra atual
+    const porData = await obterRegraAuditoriaPorConvenioHospital(db, { estabelecimentoId: 3, convenioId: 55, dataReferencia: "2026-10-10" });
+    expect(porData?.permiteAcrescimoUrgencia).toBe("sim"); expect(porData?.brasindiceMargemDeflator).toBe(-10);
 
     // 1) Consulta urgência faturada com +30% (R$ 195) + Dipirona Brasíndice PF-10% (R$ 9,00) = CONFORME!
     const ok = await validarGuiaAmbulatorial(db, ctx, {
@@ -728,6 +733,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
       if (table === contratoRegrasAuditoria) {
         return rows.filter((r) => contrId === undefined || r.contratoId === Number(contrId));
       }
+      if (table === convenios) return rows.filter(r => id === undefined || r.id === Number(id));
       return rows;
     };
 
@@ -754,6 +760,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
         from: (table: unknown) => {
           if (table === contratosConvenios) return makeChain(table, store.contratos);
           if (table === contratoRegrasAuditoria) return makeChain(table, store.regrasSalvas);
+          if (table === convenios) return makeChain(table, [{ id: 55, tipoTabelaMatMed: "hibrida" }, { id: 56, tipoTabelaMatMed: "hibrida" }]);
           return makeChain(table, []);
         },
       })),
@@ -762,7 +769,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
           if (table === contratoRegrasAuditoria) {
             store.regrasSalvas.push({ id: store.regrasSalvas.length + 1, ...val });
           }
-          return [{ insertId: store.regrasSalvas.length }];
+          return [{ insertId: store.regrasSalvas.length, affectedRows: 1 }];
         },
       })),
       update: vi.fn((table: unknown) => ({
@@ -804,7 +811,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
       estabelecimentoId: 3,
       convenioId: 55,
     });
-    expect(regraAtual?.contratoId).toBe(20);
+    expect(regraAtual).toBeNull(); // R04: ausência de data não pode selecionar futuro/atual
   });
 
   it("clonarRegrasParaNovaVigencia copia regras salvas para o novo contrato e ignora padrão genérico", async () => {

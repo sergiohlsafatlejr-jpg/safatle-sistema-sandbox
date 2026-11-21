@@ -261,12 +261,7 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
     convenioId: params.convenioId,
     convenioNome: params.convenioNome,
     exigirSenhaSadt: params.exigirSenhaSadt,
-    regraAuditoria:
-      params.regraAuditoria ??
-      (await obterRegraAuditoriaPorConvenioHospital(db, {
-        estabelecimentoId: params.hospitalEstabId,
-        convenioId: params.convenioId,
-      }).catch(() => null)),
+    regraAuditoria: params.regraAuditoria ?? null,
     mapaPrecosPorCodigo,
     regrasAtivas,
   };
@@ -364,7 +359,8 @@ export async function validarGuiaAmbulatorial(
 
   // Verificar identificação do profissional/prestador executante nos procedimentos
   for (const proc of guia.procedimentos) {
-    const qtd = Number(proc.quantidade) || 1;
+    const qtd = Number(proc.quantidade);
+    if (!Number.isFinite(qtd) || qtd <= 0) throw falhaValidacaoAmbulatorial();
     const vu = Number(proc.valorUnitario) || 0;
     const vt = Number(proc.valorTotal) || qtd * vu;
 
@@ -404,74 +400,51 @@ export async function validarGuiaAmbulatorial(
   // =========================================================================
   // CAMADA 1: TABELA DE PREÇOS CONTRATUAL DO CONVÊNIO (tabelasPreco)
   // =========================================================================
-  const regraEfetiva =
-    contexto.regraAuditoria ??
-    construirRegraPadrao({
-      contratoId: 0,
-      estabelecimentoId: contexto.hospitalEstabId,
-      convenioId: contexto.convenioId,
-    });
-
-  const candidatosPorProc = guia.procedimentos.map(proc => {
-    const codBruto = String(proc.codigo || "").trim();
-    const codNorm = normalizarCodigoProcedimento(codBruto);
-    const candidatos = contexto.mapaPrecosPorCodigo.get(codBruto) || contexto.mapaPrecosPorCodigo.get(codNorm) || [];
+  const candidatosPorProc: Array<{
+    proc: ParsedProcedimento; codBruto: string; codNorm: string; dataReferencia: string;
+    precoContratado: (Omit<PrecoAplicavel, "valor"> & { valor: number }) | undefined;
+    regra: RegraAuditoriaContratoConfig;
+    catRef: ReturnType<typeof buscarReferenciaMatMedNoMapa>;
+  }> = [];
+  for (const proc of guia.procedimentos) {
+    const codBruto = String(proc.codigo || "").trim(), codNorm = normalizarCodigoProcedimento(codBruto);
     const dataReferencia = normalizarDataExecucao(proc.dataExecucao);
-    if (candidatos.length > 0 && !dataReferencia) {
-      logErroValidacaoAmbulatorialSeguro("item_sem_data_execucao", new Error("data_execucao_ausente"), contexto);
-      throw falhaValidacaoAmbulatorial();
-    }
-    const precoSelecionado = dataReferencia ? selecionarPrecosAplicaveis(candidatos, {
+    if (!dataReferencia) throw falhaValidacaoAmbulatorial();
+    const regra = await obterRegraAuditoriaPorConvenioHospital(db, {
+      estabelecimentoId: contexto.hospitalEstabId, convenioId: contexto.convenioId, dataReferencia,
+    });
+    if (!regra || !regra.salvaNoBanco || regra.origemConfiguracao !== "manual") throw falhaValidacaoAmbulatorial();
+    const candidatos = contexto.mapaPrecosPorCodigo.get(codBruto) || contexto.mapaPrecosPorCodigo.get(codNorm) || [];
+    const somenteCatalogo = ["brasindice_simpro", "somente_brasindice", "somente_simpro"].includes(String(regra.tipoTabelaMatMed));
+    const ehMatMed = candidatos.some(p => p.tipo === "mat_med") ||
+      /material|medicamento|mat_med|opme/i.test(String(proc.tipoDespesa ?? "")) || ["18", "19", "20"].includes(String(proc.codigoTabela ?? ""));
+    const precoSelecionado = somenteCatalogo && ehMatMed ? undefined : selecionarPrecosAplicaveis(candidatos, {
       estabelecimentoId: contexto.hospitalEstabId, convenioId: contexto.convenioId,
-      dataReferencia, codigos: [codBruto, codNorm, ...candidatos.map(preco => preco.codigo)].filter(Boolean),
-    })[0] : undefined;
+      dataReferencia, codigos: [codBruto, codNorm].filter(Boolean),
+    })[0];
     const precoContratado = precoSelecionado ? { ...precoSelecionado, valor: Number(precoSelecionado.valor) } : undefined;
-    return { proc, codBruto, codNorm, dataReferencia, precoContratado };
-  });
-
-  const precisaCatalogoMatMed =
-    regraEfetiva.priorizarTabelaFixaSobreCatalogo === "nao" ||
-    candidatosPorProc.some(entry => !entry.precoContratado && Boolean(entry.dataReferencia));
-
-  let mapaMatMed = new Map<string, any>();
-  if (precisaCatalogoMatMed) {
-    try {
-      mapaMatMed = await resolverReferenciasMatMedParaItens(db, {
-        estabelecimentoId: contexto.hospitalEstabId,
-        regra: regraEfetiva,
-        itens: candidatosPorProc
-          .filter(entry => Boolean(entry.dataReferencia))
-          .map(entry => ({
-            codigoItem: entry.codBruto,
-            dataExecucao: entry.dataReferencia!,
-            codigoTabela: entry.proc.codigoTabela ?? entry.proc.codigoDespesa ?? null,
-            tipoItem: entry.proc.tipoDespesa ?? null,
-          })),
-      });
-    } catch {
-      mapaMatMed = new Map();
+    let catRef;
+    if (ehMatMed && regra.tipoTabelaMatMed !== "tabela_propria") {
+      const mapa = await resolverReferenciasMatMedParaItens(db, { estabelecimentoId: contexto.hospitalEstabId, regra,
+        itens: [{ codigoItem: codBruto, dataExecucao: dataReferencia, codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null,
+          tipoItem: proc.tipoDespesa ?? null }] });
+      catRef = buscarReferenciaMatMedNoMapa(mapa, { codigoItem: codBruto, dataExecucao: dataReferencia,
+        codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null, tipoItem: proc.tipoDespesa ?? null });
+      if (!catRef && somenteCatalogo) throw falhaValidacaoAmbulatorial();
     }
+    candidatosPorProc.push({ proc, codBruto, codNorm, dataReferencia, precoContratado, regra, catRef });
   }
-
   const hojeIso = new Date().toISOString().slice(0, 10);
   const codigosComErroPrecoTabela = new Set<string>();
   let prazoGuiaVerificado = false;
 
-  for (const { proc, codBruto, codNorm, dataReferencia, precoContratado } of candidatosPorProc) {
-    const qtd = Number(proc.quantidade) || 1;
+  for (const { proc, codBruto, codNorm, dataReferencia, precoContratado, regra: regraEfetiva, catRef } of candidatosPorProc) {
+    const qtd = Number(proc.quantidade);
+    if (!Number.isFinite(qtd) || qtd <= 0) throw falhaValidacaoAmbulatorial();
     const vuXml =
       Number(proc.valorUnitario) ||
       (Number(proc.valorTotal) ? Number(proc.valorTotal) / qtd : 0);
     const vtXml = Number(proc.valorTotal) || Number((vuXml * qtd).toFixed(2));
-
-    const catRef = dataReferencia
-      ? buscarReferenciaMatMedNoMapa(mapaMatMed, {
-          codigoItem: codBruto,
-          dataExecucao: dataReferencia,
-          codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null,
-          tipoItem: proc.tipoDespesa ?? null,
-        })
-      : undefined;
 
     if (!prazoGuiaVerificado && regraEfetiva.prazoEnvioDias) {
       const dataBase = proc.dataFinalFaturamento ?? dataReferencia;
@@ -534,9 +507,10 @@ export async function validarGuiaAmbulatorial(
     codigosComErroPrecoTabela.add(codBruto);
     codigosComErroPrecoTabela.add(codNorm);
   }
-  if (vuXml > 0 && aval.valorUnitarioContrato !== null && (aval.statusCobranca === "subfaturado" || aval.statusCobranca === "acima_contrato")) {
+  const cobrancaContraZero = aval.valorUnitarioContrato === 0 && vtXml > 0;
+  if (vuXml > 0 && aval.valorUnitarioContrato !== null && (cobrancaContraZero || aval.statusCobranca === "subfaturado" || aval.statusCobranca === "acima_contrato")) {
       const impacto = Math.abs(aval.diferencaTotal);
-      const sentidoContrato = aval.statusCobranca === "acima_contrato"
+      const sentidoContrato = cobrancaContraZero || aval.statusCobranca === "acima_contrato"
         ? "ACIMA do contrato (risco de glosa)"
         : aval.oportunidadeAcrescimoUrgencia
           ? "ABAIXO do contrato (acréscimo de urgência/horário especial não cobrado)"
@@ -589,7 +563,8 @@ export async function validarGuiaAmbulatorial(
     const norm = normalizarCodigoProcedimento(proc.codigo);
     if (!norm) continue;
     const atual = codigosNaGuiaNorm.get(norm);
-    const qtd = Number(proc.quantidade) || 1;
+    const qtd = Number(proc.quantidade);
+    if (!Number.isFinite(qtd) || qtd <= 0) throw falhaValidacaoAmbulatorial();
     const vu = Number(proc.valorUnitario) || 0;
     if (atual) {
       atual.quantidade += qtd;

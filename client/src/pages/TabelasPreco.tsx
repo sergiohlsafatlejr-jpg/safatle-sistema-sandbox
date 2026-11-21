@@ -234,13 +234,11 @@ export default function TabelasPreco() {
   } | null>(null);
   const [importSubstituir, setImportSubstituir] = useState(false);
   const [importSepararDiariasTaxas, setImportSepararDiariasTaxas] = useState(true);
-  const [importCategoriaIpasgo, setImportCategoriaIpasgo] = useState<"A" | "B" | "C" | "D">("A");
+  const [importCategoriaIpasgo, setImportCategoriaIpasgo] = useState<"" | "A" | "B" | "C" | "D">("");
   const [importModalidadeIpasgo, setImportModalidadeIpasgo] = useState<
-    "auto_hospitalar" | "internacao" | "ambulatorial"
-  >("auto_hospitalar");
-  const [importVigenciaPadrao, setImportVigenciaPadrao] = useState<string>(() =>
-    new Date().toISOString().slice(0, 10),
-  );
+    "" | "internacao" | "ambulatorial"
+  >("");
+  const [importVigenciaPadrao, setImportVigenciaPadrao] = useState<string>("");
   const [previewData, setPreviewData] = useState<any | null>(null);
 
   const [exportDbfVigencia, setExportDbfVigencia] = useState("");
@@ -269,12 +267,9 @@ export default function TabelasPreco() {
 
   useEffect(() => {
     setModoImportProcedimento(ehConvenioUnimed ? "unimed_lote" : "padrao");
-    const catPadrao = String((convenioSelecionado as any)?.categoriaHospitalPadrao || "")
-      .trim()
-      .toUpperCase();
-    if (["A", "B", "C", "D"].includes(catPadrao)) {
-      setImportCategoriaIpasgo(catPadrao as "A" | "B" | "C" | "D");
-    }
+    setImportCategoriaIpasgo("");
+    setImportModalidadeIpasgo("");
+    setImportVigenciaPadrao("");
   }, [ehConvenioUnimed, convenioSelecionado]);
 
   const usarModoUnimedLote =
@@ -449,8 +444,8 @@ export default function TabelasPreco() {
           nomeArquivo: file.name,
           formatoArquivo: detectarFormatoArquivo(file),
           conteudo,
-          categoriaHospitalIpasgo: importCategoriaIpasgo,
-          modalidadeProcedimentoIpasgo: importModalidadeIpasgo,
+          categoriaHospitalIpasgo: importCategoriaIpasgo || undefined,
+          modalidadeProcedimentoIpasgo: importModalidadeIpasgo || undefined,
           separarDiariasETaxas: importSepararDiariasTaxas,
           vigenciaInicioPadrao: importVigenciaPadrao || undefined,
         });
@@ -675,8 +670,8 @@ export default function TabelasPreco() {
         formatoArquivo: detectarFormatoArquivo(file),
         conteudo,
         substituirExistentes: importSubstituir,
-        categoriaHospitalIpasgo: importCategoriaIpasgo,
-        modalidadeProcedimentoIpasgo: importModalidadeIpasgo,
+        categoriaHospitalIpasgo: importCategoriaIpasgo || undefined,
+        modalidadeProcedimentoIpasgo: importModalidadeIpasgo || undefined,
         separarDiariasETaxas: importSepararDiariasTaxas,
         vigenciaInicioPadrao: importVigenciaPadrao || undefined,
       });
@@ -1516,7 +1511,7 @@ export default function TabelasPreco() {
                               }
                             >
                               <SelectTrigger className="h-8 text-xs">
-                                <SelectValue />
+                                <SelectValue placeholder="Confirme a categoria" />
                               </SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="A">Categoria A</SelectItem>
@@ -1539,17 +1534,14 @@ export default function TabelasPreco() {
                             value={importModalidadeIpasgo}
                             onValueChange={(v) =>
                               setImportModalidadeIpasgo(
-                                v as "auto_hospitalar" | "internacao" | "ambulatorial",
+                                v as "internacao" | "ambulatorial",
                               )
                             }
                           >
                             <SelectTrigger className="h-8 text-xs">
-                              <SelectValue />
+                              <SelectValue placeholder="Confirme a modalidade" />
                             </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="auto_hospitalar">
-                                Automático Hospitalar (Internação &gt; Ambulatorial)
-                              </SelectItem>
                               <SelectItem value="internacao">Somente Valor Internação</SelectItem>
                               <SelectItem value="ambulatorial">
                                 Somente Valor Ambulatorial

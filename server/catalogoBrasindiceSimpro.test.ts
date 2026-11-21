@@ -284,6 +284,7 @@ describe("catalogoBrasindiceSimproService", () => {
       conteudoBase64: buffer.toString("base64"),
       nomeArquivo: "simpro_2026_05.xlsx",
       fonte: "simpro",
+      uf: "BR",
       edicao: "2026-05",
       vigenciaInicio: "2026-05-01",
       vigenciaFim: "2026-05-31",

@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import Decimal from "decimal.js";
 import {
   contratosConvenios,
@@ -19,6 +19,8 @@ import {
   type ItemCalculoReferencia,
 } from "./catalogoBrasindiceSimproService";
 import { normalizarDataExecucao } from "./contratosPrecoAplicavel";
+import { regrasContrato220Schema } from "../shared/contratoRegras220";
+import { confirmarAfetados } from "./justificativasConciliacaoCompat";
 
 export type TipoTabelaMatMedConvenio =
   | "tabela_propria"
@@ -759,7 +761,8 @@ export function avaliarItemXmlContraRegraContratual(params: {
   regra: RegraAuditoriaContratoConfig;
   dataEnvioFallback?: string | null;
 }): AvaliacaoItemXmlResultado {
-  const qtd = Math.max(1, Number(params.quantidade) || 1);
+  const qtd = Number(params.quantidade);
+  if (!Number.isFinite(qtd) || qtd <= 0) throw new Error("Quantidade contratual deve ser positiva");
   const totalXmlDec = new Decimal(params.valorTotalXml || 0);
   const baseSelecionada = selecionarFonteBaseItem({
     tabelaPortal: params.tabelaPortal,
@@ -969,7 +972,8 @@ export function avaliarGlosaContraRegraContratual(params: {
   metadadosTiss?: MetadadosXmlTissItem | null;
   regra: RegraAuditoriaContratoConfig;
 }): AvaliacaoGlosaContratualResultado {
-  const qtd = Math.max(1, Number(params.quantidade) || 1);
+  const qtd = Number(params.quantidade);
+  if (!Number.isFinite(qtd) || qtd <= 0) throw new Error("Quantidade contratual deve ser positiva");
   const vFaturado = Number(params.valorFaturado) || 0;
   const vPago = Number(params.valorPago) || 0;
   const vGlosa = Number(params.valorGlosa) || 0;
@@ -1159,32 +1163,14 @@ export function avaliarGlosaContraRegraContratual(params: {
   };
 }
 
-async function carregarTipoTabelaMatMedConvenio(
-  db: any,
-  convenioId?: number | null
-): Promise<TipoTabelaMatMedConvenio> {
-  if (!db || typeof db.select !== "function" || !convenioId || convenioId <= 0) {
-    return "hibrida";
-  }
-  try {
-    const rows = await db
-      .select({ id: convenios.id, tipoTabelaMatMed: convenios.tipoTabelaMatMed })
-      .from(convenios)
-      .where(eq(convenios.id, Number(convenioId)))
-      .limit(1);
-    const matched = Array.isArray(rows)
-      ? rows.find((r: any) => !r.id || Number(r.id) === Number(convenioId)) ?? rows[0]
-      : null;
-    const raw = String(matched?.tipoTabelaMatMed ?? "").trim();
-    if (TIPOS_TABELA_MAT_MED_VALIDOS.has(raw)) {
-      return raw as TipoTabelaMatMedConvenio;
-    }
-  } catch {
-    // Fallback seguro quando coluna ainda não foi migrada ou em mocks parciais
-  }
-  return "hibrida";
+async function carregarTipoTabelaMatMedConvenio(db: any, convenioId?: number | null): Promise<TipoTabelaMatMedConvenio> {
+  if (!db || typeof db.select !== "function" || !Number.isSafeInteger(convenioId) || Number(convenioId) <= 0) throw new Error("Modo MatMed indisponível");
+  const rows = await db.select({ id: convenios.id, tipoTabelaMatMed: convenios.tipoTabelaMatMed })
+    .from(convenios).where(eq(convenios.id, Number(convenioId))).limit(1);
+  if (!Array.isArray(rows) || rows.length !== 1 || Number(rows[0].id) !== convenioId ||
+      !TIPOS_TABELA_MAT_MED_VALIDOS.has(String(rows[0].tipoTabelaMatMed))) throw new Error("Modo MatMed não confirmado");
+  return rows[0].tipoTabelaMatMed as TipoTabelaMatMedConvenio;
 }
-
 /**
  * Busca regra salva na tabela `contrato_regras_auditoria` ou infere automaticamente
  * pelos textos dos PDFs e cláusulas do contrato. Protegida contra tabela ainda não migrada.
@@ -1286,32 +1272,18 @@ export async function obterRegraAuditoriaPorConvenioHospital(
 
     if (!Array.isArray(contratosBrutos) || contratosBrutos.length === 0) return null;
 
-    const contratos = [...contratosBrutos].sort((a: any, b: any) => {
-      const da = normalizarDataExecucao(a.dataInicio) ?? "";
-      const dbStr = normalizarDataExecucao(b.dataInicio) ?? "";
-      if (da !== dbStr) return dbStr.localeCompare(da);
-      return Number(b.id || 0) - Number(a.id || 0);
-    });
-
     const dataRef = normalizarDataExecucao(params.dataReferencia);
-    const statusAtivos = new Set(["ativo", "vencendo", "renovado"]);
-    const statusHistoricoValido = new Set(["ativo", "vencendo", "renovado", "vencido"]);
-    const cobreData = (c: any) => {
-      if (!dataRef) return false;
+    if (!dataRef) return null;
+    const candidatos = contratosBrutos.filter((c: any) => {
       const ini = normalizarDataExecucao(c.dataInicio);
       const fim = normalizarDataExecucao(c.dataFim);
-      return (!ini || ini <= dataRef) && (!fim || fim >= dataRef);
-    };
-
-    const escolhido =
-      (dataRef
-        ? contratos.find((c: any) => statusAtivos.has(String(c.status)) && cobreData(c)) ??
-          contratos.find((c: any) => statusHistoricoValido.has(String(c.status)) && cobreData(c))
-        : undefined) ??
-      contratos.find((c: any) => statusAtivos.has(String(c.status))) ??
-      contratos.find((c: any) => statusHistoricoValido.has(String(c.status))) ??
-      contratos[0];
-
+      return Number(c.estabelecimentoId) === params.estabelecimentoId && Number(c.convenioId) === params.convenioId &&
+        Number.isSafeInteger(Number(c.id)) && Number(c.id) > 0 && ini && ini <= dataRef &&
+        ["ativo", "vencendo", "renovado", "vencido"].includes(String(c.status)) &&
+        (fim ? fim >= dataRef : c.dataFim == null && ["ativo", "vencendo"].includes(String(c.status)));
+    });
+    if (candidatos.length !== 1) return null;
+    const escolhido = candidatos[0];
     return obterRegrasAuditoriaContrato(db, {
       contratoId: Number(escolhido.id),
       estabelecimentoId: Number(escolhido.estabelecimentoId),
@@ -1361,6 +1333,8 @@ export async function salvarRegrasAuditoriaContrato(
     throw new Error("Contrato não encontrado para vincular regras de auditoria.");
   }
 
+  const { atualizadoPorId, atualizadoPorNome, ...configuracao } = input;
+  regrasContrato220Schema.parse({ ...configuracao, estabelecimentoId: Number(contrato.estabelecimentoId) });
   const horaInicio = normalizarHoraHHMM(input.horaInicioNoturno, "22:00");
   const horaFim = normalizarHoraHHMM(input.horaFimNoturno, "07:00");
 
@@ -1395,12 +1369,11 @@ export async function salvarRegrasAuditoriaContrato(
       .limit(1);
 
     if (existente) {
-      await db
-        .update(contratoRegrasAuditoria)
-        .set(payload)
+      const result = await db.update(contratoRegrasAuditoria).set(payload)
         .where(eq(contratoRegrasAuditoria.id, existente.id));
+      if (!result?.[0] || Array.isArray(result[0]) || ![0, 1].includes(result[0].affectedRows)) throw new Error("Persistência contratual não confirmada");
     } else {
-      await db.insert(contratoRegrasAuditoria).values(payload);
+      confirmarAfetados(await db.insert(contratoRegrasAuditoria).values(payload), 1);
     }
 
     const [atualizada] = (await db
@@ -1409,24 +1382,19 @@ export async function salvarRegrasAuditoriaContrato(
       .where(eq(contratoRegrasAuditoria.contratoId, Number(contrato.id)))
       .limit(1)) as ContratoRegraAuditoria[];
 
-    if (atualizada) return mapRowParaConfig(atualizada);
+    if (!atualizada || Object.entries(payload).some(([k, v]) =>
+      String((atualizada as any)[k] ?? "") !== String(v ?? ""))) throw new Error("Readback contratual divergente");
+    return mapRowParaConfig(atualizada, await carregarTipoTabelaMatMedConvenio(db, Number(contrato.convenioId)));
   } catch (error) {
     if (isMissingCatalogoTissTableError(error)) {
       throw new Error(
-        "Tabela contrato_regras_auditoria ausente no banco. Execute a migration 0149_contrato_regras_auditoria.sql."
+        "Tabela contrato_regras_auditoria ausente. Aguarde preflight/migração0149 coordenada; nenhuma DDL executada."
       );
     }
     throw error;
   }
 
-  return {
-    ...payload,
-    brasindiceMargemDeflator: Number(payload.brasindiceMargemDeflator),
-    simproMargemDeflator: Number(payload.simproMargemDeflator),
-    tnummMargemDeflator: Number(payload.tnummMargemDeflator),
-    percentualAcrescimoUrgencia: Number(payload.percentualAcrescimoUrgencia),
-    salvaNoBanco: true,
-  };
+  throw new Error("Persistência de regra não confirmada");
 }
 
 /**

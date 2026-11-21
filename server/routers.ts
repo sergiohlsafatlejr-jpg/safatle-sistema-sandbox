@@ -16,6 +16,8 @@ import {
   pagamentoRecursoManualSchema,
 } from "./recursoPagamentoManual";
 import { importarDecisoesGlosaPlanilha } from "./importDecisoesGlosaPlanilhaService";
+import { publicarTabelaPreco220 } from "./publicarTabelaPreco220";
+import { exigirConvenioDoEstabelecimento } from "./recursoGlosaPermissions";
 import { parsePlanilhaTabelaPrecoConvenio } from "./tabelasPrecoImportService";
 import { importarDecisoesPlanilhaSchema, sanitizarErroImportacao } from "./importDecisoesGlosaGuardas";
 import { COOKIE_NAME, SAFATLE_ESTABELECIMENTO_ID } from "@shared/const";
@@ -4131,6 +4133,8 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
+        if (!input.estabelecimentoId) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Selecione hospital explícito; importação global requer processo coordenado" });
+        await exigirConvenioDoEstabelecimento(ctx.user.id, input.convenioId, input.estabelecimentoId, "editar");
         // Registrar importação
         const importacaoId = await db.createImportacaoTabela({
           convenioId: input.convenioId,
@@ -4367,15 +4371,8 @@ export const appRouter = router({
           }
 
           // Fluxo multi-convênio unificado (IPASGO, Vivacom e planilhas padrão de Diárias, Taxas, Procedimentos e Mat/Med)
-          const convenioInfo = await db.getConvenioById(input.convenioId);
-          const categoriaPadraoConv = String(convenioInfo?.categoriaHospitalPadrao ?? "")
-            .trim()
-            .toUpperCase();
-          const categoriaEfetiva =
-            input.categoriaHospitalIpasgo ??
-            (["A", "B", "C", "D"].includes(categoriaPadraoConv)
-              ? (categoriaPadraoConv as "A" | "B" | "C" | "D")
-              : undefined);
+          // Categoria cadastrada não substitui confirmação explícita deste upload.
+          const categoriaEfetiva = input.categoriaHospitalIpasgo;
 
           const parsed = await parsePlanilhaTabelaPrecoConvenio({
             buffer,
@@ -4405,20 +4402,14 @@ export const appRouter = router({
             observacao: item.observacao,
           }));
 
-          if (input.substituirExistentes) {
-            const tiposAfetados = Array.from(new Set(parsed.itens.map(i => i.tipo)));
-            for (const tipoAfetado of tiposAfetados) {
-              await db.desativarTabelasPreco(
-                input.convenioId,
-                tipoAfetado,
-                tipoAfetado === "procedimentos" ? "site" : undefined,
-                input.estabelecimentoId ?? null
-              );
-            }
-          }
-
-          const resultado = await db.createTabelasPrecoEmLote(tabelaItems);
-
+          if (parsed.erros.length) throw new Error("Planilha com erros: publicação parcial proibida");
+          if (!input.estabelecimentoId) throw new Error("Selecione hospital explícito: publicação global exige processo próprio");
+          const dbPublicacao = await db.getDb();
+          if (!dbPublicacao) throw new Error("Database não disponível");
+          const resultado = await publicarTabelaPreco220(dbPublicacao, {
+            convenioId: input.convenioId, estabelecimentoId: input.estabelecimentoId, userId: ctx.user.id,
+            substituir: input.substituirExistentes, itens: tabelaItems,
+          });
           await db.updateImportacaoTabela(importacaoId, {
             status: "concluido",
             totalItens: parsed.totalLinhasLidas,
