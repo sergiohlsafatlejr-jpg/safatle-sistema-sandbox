@@ -33,7 +33,7 @@ import {
   contasConvenioItens,
   contasConvenioResumo,
 } from "../../drizzle/schema";
-import { eq, and, sql, desc, inArray, like } from "drizzle-orm";
+import { eq, and, sql, desc, inArray, like, or, isNull } from "drizzle-orm";
 import { integracaoConexoes, integracaoMapeamentos } from "../../drizzle/schema";
 import { queryConfiguracoes } from "../../drizzle/schema-integracao";
 import { EasyVisionConnector } from "../connectors/EasyVisionConnector";
@@ -51,6 +51,7 @@ import {
 import { dataReferenciaReuniaoSchema } from "../../shared/fabricaReuniaoMatinal";
 import {
   avaliarCicloFechamentoConta,
+  validarItensCalendarioFechamento,
   descreverRegraFechamentoConvenio,
   type ItemCalendarioFechamentoInput,
   type RegraFechamentoConvenioInput,
@@ -592,14 +593,21 @@ async function carregarContextoCicloConvenios(
 ): Promise<ContextoCicloConvenios> {
   const regrasPorConvenio = new Map<number, RegraFechamentoConvenioInput>();
   const calendarioPorConvenio = new Map<number, ItemCalendarioFechamentoInput[]>();
-  const setHosp = hospitalIdsAutorizados ? new Set(hospitalIdsAutorizados.map(Number)) : null;
-  try {
-    const convRows = await db.select().from(convenios);
+  if (!hospitalIdsAutorizados) throw new Error("Escopo autorizado do ciclo obrigatório.");
+  const setHosp = new Set(hospitalIdsAutorizados.map(Number));
+  if (!setHosp.size) return { regrasPorConvenio, calendarioPorConvenio };
+  const donos = new Map<number, number | null>();
+  {
+    // Global legado continua legível no ciclo, exclusivamente com calendário de dono NULL.
+    const convRows = await db.select().from(convenios).where(or(
+      inArray(convenios.estabelecimentoId, [...setHosp]), isNull(convenios.estabelecimentoId)
+    ));
     for (const c of convRows || []) {
       const id = Number(c.id);
       if (!id) continue;
       const estabConv = c.estabelecimentoId ?? c.estabelecimento_id ?? null;
       if (setHosp && estabConv != null && !setHosp.has(Number(estabConv))) continue;
+      donos.set(id, estabConv == null ? null : Number(estabConv));
       regrasPorConvenio.set(id, {
         modoFechamento: c.modoFechamento ?? c.modo_fechamento ?? "mes_civil",
         periodicidadeFechamento:
@@ -630,15 +638,32 @@ async function carregarContextoCicloConvenios(
               : 25,
       });
     }
-  } catch {
-    // Mocks parciais continuam operando com regra padrão mês civil
   }
-  try {
-    const calRows = await db.select().from(convenioCalendarioFechamento);
+  {
+    const ids = [...regrasPorConvenio.keys()];
+    // Detectar metadados inconsistentes no recorte de convênios autorizado antes
+    // de ler overrides. Um registro inválido não pode desaparecer e virar regra default.
+    const donosCalendario = ids.length ? await db.select({ convenioId: convenioCalendarioFechamento.convenioId,
+      estabelecimentoId: convenioCalendarioFechamento.estabelecimentoId }).from(convenioCalendarioFechamento)
+      .where(inArray(convenioCalendarioFechamento.convenioId, ids)) : [];
+    for (const r of donosCalendario) {
+      const convId = Number(r.convenioId ?? r.convenio_id);
+      const dono = r.estabelecimentoId ?? r.estabelecimento_id ?? null;
+      if ((dono == null ? null : Number(dono)) !== donos.get(convId)) throw new Error("Calendário inconsistente com o proprietário do convênio.");
+    }
+    const calRows = ids.length ? await db.select().from(convenioCalendarioFechamento).where(and(
+      inArray(convenioCalendarioFechamento.convenioId, ids),
+      sql`EXISTS (SELECT 1 FROM ${convenios} WHERE ${convenios.id} = ${convenioCalendarioFechamento.convenioId}
+        AND ${convenios.estabelecimentoId} <=> ${convenioCalendarioFechamento.estabelecimentoId})`
+    )) : [];
     for (const r of calRows || []) {
       const convId = Number(r.convenioId ?? r.convenio_id);
       if (!convId) continue;
-      if (setHosp && !regrasPorConvenio.has(convId)) continue;
+      if (!regrasPorConvenio.has(convId)) continue;
+      const donoCal = r.estabelecimentoId ?? r.estabelecimento_id ?? null;
+      if ((donoCal == null ? null : Number(donoCal)) !== donos.get(convId)) {
+        throw new Error("Calendário inconsistente com o proprietário do convênio.");
+      }
       const lista = calendarioPorConvenio.get(convId) || [];
       lista.push({
         competencia: String(r.competencia || "").slice(0, 7),
@@ -649,8 +674,9 @@ async function carregarContextoCicloConvenios(
       });
       calendarioPorConvenio.set(convId, lista);
     }
-  } catch {
-    // Mocks de unidade sem tabela calendário continuam operando
+  }
+  for (const [id, itens] of calendarioPorConvenio) {
+    validarItensCalendarioFechamento(itens, regrasPorConvenio.get(id)?.periodicidadeFechamento);
   }
   return { regrasPorConvenio, calendarioPorConvenio };
 }
@@ -668,7 +694,8 @@ function avaliarCicloDaContaComContexto(
   agora: Date = new Date()
 ) {
   const convId = conta.convenioId ? Number(conta.convenioId) : null;
-  const regra = convId ? ctxCiclo.regrasPorConvenio.get(convId) || null : null;
+  if (convId && !ctxCiclo.regrasPorConvenio.has(convId)) throw new Error("Regra do convênio indisponível no escopo autorizado.");
+  const regra = convId ? ctxCiclo.regrasPorConvenio.get(convId)! : null;
   const cal = convId ? ctxCiclo.calendarioPorConvenio.get(convId) || null : null;
   const aval = avaliarCicloFechamentoConta(
     {
@@ -693,6 +720,25 @@ function avaliarCicloDaContaComContexto(
       motivoRepresamentoJanela: aval.motivoRepresamentoJanela,
     },
   };
+}
+
+function cicloLinhaSql(r: any, contexto: ContextoCicloConvenios, agora: Date) {
+  return avaliarCicloDaContaComContexto({
+    convenioId: r.convenioId ?? r.convenio_id,
+    dataEntrada: r.dataEntrada ?? r.data_entrada,
+    dataAlta: r.dataAlta ?? r.data_alta,
+    dataRecebimentoSafatle: r.dataRecebimentoSafatle ?? r.data_recebimento_safatle,
+    dataEnvioConvenio: r.dataEnvioConvenio ?? r.data_envio_convenio,
+    setorAtual: r.setorAtual ?? r.setor_atual,
+  }, contexto, agora).avaliacao;
+}
+
+async function idsCompetenciaAtiva(db: any, whereSql: any, hospitalIds: readonly number[], comp?: string) {
+  if (!comp) return null;
+  const contexto = await carregarContextoCicloConvenios(db, hospitalIds);
+  const agora = new Date();
+  const [rows] = await db.execute(sql`SELECT fc.* FROM fabrica_contas fc WHERE ${whereSql}`);
+  return extrairLinhasSql(rows).filter(r => cicloLinhaSql(r, contexto, agora).competenciaFaturamento === comp).map(r => Number(r.id));
 }
 
 async function obterDbFabrica() {
@@ -1394,7 +1440,7 @@ export const fabricaFaturamentoRouter = router({
           convenioId: z.number().optional(),
           dataInicio: z.string().optional(),
           dataFim: z.string().optional(),
-          competenciaFaturamento: z.string().optional(),
+          competenciaFaturamento: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
         })
         .optional()
     )
@@ -1404,10 +1450,7 @@ export const fabricaFaturamentoRouter = router({
       const db = await obterDbFabrica();
       const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitalIds);
       let whereSql = filtroEscopoLeituraSql("hospital_estabelecimento_id", "setor_atual", escopo);
-      if (input?.competenciaFaturamento && /^\d{4}-\d{2}$/.test(input.competenciaFaturamento)) {
-        const compFat = input.competenciaFaturamento;
-        whereSql = sql`${whereSql} AND (competencia_faturamento = ${compFat} OR (competencia_faturamento IS NULL AND DATE_FORMAT(data_recebimento_safatle, '%Y-%m') = ${compFat}))`;
-      }
+
       if (input?.convenioId) {
         whereSql = sql`${whereSql} AND convenio_id = ${input.convenioId}`;
       }
@@ -1418,6 +1461,8 @@ export const fabricaFaturamentoRouter = router({
         whereSql = sql`${whereSql} AND DATE(data_recebimento_safatle) <= ${input.dataFim}`;
       }
 
+      const idsCiclo = await idsCompetenciaAtiva(db, whereSql, hospitalIds, input?.competenciaFaturamento);
+      if (idsCiclo) whereSql = sql`${whereSql} AND ${idsCiclo.length ? inArray(fabricaContas.id, idsCiclo) : sql`FALSE`}`;
       const [rowsResult] = await db.execute(sql`
         SELECT
           setor_atual as setor,
@@ -1519,7 +1564,7 @@ export const fabricaFaturamentoRouter = router({
           responsavelAtualId: z.number().optional(),
           dataInicio: z.string().optional(),
           dataFim: z.string().optional(),
-          competenciaFaturamento: z.string().optional(),
+          competenciaFaturamento: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
           search: z.string().optional(),
           tipoAtendimento: z.enum(fabricaTipoAtendimentoEnum).optional(),
           excluirTipoAtendimento: z.enum(fabricaTipoAtendimentoEnum).optional(),
@@ -1531,8 +1576,8 @@ export const fabricaFaturamentoRouter = router({
           statusAuditoriaRegras: z.enum(["pendente", "conforme", "divergente", "revisado"]).optional(),
           apenasComDivergencia: z.boolean().optional(),
           incluirComparativoContratual: z.boolean().optional(),
-          page: z.number().default(1),
-          pageSize: z.number().default(30),
+          page: z.number().int().positive().default(1),
+          pageSize: z.number().int().positive().default(30),
         })
         .optional()
     )
@@ -1545,10 +1590,7 @@ export const fabricaFaturamentoRouter = router({
       const pageSize = Math.min(500, Math.max(1, input?.pageSize ?? 30));
       const offset = (page - 1) * pageSize;
       let whereSql = filtroEscopoLeituraSql("fc.hospital_estabelecimento_id", "fc.setor_atual", escopo);
-      if (input?.competenciaFaturamento && /^\d{4}-\d{2}$/.test(input.competenciaFaturamento)) {
-        const compFat = input.competenciaFaturamento;
-        whereSql = sql`${whereSql} AND (fc.competencia_faturamento = ${compFat} OR (fc.competencia_faturamento IS NULL AND DATE_FORMAT(fc.data_recebimento_safatle, '%Y-%m') = ${compFat}))`;
-      }
+
       if (input?.statusSetor) {
         whereSql = sql`${whereSql} AND fc.status_setor = ${input.statusSetor}`;
       }
@@ -1613,8 +1655,7 @@ export const fabricaFaturamentoRouter = router({
         whereSql = sql`${whereSql} AND (fc.status_auditoria_regras = 'divergente' OR fc.status_setor = 'devolvido_erro' OR fc.total_divergencias_regras > 0)`;
       }
 
-      const [rowsResult, countResult] = await Promise.all([
-        db.execute(sql`
+      const rowsResult = await db.execute(sql`
           SELECT
             fc.*,
             e.nome as hospitalNome,
@@ -1630,15 +1671,7 @@ export const fabricaFaturamentoRouter = router({
             CASE WHEN fc.status_setor = 'devolvido_erro' THEN 0 ELSE 1 END ASC,
             fc.data_recebimento_safatle DESC,
             fc.id DESC
-          LIMIT ${pageSize} OFFSET ${offset}
-        `),
-        db.execute(sql`
-          SELECT COUNT(*) as total
-          FROM fabrica_contas fc
-          WHERE ${whereSql}
-        `),
-      ]);
-
+        `);
       const ctxCicloListagem = await carregarContextoCicloConvenios(db, hospitalIds);
       const agoraListagem = new Date();
       const camposCicloListagem = (r: any) => {
@@ -1655,8 +1688,8 @@ export const fabricaFaturamentoRouter = router({
           agoraListagem
         ).avaliacao;
         return {
-          competenciaOrigem: r.competencia_origem || ciclo.competenciaOrigem,
-          dataCorteOrigem: r.data_corte_origem || ciclo.dataCorteOrigem,
+          competenciaOrigem: ciclo.competenciaOrigem,
+          dataCorteOrigem: ciclo.dataCorteOrigem,
           competenciaFaturamento: ciclo.competenciaFaturamento,
           janelaFechamento: ciclo.janelaFechamento,
           dataCorteConvenio: ciclo.dataCorteConvenio,
@@ -1672,7 +1705,7 @@ export const fabricaFaturamentoRouter = router({
           resumoRegraFechamento: ciclo.resumoRegraCurto,
         };
       };
-      const contas = ((rowsResult as any)[0] || []).map((r: any) => ({
+      const contasAvaliadas = ((rowsResult as any)[0] || []).map((r: any) => ({
         id: Number(r.id),
         hospitalEstabelecimentoId: Number(r.hospital_estabelecimento_id),
         hospitalNome: r.hospitalNome || `Hospital #${r.hospital_estabelecimento_id}`,
@@ -1727,7 +1760,11 @@ export const fabricaFaturamentoRouter = router({
         ...camposCicloListagem(r),
       }));
 
-      const total = Number(((countResult as any)[0] || [])[0]?.total || 0);
+      // Competência ativa é uma projeção, não o snapshot persistido nem mês de recebimento.
+      // Filtrar, totalizar e paginar a mesma população avaliada com um único relógio.
+      const filtradas = contasAvaliadas.filter((c: any) => !input?.competenciaFaturamento || c.competenciaFaturamento === input.competenciaFaturamento);
+      const total = filtradas.length;
+      const contas = filtradas.slice(offset, offset + pageSize);
 
       return {
         contas: input?.incluirComparativoContratual && input.tipoAtendimento === "ambulatorio_sadt"
@@ -2868,6 +2905,10 @@ export const fabricaFaturamentoRouter = router({
       >();
 
       const resumoFechamentoCiclo = {
+        // Mesmo contrato de competência ativa da listagem/KPIs. A coorte de
+        // origem abaixo é apuração de responsabilidade, não filtro da esteira.
+        competenciaAtivaQtd: 0,
+        competenciaAtivaValor: 0,
         totalJanelaQtd: 0,
         totalJanelaValor: 0,
         entreguesNaJanelaQtd: 0,
@@ -2898,6 +2939,10 @@ export const fabricaFaturamentoRouter = router({
           agoraRel
         ).avaliacao;
 
+        if (aval.competenciaFaturamento === comp) {
+          resumoFechamentoCiclo.competenciaAtivaQtd++;
+          resumoFechamentoCiclo.competenciaAtivaValor += valor;
+        }
         const pertenceOrigemComp = aval.competenciaOrigem === comp;
         const rolouParaEstaComp =
           aval.competenciaOrigem !== comp && aval.competenciaFaturamento === comp;
@@ -4755,7 +4800,7 @@ export const fabricaFaturamentoRouter = router({
         .object({
           hospitalEstabelecimentoId: z.number().optional(),
           convenioId: z.number().optional(),
-          competenciaFaturamento: z.string().optional(),
+          competenciaFaturamento: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
         })
         .optional()
     )
@@ -4780,11 +4825,10 @@ export const fabricaFaturamentoRouter = router({
       if (input?.convenioId) {
         whereSql = sql`${whereSql} AND fc.convenio_id = ${input.convenioId}`;
       }
-      if (input?.competenciaFaturamento && /^\d{4}-\d{2}$/.test(input.competenciaFaturamento)) {
-        const compFat = input.competenciaFaturamento;
-        whereSql = sql`${whereSql} AND (fc.competencia_faturamento = ${compFat} OR (fc.competencia_faturamento IS NULL AND DATE_FORMAT(fc.data_recebimento_safatle, '%Y-%m') = ${compFat}))`;
-      }
 
+
+      const idsCiclo = await idsCompetenciaAtiva(db, whereSql, hospitalIds, input?.competenciaFaturamento);
+      if (idsCiclo) whereSql = sql`${whereSql} AND ${idsCiclo.length ? sql`fc.id IN (${sql.join(idsCiclo.map(id => sql`${id}`), sql`, `)})` : sql`FALSE`}`;
       const [rowsResult] = await db.execute(sql`
         SELECT
           fc.id,
@@ -5790,17 +5834,11 @@ export const fabricaFaturamentoRouter = router({
       await carregarIntegridadeSadt(db, input, { exigirElegivel: true });
       const now = new Date(); const nowStr = toMysqlDateTime(now);
       const usuarioNome = ctx.user.name || `Usuário #${usuario.id}`;
-      let ctxCicloEnvio: ContextoCicloConvenios | null = null;
-      try {
-        ctxCicloEnvio = await carregarContextoCicloConvenios(db, [input.hospitalEstabelecimentoId]);
-      } catch {
-        ctxCicloEnvio = null;
-      }
+      const ctxCicloEnvio = await carregarContextoCicloConvenios(db, [input.hospitalEstabelecimentoId]);
       let valorTotalEnviado = 0;
       for (const conta of lote.contas) {
         const valor = Number(conta.valorFaturadoFinal || conta.valorFaturadoInicial || 0); valorTotalEnviado += valor;
-        const camposCiclo = ctxCicloEnvio
-          ? avaliarCicloDaContaComContexto(
+        const camposCiclo = avaliarCicloDaContaComContexto(
               {
                 convenioId: conta.convenioId,
                 dataEntrada: conta.dataEntrada,
@@ -5811,8 +5849,7 @@ export const fabricaFaturamentoRouter = router({
               },
               ctxCicloEnvio,
               now
-            ).camposPersistencia
-          : {};
+            ).camposPersistencia;
         await atualizarContaSadtCas(db, conta, { setorAtual: "enviado_convenio", statusSetor: "concluido", entradaSetorAtualEm: now, limpezaPorId: usuario.id, limpezaPorNome: usuarioNome, protocoloEnvioConvenio: protocolo, metodoEnvioConvenio: "manual", dataEnvioConvenio: nowStr, ...camposCiclo });
         affectedSadt(await db.insert(fabricaHistoricoFluxo).values({ fabricaContaId: conta.id, hospitalEstabelecimentoId: input.hospitalEstabelecimentoId, setorOrigem: "limpeza_prontuario", setorDestino: "enviado_convenio", acao: "enviado_convenio", usuarioId: usuario.id, usuarioNome, dataEntradaSetor: nowStr, dataSaidaSetor: nowStr, duracaoSegundos: 0, valorMovimentado: valor.toFixed(2), observacao: `Confirmação declarada pelo operador após envio manual assistido; arquivo #${lote.arquivo.id}, revisão ${lote.revisao}, protocolo externo informado: ${protocolo}. Este endpoint não transmitiu XML.` }));
       }

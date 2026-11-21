@@ -1,3 +1,4 @@
+import { validarItensCalendarioFechamento } from "../shared/fabricaCicloFechamento";
 import { finalizarCsvBradescoInvalido } from "./bradescoCsvFinalizacao";
 import { delegarPlanilhaRetorno } from "./retornoUploadDispatch";
 import { assertInternalProcessingReady, dispatchInternalFileProcessing } from "./internalFileDispatch";
@@ -297,6 +298,19 @@ async function obterArquivoAutorizado(
   return arquivo;
 }
 
+async function autorizarDonoConvenio(ctx: { user: { id: number; role: string } }, atual: any, acao: "visualizar" | "gerenciar") {
+  if (!atual) throw new TRPCError({ code: "NOT_FOUND", message: "Convênio não encontrado." });
+  const dono = atual.estabelecimentoId;
+  if (dono == null) {
+    if (ctx.user.role !== "admin") throw new TRPCError({ code: "FORBIDDEN", message: "Convênio global legado requer administrador." });
+    return;
+  }
+  if (!Number.isSafeInteger(dono) || dono <= 0 || dono === SAFATLE_ESTABELECIMENTO_ID
+    || (ctx.user.role !== "admin" && !await db.verificarPermissaoEstabelecimento(ctx.user.id, dono, acao))) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Sem permissão sobre o hospital proprietário do convênio." });
+  }
+}
+
 async function validarConvenioExclusivoHospital(params: {
   ctx: { user: { id: number; role: string } };
   estabelecimentoId: number | null | undefined;
@@ -311,10 +325,12 @@ async function validarConvenioExclusivoHospital(params: {
         "Convênios são exclusivos de cada hospital de origem (não vincule à central SAFATLE).",
     });
   }
-  if (params.estabelecimentoId == null) return;
+  if (params.estabelecimentoId == null) {
+    if (params.ctx.user.role !== "admin") throw new TRPCError({ code: "FORBIDDEN", message: "Convênio global legado requer administrador." });
+    return;
+  }
   if (
-    params.ctx.user.role !== "admin" &&
-    typeof (db as any).verificarPermissaoEstabelecimento === "function"
+    params.ctx.user.role !== "admin"
   ) {
     const permitido = await (db as any).verificarPermissaoEstabelecimento(
       params.ctx.user.id,
@@ -598,14 +614,13 @@ export const appRouter = router({
       )
       .mutation(async ({ ctx, input }) => {
         const { id, ...data } = input;
-        const atual =
-          typeof db.getConvenioById === "function"
-            ? await db.getConvenioById(id)
-            : null;
-        const estabAlvo =
-          data.estabelecimentoId !== undefined
-            ? data.estabelecimentoId
-            : (atual?.estabelecimentoId ?? null);
+        const atual = await db.getConvenioById(id);
+        await autorizarDonoConvenio(ctx, atual, "gerenciar");
+        // Este CRUD não é uma operação privilegiada de transferência/reconciliação.
+        if (data.estabelecimentoId !== undefined && data.estabelecimentoId !== atual!.estabelecimentoId) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Transferência de convênio exige operação privilegiada específica." });
+        }
+        const estabAlvo = atual!.estabelecimentoId;
         await validarConvenioExclusivoHospital({
           ctx,
           estabelecimentoId: estabAlvo,
@@ -613,7 +628,7 @@ export const appRouter = router({
           registroAns: data.registroAns ?? atual?.registroAns ?? null,
           ignorarConvenioId: id,
         });
-        await db.updateConvenio(id, data);
+        await db.updateConvenio(id, data, atual!.estabelecimentoId);
         return { success: true };
       }),
 
@@ -687,11 +702,8 @@ export const appRouter = router({
         if (!atual) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Convênio não encontrado." });
         }
-        if (atual.estabelecimentoId && ctx.user.role !== "admin" && typeof (db as any).verificarPermissaoEstabelecimento === "function") {
-          const permitido = await (db as any).verificarPermissaoEstabelecimento(ctx.user.id, atual.estabelecimentoId, "visualizar");
-          if (!permitido) throw new TRPCError({ code: "FORBIDDEN", message: "Sem permissão para visualizar este convênio." });
-        }
-        return db.listarCalendarioFechamentoConvenio(input.convenioId, input.ano);
+        await autorizarDonoConvenio(ctx, atual, "visualizar");
+        return db.listarCalendarioFechamentoConvenio(input.convenioId, input.ano, atual.estabelecimentoId);
       }),
 
     salvarCalendarioFechamento: protectedProcedure
@@ -721,6 +733,7 @@ export const appRouter = router({
         if (!atual) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Convênio não encontrado." });
         }
+        await autorizarDonoConvenio(ctx, atual, "gerenciar");
         if (atual.estabelecimentoId) {
           await validarConvenioExclusivoHospital({
             ctx,
@@ -732,6 +745,8 @@ export const appRouter = router({
         } else if (ctx.user.role !== "admin") {
           throw new TRPCError({ code: "FORBIDDEN", message: "Somente administradores podem alterar calendário de convênio global." });
         }
+        try { validarItensCalendarioFechamento(input.itens, atual.periodicidadeFechamento || "mensal"); }
+        catch (error) { throw new TRPCError({ code: "BAD_REQUEST", message: (error as Error).message }); }
         return db.salvarCalendarioFechamentoConvenio({
           convenioId: input.convenioId,
           estabelecimentoId: atual.estabelecimentoId ?? null,
@@ -752,6 +767,7 @@ export const appRouter = router({
         if (!atual) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Convênio não encontrado." });
         }
+        await autorizarDonoConvenio(ctx, atual, "gerenciar");
         if (atual.estabelecimentoId) {
           await validarConvenioExclusivoHospital({
             ctx,
@@ -763,7 +779,7 @@ export const appRouter = router({
         } else if (ctx.user.role !== "admin") {
           throw new TRPCError({ code: "FORBIDDEN", message: "Somente administradores podem excluir item de convênio global." });
         }
-        return db.excluirItemCalendarioFechamento(input.id, input.convenioId);
+        return db.excluirItemCalendarioFechamento(input.id, input.convenioId, atual.estabelecimentoId);
       }),
   }),
 

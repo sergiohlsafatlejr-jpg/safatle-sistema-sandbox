@@ -199,3 +199,19 @@ describe("fabricaCicloFechamento — Janelas por Convênio e Responsabilidade Ho
     expect(alerta.possuiRepresamentoJanela).toBe(true);
   });
 });
+
+
+describe("regressões civis e janelas efetivas fail-closed PR209", () => {
+  it("override civil impossível não degrada para regra fixa", () => {
+    expect(() => resolverJanelasDaCompetencia(2026, 2, { modoFechamento: "regra_fixa", diaFechamento1: 20 },
+      [{ competencia: "2026-02", dataFechamento: "2026-02-29" }])).toThrow("Calendário inválido");
+  });
+  it("bissexto válido e corte fora da competência preservam exceção contratual", () => {
+    expect(resolverJanelasDaCompetencia(2028, 2, { modoFechamento: "calendario_mensal" },
+      [{ competencia: "2028-02", dataFechamento: "2028-03-01" }])[0].dataCorte).toBe("2028-03-01");
+  });
+  it("override parcial não pode duplicar a janela fallback efetiva", () => {
+    expect(() => resolverJanelasDaCompetencia(2026, 2, { periodicidadeFechamento: "quinzenal", diaFechamento1: 15, diaFechamento2: 28 },
+      [{ competencia: "2026-02", janela: 1, dataFechamento: "2026-02-28" }])).toThrow("janelas efetivas");
+  });
+});

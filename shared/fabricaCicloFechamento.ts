@@ -36,6 +36,42 @@ export interface ItemCalendarioFechamentoInput {
   observacao?: string | null;
 }
 
+/** Calendário civil: cortes podem atravessar a competência (exceções contratuais),
+ * mas cada competência/janela é única, início <= corte e janela 1 < janela 2.
+ * A ausência de override permite a regra fixa; um override inválido nunca vira fallback.
+ */
+export function validarItensCalendarioFechamento(
+  itens: readonly ItemCalendarioFechamentoInput[],
+  periodicidade?: string | null
+): void {
+  const vistos = new Map<string, ItemCalendarioFechamentoInput>();
+  const civil = (data: string) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(data);
+    return !!m && Number(m[1]) >= 2020 && Number(m[1]) <= 2100
+      && Number(m[2]) >= 1 && Number(m[2]) <= 12
+      && Number(m[3]) >= 1 && Number(m[3]) <= ultimoDiaDoMesCivil(Number(m[1]), Number(m[2]));
+  };
+  for (const item of itens) {
+    const janela = item.janela ?? 1;
+    if (!/^(20[2-9]\d|2100)-(0[1-9]|1[0-2])$/.test(item.competencia)
+      || ![1, 2].includes(janela) || (periodicidade === "mensal" && janela !== 1)
+      || !civil(item.dataFechamento)
+      || (item.dataInicioPeriodo != null && (!civil(item.dataInicioPeriodo) || item.dataInicioPeriodo > item.dataFechamento))) {
+      throw new Error("Calendário inválido: confira as datas civis, o período e a periodicidade.");
+    }
+    const chave = `${item.competencia}:${janela}`;
+    if (vistos.has(chave)) throw new Error("Calendário inválido: competência/janela duplicada.");
+    vistos.set(chave, item);
+  }
+  for (const item of itens) {
+    const segunda = vistos.get(`${item.competencia}:2`);
+    const primeira = vistos.get(`${item.competencia}:1`);
+    if (primeira && segunda && primeira.dataFechamento >= segunda.dataFechamento) {
+      throw new Error("Calendário inválido: o corte da janela 1 deve preceder o da janela 2.");
+    }
+  }
+}
+
 export interface JanelaFechamentoResolvida {
   competencia: string; // YYYY-MM
   janela: number; // 1 ou 2
@@ -179,6 +215,7 @@ export function resolverJanelasDaCompetencia(
   regra?: RegraFechamentoConvenioInput | null,
   calendario?: readonly ItemCalendarioFechamentoInput[] | null
 ): JanelaFechamentoResolvida[] {
+  validarItensCalendarioFechamento(calendario || [], regra?.periodicidadeFechamento);
   const comp = `${ano}-${pad2(mes)}`;
   const periodicidade: PeriodicidadeFechamentoConvenio =
     regra?.periodicidadeFechamento === "quinzenal" ? "quinzenal" : "mensal";
@@ -259,6 +296,9 @@ export function resolverJanelasDaCompetencia(
       ? [resolverUmaJanela(1), resolverUmaJanela(2)]
       : [resolverUmaJanela(1)];
 
+  if (janelas.length === 2 && janelas[0].dataCorte >= janelas[1].dataCorte) {
+    throw new Error("Calendário inválido: janelas efetivas devem ter cortes distintos e ordenados.");
+  }
   return janelas.sort((a, b) => a.dataCorte.localeCompare(b.dataCorte));
 }
 

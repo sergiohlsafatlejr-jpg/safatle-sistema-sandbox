@@ -4023,12 +4023,15 @@ export default function FabricaFaturamento() {
                       <p className="text-muted-foreground">
                         Enquanto a aba <strong>Produção &amp; Metas</strong> mede o mês civil fechado (01 a 30/31) para produtividade interna, esta visão avalia cada conta contra a <strong>data real de corte do seu convênio</strong> (fixa ou calendário variável do mês), separando contas entregues no prazo, perdas de janela causadas por atraso de entrega do <strong>Hospital</strong> (entregue pós-corte ou com menos de 60h) e perdas de janela por atraso interno na <strong>Esteira Safatle</strong>.
                       </p>
+                      <p className="text-muted-foreground">
+                        <strong>Competência ativa ({competenciaRelatorio}): {relatoriosData?.resumoFechamentoCiclo?.competenciaAtivaQtd || 0} contas</strong> — mesma janela calculada dos filtros, totais e páginas da esteira, inclusive contas legadas e rolagem temporal. Os indicadores de origem abaixo preservam a apuração de responsabilidade e não são o total do filtro ativo.
+                      </p>
                     </div>
 
                     <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
                       <div className="rounded-xl border p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
                         <span className="text-[11px] text-muted-foreground block">
-                          Demanda da Janela ({competenciaRelatorio})
+                          Demanda de Origem ({competenciaRelatorio})
                         </span>
                         <div className="text-xl font-bold mt-1">
                           {relatoriosData?.resumoFechamentoCiclo?.totalJanelaQtd || 0} contas
@@ -4102,7 +4105,7 @@ export default function FabricaFaturamento() {
                         <TableRow>
                           <TableHead>Hospital &amp; Convênio</TableHead>
                           <TableHead>Regra / Data(s) Corte</TableHead>
-                          <TableHead className="text-center">Total Janela</TableHead>
+                          <TableHead className="text-center">Total de Origem</TableHead>
                           <TableHead className="text-center">Entregues no Corte</TableHead>
                           <TableHead className="text-center">Em Aberto</TableHead>
                           <TableHead className="text-center">

@@ -1,10 +1,11 @@
 // Tela de Convênios - CRUD completo com associação de prestadores e Ciclo de Fechamento por Convênio
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
 import { SAFATLE_ESTABELECIMENTO_ID } from "@shared/const";
 import {
   descreverRegraFechamentoConvenio,
+  validarItensCalendarioFechamento,
   ultimoDiaDoMesCivil,
   type ModoFechamentoConvenio,
   type PeriodicidadeFechamentoConvenio,
@@ -89,6 +90,12 @@ type LinhaCalendarioEdit = {
 };
 
 export default function Convenios() {
+  const { estabelecimentoAtual } = useEstabelecimento();
+  // Desmontagem por identidade: callbacks e respostas do hospital anterior não editam o novo.
+  return <ConveniosPorHospital key={estabelecimentoAtual?.id ?? "central"} />;
+}
+
+function ConveniosPorHospital() {
   const [busca, setBusca] = useState("");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editando, setEditando] = useState<any>(null);
@@ -122,6 +129,23 @@ export default function Convenios() {
   const [anoCalendario, setAnoCalendario] = useState<number>(new Date().getFullYear());
   const [diaBasePreenchimento, setDiaBasePreenchimento] = useState<string>("20");
   const [linhasCalendario, setLinhasCalendario] = useState<LinhaCalendarioEdit[]>([]);
+  const [exclusoesCalendario, setExclusoesCalendario] = useState<number[]>([]);
+  const [calendarioInicializado, setCalendarioInicializado] = useState(false);
+  const [calendarioOcupado, setCalendarioOcupado] = useState(false);
+  const calendarioEditado = useRef(false);
+  const sessaoCalendario = useRef(0);
+  const montado = useRef(true);
+  const sessaoCadastro = useRef(0);
+  useEffect(() => { montado.current = true; return () => { montado.current = false; sessaoCalendario.current++; }; }, []);
+  const encerrarCalendario = () => {
+    sessaoCalendario.current++;
+    setCalendarioDialogOpen(false);
+    setConvenioAlvoCalendario(null);
+    setLinhasCalendario([]);
+    setExclusoesCalendario([]);
+    setCalendarioInicializado(false);
+    calendarioEditado.current = false;
+  };
 
   const utils = trpc.useUtils();
   const { estabelecimentoAtual } = useEstabelecimento();
@@ -144,7 +168,7 @@ export default function Convenios() {
     estabelecimentoId: hospitalContextoId,
   });
 
-  const { data: calendarioCarregado, refetch: refetchCalendario } =
+  const { data: calendarioCarregado, isLoading: calendarioCarregando, isFetching: calendarioBuscando, isError: calendarioErro } =
     trpc.convenios.listarCalendarioFechamento.useQuery(
       {
         convenioId: convenioAlvoCalendario?.id || 0,
@@ -156,8 +180,9 @@ export default function Convenios() {
     );
 
   useEffect(() => {
-    if (!calendarioDialogOpen || !convenioAlvoCalendario) return;
-    const itens = calendarioCarregado || [];
+    if (!calendarioDialogOpen || !convenioAlvoCalendario || calendarioCarregando || calendarioErro
+      || calendarioBuscando || calendarioCarregado === undefined || calendarioEditado.current) return;
+    const itens = calendarioCarregado;
     const novasLinhas: LinhaCalendarioEdit[] = MESES_NOMES.map((mesLabel, idx) => {
       const mesNum = String(idx + 1).padStart(2, "0");
       const comp = `${anoCalendario}-${mesNum}`;
@@ -178,49 +203,32 @@ export default function Convenios() {
       };
     });
     setLinhasCalendario(novasLinhas);
-  }, [calendarioDialogOpen, convenioAlvoCalendario, anoCalendario, calendarioCarregado]);
+    setCalendarioInicializado(true);
+  }, [calendarioDialogOpen, convenioAlvoCalendario, anoCalendario, calendarioCarregado, calendarioCarregando, calendarioBuscando, calendarioErro]);
 
-  const createMutation = trpc.convenios.create.useMutation({
-    onSuccess: () => {
-      toast.success("Convênio criado com sucesso!");
-      utils.convenios.list.invalidate();
-      utils.fabricaFaturamento.dadosAuxiliares.invalidate();
-      fecharDialog();
-    },
-    onError: (err: any) => toast.error(err.message),
+  const invalidarCiclo = async () => {
+    // Prefixos completos incluem hospital, convênio, competência, usuário e demais filtros.
+    // Não refetch do observador atual: a mutação pode ter terminado em outra identidade.
+    await Promise.all([
+      utils.convenios.list.invalidate(),
+      utils.convenios.listarCalendarioFechamento.invalidate(),
+      utils.fabricaFaturamento.dadosAuxiliares.invalidate(),
+      utils.fabricaFaturamento.listarContas.invalidate(),
+      utils.fabricaFaturamento.resumoSetores.invalidate(),
+      utils.fabricaFaturamento.relatoriosGerenciais.invalidate(),
+      utils.fabricaFaturamento.resumoLotesSadtLimpeza.invalidate(),
+    ]);
+  };
+
+  const createMutation = trpc.convenios.create.useMutation({ onSuccess: () => { void invalidarCiclo().catch(() => { if (montado.current) toast.error("Regra salva, mas falhou a atualização das consultas. Recarregue a tela."); }); } });
+  const updateMutation = trpc.convenios.update.useMutation({ onSuccess: () => { void invalidarCiclo().catch(() => { if (montado.current) toast.error("Regra salva, mas falhou a atualização das consultas. Recarregue a tela."); }); } });
+
+  const salvarCalendarioMutation = trpc.convenios.salvarCalendarioFechamento.useMutation({
+    onSuccess: () => { void invalidarCiclo().catch(() => { if (montado.current) toast.error("Regra salva, mas falhou a atualização das consultas. Recarregue a tela."); }); },
   });
-
-  const updateMutation = trpc.convenios.update.useMutation({
-    onSuccess: () => {
-      toast.success("Convênio atualizado com sucesso!");
-      utils.convenios.list.invalidate();
-      utils.fabricaFaturamento.dadosAuxiliares.invalidate();
-      fecharDialog();
-    },
-    onError: (err: any) => toast.error(err.message),
+  const excluirItemCalendarioMutation = trpc.convenios.excluirItemCalendarioFechamento.useMutation({
+    onSuccess: () => { void invalidarCiclo().catch(() => { if (montado.current) toast.error("Regra salva, mas falhou a atualização das consultas. Recarregue a tela."); }); },
   });
-
-  const salvarCalendarioMutation =
-    trpc.convenios.salvarCalendarioFechamento.useMutation({
-      onSuccess: () => {
-        toast.success("Calendário mensal de fechamento salvo com sucesso!");
-        refetchCalendario();
-        utils.convenios.list.invalidate();
-        utils.fabricaFaturamento.dadosAuxiliares.invalidate();
-        setCalendarioDialogOpen(false);
-      },
-      onError: (err: any) => toast.error(err.message),
-    });
-
-  const excluirItemCalendarioMutation =
-    trpc.convenios.excluirItemCalendarioFechamento.useMutation({
-      onSuccess: () => {
-        toast.success("Data removida do calendário.");
-        refetchCalendario();
-        utils.fabricaFaturamento.dadosAuxiliares.invalidate();
-      },
-      onError: (err: any) => toast.error(err.message),
-    });
 
   const upsertPrestadorMutation = trpc.convenios.upsertPrestador.useMutation({
     onSuccess: () => {
@@ -248,6 +256,7 @@ export default function Convenios() {
   });
 
   const fecharDialog = () => {
+    sessaoCadastro.current++;
     setDialogOpen(false);
     setEditando(null);
     setNome("");
@@ -272,6 +281,7 @@ export default function Convenios() {
   };
 
   const abrirEditar = (conv: any) => {
+    sessaoCadastro.current++;
     setEditando(conv);
     setNome(conv.nome);
     setCodigo(conv.codigo || "");
@@ -293,14 +303,13 @@ export default function Convenios() {
       conv.estabelecimentoId &&
         Number(conv.estabelecimentoId) !== SAFATLE_ESTABELECIMENTO_ID
         ? String(conv.estabelecimentoId)
-        : hospitalContextoId
-          ? String(hospitalContextoId)
-          : ""
+        : ""
     );
     setDialogOpen(true);
   };
 
   const abrirNovo = () => {
+    sessaoCadastro.current++;
     setEditando(null);
     setNome("");
     setCodigo("");
@@ -323,12 +332,20 @@ export default function Convenios() {
   };
 
   const abrirCalendario = (conv: any) => {
+    sessaoCalendario.current++;
+    calendarioEditado.current = false;
+    setCalendarioInicializado(false);
+    setCalendarioOcupado(false);
+    setLinhasCalendario([]);
+    setExclusoesCalendario([]);
     setConvenioAlvoCalendario(conv);
     setDiaBasePreenchimento(conv.diaFechamento1 ? String(conv.diaFechamento1) : "20");
     setCalendarioDialogOpen(true);
   };
 
   const preencherMesesVaziosCalendario = () => {
+    if (!calendarioInicializado || calendarioOcupado) return;
+    calendarioEditado.current = true;
     const diaNum = Math.min(31, Math.max(1, parseInt(diaBasePreenchimento) || 20));
     const isQuinz = convenioAlvoCalendario?.periodicidadeFechamento === "quinzenal";
     const diaNum2 = convenioAlvoCalendario?.diaFechamento2
@@ -351,8 +368,10 @@ export default function Convenios() {
     );
   };
 
-  const handleSalvarCalendario = () => {
-    if (!convenioAlvoCalendario) return;
+  const handleSalvarCalendario = async () => {
+    if (!convenioAlvoCalendario || !calendarioInicializado || calendarioErro || calendarioOcupado) return;
+    const sessao = sessaoCalendario.current;
+    const alvoId = convenioAlvoCalendario.id;
     const isQuinz = convenioAlvoCalendario.periodicidadeFechamento === "quinzenal";
     const itensPayload: Array<{
       competencia: string;
@@ -380,15 +399,35 @@ export default function Convenios() {
       }
     }
 
-    if (itensPayload.length === 0) {
+    if (itensPayload.length === 0 && exclusoesCalendario.length === 0) {
       toast.error("Preencha ao menos uma data de fechamento para salvar o calendário.");
       return;
     }
 
-    salvarCalendarioMutation.mutate({
-      convenioId: convenioAlvoCalendario.id,
-      itens: itensPayload,
-    });
+    try { validarItensCalendarioFechamento(itensPayload, isQuinz ? "quinzenal" : "mensal"); }
+    catch (error) { toast.error((error as Error).message); return; }
+    setCalendarioOcupado(true);
+    let removidas = 0;
+    try {
+      // Limpar mês é edição local até Salvar. Falha parcial nunca é chamada de restauração.
+      for (const id of exclusoesCalendario) {
+        await excluirItemCalendarioMutation.mutateAsync({ id, convenioId: alvoId });
+        removidas++;
+        if (!montado.current || sessao !== sessaoCalendario.current) return;
+        setExclusoesCalendario(prev => prev.filter(item => item !== id));
+      }
+      if (!montado.current || sessao !== sessaoCalendario.current) return;
+      if (itensPayload.length) await salvarCalendarioMutation.mutateAsync({ convenioId: alvoId, itens: itensPayload });
+      if (!montado.current || sessao !== sessaoCalendario.current) return;
+      toast.success("Calendário mensal de fechamento salvo com sucesso!");
+      encerrarCalendario();
+    } catch (error) {
+      if (montado.current && sessao === sessaoCalendario.current) {
+        toast.error(`${removidas ? `${removidas} remoção(ões) já concluída(s). ` : ""}Falha ao salvar: ${(error as Error).message}. Fechar não restaura alterações já concluídas.`);
+      }
+    } finally {
+      if (montado.current && sessao === sessaoCalendario.current) setCalendarioOcupado(false);
+    }
   };
 
   const abrirVincularPrestador = (convenioId: number) => {
@@ -405,11 +444,11 @@ export default function Convenios() {
       return;
     }
     const estabNum = Number(estabelecimentoIdForm);
-    if (
+    if (!editando && (
       !Number.isSafeInteger(estabNum) ||
       estabNum <= 0 ||
       estabNum === SAFATLE_ESTABELECIMENTO_ID
-    ) {
+    )) {
       toast.error(
         "Selecione o hospital de origem do convênio (convênios são exclusivos por hospital)."
       );
@@ -436,16 +475,21 @@ export default function Convenios() {
       diaFechamento2: d2,
       slaMinimoHospitalHoras: Math.max(0, slaMinimoHospitalHoras || 0),
       prazoVencimentoGuiaDias: Math.max(1, prazoVencimentoGuiaDias || 25),
-      estabelecimentoId: estabNum,
+      estabelecimentoId: editando ? editando.estabelecimentoId : estabNum,
     };
 
+    const sessao = sessaoCadastro.current;
+    const callbacks = {
+      onSuccess: () => { if (montado.current && sessao === sessaoCadastro.current) { toast.success("Convênio salvo com sucesso!"); fecharDialog(); } },
+      onError: (error: any) => { if (montado.current && sessao === sessaoCadastro.current) toast.error(error.message); },
+    };
     if (editando) {
       updateMutation.mutate({
         id: editando.id,
         ...payloadComum,
-      });
+      }, callbacks);
     } else {
-      createMutation.mutate(payloadComum);
+      createMutation.mutate(payloadComum, callbacks);
     }
   };
 
@@ -648,7 +692,7 @@ export default function Convenios() {
         </Card>
 
         {/* Dialog de Criar/Editar Convênio */}
-        <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <Dialog open={dialogOpen} onOpenChange={(open) => { if (!open) fecharDialog(); }}>
           <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>
@@ -664,7 +708,7 @@ export default function Convenios() {
                 <Select
                   value={estabelecimentoIdForm}
                   onValueChange={setEstabelecimentoIdForm}
-                  disabled={!isVisaoCentral && Boolean(hospitalContextoId) && !editando}
+                  disabled={Boolean(editando) || (!isVisaoCentral && Boolean(hospitalContextoId))}
                 >
                   <SelectTrigger>
                     <SelectValue placeholder="Selecione o hospital dono deste convênio..." />
@@ -883,7 +927,7 @@ export default function Convenios() {
         </Dialog>
 
         {/* Dialog de Calendário Mensal Variável (Mês a Mês) */}
-        <Dialog open={calendarioDialogOpen} onOpenChange={setCalendarioDialogOpen}>
+        <Dialog open={calendarioDialogOpen} onOpenChange={(open) => { if (!open) encerrarCalendario(); }}>
           <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
@@ -901,7 +945,15 @@ export default function Convenios() {
                   <Label className="text-xs">Ano do Calendário</Label>
                   <Select
                     value={String(anoCalendario)}
-                    onValueChange={(v) => setAnoCalendario(Number(v))}
+                    disabled={calendarioOcupado}
+                    onValueChange={(v) => {
+                      sessaoCalendario.current++;
+                      calendarioEditado.current = false;
+                      setCalendarioInicializado(false);
+                      setLinhasCalendario([]);
+                      setExclusoesCalendario([]);
+                      setAnoCalendario(Number(v));
+                    }}
                   >
                     <SelectTrigger className="w-32 h-8 bg-background">
                       <SelectValue />
@@ -933,6 +985,7 @@ export default function Convenios() {
                 type="button"
                 size="sm"
                 variant="outline"
+                disabled={!calendarioInicializado || calendarioErro || calendarioOcupado}
                 onClick={preencherMesesVaziosCalendario}
                 className="gap-1.5 border-indigo-300 text-indigo-700"
               >
@@ -941,6 +994,7 @@ export default function Convenios() {
               </Button>
             </div>
 
+            {!calendarioInicializado && <p role="status">{calendarioErro ? "Falha ao carregar calendário. Feche e tente novamente; edição bloqueada." : "Carregando calendário..."}</p>}
             <div className="border rounded-lg overflow-hidden">
               <Table>
                 <TableHeader>
@@ -968,15 +1022,17 @@ export default function Convenios() {
                       <TableCell>
                         <Input
                           type="date"
+                          disabled={calendarioOcupado}
+                          aria-label={`Corte janela 1 ${linha.competencia}`}
                           value={linha.janela1Data}
                           onChange={(e) =>
-                            setLinhasCalendario((prev) =>
+                            (calendarioEditado.current = true, setLinhasCalendario((prev) =>
                               prev.map((item, i) =>
                                 i === idx
                                   ? { ...item, janela1Data: e.target.value }
                                   : item
                               )
-                            )
+                            ))
                           }
                           className="h-8 text-xs"
                         />
@@ -986,15 +1042,17 @@ export default function Convenios() {
                         <TableCell>
                           <Input
                             type="date"
+                            disabled={calendarioOcupado}
+                            aria-label={`Corte janela 2 ${linha.competencia}`}
                             value={linha.janela2Data}
                             onChange={(e) =>
-                              setLinhasCalendario((prev) =>
+                              (calendarioEditado.current = true, setLinhasCalendario((prev) =>
                                 prev.map((item, i) =>
                                   i === idx
                                     ? { ...item, janela2Data: e.target.value }
                                     : item
                                 )
-                              )
+                              ))
                             }
                             className="h-8 text-xs"
                           />
@@ -1002,15 +1060,16 @@ export default function Convenios() {
                       )}
                       <TableCell>
                         <Input
+                          disabled={calendarioOcupado}
                           value={linha.observacao}
                           onChange={(e) =>
-                            setLinhasCalendario((prev) =>
+                            (calendarioEditado.current = true, setLinhasCalendario((prev) =>
                               prev.map((item, i) =>
                                 i === idx
                                   ? { ...item, observacao: e.target.value }
                                   : item
                               )
-                            )
+                            ))
                           }
                           placeholder="Ex: Antecipado feriado / recesso"
                           className="h-8 text-xs"
@@ -1024,31 +1083,12 @@ export default function Convenios() {
                             size="icon"
                             className="h-7 w-7 text-muted-foreground hover:text-red-600"
                             title="Limpar mês"
+                            disabled={calendarioOcupado}
                             onClick={() => {
-                              if (linha.janela1Id) {
-                                excluirItemCalendarioMutation.mutate({
-                                  id: linha.janela1Id,
-                                  convenioId: convenioAlvoCalendario.id,
-                                });
-                              }
-                              if (linha.janela2Id) {
-                                excluirItemCalendarioMutation.mutate({
-                                  id: linha.janela2Id,
-                                  convenioId: convenioAlvoCalendario.id,
-                                });
-                              }
-                              setLinhasCalendario((prev) =>
-                                prev.map((item, i) =>
-                                  i === idx
-                                    ? {
-                                        ...item,
-                                        janela1Data: "",
-                                        janela2Data: "",
-                                        observacao: "",
-                                      }
-                                    : item
-                                )
-                              );
+                              calendarioEditado.current = true;
+                              setExclusoesCalendario(prev => [...new Set([...prev, ...[linha.janela1Id, linha.janela2Id].filter((id): id is number => !!id)])]);
+                              setLinhasCalendario(prev => prev.map((item, i) => i === idx
+                                ? { ...item, janela1Data: "", janela2Data: "", observacao: "" } : item));
                             }}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -1064,16 +1104,16 @@ export default function Convenios() {
             <DialogFooter>
               <Button
                 variant="outline"
-                onClick={() => setCalendarioDialogOpen(false)}
+                onClick={encerrarCalendario}
               >
                 Cancelar
               </Button>
               <Button
                 onClick={handleSalvarCalendario}
-                disabled={salvarCalendarioMutation.isPending}
+                disabled={!calendarioInicializado || calendarioErro || calendarioOcupado}
                 className="bg-indigo-600 hover:bg-indigo-700 text-white"
               >
-                {salvarCalendarioMutation.isPending
+                {calendarioOcupado
                   ? "Salvando calendário..."
                   : `Salvar Calendário ${anoCalendario}`}
               </Button>
