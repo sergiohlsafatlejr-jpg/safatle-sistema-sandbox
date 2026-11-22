@@ -165,7 +165,9 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
       code: "INTERNAL_SERVER_ERROR",
       message: "Configuração da Fábrica de Faturamento ausente ou incompatível.",
     });
-    expect(db.execute).toHaveBeenCalledTimes(3);
+    // PR209 totaliza a população avaliada; não dispara mais COUNT paralelo.
+    // Perfil lido + primeira leitura de contas falha: nenhuma consulta posterior.
+    expect(db.execute).toHaveBeenCalledTimes(2);
 
     const routerSource = readFileSync(
       fileURLToPath(new URL("./routers/fabricaFaturamentoRouter.ts", import.meta.url)),

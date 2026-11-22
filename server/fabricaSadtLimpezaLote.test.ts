@@ -47,6 +47,7 @@ import { fabricaFaturamentoRouter } from "./routers/fabricaFaturamentoRouter";
 import {
   arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo,
   contasConvenioResumo, contasConvenioItens, convenioEstabelecimentoPrestador, filaEnvioXmlPortal,
+  convenios, convenioCalendarioFechamento,
 } from "../drizzle/schema";
 import { carregarIntegridadeSadt, gravarEvidenciaSadt, hashSadt, hashXmlSadt, revisaoContaSadt } from "./fabricaSadtIntegridade";
 
@@ -100,7 +101,7 @@ function xmlParseado(guias: { numeroGuia: string; valor?: number }[]) {
 const dialect = new MySqlDialect();
 const campos: Record<string, string> = {};
 for (const table of [arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo,
-  contasConvenioResumo, contasConvenioItens, convenioEstabelecimentoPrestador, filaEnvioXmlPortal]) {
+  contasConvenioResumo, contasConvenioItens, convenioEstabelecimentoPrestador, filaEnvioXmlPortal, convenios, convenioCalendarioFechamento]) {
   for (const [key, col] of Object.entries(table)) {
     if (col && typeof col === "object" && "name" in col) campos[String(col.name)] = key;
   }
@@ -136,6 +137,8 @@ function criarBancoMock(contasIniciais: any[], opcoes: { perfil?: any; resumoSql
   const commits = vi.fn(), rollbacks = vi.fn();
   const dml: { tabela: string; tipo: string; ids?: number[]; values: any }[] = [];
   const rows = (st: Estado, table: any) => st[getTableName(table)] ||= [];
+  // Contexto canônico obrigatório na confirmação manual PR209, não fallback vazio.
+  rows(estado, convenios).push({ id: 55, estabelecimentoId: 3, modoFechamento: "mes_civil", periodicidadeFechamento: "mensal" });
   rows(estado, fabricaContas).push(...structuredClone(contasIniciais));
   for (const id of new Set(contasIniciais.map(c => c.arquivoXmlFinalId).filter(Boolean))) {
     const contas = contasIniciais.filter(c => c.arquivoXmlFinalId === id);
@@ -168,6 +171,19 @@ function criarBancoMock(contasIniciais: any[], opcoes: { perfil?: any; resumoSql
     id: 70, estabelecimentoId: 3, convenioId: 55, codigoPrestador: "SYN-AUTHORIZED",
     tipoPrestador: "proprio", ativo: "sim",
   });
+  function selecionar(st: Estado, table: any, cond: any) {
+    if (table === convenios || table === convenioCalendarioFechamento) {
+      const q = dialect.sqlToQuery(cond);
+      expect(q.sql).toContain(" in (");
+      if (table === convenios) {
+        expect(q.sql).toContain(" or "); expect(q.sql).toContain("is null"); expect(q.params).toEqual([3]);
+        return rows(st, table).filter(r => r.estabelecimentoId == null || q.params.includes(r.estabelecimentoId));
+      }
+      expect(q.params).toEqual([55]);
+      if (q.sql.includes("EXISTS")) expect(q.sql).toContain("<=>");
+    }
+    return rows(st, table).filter(r => corresponde(r, cond));
+  }
   function connection(st: Estado): any {
     return {
       execute: vi.fn(async (query: any) => {
@@ -181,8 +197,8 @@ function criarBancoMock(contasIniciais: any[], opcoes: { perfil?: any; resumoSql
         const q: any = {
           where: (c: any) => { cond = c; return q; }, leftJoin: () => q,
           limit: (n: number) => { max = n; return q; }, for: (_: string) => q,
-          then: (resolve: any, reject: any) => Promise.resolve(structuredClone(rows(st, table)
-            .filter(r => corresponde(r, cond)).slice(0, max))).then(resolve, reject),
+          then: (resolve: any, reject: any) => Promise.resolve(structuredClone(
+            selecionar(st, table, cond).slice(0, max))).then(resolve, reject),
         };
         return q;
       } }),
