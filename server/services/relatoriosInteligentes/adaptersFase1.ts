@@ -1,3 +1,4 @@
+import { recorteConvenioDemonstrativo } from "./recorteConvenio";
 import type { RowDataPacket } from "mysql2/promise";
 import {
   CATALOGO_RELATORIOS_INTELIGENTES,
@@ -594,12 +595,13 @@ export async function coletarSnapshotGlosasBi(
          SUM(CAST(COALESCE(d.valor_glosa, 0) AS DECIMAL(14,2))) AS glosado
        FROM demonstrativo d
        WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
          AND COALESCE(d.data_referencia, d.data_pagamento) IS NOT NULL
        GROUP BY comp
        HAVING SUM(COALESCE(d.valor_pago, 0) + COALESCE(d.valor_glosa, 0)) > 0
        ORDER BY comp DESC
        LIMIT 24`,
-      [input.estabelecimentoId],
+      [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : [])],
     );
 
     if (mesesRows.length > 0) {
@@ -623,7 +625,7 @@ export async function coletarSnapshotGlosasBi(
         const params: Array<string | number> = [input.estabelecimentoId, comp];
         let convSql = "";
         if (input.convenioFiltro) {
-          convSql = " AND TRIM(COALESCE(c.nome, '')) = TRIM(?)";
+          convSql = recorteConvenioDemonstrativo(input.convenioFiltro);
           params.push(input.convenioFiltro);
         }
         const [rows] = await pool.query<RowDataPacket[]>(
@@ -668,12 +670,13 @@ export async function coletarSnapshotGlosasBi(
            FROM demonstrativo d
            LEFT JOIN convenios c ON c.id = d.convenio_id
            WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
              AND DATE_FORMAT(COALESCE(d.data_referencia, d.data_pagamento), '%Y/%m') = ?
            GROUP BY d.convenio_id, c.nome
            HAVING SUM(COALESCE(d.valor_glosa, 0)) > 0
            ORDER BY glosado DESC
            LIMIT 20`,
-          [input.estabelecimentoId, comp],
+          [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : []), comp],
         );
         return rows.map((r) => {
           const glosado = Number(r.glosado || 0);
@@ -713,17 +716,16 @@ export async function coletarSnapshotGlosasBi(
            LEFT JOIN motivos_unicos mu
              ON mu.rn = 1 AND TRIM(mu.codigo) = TRIM(COALESCE(d.codigo_glosa, ''))
            WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
              AND DATE_FORMAT(COALESCE(d.data_referencia, d.data_pagamento), '%Y/%m') = ?
              AND COALESCE(d.valor_glosa, 0) > 0
            GROUP BY codigo, motivo_nome
            ORDER BY glosado DESC
            LIMIT 15`,
-          [
+          [input.estabelecimentoId,
             input.estabelecimentoId,
-            input.estabelecimentoId,
-            input.estabelecimentoId,
-            comp,
-          ],
+            input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : []),
+            comp],
         );
         return rows.map((r) => ({
           chave: String(r.codigo),

@@ -20,6 +20,7 @@ import {
 } from "../services/relatoriosInteligentes/assinaturasSchedulerService";
 import {
   listarRelatoriosPermitidosUsuario,
+  listarModulosPermitidosNoEstabelecimento,
   type IdentidadeUsuarioRelatorio,
 } from "../services/relatoriosInteligentes/rbacRelatoriosService";
 import { renderizarPdfRelatorioInteligente } from "../services/relatoriosInteligentes/relatorioExecutivoPdfService";
@@ -27,6 +28,7 @@ import {
   gerarRelatorioInteligente,
   listarHistoricoRelatoriosInteligentes,
   obterRelatorioHistoricoPorId,
+  validarAutorizacaoSnapshotAtual,
 } from "../services/relatoriosInteligentes/relatoriosInteligentesEngine";
 
 function extrairIdentidadeCtx(user: {
@@ -63,12 +65,15 @@ async function exigirAcessoEstabelecimento(
 
 export const relatoriosInteligentesRouter = router({
   catalogoPermitido: protectedProcedure
-    .input(z.object({ estabelecimentoId: z.number().int().positive() }))
+    .input(z.object({ estabelecimentoId: z.number().int().positive(), usuarioId: z.number().int().positive().optional() }))
     .query(async ({ ctx, input }) => {
       const user = extrairIdentidadeCtx(ctx.user);
+      if (input.usuarioId !== undefined && input.usuarioId !== user.id) throw new TRPCError({ code: "FORBIDDEN", message: "Contexto de usuário alterado; revalide a sessão." });
       const relatorios = await listarRelatoriosPermitidosUsuario(user, input.estabelecimentoId);
+      const modulos = await listarModulosPermitidosNoEstabelecimento(user, input.estabelecimentoId);
       return {
         relatorios,
+        contextoAutorizacao: { usuarioId: user.id, estabelecimentoId: input.estabelecimentoId, modulos: [...modulos].sort() },
       };
     }),
 
@@ -90,7 +95,9 @@ export const relatoriosInteligentesRouter = router({
         user,
         canalOrigem: "portal",
       });
+      await validarAutorizacaoSnapshotAtual(relatorio.snapshot, user);
       const pdf = await renderizarPdfRelatorioInteligente(relatorio);
+      await validarAutorizacaoSnapshotAtual(relatorio.snapshot, user);
       return {
         fileName: pdf.fileName,
         mimeType: pdf.mimeType,

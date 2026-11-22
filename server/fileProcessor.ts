@@ -1,4 +1,4 @@
-import { substituirXmlItensAuditoriaTissPorArquivo } from "./catalogoBrasindiceSimproService";
+import { sequencialItemTissPorArquivo } from "./catalogoBrasindiceSimproService";
 import { assertConsumidorXmlAtivo, type ControleConsumidorXml } from "./xmlImportacaoLoteControle";
 /**
  * Processador de arquivos assíncrono com auto-continuação.
@@ -885,7 +885,7 @@ async function processEnvio(
       senha: proc.senha || undefined,
       carteiraBeneficiario: proc.pacienteCarteirinha || undefined,
       tipoItem: mapTipoDespesaParaTipoItem(proc.tipoDespesa),
-      sequencialItem: idx + 1,
+      sequencialItem: sequencialItemTissPorArquivo(idx),
       dataExecucao: proc.dataExecucao || undefined,
       codigoTabela: proc.codigoTabela || proc.codigoDespesa || undefined,
       codigoItem: proc.codigo,
@@ -913,15 +913,8 @@ async function processEnvio(
   // competência, sem recalcular ou excluir snapshots de outras versões.
   assertConsumidorXmlAtivo(controle);
   const totalProcessados = await db.replaceFaturamentoTissByArquivo(
-    arquivoId,
-    faturamentoRecords,
-    loteClaim,
-    controle
-  );
-  assertConsumidorXmlAtivo(controle);
-  if (typeof db.getDb === "function") {
-    const drizzleDb = await db.getDb();
-    await substituirXmlItensAuditoriaTissPorArquivo(drizzleDb, {
+    arquivoId, faturamentoRecords, loteClaim, controle,
+    {
       arquivoId,
       estabelecimentoId: estabelecimentoPadrao ?? null,
       itens: (parseResult.procedimentos as any[]).map((proc, idx) => {
@@ -933,15 +926,16 @@ async function processEnvio(
           | { estabelecimentoId?: number | null; convenioId?: number | null }
           | undefined;
         return {
-          sequencialItem: idx + 1,
+          sequencialItem: sequencialItemTissPorArquivo(idx),
           estabelecimentoId: reg?.estabelecimentoId ?? estabelecimentoItem ?? null,
           convenioId: reg?.convenioId ?? null,
           codigoTabela: proc?.codigoTabela || proc?.codigoDespesa || null,
           proc,
         };
       }),
-    });
-  }
+    },
+  );
+  assertConsumidorXmlAtivo(controle);
   if (!loteClaim) {
     await db.updateArquivoProgresso(
       arquivoId,

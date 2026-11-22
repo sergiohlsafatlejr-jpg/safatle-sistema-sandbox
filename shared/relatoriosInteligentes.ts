@@ -259,6 +259,9 @@ export interface SnapshotVariacaoRelatorio {
   rankingPrincipal: DriverVariacaoItem[];
   rankingSecundario: DriverVariacaoItem[];
   serieHistorica: SerieMensalPonto[];
+  parametrosOrigem?: Pick<ParametrosGeracaoRelatorio, "modoFonte" | "criterioPeriodo" | "convenioFiltro">;
+  /** Escopo completo validado ao gerar; snapshots legados sem atestado são negados. */
+  autorizacaoBook?: { versao: 1; estabelecimentoId: number; modulos: string[] };
   capitulosConsolidados?: CapituloBookConsolidado[];
   notasMetodologicas: string[];
 }
@@ -306,6 +309,7 @@ export const parametrosGeracaoRelatorioSchema = z.object({
   criterioPeriodo: z.enum(["AUTO", "FATURAMENTO", "PAGAMENTO"]).default("AUTO"),
   convenioFiltro: z.string().trim().max(255).optional(),
   forcarRegeracao: z.boolean().default(false),
+  idHistorico: z.number().int().positive().optional(),
 });
 
 export type ParametrosGeracaoRelatorio = z.infer<typeof parametrosGeracaoRelatorioSchema>;

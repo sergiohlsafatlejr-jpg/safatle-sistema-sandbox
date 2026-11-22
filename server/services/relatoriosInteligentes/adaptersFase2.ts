@@ -1,3 +1,4 @@
+import { recorteConvenioDemonstrativo, recorteConvenioExcel } from "./recorteConvenio";
 import type { RowDataPacket } from "mysql2/promise";
 import {
   CATALOGO_RELATORIOS_INTELIGENTES,
@@ -79,12 +80,13 @@ async function coletarSnapshotDemonstrativoSetorial(params: {
        COUNT(*) AS qtd
      FROM demonstrativo d
      WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
        AND COALESCE(d.data_referencia, d.data_pagamento) IS NOT NULL
        AND (${clausulaCodigoSql})
      GROUP BY comp
      ORDER BY comp DESC
      LIMIT 24`,
-    [input.estabelecimentoId],
+    [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : [])],
   );
 
   const competenciasDisp = mesesRows.map((r) => String(r.comp));
@@ -103,7 +105,7 @@ async function coletarSnapshotDemonstrativoSetorial(params: {
     const queryParams: Array<string | number> = [input.estabelecimentoId, comp];
     let convSql = "";
     if (input.convenioFiltro) {
-      convSql = " AND TRIM(COALESCE(c.nome, '')) = TRIM(?)";
+      convSql = recorteConvenioDemonstrativo(input.convenioFiltro);
       queryParams.push(input.convenioFiltro);
     }
 
@@ -132,12 +134,13 @@ async function coletarSnapshotDemonstrativoSetorial(params: {
        FROM demonstrativo d
        LEFT JOIN convenios c ON c.id = d.convenio_id
        WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
          AND DATE_FORMAT(COALESCE(d.data_referencia, d.data_pagamento), '%Y/%m') = ?
          AND (${clausulaCodigoSql})
        GROUP BY d.convenio_id, c.nome
        ORDER BY pago DESC
        LIMIT 15`,
-      [input.estabelecimentoId, comp],
+      [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : []), comp],
     );
 
     const [itemRows] = await pool.query<RowDataPacket[]>(
@@ -149,12 +152,13 @@ async function coletarSnapshotDemonstrativoSetorial(params: {
          COUNT(*) AS qtd
        FROM demonstrativo d
        WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
          AND DATE_FORMAT(COALESCE(d.data_referencia, d.data_pagamento), '%Y/%m') = ?
          AND (${clausulaCodigoSql})
        GROUP BY codigo
        ORDER BY pago DESC
        LIMIT 15`,
-      [input.estabelecimentoId, comp],
+      [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : []), comp],
     );
 
     const r = resRows[0] || {};
@@ -384,11 +388,12 @@ export async function coletarSnapshotComparativoMesAMes(
          COUNT(DISTINCT numconta) AS contas
        FROM integ_faturado
        WHERE estabelecimento_id = ?
+         ${input.convenioFiltro ? " AND TRIM(COALESCE(nomeconv, '')) = TRIM(?)" : ""}
          AND mesprod IS NOT NULL AND TRIM(mesprod) <> ''
        GROUP BY comp, convenio
        HAVING faturado > 0
        ORDER BY comp DESC`,
-      [input.estabelecimentoId],
+      [input.estabelecimentoId, ...(input.convenioFiltro ? [input.convenioFiltro] : [])],
     );
     rows = integRows;
     if (rows.length === 0) {
@@ -403,6 +408,7 @@ export async function coletarSnapshotComparativoMesAMes(
       origemSql = " AND origem = ?";
       params.push(config.origemPreferida);
     }
+    if (input.convenioFiltro) params.push(input.convenioFiltro);
     const [cciRows] = await pool.query<RowDataPacket[]>(
       `SELECT
          REPLACE(SUBSTRING(TRIM(competencia), 1, 7), '-', '/') AS comp,
@@ -414,6 +420,7 @@ export async function coletarSnapshotComparativoMesAMes(
          AND competencia IS NOT NULL AND TRIM(competencia) <> ''
          AND valorTotal > 0
          ${origemSql}
+         ${input.convenioFiltro ? " AND TRIM(COALESCE(convenio, '')) = TRIM(?)" : ""}
        GROUP BY comp, convenio
        ORDER BY comp DESC`,
       params,
@@ -636,12 +643,13 @@ export async function coletarSnapshotOxUti(
        COUNT(DISTINCT COALESCE(NULLIF(TRIM(d.carteira_beneficiario), ''), d.numero_guia)) AS pacientes
      FROM demonstrativo d
      WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
        AND COALESCE(d.data_referencia, d.data_pagamento) IS NOT NULL
      GROUP BY comp
      HAVING informado > 0
      ORDER BY comp DESC
      LIMIT 24`,
-    [input.estabelecimentoId],
+    [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : [])],
   );
 
   const competenciasDisp = mesesRows.map((r) => String(r.comp));
@@ -665,8 +673,9 @@ export async function coletarSnapshotOxUti(
          COUNT(DISTINCT COALESCE(NULLIF(TRIM(d.carteira_beneficiario), ''), d.numero_guia)) AS pacientes
        FROM demonstrativo d
        WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
          AND DATE_FORMAT(COALESCE(d.data_referencia, d.data_pagamento), '%Y/%m') = ?`,
-      [input.estabelecimentoId, comp],
+      [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : []), comp],
     );
 
     const [convRows] = await pool.query<RowDataPacket[]>(
@@ -678,11 +687,12 @@ export async function coletarSnapshotOxUti(
        FROM demonstrativo d
        LEFT JOIN convenios c ON c.id = d.convenio_id
        WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
          AND DATE_FORMAT(COALESCE(d.data_referencia, d.data_pagamento), '%Y/%m') = ?
        GROUP BY d.convenio_id, c.nome
        ORDER BY pago DESC
        LIMIT 15`,
-      [input.estabelecimentoId, comp],
+      [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : []), comp],
     );
 
     const [tipoRows] = await pool.query<RowDataPacket[]>(
@@ -692,11 +702,12 @@ export async function coletarSnapshotOxUti(
          SUM(CAST(${sqlVal.valorGlosa} AS DECIMAL(14,2))) AS glosa
        FROM demonstrativo d
        WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
          AND DATE_FORMAT(COALESCE(d.data_referencia, d.data_pagamento), '%Y/%m') = ?
        GROUP BY tipo
        ORDER BY pago DESC
        LIMIT 10`,
-      [input.estabelecimentoId, comp],
+      [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : []), comp],
     );
 
     const r = resRows[0] || {};
@@ -932,13 +943,14 @@ export async function coletarSnapshotFisioterapia(
        COUNT(DISTINCT CONCAT(COALESCE(re.nome_beneficiario, ''), '|', COALESCE(re.numero_guia, ''))) AS pacientes
      FROM recebimentos_excel re
      WHERE re.estabelecimentoId = ?
+       ${recorteConvenioExcel(input.convenioFiltro)}
        AND REPLACE(COALESCE(re.item, ''), '.', '') IN ('20103093', '20203047')
        AND COALESCE(re.valor_pagamento, 0) > 0
        AND COALESCE(re.data_referencia, re.data_pagto, re.data_pagamento) IS NOT NULL
      GROUP BY comp
      ORDER BY comp DESC
      LIMIT 24`,
-    [input.estabelecimentoId],
+    [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : [])],
   );
 
   let mesesRows = excelMeses;
@@ -954,12 +966,13 @@ export async function coletarSnapshotFisioterapia(
          COUNT(DISTINCT COALESCE(d.numero_guia, '')) AS pacientes
        FROM demonstrativo d
        WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
          AND REPLACE(COALESCE(d.codigo_item, ''), '.', '') IN ('20103093', '20203047')
          AND COALESCE(d.data_referencia, d.data_pagamento) IS NOT NULL
        GROUP BY comp
        ORDER BY comp DESC
        LIMIT 24`,
-      [input.estabelecimentoId],
+      [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : [])],
     );
     mesesRows = demMeses;
   }
@@ -1003,12 +1016,13 @@ export async function coletarSnapshotFisioterapia(
            SUM(COALESCE(re.quantidade, 1)) AS sessoes
          FROM recebimentos_excel re
          WHERE re.estabelecimentoId = ?
+       ${recorteConvenioExcel(input.convenioFiltro)}
            AND REPLACE(COALESCE(re.item, ''), '.', '') IN ('20103093', '20203047')
            AND COALESCE(re.valor_pagamento, 0) > 0
            AND DATE_FORMAT(COALESCE(re.data_referencia, re.data_pagto, re.data_pagamento), '%Y/%m') = ?
          GROUP BY codigo
          ORDER BY pago DESC`,
-        [input.estabelecimentoId, comp],
+        [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : []), comp],
       );
       return rows.map((r) => ({
         chave: String(r.codigo),
@@ -1025,11 +1039,12 @@ export async function coletarSnapshotFisioterapia(
          SUM(COALESCE(d.quantidade, 1)) AS sessoes
        FROM demonstrativo d
        WHERE d.estabelecimentoId = ?
+       ${recorteConvenioDemonstrativo(input.convenioFiltro)}
          AND REPLACE(COALESCE(d.codigo_item, ''), '.', '') IN ('20103093', '20203047')
          AND DATE_FORMAT(COALESCE(d.data_referencia, d.data_pagamento), '%Y/%m') = ?
        GROUP BY codigo
        ORDER BY pago DESC`,
-      [input.estabelecimentoId, comp],
+      [input.estabelecimentoId,...(input.convenioFiltro ? [input.convenioFiltro] : []), comp],
     );
     return rows.map((r) => ({
       chave: String(r.codigo),
@@ -1150,8 +1165,8 @@ export async function coletarSnapshotAtendimentosBi(
     limite: 15,
   });
 
-  const competenciasDisp = geral.filtrosDisponiveis.mesesEntrada
-    .map((m) => normalizarCompetenciaRelatorio(m))
+  const competenciasDisp = geral.porMesEntrada
+    .map((m) => normalizarCompetenciaRelatorio(m.chave))
     .filter(Boolean) as string[];
 
   const {
@@ -1418,6 +1433,8 @@ export async function coletarSnapshotCustosBi(
       notasMetodologicas: ["Apuração direta de receita cobrada versus custo de insumos por convênio."],
     };
   }
+
+  if (input.convenioFiltro) throw new Error("Recorte por convênio indisponível no catálogo consolidado de custos desta unidade. Fluxo bloqueado (F04).");
 
   // Demais unidades: Dashboard de Custos (Cache Local / Tabelas MatMed)
   const hoje = new Date();

@@ -736,6 +736,7 @@ function calcularHashParametros(
   escopoModulosKey: string,
 ): string {
   const canonico = JSON.stringify({
+    versao: "pr216-corretiva-v1",
     e: params.estabelecimentoId,
     t: params.tipoRelatorio,
     r: normalizarCompetenciaRelatorio(params.competenciaReferencia) || "AUTO_LATEST",
@@ -746,6 +747,18 @@ function calcularHashParametros(
     m: escopoModulosKey,
   });
   return crypto.createHash("sha256").update(canonico).digest("hex");
+}
+
+function bookCompativel(snapshot: SnapshotVariacaoRelatorio, estabelecimentoId: number, modulos: Set<string>): boolean {
+  const auth = snapshot?.autorizacaoBook;
+  return snapshot?.tipo === "book_fechamento_mensal" && snapshot.estabelecimentoId === estabelecimentoId &&
+    auth?.versao === 1 && auth.estabelecimentoId === estabelecimentoId && Array.isArray(auth.modulos) &&
+    JSON.stringify(auth.modulos) === JSON.stringify([...modulos].sort());
+}
+
+export async function validarAutorizacaoSnapshotAtual(snapshot: SnapshotVariacaoRelatorio, user: IdentidadeUsuarioRelatorio): Promise<void> {
+  await exigirPermissaoRelatorioInteligente(user, snapshot.estabelecimentoId, snapshot.tipo);
+  if (snapshot.tipo === "book_fechamento_mensal" && !bookCompativel(snapshot, snapshot.estabelecimentoId, await listarModulosPermitidosNoEstabelecimento(user, snapshot.estabelecimentoId))) throw new Error("Escopo completo do Book alterado/revogado. Gere novamente.");
 }
 
 /**
@@ -760,6 +773,16 @@ export async function gerarRelatorioInteligente(
   },
 ): Promise<RelatorioInteligenteCompleto> {
   const params = parametrosGeracaoRelatorioSchema.parse(rawParams);
+  if (params.idHistorico !== undefined) {
+    const historico = await obterRelatorioHistoricoPorId({ user: opcoes.user, estabelecimentoId: params.estabelecimentoId, historicoId: params.idHistorico });
+    const origem = historico?.snapshot.parametrosOrigem;
+    if (!historico || !origem || historico.snapshot.tipo !== params.tipoRelatorio ||
+      origem.modoFonte !== params.modoFonte || origem.criterioPeriodo !== params.criterioPeriodo ||
+      (origem.convenioFiltro || "").trim() !== (params.convenioFiltro || "").trim() ||
+      normalizarCompetenciaRelatorio(params.competenciaReferencia) !== historico.snapshot.competenciaReferencia ||
+      (normalizarCompetenciaRelatorio(params.competenciaComparacao) || null) !== historico.snapshot.competenciaComparacao) throw new Error("Snapshot histórico não corresponde ao contexto atual. Gere novamente.");
+    return historico;
+  }
   await exigirPermissaoRelatorioInteligente(
     opcoes.user,
     params.estabelecimentoId,
@@ -806,7 +829,8 @@ export async function gerarRelatorioInteligente(
             ? JSON.parse(cached.feedbackJson)
             : cached.feedbackJson;
         const fbValid = feedbackExecutivoIASchema.safeParse(fbRaw);
-        if (snapObj && fbValid.success) {
+        if (snapObj && snapObj.estabelecimentoId === params.estabelecimentoId && snapObj.tipo === params.tipoRelatorio && fbValid.success &&
+          (params.tipoRelatorio !== "book_fechamento_mensal" || bookCompativel(snapObj, params.estabelecimentoId, await listarModulosPermitidosNoEstabelecimento(opcoes.user, params.estabelecimentoId)))) {
           return {
             idHistorico: cached.id,
             snapshot: snapObj,
@@ -826,7 +850,15 @@ export async function gerarRelatorioInteligente(
       ? await coletarSnapshotBookFechamentoMensal(params, opcoes.user)
       : await despacharColetaSnapshotUnitario(params);
 
+  if (params.tipoRelatorio === "book_fechamento_mensal") {
+    const atuais = await listarModulosPermitidosNoEstabelecimento(opcoes.user, params.estabelecimentoId);
+    if ([...atuais].sort().join(",") !== escopoModulosKey) throw new Error("Permissões alteradas durante a geração do Book. Gere novamente.");
+    snapshot.autorizacaoBook = { versao: 1, estabelecimentoId: params.estabelecimentoId, modulos: [...atuais].sort() };
+  }
+  snapshot.parametrosOrigem = { modoFonte: params.modoFonte, criterioPeriodo: params.criterioPeriodo, convenioFiltro: params.convenioFiltro };
   const feedback = await gerarFeedbackComIAOuFallback(snapshot);
+  await exigirPermissaoRelatorioInteligente(opcoes.user, params.estabelecimentoId, params.tipoRelatorio);
+  if (params.tipoRelatorio === "book_fechamento_mensal" && !bookCompativel(snapshot, params.estabelecimentoId, await listarModulosPermitidosNoEstabelecimento(opcoes.user, params.estabelecimentoId))) throw new Error("Permissões do Book revogadas durante a síntese.");
 
   let idHistorico: number | undefined;
   if (db) {
@@ -885,6 +917,7 @@ export async function listarHistoricoRelatoriosInteligentes(params: {
 
     const rows = await db
       .select({
+        snapshotJson: relatoriosInteligentesGerados.snapshotJson,
         id: relatoriosInteligentesGerados.id,
         tipoRelatorio: relatoriosInteligentesGerados.tipoRelatorio,
         competenciaReferencia: relatoriosInteligentesGerados.competenciaReferencia,
@@ -898,15 +931,20 @@ export async function listarHistoricoRelatoriosInteligentes(params: {
       .orderBy(desc(relatoriosInteligentesGerados.id))
       .limit(Math.min(Math.max(params.limite || 20, 1), 50));
 
+    const modulosAtuais = await listarModulosPermitidosNoEstabelecimento(params.user, params.estabelecimentoId);
     return rows.filter((r) => {
+      if (r.tipoRelatorio === "book_fechamento_mensal") {
+        const snapshot = typeof r.snapshotJson === "string" ? JSON.parse(r.snapshotJson) : r.snapshotJson;
+        if (!bookCompativel(snapshot as SnapshotVariacaoRelatorio, params.estabelecimentoId, modulosAtuais)) return false;
+      }
       const def =
         CATALOGO_RELATORIOS_INTELIGENTES[r.tipoRelatorio as TipoRelatorioInteligente];
       if (!def) return false;
       if (def.modoPermissao === "todas") {
-        return def.permissoesAceitas.every((m) => modulosPermitidos.has(m));
+        return def.permissoesAceitas.every((m) => modulosAtuais.has(m));
       }
-      return def.permissoesAceitas.some((m) => modulosPermitidos.has(m));
-    });
+      return def.permissoesAceitas.some((m) => modulosAtuais.has(m));
+    }).map(({ snapshotJson: _snapshot, ...metadata }) => metadata);
   } catch (err) {
     if (isMissingRelatoriosInteligentesTableError(err)) return [];
     throw err;
@@ -945,6 +983,8 @@ export async function obterRelatorioHistoricoPorId(params: {
       typeof row.snapshotJson === "string"
         ? (JSON.parse(row.snapshotJson) as SnapshotVariacaoRelatorio)
         : (row.snapshotJson as SnapshotVariacaoRelatorio);
+    if (snapshot.estabelecimentoId !== params.estabelecimentoId || snapshot.tipo !== row.tipoRelatorio) return null;
+    if (row.tipoRelatorio === "book_fechamento_mensal" && !bookCompativel(snapshot, params.estabelecimentoId, await listarModulosPermitidosNoEstabelecimento(params.user, params.estabelecimentoId))) return null;
     const fbRaw =
       typeof row.feedbackJson === "string" ? JSON.parse(row.feedbackJson) : row.feedbackJson;
     const feedback = feedbackExecutivoIASchema.parse(fbRaw);

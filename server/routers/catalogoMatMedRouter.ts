@@ -12,6 +12,7 @@ import {
   inferirFontePorCodigoTabelaTiss,
   isMissingCatalogoTissTableError,
   listarCatalogoBrasindiceSimpro,
+  lerXmlItensAuditoriaTissPorArquivo,
   resumoCatalogoBrasindiceSimpro,
 } from "../catalogoBrasindiceSimproService";
 import { validarDataReferenciaIso } from "../contratosPrecoAplicavel";
@@ -53,6 +54,14 @@ function formatarVigenciaCampo(val: string | Date | null | undefined): string | 
 }
 
 export const catalogoMatMedRouter = router({
+  metadadosTissPorArquivo: protectedProcedure
+    .input(z.object({ arquivoId: z.number().int().positive(), estabelecimentoId: z.number().int().positive() }))
+    .query(async ({ ctx, input }) => {
+      await exigirAcessoCatalogoEstabelecimento(ctx.user, input.estabelecimentoId, "visualizar");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Banco indisponível." });
+      return lerXmlItensAuditoriaTissPorArquivo(db, input);
+    }),
   listar: protectedProcedure
     .input(
       z.object({

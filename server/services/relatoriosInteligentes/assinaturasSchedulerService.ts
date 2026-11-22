@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import { ENV } from "../../_core/env";
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq } from "drizzle-orm";
 import {
@@ -29,6 +31,7 @@ import {
 } from "./relatorioExecutivoPdfService";
 import {
   gerarRelatorioInteligente,
+  validarAutorizacaoSnapshotAtual,
   isMissingRelatoriosInteligentesTableError,
 } from "./relatoriosInteligentesEngine";
 
@@ -68,7 +71,7 @@ export async function registrarLogEntregaRelatorio(params: {
   detalheErro?: string | null;
 }): Promise<void> {
   const db = await getDb();
-  if (!db) return;
+  if (!db) throw new Error("AUDITORIA_ENTREGA_INDISPONIVEL");
   try {
     await db.insert(relatoriosEntregasLog).values({
       estabelecimentoId: params.estabelecimentoId,
@@ -84,25 +87,22 @@ export async function registrarLogEntregaRelatorio(params: {
       detalheErro: params.detalheErro ?? null,
     });
   } catch (err) {
-    if (!isMissingRelatoriosInteligentesTableError(err) && !isDuplicateKeyError(err)) {
-      console.warn("[RelatoriosEntregasLog] Falha ao gravar auditoria:", err);
-    }
+    if (!isDuplicateKeyError(err)) throw err;
   }
 }
 
 export async function verificarEntregaJaProcessada(chaveIdempotencia: string): Promise<boolean> {
   const db = await getDb();
-  if (!db) return false;
+  if (!db) throw new Error("AUDITORIA_ENTREGA_INDISPONIVEL");
   try {
     const [row] = await db
       .select({ id: relatoriosEntregasLog.id, status: relatoriosEntregasLog.status })
       .from(relatoriosEntregasLog)
       .where(eq(relatoriosEntregasLog.chaveIdempotencia, chaveIdempotencia))
       .limit(1);
-    return Boolean(row && row.status === "enviado");
+    return Boolean(row);
   } catch (err) {
-    if (isMissingRelatoriosInteligentesTableError(err)) return false;
-    return false;
+    throw err;
   }
 }
 
@@ -148,6 +148,29 @@ export async function enviarRelatorioInteligentePorEmail(params: {
   const htmlRelatorio = construirHtmlExecutivoRelatorio(relatorio, biConfig);
   const refLabel = formatarCompetenciaPtBr(relatorio.snapshot.competenciaReferencia);
 
+  const chave = params.chaveIdempotencia || `manual_mail:${params.userDestinatario.id}:${crypto.randomUUID()}`;
+  if (chave.length > 128) throw new Error("CHAVE_ENTREGA_INVALIDA");
+  const db = await getDb();
+  if (!db?.transaction) throw new Error("CLAIM_ENTREGA_TRANSACIONAL_INDISPONIVEL");
+  const token = `CLAIM_AMBIGUO:${crypto.randomUUID()}`;
+  try {
+    await db.transaction(async tx => {
+      await tx.insert(relatoriosEntregasLog).values({
+        estabelecimentoId: params.parametrosRelatorio.estabelecimentoId,
+        userId: params.userDestinatario.id, assinaturaId: params.assinaturaId ?? null,
+        tipoRelatorio: params.parametrosRelatorio.tipoRelatorio,
+        competenciaReferencia: relatorio.snapshot.competenciaReferencia,
+        canal: "email", destinoMascarado, chaveIdempotencia: chave,
+        status: "erro", detalheErro: token,
+      });
+    });
+  } catch (err) {
+    if (!isDuplicateKeyError(err)) throw err; // commit/log incerto: zero SMTP
+    return { ok: false, destinoMascarado, competenciaReferencia: relatorio.snapshot.competenciaReferencia, error: "Entrega já reservada/processada; reconciliação manual necessária. Sem retry automático." };
+  }
+  await validarAutorizacaoSnapshotAtual(relatorio.snapshot, params.userDestinatario);
+  // Claim consumido permanentemente inclusive se SMTP ou confirmação falhar.
+  // Não existe exactly-once SMTP: erro/ACK perdido é ambíguo, sem retry automático.
   const envio = await enviarEmail({
     destinatario: emailDestino,
     assunto: `[Portal Safatle] ${relatorio.snapshot.titulo} — ${relatorio.snapshot.estabelecimentoNome} (${refLabel})`,
@@ -162,21 +185,18 @@ export async function enviarRelatorioInteligentePorEmail(params: {
     ],
   });
 
-  await registrarLogEntregaRelatorio({
-    estabelecimentoId: params.parametrosRelatorio.estabelecimentoId,
-    userId: params.userDestinatario.id,
-    assinaturaId: params.assinaturaId ?? null,
-    tipoRelatorio: params.parametrosRelatorio.tipoRelatorio,
-    competenciaReferencia: relatorio.snapshot.competenciaReferencia,
-    canal: "email",
-    destinoMascarado,
-    chaveIdempotencia:
-      params.chaveIdempotencia ||
-      `manual_mail:${params.userDestinatario.id}:${Date.now()}`,
-    externalMessageId: envio.messageId || null,
+  const result = await db.update(relatoriosEntregasLog).set({
+    externalMessageId: envio.messageId?.slice(0, 128) || null,
     status: envio.ok ? "enviado" : "erro",
-    detalheErro: envio.ok ? null : envio.error,
-  });
+    detalheErro: envio.ok ? null : "SMTP_ERRO_OU_AMBIGUO_SEM_RETRY_AUTOMATICO",
+  }).where(and(
+    eq(relatoriosEntregasLog.chaveIdempotencia, chave),
+    eq(relatoriosEntregasLog.estabelecimentoId, params.parametrosRelatorio.estabelecimentoId),
+    eq(relatoriosEntregasLog.userId, params.userDestinatario.id),
+    eq(relatoriosEntregasLog.status, "erro"), eq(relatoriosEntregasLog.detalheErro, token),
+  ));
+  const header = Array.isArray(result) ? result[0] : result;
+  if (header?.affectedRows !== 1) throw new Error("ENTREGA_CONFIRMACAO_INCERTA_SEM_RETRY");
 
   return {
     ok: envio.ok,
@@ -307,7 +327,13 @@ export async function salvarAssinaturaAutomatica(params: {
 
   try {
     if (params.id) {
-      await db
+      const [atual] = await db.select().from(relatoriosAssinaturasAutomaticas).where(and(
+        eq(relatoriosAssinaturasAutomaticas.id, params.id),
+        eq(relatoriosAssinaturasAutomaticas.estabelecimentoId, params.estabelecimentoId),
+      )).limit(1);
+      if (!atual) throw new TRPCError({ code: "NOT_FOUND", message: "Assinatura não encontrada." });
+      if (params.actor.role !== "admin" && atual.userId !== params.actor.id) throw new TRPCError({ code: "FORBIDDEN", message: "Sem permissão para alterar assinatura de outro usuário." });
+      const result = await db
         .update(relatoriosAssinaturasAutomaticas)
         .set({
           userId: params.targetUserId,
@@ -323,8 +349,11 @@ export async function salvarAssinaturaAutomatica(params: {
           and(
             eq(relatoriosAssinaturasAutomaticas.id, params.id),
             eq(relatoriosAssinaturasAutomaticas.estabelecimentoId, params.estabelecimentoId),
+            eq(relatoriosAssinaturasAutomaticas.userId, atual.userId),
           ),
         );
+      const header = Array.isArray(result) ? result[0] : result;
+      if (header?.affectedRows !== 1) throw new TRPCError({ code: "CONFLICT", message: "Assinatura alterada ou removida concorrentemente; recarregue." });
       return { ok: true, id: params.id };
     }
 
@@ -515,6 +544,7 @@ let schedulerAssinaturasEmExecucao = false;
 export async function processarAssinaturasRelatoriosAgendadas(
   agora: Date = new Date(),
 ): Promise<void> {
+  if (!ENV.relatoriosInteligentesCronEnabled) return;
   if (schedulerAssinaturasEmExecucao) return;
   schedulerAssinaturasEmExecucao = true;
 

@@ -181,9 +181,9 @@ describe("catalogoBrasindiceSimproService", () => {
     expect(calcDeflator?.valorUnitarioCalculado).toBe(9);
   });
 
-  it("trata graciosamente mock de DB incompleto e erro ER_NO_SUCH_TABLE da migration 0148", async () => {
+  it("nega writer sem transação e informa tabela de catálogo ausente nas leituras", async () => {
     const dbMockSemInsert = { selectDistinct: async () => [], delete: async () => [] };
-    const persistidos = await substituirXmlItensAuditoriaTissPorArquivo(dbMockSemInsert, {
+    await expect(substituirXmlItensAuditoriaTissPorArquivo(dbMockSemInsert, {
       arquivoId: 99,
       itens: [
         {
@@ -191,8 +191,7 @@ describe("catalogoBrasindiceSimproService", () => {
           proc: { codigo: "31001017", codigoTabela: "22" },
         },
       ],
-    });
-    expect(persistidos).toBe(0);
+    })).rejects.toThrow("TRANSACAO_SATELITE_TISS_OBRIGATORIA");
 
     const errTabelaAusente = Object.assign(
       new Error("Table 'safatle.catalogo_brasindice_simpro' doesn't exist"),

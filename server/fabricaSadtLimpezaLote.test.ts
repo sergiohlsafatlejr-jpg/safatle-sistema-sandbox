@@ -202,6 +202,12 @@ function criarBancoMock(contasIniciais: any[], opcoes: { perfil?: any; resumoSql
         };
         return q;
       } }),
+      delete: (table: any) => ({ where: async (condition: any) => {
+        const found = rows(st, table).filter(r => corresponde(r, condition));
+        dml.push({ tabela: getTableName(table), tipo: "delete", ids: found.map(r => r.id), values: null });
+        st[getTableName(table)] = rows(st, table).filter(r => !found.includes(r));
+        return [{ affectedRows: found.length }];
+      } }),
       update: (table: any) => ({ set: (values: any) => ({ where: async (condition: any) => {
         const encontrados = rows(st, table).filter(r => corresponde(r, condition));
         dml.push({ tabela: getTableName(table), tipo: "update", ids: encontrados.map(r => r.id), values });

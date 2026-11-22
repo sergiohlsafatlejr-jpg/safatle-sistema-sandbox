@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   CATALOGO_RELATORIOS_INTELIGENTES,
   formatarCompetenciaPtBr,
@@ -83,102 +83,91 @@ export function RelatorioInteligenteModal({
   modoFonteInicial = "AUTO",
   criterioPeriodoInicial = "AUTO",
 }: RelatorioInteligenteModalProps) {
-  const [tipoAtivo, setTipoAtivo] = useState<TipoRelatorioInteligente>(tipoInicial);
-  const [competenciaSelecionada, setCompetenciaSelecionada] = useState<string>(
-    normalizarCompetenciaRelatorio(competenciaInicial) || "AUTO",
-  );
-  const [relatorioAtual, setRelatorioAtual] = useState<RelatorioInteligenteCompleto | null>(null);
-
-  useEffect(() => {
-    if (open) {
-      setTipoAtivo(tipoInicial);
-      setCompetenciaSelecionada(normalizarCompetenciaRelatorio(competenciaInicial) || "AUTO");
-    }
-  }, [open, tipoInicial, competenciaInicial, estabelecimentoId]);
-
+  const inicialKey = JSON.stringify([open, estabelecimentoId, tipoInicial, competenciaInicial, convenioInicial, modoFonteInicial, criterioPeriodoInicial]);
+  const [selecao, setSelecao] = useState({ key: inicialKey, tipo: tipoInicial, comp: normalizarCompetenciaRelatorio(competenciaInicial) || "AUTO" });
+  const tipoAtivo = selecao.key === inicialKey ? selecao.tipo : tipoInicial;
+  const competenciaSelecionada = selecao.key === inicialKey ? selecao.comp : normalizarCompetenciaRelatorio(competenciaInicial) || "AUTO";
+  const setTipoAtivo = (tipo: TipoRelatorioInteligente) => setSelecao({ key: inicialKey, tipo, comp: competenciaSelecionada });
+  const setCompetenciaSelecionada = (comp: string) => setSelecao({ key: inicialKey, tipo: tipoAtivo, comp });
+  const usuarioQuery = trpc.auth.me.useQuery(undefined, { enabled: open, staleTime: 0, refetchOnMount: "always" });
+  const usuarioId = usuarioQuery.data?.id;
   const catalogoQuery = trpc.relatoriosInteligentes.catalogoPermitido.useQuery(
-    { estabelecimentoId },
-    { enabled: open && estabelecimentoId > 0 },
+    { estabelecimentoId, usuarioId },
+    { enabled: open && estabelecimentoId > 0 && !!usuarioId, staleTime: 0, gcTime: 0, refetchOnMount: "always" },
   );
-
-  const gerarMutation = trpc.relatoriosInteligentes.gerar.useMutation({
-    onSuccess: (dados) => {
-      setRelatorioAtual(dados);
-    },
-    onError: (err) => {
-      toast.error(err.message || "Falha ao gerar diagnóstico executivo.");
-    },
-  });
-
-  const exportarPdfMutation = trpc.relatoriosInteligentes.exportarPdf.useMutation({
-    onSuccess: (arq) => {
-      baixarBase64ComoArquivo(arq.base64, arq.fileName, arq.mimeType);
-      toast.success("PDF Executivo gerado com sucesso!");
-    },
-    onError: (err) => {
-      toast.error(err.message || "Não foi possível exportar o PDF.");
-    },
-  });
-
-  const enviarEmailMutation = trpc.relatoriosInteligentes.enviarMeuEmail.useMutation({
-    onSuccess: (res) => {
-      toast.success(`Relatório executivo enviado por e-mail para ${res.destinoMascarado}!`);
-    },
-    onError: (err) => {
-      toast.error(err.message || "Falha ao enviar por e-mail.");
-    },
-  });
-
-  const dispararGeracao = (
-    tipoAlvo: TipoRelatorioInteligente,
-    compAlvo: string,
-    forcarRegeracao = false,
-  ) => {
-    if (!estabelecimentoId || estabelecimentoId <= 0) return;
-    gerarMutation.mutate({
-      estabelecimentoId,
-      tipoRelatorio: tipoAlvo,
-      competenciaReferencia: compAlvo === "AUTO" ? undefined : compAlvo,
-      convenioFiltro:
-        convenioInicial && convenioInicial !== "all" && convenioInicial !== "todos"
-          ? convenioInicial
-          : undefined,
-      modoFonte: modoFonteInicial,
-      criterioPeriodo: criterioPeriodoInicial,
-      forcarRegeracao,
-    });
-  };
-
-  useEffect(() => {
-    if (!open || estabelecimentoId <= 0) return;
-    const normInicial = normalizarCompetenciaRelatorio(competenciaInicial) || "AUTO";
-    dispararGeracao(tipoInicial, normInicial, false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, estabelecimentoId, tipoInicial, competenciaInicial]);
-
-  const parametrosAtuais = {
-    estabelecimentoId,
-    tipoRelatorio: tipoAtivo,
-    competenciaReferencia:
-      competenciaSelecionada === "AUTO"
-        ? relatorioAtual?.snapshot.competenciaReferencia
-        : competenciaSelecionada,
-    convenioFiltro:
-      convenioInicial && convenioInicial !== "all" && convenioInicial !== "todos"
-        ? convenioInicial
-        : undefined,
-    modoFonte: modoFonteInicial,
-    criterioPeriodo: criterioPeriodoInicial,
-    forcarRegeracao: false,
-  };
-
   const relatoriosPermitidos = catalogoQuery.data?.relatorios || [];
+  const autorizado = !!usuarioId && !usuarioQuery.isError && !usuarioQuery.isFetching && !catalogoQuery.isError && !catalogoQuery.isFetching &&
+    catalogoQuery.data?.contextoAutorizacao.usuarioId === usuarioId && relatoriosPermitidos.some(r => r.id === tipoAtivo);
+  const contextoKey = JSON.stringify([inicialKey, usuarioId, catalogoQuery.data?.contextoAutorizacao, autorizado, tipoAtivo, competenciaSelecionada]);
+  const contextoRef = useRef({ key: contextoKey, open });
+  contextoRef.current = { key: contextoKey, open };
+  const geracaoRef = useRef(0);
+  const [resultado, setResultado] = useState<{ key: string; geracao: number; dados: RelatorioInteligenteCompleto } | null>(null);
+  const [pendente, setPendente] = useState<{ key: string; geracao: number } | null>(null);
+  const relatorioAtual = open && autorizado && resultado?.key === contextoKey && resultado.geracao === geracaoRef.current ? resultado.dados : null;
+  const gerarMutation = trpc.relatoriosInteligentes.gerar.useMutation();
+  const exportarPdfMutation = trpc.relatoriosInteligentes.exportarPdf.useMutation();
+  const enviarEmailMutation = trpc.relatoriosInteligentes.enviarMeuEmail.useMutation();
+  const parametrosBase = (tipo: TipoRelatorioInteligente, comp: string, forcarRegeracao = false) => ({
+    estabelecimentoId, tipoRelatorio: tipo,
+    competenciaReferencia: comp === "AUTO" ? undefined : comp,
+    convenioFiltro: convenioInicial && convenioInicial !== "all" && convenioInicial !== "todos" ? convenioInicial : undefined,
+    modoFonte: modoFonteInicial, criterioPeriodo: criterioPeriodoInicial, forcarRegeracao,
+  });
+  const dispararGeracao = async (tipoAlvo: TipoRelatorioInteligente, compAlvo: string, forcarRegeracao = false) => {
+    // Mudança de seleção é gerada pelo efeito após o render da identidade nova.
+    if (tipoAlvo !== tipoAtivo || compAlvo !== competenciaSelecionada) return;
+    if (!open || !autorizado || estabelecimentoId <= 0) return;
+    const key = contextoKey;
+    const geracao = ++geracaoRef.current;
+    setResultado(null);
+    setPendente({ key, geracao });
+    const atual = () => contextoRef.current.open && contextoRef.current.key === key && geracaoRef.current === geracao;
+    try {
+      const dados = await gerarMutation.mutateAsync(parametrosBase(tipoAlvo, compAlvo, forcarRegeracao));
+      if (atual() && dados.snapshot.estabelecimentoId === estabelecimentoId && dados.snapshot.tipo === tipoAlvo) setResultado({ key, geracao, dados });
+    } catch (err) {
+      if (atual()) { setResultado(null); toast.error(err instanceof Error ? err.message : "Falha ao gerar diagnóstico executivo."); }
+    } finally {
+      if (atual()) setPendente(null);
+    }
+  };
+  useEffect(() => {
+    setResultado(null);
+    ++geracaoRef.current;
+    if (open && autorizado) void dispararGeracao(tipoAtivo, competenciaSelecionada);
+    return () => { ++geracaoRef.current; };
+    // Todas as entradas e a autorização estão incluídas na identidade.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextoKey]);
+  const parametrosAtuais = relatorioAtual?.idHistorico ? {
+    idHistorico: relatorioAtual.idHistorico,
+    ...parametrosBase(tipoAtivo, relatorioAtual.snapshot.competenciaReferencia),
+    competenciaComparacao: relatorioAtual.snapshot.competenciaComparacao || undefined,
+  } : null;
+  const executarAcao = async (canal: "pdf" | "email") => {
+    if (!parametrosAtuais || !relatorioAtual || pendente?.key === contextoKey) return;
+    const key = contextoKey, geracao = geracaoRef.current;
+    const atual = () => contextoRef.current.open && contextoRef.current.key === key && geracaoRef.current === geracao;
+    try {
+      if (canal === "pdf") {
+        const arq = await exportarPdfMutation.mutateAsync(parametrosAtuais);
+        if (atual()) { baixarBase64ComoArquivo(arq.base64, arq.fileName, arq.mimeType); toast.success("PDF Executivo gerado com sucesso!"); }
+      } else {
+        const res = await enviarEmailMutation.mutateAsync(parametrosAtuais);
+        if (atual()) toast.success(`Relatório executivo enviado por e-mail para ${res.destinoMascarado}!`);
+      }
+    } catch (err) { if (atual()) toast.error(err instanceof Error ? err.message : "Falha na entrega do relatório."); }
+  };
   const podeGerarBook = relatoriosPermitidos.some((r) => r.id === "book_fechamento_mensal");
   const competenciasOpcoes = relatorioAtual?.snapshot.competenciasDisponiveis || [];
-  const carregando = gerarMutation.isPending;
+  const carregando = pendente?.key === contextoKey;
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => {
+      if (!next) { contextoRef.current.open = false; ++geracaoRef.current; setResultado(null); }
+      onOpenChange(next);
+    }}>
       <DialogContent className="max-w-5xl max-h-[92vh] overflow-y-auto p-0 gap-0 border-slate-200 bg-slate-50">
         {/* Cabeçalho Corporativo */}
         <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-teal-950 text-white px-6 py-5 rounded-t-lg border-b-4 border-amber-500">
@@ -280,8 +269,8 @@ export function RelatorioInteligenteModal({
               <Button
                 type="button"
                 size="sm"
-                disabled={carregando || exportarPdfMutation.isPending || !relatorioAtual}
-                onClick={() => exportarPdfMutation.mutate(parametrosAtuais)}
+                disabled={carregando || exportarPdfMutation.isPending || !parametrosAtuais}
+                onClick={() => void executarAcao("pdf")}
                 className="h-8 bg-white text-slate-900 hover:bg-slate-100 font-semibold text-xs"
               >
                 {exportarPdfMutation.isPending ? (
@@ -296,8 +285,8 @@ export function RelatorioInteligenteModal({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={carregando || enviarEmailMutation.isPending || !relatorioAtual}
-                onClick={() => enviarEmailMutation.mutate(parametrosAtuais)}
+                disabled={carregando || enviarEmailMutation.isPending || !parametrosAtuais}
+                onClick={() => void executarAcao("email")}
                 className="h-8 bg-white/10 hover:bg-white/20 border-white/20 text-white text-xs"
               >
                 {enviarEmailMutation.isPending ? (

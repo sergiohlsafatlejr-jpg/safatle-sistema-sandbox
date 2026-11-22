@@ -32,15 +32,27 @@ const conta = {
   id: 9, hospitalEstabelecimentoId: 20, convenioId: 30, convenioNome: "Convênio Sintético", setorAtual: "faturamento", statusSetor: "em_processamento",
   numeroGuia: "GUIA-SINTETICA", numeroLote: "LOTE-SINTETICO", nomePaciente: "Paciente Sintético", dataEntrada: "2026-10-01", dataAlta: "2026-10-03", valorFaturadoInicial: "0.00",
 };
-function banco(contaDaFixture = conta) {
+function banco(contaDaFixture = conta, options: { falharSatelite?: boolean } = {}) {
   let id = 100;
   const pendentes: Array<{ tabela: string; valor: any }> = [];
   const confirmados: typeof pendentes = [];
   const eventos: string[] = [];
+  const materializados: Record<string, any[]> = {};
   const tx: any = {
-    select: () => ({ from: () => ({ where: () => ({ limit: async () => [contaDaFixture] }) }) }),
+    select: () => ({ from: (table: any) => {
+      const name = getTableName(table);
+      const rows = ["arquivos", "faturamento_tiss", "xml_itens_auditoria_tiss"].includes(name) ? (materializados[name] || []) : [contaDaFixture];
+      const q: any = { where: () => q, limit: () => q, for: () => { eventos.push(`lock:${name}`); return q; }, then: (ok: any, fail: any) => Promise.resolve(rows).then(ok, fail) };
+      return q;
+    } }),
+    delete: (table: any) => ({ where: async () => { materializados[getTableName(table)] = []; } }),
     execute: vi.fn(async () => [[{ observacao: JSON.stringify({ cargoSetor: "Faturista", setoresPermitidos: ["faturamento"], hospitaisPermitidos: [20], verRelatoriosGerenciais: false }) }], []]),
-    insert: (table: any) => ({ values: async (valor: any) => { pendentes.push({ tabela: getTableName(table), valor }); eventos.push(`insert:${getTableName(table)}`); return [{ insertId: ++id }]; } }),
+    insert: (table: any) => ({ values: async (valor: any) => {
+      const name = getTableName(table), insertId = ++id;
+      if (name === "xml_itens_auditoria_tiss" && options.falharSatelite) throw new Error("SATELLITE_INSERT_FAIL");
+      (materializados[name] ||= []).push(...(Array.isArray(valor) ? valor : [valor]).map(row => ({ id: insertId, ...row })));
+      pendentes.push({ tabela: name, valor }); eventos.push(`insert:${name}`); return [{ insertId }];
+    } }),
     update: (table: any) => ({ set: (valor: any) => ({ where: async () => {
       pendentes.push({ tabela: getTableName(table), valor });
       eventos.push(valor.status === "processado" ? "processado" : `update:${getTableName(table)}`);
@@ -67,7 +79,7 @@ describe("Fábrica: API de dois XMLs, proteção e transação", () => {
     deps.parseXML.mockResolvedValue({ success: true, procedimentos: [{ guiaNumero: "GUIA-SINTETICA", numeroLote: "LOTE-SINTETICO", tipoDespesa: "medicamento", codigo: "HOSP-SINTETICO", quantidade: 1, valorTotal: 10, valorUnitario: 10 }] });
     deps.parseHonorarios.mockReturnValue({ recognized: false, guias: [] });
     deps.indexar.mockResolvedValue({ indexadas: 1, jaIndexadas: 0, semCorrespondencia: 0, ambiguas: 0 });
-    deps.consultar.mockImplementation(async ({ scope }) => ({ configuracaoPendente: false, diagnosticoSnapshot: null, fontes: [{ arquivoId: 105, registros: 1, codigosDistintos: 1, procedimentos: [] }], candidatos: [], contexto: null, itensHospitalares: 1, setorInformado: false, avisos: [] }));
+    deps.consultar.mockImplementation(async ({ scope }) => ({ configuracaoPendente: false, diagnosticoSnapshot: null, fontes: [{ arquivoId: deps.indexar.mock.calls.at(-1)?.[0].arquivo.id, registros: 1, codigosDistintos: 1, procedimentos: [] }], candidatos: [], contexto: null, itensHospitalares: 1, setorInformado: false, avisos: [] }));
     deps.criarServico.mockReturnValue({ indexarAutomaticamente: deps.indexar, consultar: deps.consultar });
     deps.comparar.mockResolvedValue({ totalDivergencias: 0, scoreRisco: { score: 0 }, statusGeral: "conforme", divergencias: [] });
     deps.projetar.mockResolvedValue({ inseridos: 1, total: 1 });
@@ -87,6 +99,13 @@ describe("Fábrica: API de dois XMLs, proteção e transação", () => {
     expect(b.eventos.indexOf("processado")).toBeGreaterThan(b.eventos.lastIndexOf("cofre"));
     expect(b.confirmados.filter(r => r.tabela === "arquivos" && r.valor.status === "processado")).toHaveLength(2);
     expect(JSON.stringify(b.confirmados)).not.toContain("local://");
+  });
+  it("PR216 falha satélite propaga e impede commit financeiro/arquivo/setor", async () => {
+    const b = banco(conta, { falharSatelite: true });
+    await expect(caller().importarXmlNaConta(request)).rejects.toThrow("SATELLITE_INSERT_FAIL");
+    expect(b.pendentes.some(r => r.tabela === "faturamento_tiss")).toBe(true);
+    expect(b.confirmados).toEqual([]); expect(b.eventos.at(-1)).toBe("rollback");
+    expect(b.eventos).not.toContain("processado"); expect(deps.indexar).not.toHaveBeenCalled();
   });
   it("falha de correlação faz rollback, não confirma itens nem avança setor", async () => {
     const b = banco(); deps.indexar.mockRejectedValue(new Error("guia-nao-correlacionada"));

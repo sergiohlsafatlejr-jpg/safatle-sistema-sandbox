@@ -62,7 +62,7 @@ import {
   normalizarTextoConvenio,
   registrosAnsEquivalentes,
 } from "../convenioAnsCatalogo";
-import { substituirXmlItensAuditoriaTissPorArquivo } from "../catalogoBrasindiceSimproService";
+import { persistirXmlItensAuditoriaTissEmTransacao, sequencialItemTissPorArquivo } from "../catalogoBrasindiceSimproService";
 import { parseContaHonorarios } from "../contaHonorariosParser";
 import { criarServicoContaContextoMedicoParaUsuario } from "../contaContextoMedicoDrizzle";
 import { compararContaComPadroes, executarComparacaoESalvar } from "../services/comparadorPadroes";
@@ -2356,7 +2356,7 @@ export const fabricaFaturamentoRouter = router({
           numeroGuiaOperadora: p.numeroGuiaOperadora || null,
           senha: p.senha || senhaExtraida,
           carteiraBeneficiario: p.pacienteCarteirinha || carteiraExtraida,
-          sequencialItem: idx + 1,
+          sequencialItem: sequencialItemTissPorArquivo(idx),
           dataExecucao: parseDataCivilFabrica(p.dataExecucao || conta.dataEntrada),
           tipoItem: tipoItemPadronizado,
           codigoDespesa: p.codigoDespesa || null,
@@ -2377,12 +2377,12 @@ export const fabricaFaturamentoRouter = router({
 
       if (tissValues.length > 0) {
         await db.insert(faturamentoTiss).values(tissValues as any);
-        await substituirXmlItensAuditoriaTissPorArquivo(db, {
+        await persistirXmlItensAuditoriaTissEmTransacao(db, {
           arquivoId,
           estabelecimentoId: hospitalEstabId,
           convenioId: convenioIdFinal,
           itens: procsConta.map((p, idx) => ({
-            sequencialItem: idx + 1,
+            sequencialItem: sequencialItemTissPorArquivo(idx),
             estabelecimentoId: hospitalEstabId,
             convenioId: convenioIdFinal,
             codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
@@ -3848,7 +3848,7 @@ export const fabricaFaturamentoRouter = router({
               numeroGuiaOperadora: guiaOperadora,
               senha,
               carteiraBeneficiario: carteira,
-              sequencialItem: idx + 1,
+              sequencialItem: sequencialItemTissPorArquivo(todosTissValues.length),
               dataExecucao: dataExecucaoItemAmbulatorial(p.dataExecucao),
               tipoItem: tipoItemPadronizado,
               codigoDespesa: p.codigoDespesa || null,
@@ -3985,12 +3985,12 @@ export const fabricaFaturamentoRouter = router({
           await db.insert(faturamentoTiss).values(todosTissValues.slice(i, i + BATCH_SIZE) as any);
         }
         if (todosProcs.length > 0 && arquivoId) {
-          await substituirXmlItensAuditoriaTissPorArquivo(db, {
+          await persistirXmlItensAuditoriaTissEmTransacao(db, {
             arquivoId,
             estabelecimentoId: hospitalEstabId,
             convenioId: convenioIdFinal,
             itens: Array.from(mapaGuias.values()).flat().map((p, idx) => ({
-              sequencialItem: idx + 1,
+              sequencialItem: sequencialItemTissPorArquivo(idx),
               estabelecimentoId: hospitalEstabId,
               convenioId: convenioIdFinal,
               codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
@@ -5281,7 +5281,7 @@ export const fabricaFaturamentoRouter = router({
               numeroGuiaOperadora: guiaOperadora,
               senha,
               carteiraBeneficiario: carteira,
-              sequencialItem: idx + 1,
+              sequencialItem: sequencialItemTissPorArquivo(todosTissValues.length),
               dataExecucao: dataExecucaoItemAmbulatorial(p.dataExecucao),
               tipoItem: tipoItemPadronizado,
               codigoDespesa: p.codigoDespesa || null,
@@ -5410,12 +5410,12 @@ export const fabricaFaturamentoRouter = router({
           await db.insert(faturamentoTiss).values(todosTissValues.slice(i, i + BATCH_SIZE) as any);
         }
         if (todosProcs.length > 0 && arquivoId) {
-          await substituirXmlItensAuditoriaTissPorArquivo(db, {
+          await persistirXmlItensAuditoriaTissEmTransacao(db, {
             arquivoId,
             estabelecimentoId: hospitalEstabId,
             convenioId: convenioIdFinal,
             itens: Array.from(mapaGuias.values()).flat().map((p, idx) => ({
-              sequencialItem: idx + 1,
+              sequencialItem: sequencialItemTissPorArquivo(idx),
               estabelecimentoId: hospitalEstabId,
               convenioId: convenioIdFinal,
               codigoTabela: p.codigoTabela || p.codigoDespesa || "22",

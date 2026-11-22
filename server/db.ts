@@ -1,5 +1,6 @@
 import { TRPCError } from "@trpc/server";
 import { validarItensCalendarioFechamento, resolverJanelasDaCompetencia } from "../shared/fabricaCicloFechamento";
+import { persistirXmlItensAuditoriaTissEmTransacao } from "./catalogoBrasindiceSimproService";
 import { assertConsumidorXmlAtivo, type ControleConsumidorXml } from "./xmlImportacaoLoteControle";
 import { eq, and, desc, like, sql, gte, lte, lt, gt, or, inArray, count, isNull, isNotNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
@@ -18680,6 +18681,7 @@ export async function replaceFaturamentoTissByArquivo(
   records: InsertFaturamentoTiss[],
   lote?: { id: number; claimToken: string },
   controle?: ControleConsumidorXml,
+  auditoria?: Parameters<typeof persistirXmlItensAuditoriaTissEmTransacao>[1],
 ): Promise<number> {
   assertConsumidorXmlAtivo(controle);
   if (!Number.isSafeInteger(arquivoId) || arquivoId <= 0) {
@@ -18709,6 +18711,9 @@ export async function replaceFaturamentoTissByArquivo(
       }
     };
     await validar();
+    // Âncora persistente do arquivo serializa também reprocessamentos sem lote.
+    const [arquivoAtual] = await tx.select().from(arquivos).where(eq(arquivos.id, arquivoId)).limit(1).for("update");
+    if (!arquivoAtual) throw new Error("ARQUIVO_TISS_NAO_ENCONTRADO");
     await tx.delete(faturamentoTiss).where(eq(faturamentoTiss.arquivoId, arquivoId));
     await validar();
     const batchSize = 1_000;
@@ -18717,6 +18722,7 @@ export async function replaceFaturamentoTissByArquivo(
       await tx.insert(faturamentoTiss).values(records.slice(start, start + batchSize));
       await validar();
     }
+    if (auditoria) await persistirXmlItensAuditoriaTissEmTransacao(tx, auditoria, validar);
     // Última guarda antes de devolver o callback (o driver envia COMMIT depois).
     await validar();
     assertConsumidorXmlAtivo(controle);

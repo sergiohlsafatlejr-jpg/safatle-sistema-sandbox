@@ -3,6 +3,9 @@ import Decimal from "decimal.js";
 import { parse as parseCsv } from "csv-parse/sync";
 import * as XLSX from "xlsx";
 import {
+  estabelecimentos,
+  arquivos,
+  faturamentoTiss,
   catalogoBrasindiceSimpro,
   xmlItensAuditoriaTiss,
   type CatalogoBrasindiceSimpro,
@@ -19,6 +22,7 @@ export type BancoCatalogoTiss = {
   insert: (...args: any[]) => any;
   update: (...args: any[]) => any;
   delete: (...args: any[]) => any;
+  transaction?: <T>(callback: (tx: BancoCatalogoTiss) => Promise<T>) => Promise<T>;
 };
 
 export type BasePrecoMatMed = "pf" | "pmc" | "pmvg" | "auto";
@@ -534,6 +538,10 @@ function toDbDate(isoDate: string | null | undefined): Date | null {
   return new Date(`${valid}T12:00:00.000Z`);
 }
 
+function normalizarIdentidadeCatalogo(valor: string): string {
+  return removerAcentos(valor.normalize("NFKC")).trim().toUpperCase();
+}
+
 export async function importarCatalogoBrasindiceSimpro(
   db: BancoCatalogoTiss,
   params: {
@@ -573,6 +581,8 @@ export async function importarCatalogoBrasindiceSimpro(
 
   const deduplicados = new Map<string, CatalogoItemNormalizado>();
   for (const item of parsed.itens) {
+    item.codigo = normalizarIdentidadeCatalogo(item.codigo);
+    item.edicao = normalizarIdentidadeCatalogo(item.edicao);
     deduplicados.set(`${item.fonte}::${item.edicao}::${item.codigo}`, item);
   }
   const itensUnicos = Array.from(deduplicados.values());
@@ -582,18 +592,23 @@ export async function importarCatalogoBrasindiceSimpro(
   let atualizados = 0;
   const CHUNK_SIZE = 200;
 
+  if (params.estabelecimentoId === null) throw new Error("Importação global bloqueada: falta âncora persistente única autorizada (F07).");
+  if (!db.transaction) throw new Error("TRANSACAO_IMPORTACAO_CATALOGO_OBRIGATORIA");
+  if (parsed.totalErros) throw new Error("Edição inválida: nenhuma linha será publicada.");
   try {
+    await db.transaction(async tx => {
+      const [anchor] = await tx.select({ id: estabelecimentos.id }).from(estabelecimentos)
+        .where(eq(estabelecimentos.id, params.estabelecimentoId!)).limit(1).for("update");
+      if (!anchor) throw new Error("ESTABELECIMENTO_CATALOGO_NAO_ENCONTRADO");
     for (let i = 0; i < itensUnicos.length; i += CHUNK_SIZE) {
       const lote = itensUnicos.slice(i, i + CHUNK_SIZE);
-      const edicoesLote = Array.from(new Set(lote.map((item) => item.edicao)));
-      const codigosLote = Array.from(new Set(lote.map((item) => item.codigo)));
 
       const escopoCondicao =
         params.estabelecimentoId === null
           ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
           : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
 
-      const existentes = await db
+      const existentes = await tx
         .select({
           id: catalogoBrasindiceSimpro.id,
           edicao: catalogoBrasindiceSimpro.edicao,
@@ -604,14 +619,16 @@ export async function importarCatalogoBrasindiceSimpro(
           and(
             escopoCondicao,
             eq(catalogoBrasindiceSimpro.fonte, params.fonte),
-            inArray(catalogoBrasindiceSimpro.edicao, edicoesLote),
-            inArray(catalogoBrasindiceSimpro.codigo, codigosLote),
+            // Ler o escopo completo também detecta legados com caixa/espaços
+            // diferentes; não mascarar uma colisão por maior id.
           ),
         );
 
       const mapaExistentes = new Map<string, number>();
       for (const row of existentes as Array<{ id: number; edicao: string; codigo: string }>) {
-        mapaExistentes.set(`${row.edicao}::${row.codigo}`, row.id);
+        const key = `${normalizarIdentidadeCatalogo(row.edicao)}::${normalizarIdentidadeCatalogo(row.codigo)}`;
+        if (mapaExistentes.has(key)) throw new Error("IDENTIDADE_CATALOGO_DUPLICADA_REQUER_RECONCILIACAO");
+        mapaExistentes.set(key, row.id);
       }
 
       const paraInserir: InsertCatalogoBrasindiceSimpro[] = [];
@@ -646,7 +663,7 @@ export async function importarCatalogoBrasindiceSimpro(
         };
 
         if (existingId !== undefined) {
-          await db
+          await tx
             .update(catalogoBrasindiceSimpro)
             .set({
               tipoItem: payloadBase.tipoItem,
@@ -679,10 +696,11 @@ export async function importarCatalogoBrasindiceSimpro(
       }
 
       if (paraInserir.length > 0) {
-        await db.insert(catalogoBrasindiceSimpro).values(paraInserir);
+        await tx.insert(catalogoBrasindiceSimpro).values(paraInserir);
         inseridos += paraInserir.length;
       }
     }
+    });
   } catch (error) {
     if (isMissingCatalogoTissTableError(error)) {
       throw new Error(
@@ -732,7 +750,7 @@ export async function listarCatalogoBrasindiceSimpro(
     } else {
       condicoes.push(eq(catalogoBrasindiceSimpro.estabelecimentoId, filtros.estabelecimentoId));
     }
-  } else if (filtros.estabelecimentoId === null) {
+  } else {
     condicoes.push(isNull(catalogoBrasindiceSimpro.estabelecimentoId));
   }
 
@@ -818,6 +836,8 @@ export async function resumoCatalogoBrasindiceSimpro(
         isNull(catalogoBrasindiceSimpro.estabelecimentoId),
       )!,
     );
+  } else {
+    condicoes.push(isNull(catalogoBrasindiceSimpro.estabelecimentoId));
   }
 
   try {
@@ -1157,10 +1177,15 @@ function truncar(val: string | undefined | null, maxLen: number): string | null 
 
 /**
  * Persiste metadados TISS 3.02.00 complementares na tabela satélite `xml_itens_auditoria_tiss`.
- * Protegida contra DB mockado em testes unitários e ausência da migration 0148 em runtime.
+ * Sem fallback silencioso: qualquer erro preserva a versão anterior e bloqueia consumo.
  */
-export async function substituirXmlItensAuditoriaTissPorArquivo(
-  db: unknown,
+export function sequencialItemTissPorArquivo(indiceZeroBased: number): number {
+  if (!Number.isSafeInteger(indiceZeroBased) || indiceZeroBased < 0) throw new Error("INDICE_TISS_INVALIDO");
+  return indiceZeroBased + 1;
+}
+
+export async function persistirXmlItensAuditoriaTissEmTransacao(
+  typedDb: BancoCatalogoTiss,
   params: {
     arquivoId: number;
     estabelecimentoId?: number | null;
@@ -1173,22 +1198,45 @@ export async function substituirXmlItensAuditoriaTissPorArquivo(
       proc: ParsedProcedimento;
     }>;
   },
+  validarConsumo: () => Promise<void> = async () => {},
 ): Promise<number> {
-  if (!params.arquivoId || !params.itens.length) return 0;
-  const typedDb = db as Partial<BancoCatalogoTiss> | null | undefined;
-  if (
-    !typedDb ||
-    typeof typedDb.delete !== "function" ||
-    typeof typedDb.insert !== "function"
-  ) {
-    return 0;
+  if (!Number.isSafeInteger(params.arquivoId) || params.arquivoId <= 0) throw new Error("ARQUIVO_TISS_INVALIDO");
+  await validarConsumo();
+  const [arquivo] = await typedDb.select().from(arquivos)
+    .where(eq(arquivos.id, params.arquivoId)).limit(1).for("update");
+  if (!arquivo) throw new Error("ARQUIVO_TISS_NAO_ENCONTRADO");
+  const financeiros = await typedDb.select().from(faturamentoTiss)
+    .where(eq(faturamentoTiss.arquivoId, params.arquivoId));
+  const porSeq = new Map<number, any>();
+  for (const row of financeiros) {
+    if (porSeq.has(row.sequencialItem)) throw new Error("IDENTIDADE_FINANCEIRA_TISS_AMBIGUA");
+    porSeq.set(row.sequencialItem, row);
   }
-
-  try {
-    await typedDb
-      .delete(xmlItensAuditoriaTiss)
-      .where(eq(xmlItensAuditoriaTiss.arquivoId, params.arquivoId));
-
+  if (financeiros.length !== params.itens.length) throw new Error("VERSAO_FINANCEIRA_TISS_DIVERGENTE");
+  const escopos = new Set<number>();
+  const sequencias = new Set<number>();
+  for (const entry of params.itens) {
+    const estab = entry.estabelecimentoId ?? params.estabelecimentoId;
+    const convenio = entry.convenioId ?? params.convenioId ?? arquivo.convenioId;
+    if (!estab || estab <= 0 || !Number.isSafeInteger(entry.sequencialItem) || entry.sequencialItem <= 0 || sequencias.has(entry.sequencialItem)) throw new Error("ESCOPO_IDENTIDADE_TISS_INVALIDO");
+    if (arquivo.estabelecimentoId && arquivo.estabelecimentoId !== estab) throw new Error("ARQUIVO_TISS_FORA_ESCOPO");
+    const row = porSeq.get(entry.sequencialItem);
+    if (!row || row.estabelecimentoId !== estab || row.convenioId !== convenio || String(row.codigoItem).trim() !== String(entry.proc.codigo).trim() || (entry.proc.guiaNumero && String(row.numeroGuiaPrestador || '').trim() !== entry.proc.guiaNumero.trim())) throw new Error("CORRELACAO_FINANCEIRA_TISS_DIVERGENTE");
+    escopos.add(estab);
+    sequencias.add(entry.sequencialItem);
+  }
+  if (!escopos.size && arquivo.estabelecimentoId) escopos.add(arquivo.estabelecimentoId);
+  if (!escopos.size) throw new Error("ESCOPO_TISS_AUSENTE");
+  // Um arquivo multi-unidade só é aceito com correspondência 1:1 de todos os
+  // itens financeiros já publicados pelo chamador autorizado.
+  const anteriores = await typedDb.select().from(xmlItensAuditoriaTiss)
+    .where(eq(xmlItensAuditoriaTiss.arquivoId, params.arquivoId));
+  if (anteriores.some((row: any) => !escopos.has(row.estabelecimentoId))) throw new Error("SATELITE_TISS_FORA_ESCOPO");
+  await validarConsumo();
+  await typedDb.delete(xmlItensAuditoriaTiss).where(and(
+    eq(xmlItensAuditoriaTiss.arquivoId, params.arquivoId),
+    inArray(xmlItensAuditoriaTiss.estabelecimentoId, [...escopos]),
+  ));
     const registros: InsertXmlItemAuditoriaTiss[] = params.itens.map((entry) => {
       const { proc } = entry;
       const reducao =
@@ -1200,8 +1248,8 @@ export async function substituirXmlItensAuditoriaTissPorArquivo(
         arquivoId: params.arquivoId,
         sequencialItem: entry.sequencialItem,
         estabelecimentoId: entry.estabelecimentoId ?? params.estabelecimentoId ?? null,
-        convenioId: entry.convenioId ?? params.convenioId ?? null,
-        numeroGuiaPrestador: truncar(proc.guiaNumero, 50),
+        convenioId: entry.convenioId ?? params.convenioId ?? arquivo.convenioId,
+        numeroGuiaPrestador: truncar(proc.guiaNumero || porSeq.get(entry.sequencialItem)?.numeroGuiaPrestador, 50),
         numeroGuiaOperadora: truncar(proc.numeroGuiaOperadora, 50),
         codigoTabela: truncar(entry.codigoTabela ?? proc.codigoTabela ?? proc.codigoDespesa, 8),
         codigoItem: truncar(proc.codigo, 50) ?? "",
@@ -1220,18 +1268,55 @@ export async function substituirXmlItensAuditoriaTissPorArquivo(
 
     const CHUNK_SIZE = 250;
     for (let i = 0; i < registros.length; i += CHUNK_SIZE) {
+      await validarConsumo();
       await typedDb.insert(xmlItensAuditoriaTiss).values(registros.slice(i, i + CHUNK_SIZE));
     }
 
+    await validarConsumo();
     return registros.length;
+}
+
+export async function substituirXmlItensAuditoriaTissPorArquivo(
+  db: unknown,
+  params: Parameters<typeof persistirXmlItensAuditoriaTissEmTransacao>[1],
+): Promise<number> {
+  const conn = db as BancoCatalogoTiss | undefined;
+  if (!conn?.transaction) throw new Error("TRANSACAO_SATELITE_TISS_OBRIGATORIA");
+  try {
+    return await conn.transaction(tx => persistirXmlItensAuditoriaTissEmTransacao(tx, params));
   } catch (error) {
-    if (isMissingCatalogoTissTableError(error)) {
-      return 0;
-    }
-    console.warn(
-      `[xml_itens_auditoria_tiss] Falha não-bloqueante ao persistir metadados TISS (arquivoId=${params.arquivoId}):`,
-      error instanceof Error ? error.message : String(error),
-    );
-    return 0;
+    // Chamadores legados da fábrica já podem ter publicado dados financeiros.
+    // Tornar essa versão explicitamente inválida, nunca sucesso não-bloqueante.
+    await conn.update(arquivos).set({ status: "erro" }).where(and(
+      eq(arquivos.id, params.arquivoId),
+      params.estabelecimentoId ? eq(arquivos.estabelecimentoId, params.estabelecimentoId) : isNull(arquivos.estabelecimentoId),
+    ));
+    throw error;
   }
+}
+
+/** Leitor restrito: não retorna auditoria parcial, ambígua ou de arquivo em erro. */
+export async function lerXmlItensAuditoriaTissPorArquivo(
+  db: BancoCatalogoTiss,
+  params: { arquivoId: number; estabelecimentoId: number },
+) {
+  const [arquivo] = await db.select().from(arquivos).where(and(
+    eq(arquivos.id, params.arquivoId), eq(arquivos.estabelecimentoId, params.estabelecimentoId),
+    eq(arquivos.status, "processado"),
+  )).limit(1);
+  if (!arquivo) throw new Error("ARQUIVO_TISS_NAO_DISPONIVEL_NO_ESCOPO");
+  const rows = await db.select().from(xmlItensAuditoriaTiss).where(and(
+    eq(xmlItensAuditoriaTiss.arquivoId, params.arquivoId), eq(xmlItensAuditoriaTiss.estabelecimentoId, params.estabelecimentoId),
+  ));
+  const financeiros = await db.select().from(faturamentoTiss).where(and(
+    eq(faturamentoTiss.arquivoId, params.arquivoId), eq(faturamentoTiss.estabelecimentoId, params.estabelecimentoId),
+  ));
+  const seq = new Set<number>();
+  if (rows.length !== financeiros.length || rows.some((row: any) => {
+    if (seq.has(row.sequencialItem)) return true;
+    seq.add(row.sequencialItem);
+    const matches = financeiros.filter((f: any) => f.sequencialItem === row.sequencialItem && f.codigoItem === row.codigoItem && f.convenioId === row.convenioId && (f.numeroGuiaPrestador || null) === row.numeroGuiaPrestador);
+    return matches.length !== 1;
+  })) throw new Error("AUDITORIA_TISS_PENDENTE_OU_DIVERGENTE");
+  return rows;
 }
