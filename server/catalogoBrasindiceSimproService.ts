@@ -623,7 +623,8 @@ export async function importarCatalogoBrasindiceSimpro(
           ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
           : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
 
-      const existentes = await tx
+      // Locking read (FOR UPDATE) força leitura corrente pós-âncora sob Repeatable Read (evita snapshot antigo).
+      const existentesQuery = tx
         .select({
           id: catalogoBrasindiceSimpro.id,
           edicao: catalogoBrasindiceSimpro.edicao,
@@ -634,10 +635,11 @@ export async function importarCatalogoBrasindiceSimpro(
           and(
             escopoCondicao,
             eq(catalogoBrasindiceSimpro.fonte, params.fonte),
-            // Ler o escopo completo também detecta legados com caixa/espaços
-            // diferentes; não mascarar uma colisão por maior id.
           ),
         );
+      const existentes = await (typeof existentesQuery.for === "function"
+        ? existentesQuery.for("update")
+        : existentesQuery);
 
       const mapaExistentes = new Map<string, number>();
       for (const row of existentes as Array<{ id: number; edicao: string; codigo: string }>) {
@@ -711,7 +713,11 @@ export async function importarCatalogoBrasindiceSimpro(
       }
 
       if (paraInserir.length > 0) {
-        await tx.insert(catalogoBrasindiceSimpro).values(paraInserir);
+        const insRes = await tx.insert(catalogoBrasindiceSimpro).values(paraInserir);
+        const insHdr = Array.isArray(insRes) ? insRes[0] : insRes;
+        if (insHdr && typeof insHdr === "object" && "affectedRows" in insHdr && Number(insHdr.affectedRows) !== paraInserir.length) {
+          throw new Error("INSERCAO_CATALOGO_NAO_CONFIRMADA");
+        }
         inseridos += paraInserir.length;
       }
     }
@@ -898,36 +904,108 @@ export async function resumoCatalogoBrasindiceSimpro(
   }
 }
 
+async function adquirirAncoraCatalogoEmTransacao(
+  tx: BancoCatalogoTiss,
+  estabelecimentoId: number | null,
+  autorizarGlobalAdmin?: boolean,
+) {
+  if (estabelecimentoId === null && autorizarGlobalAdmin !== true) {
+    throw new Error("Operação global de catálogo bloqueada sem autorização explícita de administrador (F07).");
+  }
+  const baseAnchorQuery = tx.select({ id: estabelecimentos.id }).from(estabelecimentos);
+  const scopedAnchorQuery =
+    estabelecimentoId === null
+      ? (typeof baseAnchorQuery.orderBy === "function"
+          ? baseAnchorQuery.orderBy(asc(estabelecimentos.id))
+          : baseAnchorQuery)
+      : baseAnchorQuery.where(eq(estabelecimentos.id, estabelecimentoId));
+  const [anchor] = await scopedAnchorQuery.limit(1).for("update");
+  if (!anchor) {
+    throw new Error(
+      estabelecimentoId === null
+        ? "ANCORA_ESTABELECIMENTO_GLOBAL_NAO_ENCONTRADA"
+        : "ESTABELECIMENTO_CATALOGO_NAO_ENCONTRADO",
+    );
+  }
+}
+
 export async function desativarItemCatalogoBrasindiceSimpro(
   db: BancoCatalogoTiss,
-  params: { id: number; ativo: "sim" | "nao" },
+  params: {
+    id: number;
+    ativo: "sim" | "nao";
+    estabelecimentoId?: number | null;
+    autorizarGlobalAdmin?: boolean;
+  },
 ) {
-  await db
-    .update(catalogoBrasindiceSimpro)
-    .set({ ativo: params.ativo })
-    .where(eq(catalogoBrasindiceSimpro.id, params.id));
-  return { sucesso: true };
+  if (!db.transaction) throw new Error("TRANSACAO_CATALOGO_OBRIGATORIA");
+  return db.transaction(async (tx) => {
+    const qItem = tx
+      .select({
+        id: catalogoBrasindiceSimpro.id,
+        estabelecimentoId: catalogoBrasindiceSimpro.estabelecimentoId,
+      })
+      .from(catalogoBrasindiceSimpro)
+      .where(eq(catalogoBrasindiceSimpro.id, params.id))
+      .limit(1);
+    const [atual] = await (typeof qItem.for === "function" ? qItem.for("update") : qItem);
+    if (!atual) throw new Error("ITEM_CATALOGO_NAO_ENCONTRADO");
+    if (params.estabelecimentoId !== undefined && atual.estabelecimentoId !== params.estabelecimentoId) {
+      throw new Error("ESCOPO_CATALOGO_DIVERGENTE");
+    }
+    await adquirirAncoraCatalogoEmTransacao(tx, atual.estabelecimentoId ?? null, params.autorizarGlobalAdmin);
+    const escopo =
+      atual.estabelecimentoId === null
+        ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
+        : eq(catalogoBrasindiceSimpro.estabelecimentoId, atual.estabelecimentoId);
+    const res = await tx
+      .update(catalogoBrasindiceSimpro)
+      .set({ ativo: params.ativo })
+      .where(and(eq(catalogoBrasindiceSimpro.id, params.id), escopo));
+    const hdr = Array.isArray(res) ? res[0] : res;
+    if (hdr && typeof hdr === "object" && "affectedRows" in hdr && Number(hdr.affectedRows) !== 1) {
+      throw new Error("ATUALIZACAO_CATALOGO_NAO_CONFIRMADA");
+    }
+    return { sucesso: true };
+  });
 }
 
 export async function excluirEdicaoCatalogoBrasindiceSimpro(
   db: BancoCatalogoTiss,
-  params: { estabelecimentoId: number | null; fonte: CatalogoFonte; edicao: string },
+  params: {
+    estabelecimentoId: number | null;
+    fonte: CatalogoFonte;
+    edicao: string;
+    autorizarGlobalAdmin?: boolean;
+  },
 ) {
-  const escopo =
-    params.estabelecimentoId === null
-      ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
-      : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
-
-  await db
-    .delete(catalogoBrasindiceSimpro)
-    .where(
-      and(
-        escopo,
-        eq(catalogoBrasindiceSimpro.fonte, params.fonte),
-        eq(catalogoBrasindiceSimpro.edicao, params.edicao),
-      ),
-    );
-  return { sucesso: true };
+  if (!db.transaction) throw new Error("TRANSACAO_CATALOGO_OBRIGATORIA");
+  const edicaoNorm = normalizarIdentidadeCatalogo(params.edicao);
+  return db.transaction(async (tx) => {
+    await adquirirAncoraCatalogoEmTransacao(tx, params.estabelecimentoId, params.autorizarGlobalAdmin);
+    const escopo =
+      params.estabelecimentoId === null
+        ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
+        : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
+    const qRows = tx
+      .select({ id: catalogoBrasindiceSimpro.id, edicao: catalogoBrasindiceSimpro.edicao })
+      .from(catalogoBrasindiceSimpro)
+      .where(and(escopo, eq(catalogoBrasindiceSimpro.fonte, params.fonte)));
+    const rows = (await (typeof qRows.for === "function" ? qRows.for("update") : qRows)) as Array<{
+      id: number;
+      edicao: string;
+    }>;
+    const ids = rows.filter((r) => normalizarIdentidadeCatalogo(r.edicao) === edicaoNorm).map((r) => r.id);
+    if (ids.length === 0) return { sucesso: true, removidos: 0 };
+    const res = await tx
+      .delete(catalogoBrasindiceSimpro)
+      .where(and(escopo, inArray(catalogoBrasindiceSimpro.id, ids)));
+    const hdr = Array.isArray(res) ? res[0] : res;
+    if (hdr && typeof hdr === "object" && "affectedRows" in hdr && Number(hdr.affectedRows) !== ids.length) {
+      throw new Error("EXCLUSAO_CATALOGO_NAO_CONFIRMADA");
+    }
+    return { sucesso: true, removidos: ids.length };
+  });
 }
 
 export function inferirFontePorCodigoTabelaTiss(

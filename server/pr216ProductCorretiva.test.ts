@@ -10,7 +10,7 @@ vi.mock("./db", () => ({
 import { catalogoMatMedRouter } from "./routers/catalogoMatMedRouter";
 import { gerarRelatorioInteligente } from "./services/relatoriosInteligentes/relatoriosInteligentesEngine";
 import { relatoriosInteligentesRouter } from "./routers/relatoriosInteligentesRouter";
-import { sequencialItemTissPorArquivo, importarCatalogoBrasindiceSimpro, substituirXmlItensAuditoriaTissPorArquivo, persistirXmlItensAuditoriaTissEmTransacao, lerXmlItensAuditoriaTissPorArquivo } from "./catalogoBrasindiceSimproService";
+import { sequencialItemTissPorArquivo, importarCatalogoBrasindiceSimpro, desativarItemCatalogoBrasindiceSimpro, excluirEdicaoCatalogoBrasindiceSimpro, substituirXmlItensAuditoriaTissPorArquivo, persistirXmlItensAuditoriaTissEmTransacao, lerXmlItensAuditoriaTissPorArquivo } from "./catalogoBrasindiceSimproService";
 const user = { id: 42, role: "user", name: "SINTETICO", email: "synthetic@example.invalid" };
 const ctx = { user, req: {}, res: {} } as any;
 const dialect = new MySqlDialect();
@@ -90,6 +90,83 @@ describe("PR216 produto: controles de segurança", () => {
     let n = 0; const update = vi.fn(); state.db = { select: () => builder(++n === 1 ? [user] : []), update };
     await expect(relatoriosInteligentesRouter.createCaller(ctx).salvarAssinatura({ id: 777, estabelecimentoId: 10, targetUserId: 42, tiposRelatorios: ["glosas_bi"] })).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(update).not.toHaveBeenCalled();
+  });
+  for (const affectedRows of [1, 0]) {
+    it(`F03 DELETE assinatura usa CAS por owner e affectedRows=${affectedRows}`, async () => {
+      const captured: any[] = [];
+      state.db = {
+        select: () => builder([{ id: 777, estabelecimentoId: 10, userId: 42 }]),
+        delete: () => ({ where: async (c: any) => { captured.push(query(c)); return [{ affectedRows }]; } }),
+      };
+      const pending = relatoriosInteligentesRouter.createCaller(ctx).excluirAssinatura({ id: 777, estabelecimentoId: 10 });
+      if (affectedRows === 1) expect(await pending).toEqual({ ok: true });
+      else await expect(pending).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(captured[0].params).toEqual([777, 10, 42]);
+    });
+  }
+  it("F07 GLOBAL sob Repeatable Read usa SELECT ... FOR UPDATE (current read) e não duplica identidade", async () => {
+    const committed: any[] = [];
+    let locked = false;
+    const queue: Array<() => void> = [];
+    const acquire = async () => { if (locked) await new Promise<void>(r => queue.push(r)); locked = true; };
+    const release = () => { const next = queue.shift(); if (next) next(); else locked = false; };
+    const db: any = {
+      transaction: async (fn: any) => {
+        // Snapshot inicial vazio capturado ANTES da âncora (semântica Repeatable Read)
+        const rrSnapshot = committed.slice();
+        let held = false;
+        const tx: any = {
+          select: () => ({
+            from: (table: any) => {
+              if (table === estabelecimentos) {
+                const b: any = { orderBy: () => b, where: () => b, limit: () => b, for: async () => { await acquire(); held = true; return [{ id: 1 }]; } };
+                return b;
+              }
+              // Sem .for("update") leria rrSnapshot (vazio!); COM .for("update") lê committed (current read!)
+              const b: any = {
+                where: () => b,
+                for: async (mode: string) => { expect(mode).toBe("update"); expect(held).toBe(true); return committed.slice(); },
+                then: (ok: any) => Promise.resolve(rrSnapshot).then(ok),
+              };
+              return b;
+            },
+          }),
+          insert: () => ({ values: async (rows: any[]) => { expect(held).toBe(true); committed.push(...rows.map((r, i) => ({ ...r, id: committed.length + i + 1 }))); return [{ affectedRows: rows.length }]; } }),
+          update: () => ({ set: (payload: any) => ({ where: async () => { Object.assign(committed[0], payload); return [{ affectedRows: 1 }]; } }) }),
+        };
+        try { return await fn(tx); } finally { if (held) release(); }
+      },
+    };
+    const base = { estabelecimentoId: null, autorizarGlobalAdmin: true, fonte: "brasindice" as const, edicao: "2050", vigenciaInicio: "2026-01-01", itensManuais: [{ codigo: " glb-rr ", descricao: "Dipirona", pf: "10" }] };
+    const res = await Promise.all([importarCatalogoBrasindiceSimpro(db, base), importarCatalogoBrasindiceSimpro(db, { ...base, itensManuais: [{ codigo: "GLB-RR", descricao: "Dipirona 2", pf: "12" }] })]);
+    expect(committed).toHaveLength(1);
+    expect(res.map(r => r.inseridos).sort()).toEqual([0, 1]);
+    expect(res.map(r => r.atualizados).sort()).toEqual([0, 1]);
+  });
+  it("F07 desativarItem e excluirEdicao exigem transação e tomam âncora FOR UPDATE", async () => {
+    await expect(desativarItemCatalogoBrasindiceSimpro({} as any, { id: 1, ativo: "nao" })).rejects.toThrow("TRANSACAO");
+    await expect(excluirEdicaoCatalogoBrasindiceSimpro({} as any, { estabelecimentoId: null, fonte: "brasindice", edicao: "2050" })).rejects.toThrow("TRANSACAO");
+    let anchorLocks = 0;
+    const rows = [{ id: 5, estabelecimentoId: 10, edicao: "2050", fonte: "brasindice", ativo: "sim" }];
+    const db: any = {
+      transaction: async (fn: any) => fn({
+        select: () => ({
+          from: (table: any) => {
+            if (table === estabelecimentos) {
+              const b: any = { where: () => b, orderBy: () => b, limit: () => b, for: async () => { ++anchorLocks; return [{ id: 10 }]; } };
+              return b;
+            }
+            const b: any = { where: () => b, limit: () => b, for: async () => rows.slice() };
+            return b;
+          },
+        }),
+        update: () => ({ set: () => ({ where: async () => [{ affectedRows: 1 }] }) }),
+        delete: () => ({ where: async () => [{ affectedRows: 1 }] }),
+      }),
+    };
+    await desativarItemCatalogoBrasindiceSimpro(db, { id: 5, ativo: "nao", estabelecimentoId: 10 });
+    await excluirEdicaoCatalogoBrasindiceSimpro(db, { estabelecimentoId: 10, fonte: "brasindice", edicao: " 2050 " });
+    expect(anchorLocks).toBe(2);
   });
   it("F07 global bloqueado sem DML nem âncora inventada", async () => {
     const transaction = vi.fn();

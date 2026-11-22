@@ -343,7 +343,11 @@ export const catalogoMatMedRouter = router({
       }
 
       await exigirAcessoCatalogoEstabelecimento(ctx.user, item.estabelecimentoId, "editar", true);
-      return desativarItemCatalogoBrasindiceSimpro(db, input);
+      return desativarItemCatalogoBrasindiceSimpro(db, {
+        ...input,
+        estabelecimentoId: item.estabelecimentoId,
+        autorizarGlobalAdmin: item.estabelecimentoId === null && ctx.user.role === "admin",
+      });
     }),
 
   excluirEdicao: protectedProcedure
@@ -369,7 +373,10 @@ export const catalogoMatMedRouter = router({
         });
       }
       try {
-        return await excluirEdicaoCatalogoBrasindiceSimpro(db, input);
+        return await excluirEdicaoCatalogoBrasindiceSimpro(db, {
+          ...input,
+          autorizarGlobalAdmin: input.estabelecimentoId === null && ctx.user.role === "admin",
+        });
       } catch (err) {
         if (isMissingCatalogoTissTableError(err)) {
           throw new TRPCError({
