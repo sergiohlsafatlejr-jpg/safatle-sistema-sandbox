@@ -64,7 +64,9 @@ export const EXPECTED_PHYSICAL_CONTRACT = Object.freeze({
 });
 export const NEW_TABLES = Object.freeze(["catalogo_brasindice_simpro","relatorios_assinaturas_automaticas","relatorios_entregas_log","relatorios_inteligentes_gerados","xml_itens_auditoria_tiss"]);
 export const ALTERED_TABLES = Object.freeze([]);
-export const ALL_TARGET_TABLES = Object.freeze([...NEW_TABLES, ...ALTERED_TABLES]);
+export const PREDECESSOR_TABLES = Object.freeze(["convenio_calendario_fechamento","convenios","fabrica_contas"]);
+export const EXISTING_TABLES = Object.freeze(["convenio_calendario_fechamento","convenios","fabrica_contas"]);
+export const ALL_TARGET_TABLES = Object.freeze([...NEW_TABLES, ...EXISTING_TABLES]);
 export const EXPECTED_NEW_TABLES = Object.freeze({
   "catalogo_brasindice_simpro": {
     "columns": [
@@ -966,7 +968,707 @@ export const EXPECTED_NEW_TABLES = Object.freeze({
   }
 });
 export const EXPECTED_ALTERED_TABLES = Object.freeze({});
+export const EXPECTED_BASELINE_TABLES = Object.freeze({
+  "convenio_calendario_fechamento": {
+    "strictColumnOrder": true,
+    "strictIndexes": true,
+    "columns": [
+      {
+        "name": "id",
+        "type": "int",
+        "notNull": true,
+        "default": null,
+        "extra": "auto_increment"
+      },
+      {
+        "name": "convenio_id",
+        "type": "int",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "estabelecimento_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "competencia",
+        "type": "varchar(7)",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "janela",
+        "type": "int",
+        "notNull": true,
+        "default": 1,
+        "extra": ""
+      },
+      {
+        "name": "data_inicio_periodo",
+        "type": "date",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "data_fechamento",
+        "type": "date",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "observacao",
+        "type": "varchar(255)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "atualizado_por_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "created_at",
+        "type": "timestamp",
+        "notNull": true,
+        "default": "(now())",
+        "extra": ""
+      },
+      {
+        "name": "updated_at",
+        "type": "timestamp",
+        "notNull": true,
+        "default": "(now())",
+        "extra": "on update current_timestamp"
+      }
+    ],
+    "indexRows": [
+      {
+        "name": "idx_conv_cal_comp",
+        "column": "convenio_id",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_conv_cal_comp",
+        "column": "competencia",
+        "seq": 2,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_conv_cal_estab",
+        "column": "estabelecimento_id",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "PRIMARY",
+        "column": "id",
+        "seq": 1,
+        "nonUnique": 0,
+        "kind": "pk"
+      },
+      {
+        "name": "uq_conv_cal_fechamento",
+        "column": "convenio_id",
+        "seq": 1,
+        "nonUnique": 0,
+        "kind": "unique"
+      },
+      {
+        "name": "uq_conv_cal_fechamento",
+        "column": "competencia",
+        "seq": 2,
+        "nonUnique": 0,
+        "kind": "unique"
+      },
+      {
+        "name": "uq_conv_cal_fechamento",
+        "column": "janela",
+        "seq": 3,
+        "nonUnique": 0,
+        "kind": "unique"
+      }
+    ]
+  },
+  "convenios": {
+    "strictColumnOrder": false,
+    "strictIndexes": false,
+    "columns": [
+      {
+        "name": "id",
+        "type": "int",
+        "notNull": true,
+        "default": null,
+        "extra": "auto_increment"
+      },
+      {
+        "name": "nome",
+        "type": "varchar(255)",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "codigo",
+        "type": "varchar(50)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "registro_ans",
+        "type": "varchar(10)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "estabelecimentoId",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "prazoRecursoGlosa",
+        "type": "int",
+        "notNull": false,
+        "default": 30,
+        "extra": ""
+      },
+      {
+        "name": "modo_fechamento",
+        "type": "enum('mes_civil','regra_fixa','calendario_mensal')",
+        "notNull": true,
+        "default": "'mes_civil'",
+        "extra": ""
+      },
+      {
+        "name": "periodicidade_fechamento",
+        "type": "enum('mensal','quinzenal')",
+        "notNull": true,
+        "default": "'mensal'",
+        "extra": ""
+      },
+      {
+        "name": "dia_fechamento_1",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "dia_fechamento_2",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "sla_minimo_hospital_horas",
+        "type": "int",
+        "notNull": true,
+        "default": 60,
+        "extra": ""
+      },
+      {
+        "name": "prazo_vencimento_guia_dias",
+        "type": "int",
+        "notNull": true,
+        "default": 25,
+        "extra": ""
+      },
+      {
+        "name": "ativo",
+        "type": "enum('sim','nao')",
+        "notNull": true,
+        "default": "'sim'",
+        "extra": ""
+      },
+      {
+        "name": "createdAt",
+        "type": "timestamp",
+        "notNull": true,
+        "default": "(now())",
+        "extra": ""
+      },
+      {
+        "name": "updatedAt",
+        "type": "timestamp",
+        "notNull": true,
+        "default": "(now())",
+        "extra": "on update current_timestamp"
+      }
+    ],
+    "indexRows": [
+      {
+        "name": "PRIMARY",
+        "column": "id",
+        "seq": 1,
+        "nonUnique": 0,
+        "kind": "pk"
+      }
+    ]
+  },
+  "fabrica_contas": {
+    "strictColumnOrder": false,
+    "strictIndexes": true,
+    "columns": [
+      {
+        "name": "id",
+        "type": "int",
+        "notNull": true,
+        "default": null,
+        "extra": "auto_increment"
+      },
+      {
+        "name": "hospital_estabelecimento_id",
+        "type": "int",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "convenio_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "convenio_nome",
+        "type": "varchar(255)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "numero_atendimento",
+        "type": "varchar(64)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "numero_conta_hospital",
+        "type": "varchar(64)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "numero_guia",
+        "type": "varchar(64)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "numero_lote",
+        "type": "varchar(64)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "senha_autorizacao",
+        "type": "varchar(64)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "nome_paciente",
+        "type": "varchar(255)",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "tipo_atendimento",
+        "type": "enum('internacao','pronto_socorro','ambulatorio_sadt','hospital_dia','cirurgico')",
+        "notNull": true,
+        "default": "'internacao'",
+        "extra": ""
+      },
+      {
+        "name": "data_entrada",
+        "type": "date",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "data_alta",
+        "type": "date",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "competencia_origem",
+        "type": "varchar(7)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "data_corte_origem",
+        "type": "date",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "competencia_faturamento",
+        "type": "varchar(7)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "janela_fechamento",
+        "type": "int",
+        "notNull": false,
+        "default": 1,
+        "extra": ""
+      },
+      {
+        "name": "data_corte_convenio",
+        "type": "date",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "motivo_represamento_janela",
+        "type": "enum('nenhum','atraso_hospital_pos_corte','atraso_hospital_sla_curto','atraso_esteira_safatle')",
+        "notNull": true,
+        "default": "'nenhum'",
+        "extra": ""
+      },
+      {
+        "name": "data_recebimento_safatle",
+        "type": "datetime",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "setor_atual",
+        "type": "enum('recepcao','faturamento','auditoria_interna','auditoria_externa','limpeza_prontuario','enviado_convenio','recursos','finalizado')",
+        "notNull": true,
+        "default": "'recepcao'",
+        "extra": ""
+      },
+      {
+        "name": "status_setor",
+        "type": "enum('fila','em_andamento','devolvido_erro','aguardando_terceiro','concluido')",
+        "notNull": true,
+        "default": "'fila'",
+        "extra": ""
+      },
+      {
+        "name": "entrada_setor_atual_em",
+        "type": "timestamp",
+        "notNull": true,
+        "default": "(now())",
+        "extra": ""
+      },
+      {
+        "name": "recepcionado_por_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "recepcionado_por_nome",
+        "type": "varchar(255)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "responsavel_atual_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "responsavel_atual_nome",
+        "type": "varchar(255)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "faturista_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "faturista_nome",
+        "type": "varchar(255)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "auditor_interno_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "auditor_interno_nome",
+        "type": "varchar(255)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "auditor_externo_nome",
+        "type": "varchar(255)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "limpeza_por_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "limpeza_por_nome",
+        "type": "varchar(255)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "valor_faturado_inicial",
+        "type": "decimal(14,2)",
+        "notNull": false,
+        "default": "'0.00'",
+        "extra": ""
+      },
+      {
+        "name": "valor_faturado_final",
+        "type": "decimal(14,2)",
+        "notNull": false,
+        "default": "'0.00'",
+        "extra": ""
+      },
+      {
+        "name": "total_itens_xml",
+        "type": "int",
+        "notNull": false,
+        "default": 0,
+        "extra": ""
+      },
+      {
+        "name": "arquivo_xml_faturamento_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "arquivo_xml_final_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "conta_convenio_resumo_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "status_auditoria_regras",
+        "type": "enum('pendente','conforme','divergente','revisado')",
+        "notNull": false,
+        "default": "'pendente'",
+        "extra": ""
+      },
+      {
+        "name": "total_divergencias_regras",
+        "type": "int",
+        "notNull": false,
+        "default": 0,
+        "extra": ""
+      },
+      {
+        "name": "score_risco_auditoria",
+        "type": "int",
+        "notNull": false,
+        "default": 0,
+        "extra": ""
+      },
+      {
+        "name": "protocolo_envio_convenio",
+        "type": "varchar(120)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "metodo_envio_convenio",
+        "type": "enum('manual','rpa_portal','webservice_tiss')",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "data_envio_convenio",
+        "type": "datetime",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "qtd_retrabalhos",
+        "type": "int",
+        "notNull": true,
+        "default": 0,
+        "extra": ""
+      },
+      {
+        "name": "observacoes",
+        "type": "text",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "ultimo_motivo_retorno",
+        "type": "text",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "created_at",
+        "type": "timestamp",
+        "notNull": true,
+        "default": "(now())",
+        "extra": ""
+      },
+      {
+        "name": "updated_at",
+        "type": "timestamp",
+        "notNull": true,
+        "default": "(now())",
+        "extra": "on update current_timestamp"
+      }
+    ],
+    "indexRows": [
+      {
+        "name": "idx_fab_contas_atend",
+        "column": "numero_atendimento",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_comp_fat",
+        "column": "competencia_faturamento",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_comp_fat",
+        "column": "data_corte_convenio",
+        "seq": 2,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_conv",
+        "column": "convenio_id",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_guia",
+        "column": "numero_guia",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_hosp",
+        "column": "hospital_estabelecimento_id",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_paciente",
+        "column": "nome_paciente",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_receb",
+        "column": "data_recebimento_safatle",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_setor",
+        "column": "setor_atual",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_setor",
+        "column": "status_setor",
+        "seq": 2,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "PRIMARY",
+        "column": "id",
+        "seq": 1,
+        "nonUnique": 0,
+        "kind": "pk"
+      }
+    ]
+  }
+});
 
+const NO_INBOUND_FK_TABLES = Object.freeze(["catalogo_brasindice_simpro","relatorios_assinaturas_automaticas","relatorios_entregas_log","relatorios_inteligentes_gerados","xml_itens_auditoria_tiss","convenio_calendario_fechamento","fabrica_contas"]);
+const CHECK_ALTERED_ROW_COUNTS = false;
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const gitExec = promisify(execFile);
 const legacyDigest = 'ddba1fe00d43958df2e585b43887c52b495736cce7a508279518b9dcd9bbb452';
@@ -1054,7 +1756,9 @@ async function attest({ root = projectRoot } = {}) {
   }
   const snapPrev = JSON.parse(buffers["drizzle/meta/0147_snapshot.json"].toString('utf8'));
   const snapCurr = JSON.parse(buffers["drizzle/meta/0148_snapshot.json"].toString('utf8'));
-  need(snapCurr.prevId === snapPrev.id && NEW_TABLES.every(t => Boolean(snapCurr.tables?.[t])), 'snapshot_chain_invalid');
+  need(snapCurr.prevId === snapPrev.id
+    && NEW_TABLES.every(t => Boolean(snapCurr.tables?.[t]))
+    && EXISTING_TABLES.every(t => Object.keys(snapPrev.tables?.[t]?.columns ?? {}).length === EXPECTED_BASELINE_TABLES[t].columns.length), 'snapshot_chain_invalid');
   const statements = parseStatements(buffers[`drizzle/${MIGRATION_TAG}.sql`].toString('utf8'));
   need(statements.length === EXPECTED_STATEMENT_HASHES.length
     && statements.every((stmt, idx) => sha(stmt) === EXPECTED_STATEMENT_HASHES[idx] && /;\s*$/.test(stmt) && (stmt.match(/;/g) ?? []).length === 1),
@@ -1107,7 +1811,7 @@ function defaultOf(value) {
   if (typeof value !== 'string' && typeof value !== 'number') return undefined;
   const text = String(value).trim();
   if (/^'.*'$/.test(text)) return text.slice(1, -1).replace(/''/g, "'");
-  if (/^\(?current_timestamp(?:\(\))?\)?$/i.test(text) || /^\(now\(\)\)$/i.test(text)) return 'current_timestamp';
+  if (/^\(?current_timestamp(?:\(\))?\)?$/i.test(text) || /^\(?now\(\)\)?$/i.test(text)) return 'current_timestamp';
   return text;
 }
 function extraOf(value) {
@@ -1161,56 +1865,90 @@ export function assert0148CommittedLedger(baseline, observed) {
   need(observed.length === 109 && same(observed.filter(r => r !== added), baseline)
     && baseline.every(r => BigInt(r.id) < BigInt(added.id)), 'committed_history_changed');
 }
-function validateColumnRow(r, tbl, pos, spec) {
-  return r && r.TABLE_NAME === tbl && r.COLUMN_NAME === spec.name && Number(r.ORDINAL_POSITION) === pos
+function validateColumnAttrs(r, tbl, spec) {
+  return Boolean(r) && r.TABLE_NAME === tbl && r.COLUMN_NAME === spec.name
     && typeOf(r.COLUMN_TYPE) === typeOf(spec.type) && norm(r.IS_NULLABLE) === (spec.notNull ? 'no' : 'yes')
     && defaultOf(r.COLUMN_DEFAULT) === defaultOf(spec.default)
     && typeof r.EXTRA === 'string' && extraOf(r.EXTRA) === spec.extra;
 }
+function validateColumnRow(r, tbl, pos, spec) {
+  return validateColumnAttrs(r, tbl, spec) && Number(r.ORDINAL_POSITION) === pos;
+}
 function validateIndexRow(r, tbl, spec) {
-  return r && r.TABLE_NAME === tbl && r.INDEX_NAME === spec.name && r.COLUMN_NAME === spec.column
+  return Boolean(r) && r.TABLE_NAME === tbl && r.INDEX_NAME === spec.name && r.COLUMN_NAME === spec.column
     && [spec.nonUnique, String(spec.nonUnique)].includes(r.NON_UNIQUE)
     && Number(r.SEQ_IN_INDEX) === spec.seq && r.SUB_PART === null && norm(r.INDEX_TYPE) === 'btree';
 }
+function validateExactIndexSet(observedIdxs, tbl, expectedIndexRows) {
+  return observedIdxs.length === expectedIndexRows.length && expectedIndexRows.every(ir => {
+    const matches = observedIdxs.filter(r => r.INDEX_NAME === ir.name && Number(r.SEQ_IN_INDEX) === ir.seq);
+    return matches.length === 1 && validateIndexRow(matches[0], tbl, ir);
+  });
+}
 function assertBaselinePhysical(catalog) {
   const tblMap = new Map(catalog.tables.map(r => [r.TABLE_NAME, norm(r.TABLE_TYPE)]));
-  need(catalog.tables.length === ALTERED_TABLES.length
+  need(catalog.tables.length === EXISTING_TABLES.length
     && NEW_TABLES.every(t => !tblMap.has(t))
-    && ALTERED_TABLES.every(t => tblMap.get(t) === 'base table'), 'baseline_tables_invalid');
+    && EXISTING_TABLES.every(t => tblMap.get(t) === 'base table'), 'baseline_tables_invalid');
+  need(catalog.columns.every(r => EXISTING_TABLES.includes(r.TABLE_NAME))
+    && catalog.indexes.every(r => EXISTING_TABLES.includes(r.TABLE_NAME)), 'baseline_unexpected_rows');
   for (const t of NEW_TABLES) {
     need(!catalog.columns.some(r => r.TABLE_NAME === t)
       && !catalog.indexes.some(r => r.TABLE_NAME === t)
       && !catalog.foreignKeys.some(r => r.TABLE_NAME === t || r.REFERENCED_TABLE_NAME === t), 'target_already_exists');
   }
-  for (const t of ALTERED_TABLES) {
+  need(catalog.foreignKeys.every(r => typeof r.TABLE_NAME === 'string' && r.TABLE_NAME.length > 0
+    && typeof r.REFERENCED_TABLE_NAME === 'string' && r.REFERENCED_TABLE_NAME.length > 0
+    && typeof r.CONSTRAINT_NAME === 'string' && r.CONSTRAINT_NAME.length > 0
+    && !ALL_TARGET_TABLES.includes(r.TABLE_NAME)
+    && !NO_INBOUND_FK_TABLES.includes(r.REFERENCED_TABLE_NAME)), 'baseline_fk_invalid');
+  for (const t of EXISTING_TABLES) {
+    const baseSpec = EXPECTED_BASELINE_TABLES[t];
     const cols = catalog.columns.filter(r => r.TABLE_NAME === t);
     const idxs = catalog.indexes.filter(r => r.TABLE_NAME === t);
-    need(cols.length >= 1 && cols.every((r, i) => Number(r.ORDINAL_POSITION) === i + 1
-      && typeof r.COLUMN_NAME === 'string' && r.COLUMN_NAME.length > 0
-      && typeof r.COLUMN_TYPE === 'string' && r.COLUMN_TYPE.length > 0
-      && ['yes', 'no'].includes(norm(r.IS_NULLABLE)) && typeof r.EXTRA === 'string'), 'baseline_columns_invalid');
-    need(idxs.some(r => r.INDEX_NAME === 'PRIMARY' && [0, '0'].includes(r.NON_UNIQUE) && r.SUB_PART === null && norm(r.INDEX_TYPE) === 'btree')
-      && idxs.every(r => typeof r.INDEX_NAME === 'string' && r.INDEX_NAME.length > 0
-        && Number.isSafeInteger(Number(r.SEQ_IN_INDEX)) && Number(r.SEQ_IN_INDEX) >= 1
-        && typeof r.COLUMN_NAME === 'string' && r.COLUMN_NAME.length > 0
-        && [0, 1, '0', '1'].includes(r.NON_UNIQUE) && norm(r.INDEX_TYPE) === 'btree'), 'baseline_indexes_invalid');
-    const spec = EXPECTED_ALTERED_TABLES[t];
-    need(spec.addedColumns.every(c => !cols.some(r => r.COLUMN_NAME === c.name))
-      && spec.addedIndexRows.every(ir => !idxs.some(r => r.INDEX_NAME === ir.name)), 'target_already_exists');
+    need(cols.length === baseSpec.columns.length
+      && cols.every((r, i) => Number(r.ORDINAL_POSITION) === i + 1)
+      && cols[0]?.COLUMN_NAME === 'id', 'baseline_columns_invalid');
+    const colByName = new Map(cols.map(r => [r.COLUMN_NAME, r]));
+    need(colByName.size === baseSpec.columns.length, 'baseline_columns_invalid');
+    if (baseSpec.strictColumnOrder) {
+      need(baseSpec.columns.every((c, i) => validateColumnRow(cols[i], t, i + 1, c)), 'baseline_columns_invalid');
+    } else {
+      need(baseSpec.columns.every(c => validateColumnAttrs(colByName.get(c.name), t, c)), 'baseline_columns_invalid');
+    }
+    if (baseSpec.strictIndexes) {
+      need(validateExactIndexSet(idxs, t, baseSpec.indexRows), 'baseline_indexes_invalid');
+    } else {
+      const pkRows = idxs.filter(r => r.INDEX_NAME === 'PRIMARY');
+      need(pkRows.length === 1 && validateIndexRow(pkRows[0], t, { name: 'PRIMARY', column: 'id', seq: 1, nonUnique: 0 })
+        && baseSpec.indexRows.every(ir => idxs.some(r => validateIndexRow(r, t, ir)))
+        && idxs.every(r => typeof r.INDEX_NAME === 'string' && r.INDEX_NAME.length > 0
+          && Number.isSafeInteger(Number(r.SEQ_IN_INDEX)) && Number(r.SEQ_IN_INDEX) >= 1
+          && colByName.has(r.COLUMN_NAME) && r.SUB_PART === null
+          && [0, 1, '0', '1'].includes(r.NON_UNIQUE) && norm(r.INDEX_TYPE) === 'btree'), 'baseline_indexes_invalid');
+    }
+    const alterSpec = EXPECTED_ALTERED_TABLES[t];
+    if (alterSpec) {
+      need(alterSpec.addedColumns.every(c => !colByName.has(c.name))
+        && alterSpec.addedIndexRows.every(ir => !idxs.some(r => r.INDEX_NAME === ir.name)), 'target_already_exists');
+    }
   }
 }
 function assertPostDdlPhysical(baselineCatalog, observedCatalog) {
   const tblMap = new Map(observedCatalog.tables.map(r => [r.TABLE_NAME, norm(r.TABLE_TYPE)]));
   need(observedCatalog.tables.length === ALL_TARGET_TABLES.length
-    && ALL_TARGET_TABLES.every(t => tblMap.get(t) === 'base table'), 'table_or_fk_invalid');
+    && ALL_TARGET_TABLES.every(t => tblMap.get(t) === 'base table')
+    && observedCatalog.columns.every(r => ALL_TARGET_TABLES.includes(r.TABLE_NAME))
+    && observedCatalog.indexes.every(r => ALL_TARGET_TABLES.includes(r.TABLE_NAME)), 'table_or_fk_invalid');
   need(same(observedCatalog.foreignKeys, baselineCatalog.foreignKeys)
-    && NEW_TABLES.every(t => !observedCatalog.foreignKeys.some(r => r.TABLE_NAME === t || r.REFERENCED_TABLE_NAME === t)), 'table_or_fk_invalid');
+    && !observedCatalog.foreignKeys.some(r => ALL_TARGET_TABLES.includes(r.TABLE_NAME)
+      || NO_INBOUND_FK_TABLES.includes(r.REFERENCED_TABLE_NAME)), 'table_or_fk_invalid');
   for (const t of NEW_TABLES) {
     const spec = EXPECTED_NEW_TABLES[t];
     const cols = observedCatalog.columns.filter(r => r.TABLE_NAME === t);
     const idxs = observedCatalog.indexes.filter(r => r.TABLE_NAME === t);
     need(cols.length === spec.columns.length && spec.columns.every((c, i) => validateColumnRow(cols[i], t, i + 1, c)), 'column_contract_invalid');
-    need(idxs.length === spec.indexRows.length && spec.indexRows.every((ir, i) => validateIndexRow(idxs[i], t, ir)), 'index_contract_invalid');
+    need(validateExactIndexSet(idxs, t, spec.indexRows), 'index_contract_invalid');
   }
   for (const t of ALTERED_TABLES) {
     const spec = EXPECTED_ALTERED_TABLES[t];
@@ -1221,19 +1959,23 @@ function assertPostDdlPhysical(baselineCatalog, observedCatalog) {
       && spec.addedColumns.every((c, j) => validateColumnRow(afterCols[beforeCols.length + j], t, beforeCols.length + j + 1, c)), 'column_contract_invalid');
     const beforeIdxs = baselineCatalog.indexes.filter(r => r.TABLE_NAME === t);
     const afterIdxs = observedCatalog.indexes.filter(r => r.TABLE_NAME === t);
-    const expectedCombinedIdxs = [...beforeIdxs, ...spec.addedIndexRows.map(ir => ({
-      TABLE_NAME: t, INDEX_NAME: ir.name, SEQ_IN_INDEX: ir.seq, COLUMN_NAME: ir.column,
-      NON_UNIQUE: ir.nonUnique, SUB_PART: null, INDEX_TYPE: 'BTREE',
-    }))].sort((a, b) => a.INDEX_NAME.localeCompare(b.INDEX_NAME) || Number(a.SEQ_IN_INDEX) - Number(b.SEQ_IN_INDEX));
-    need(afterIdxs.length === expectedCombinedIdxs.length && afterIdxs.every((r, idx) => {
-      const exp = expectedCombinedIdxs[idx];
-      const isAdded = spec.addedIndexRows.some(ir => ir.name === exp.INDEX_NAME && ir.seq === Number(exp.SEQ_IN_INDEX));
-      if (isAdded) {
-        const ir = spec.addedIndexRows.find(x => x.name === exp.INDEX_NAME && x.seq === Number(exp.SEQ_IN_INDEX));
-        return validateIndexRow(r, t, ir);
-      }
-      return same(r, exp);
-    }), 'index_contract_invalid');
+    need(afterIdxs.length === beforeIdxs.length + spec.addedIndexRows.length
+      && beforeIdxs.every(prev => {
+        const matches = afterIdxs.filter(r => r.INDEX_NAME === prev.INDEX_NAME && Number(r.SEQ_IN_INDEX) === Number(prev.SEQ_IN_INDEX));
+        return matches.length === 1 && same(matches[0], prev);
+      })
+      && spec.addedIndexRows.every(ir => {
+        const matches = afterIdxs.filter(r => r.INDEX_NAME === ir.name && Number(r.SEQ_IN_INDEX) === ir.seq);
+        return matches.length === 1 && validateIndexRow(matches[0], t, ir);
+      }), 'index_contract_invalid');
+  }
+  for (const t of PREDECESSOR_TABLES) {
+    const beforeCols = baselineCatalog.columns.filter(r => r.TABLE_NAME === t);
+    const afterCols = observedCatalog.columns.filter(r => r.TABLE_NAME === t);
+    const beforeIdxs = baselineCatalog.indexes.filter(r => r.TABLE_NAME === t);
+    const afterIdxs = observedCatalog.indexes.filter(r => r.TABLE_NAME === t);
+    need(same(afterCols, beforeCols), 'predecessor_columns_changed');
+    need(same(afterIdxs, beforeIdxs), 'predecessor_indexes_changed');
   }
 }
 function connections(factory, target) {
@@ -1262,7 +2004,7 @@ function connections(factory, target) {
     async cleanup() { for (const c of [...openSet]) await close(c); },
   };
 }
-async function inspect(c, registry, created, baselineCatalog = null) {
+async function inspect(c, registry, created, baselineState = null) {
   await registry.identity(c);
   const catalog = {};
   for (const [key, sql] of Object.entries(catalogQueries)) {
@@ -1271,17 +2013,33 @@ async function inspect(c, registry, created, baselineCatalog = null) {
   }
   const layout = rows(await c.query(layoutSql, [])), ledger = rows(await c.query(ledgerSql, []));
   layoutValid(layout);
+  const counts = {};
   if (created) {
-    assertPostDdlPhysical(baselineCatalog, catalog);
+    assertPostDdlPhysical(baselineState.catalog, catalog);
     for (const t of NEW_TABLES) {
       const count = rows(await c.query(`SELECT COUNT(*) AS \`row_count\` FROM \`${t}\``, []));
       need(count.length === 1 && decimal(count[0].row_count) && BigInt(count[0].row_count) === 0n, 'table_not_empty');
     }
+    if (CHECK_ALTERED_ROW_COUNTS) {
+      for (const t of ALTERED_TABLES) {
+        const count = rows(await c.query(`SELECT COUNT(*) AS \`row_count\` FROM \`${t}\``, []));
+        need(count.length === 1 && decimal(count[0].row_count) && BigInt(count[0].row_count) >= 0n, 'altered_table_count_invalid');
+        counts[t] = String(BigInt(count[0].row_count));
+      }
+      need(same(counts, baselineState.counts), 'altered_table_count_changed');
+    }
   } else {
     assertBaselinePhysical(catalog);
+    if (CHECK_ALTERED_ROW_COUNTS) {
+      for (const t of ALTERED_TABLES) {
+        const count = rows(await c.query(`SELECT COUNT(*) AS \`row_count\` FROM \`${t}\``, []));
+        need(count.length === 1 && decimal(count[0].row_count) && BigInt(count[0].row_count) >= 0n, 'altered_table_count_invalid');
+        counts[t] = String(BigInt(count[0].row_count));
+      }
+    }
   }
   await registry.identity(c);
-  return { catalog, layout, ledger };
+  return CHECK_ALTERED_ROW_COUNTS ? { catalog, layout, ledger, counts } : { catalog, layout, ledger };
 }
 export async function preflightRestricted0148(options = {}) {
   let registry;
@@ -1328,7 +2086,7 @@ export async function applyRestricted0148(options = {}) {
     need(same(await approval(options, state.attested.publicValue, state.target), state.manifest), 'approval_changed');
   };
   const check = async (c, created, committed = false) => {
-    const observed = await inspect(c, registry, created, state.baseline.catalog);
+    const observed = await inspect(c, registry, created, state.baseline);
     need(same(observed.layout, state.baseline.layout), 'ledger_layout_changed');
     if (committed) assert0148CommittedLedger(state.baseline.ledger, observed.ledger);
     else need(same(observed.ledger, state.baseline.ledger), 'ledger_history_changed');
