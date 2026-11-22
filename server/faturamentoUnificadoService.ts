@@ -7,7 +7,13 @@
 
 import { getDb, getRawPool } from "./db";
 import Decimal from "decimal.js";
-import { aplicarSugestaoConciliacaoSegura, salvarJustificativaConciliacaoSegura } from "./decisaoConciliacaoContratual220";
+import {
+  aplicarSugestaoConciliacaoSegura,
+  preflightSelecaoConciliacaoIA,
+  replicarJustificativasConciliacaoAtomica,
+  salvarJustificativaConciliacaoSegura,
+  salvarLoteJustificativasConciliacaoSegura,
+} from "./decisaoConciliacaoContratual220";
 import { preflightJustificativasConciliacao } from "./justificativasConciliacaoCompat";
 import { normalizarDataExecucao } from "./contratosPrecoAplicavel";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
@@ -216,8 +222,8 @@ export async function popularDeIntegFaturado(
   // PASSO 1: Deletar APENAS itens com statusConciliacao = 'pendente'
   // Itens já processados (conciliado, divergente, nao_recebido, glosado) são preservados
   const deleteQuery = `
-    DELETE FROM faturamento_unificado 
-    WHERE origemSistema = 'WARLEINE' 
+    DELETE FROM faturamento_unificado
+    WHERE origemSistema = 'WARLEINE'
       AND estabelecimentoId = ${estabelecimentoId}
       AND statusConciliacao = 'pendente'
       ${compFilter}
@@ -277,7 +283,7 @@ export async function popularDeIntegFaturado(
       ON cm.estabelecimentoId = ig.estabelecimento_id
       AND cm.ativo = 'sim'
       AND UPPER(TRIM(cm.nome_origem)) = UPPER(TRIM(ig.nomeconv))
-    LEFT JOIN convenios c 
+    LEFT JOIN convenios c
       ON c.ativo = 'sim'
       AND (c.estabelecimentoId = ig.estabelecimento_id OR c.estabelecimentoId IS NULL)
       AND (
@@ -285,8 +291,8 @@ export async function popularDeIntegFaturado(
         OR UPPER(TRIM(ig.nomeconv)) LIKE CONCAT('%', UPPER(TRIM(c.nome)), '%')
         OR UPPER(TRIM(c.nome)) LIKE CONCAT('%', UPPER(TRIM(ig.nomeconv)), '%')
       )
-    LEFT JOIN faturamento_unificado fu 
-      ON fu.origemSistema = 'WARLEINE' 
+    LEFT JOIN faturamento_unificado fu
+      ON fu.origemSistema = 'WARLEINE'
       AND fu.contaNumero = ig.numconta
       AND fu.codigoItem = ig.procdisco
       AND fu.dataExecucao = DATE(ig.data)
@@ -322,7 +328,7 @@ export async function popularDeIntegFaturado(
 
   const updateConvenioIdQuery = `
     UPDATE faturamento_unificado fu
-    JOIN convenios c 
+    JOIN convenios c
       ON c.ativo = 'sim'
       AND (c.estabelecimentoId = fu.estabelecimentoId OR c.estabelecimentoId IS NULL)
       AND (
@@ -341,9 +347,9 @@ export async function popularDeIntegFaturado(
   // PASSO 3.5: Atualizar campo receber para registros existentes que estão com NULL
   const updateReceberQuery = `
     UPDATE faturamento_unificado fu
-    JOIN integ_faturado ig 
+    JOIN integ_faturado ig
       ON ig.estabelecimento_id = fu.estabelecimentoId
-      AND ig.numconta = fu.contaNumero 
+      AND ig.numconta = fu.contaNumero
       AND ig.procdisco = fu.codigoItem
       AND REPLACE(ig.mesprod, '/', '-') = fu.competencia
     SET fu.receber = ig.receber
@@ -356,7 +362,7 @@ export async function popularDeIntegFaturado(
 
   // Contar registros totais
   const countQuery = `
-    SELECT COUNT(*) as total FROM faturamento_unificado 
+    SELECT COUNT(*) as total FROM faturamento_unificado
     WHERE origemSistema = 'WARLEINE' AND estabelecimentoId = ${estabelecimentoId}
     ${compFilter}
   `;
@@ -385,8 +391,8 @@ export async function popularDeTasy(
 
   // Limpar APENAS registros TASY pendentes (preservar itens já processados)
   const deleteQuery = `
-    DELETE FROM faturamento_unificado 
-    WHERE origemSistema = 'TASY' 
+    DELETE FROM faturamento_unificado
+    WHERE origemSistema = 'TASY'
       AND estabelecimentoId = ${estabelecimentoId}
       AND statusConciliacao = 'pendente'
       ${compFilter}
@@ -431,8 +437,8 @@ export async function popularDeTasy(
       ft.dtPgto,
       NOW()
     FROM faturadoTasy ft
-    LEFT JOIN faturamento_unificado fu 
-      ON fu.origemSistema = 'TASY' 
+    LEFT JOIN faturamento_unificado fu
+      ON fu.origemSistema = 'TASY'
       AND fu.origemId = CAST(ft.id AS CHAR)
       AND fu.estabelecimentoId = ft.estabelecimentoId
     WHERE ft.estabelecimentoId = ${estabelecimentoId}
@@ -447,7 +453,7 @@ export async function popularDeTasy(
 
   // Contar registros inseridos
   const countQuery = `
-    SELECT COUNT(*) as total FROM faturamento_unificado 
+    SELECT COUNT(*) as total FROM faturamento_unificado
     WHERE origemSistema = 'TASY' AND estabelecimentoId = ${estabelecimentoId}
     ${competencia ? `AND competencia LIKE '${competencia.replace(/'/g, "''")}%'` : ''}
   `;
@@ -479,7 +485,7 @@ export async function contarTasyStaging(
     : '';
 
   const countQuery = `
-    SELECT COUNT(*) as total FROM faturamento_unificado 
+    SELECT COUNT(*) as total FROM faturamento_unificado
     WHERE origemSistema = 'TASY_STAGING' AND estabelecimentoId = ${estabelecimentoId}
     ${compFilter}
   `;
@@ -509,8 +515,8 @@ export async function popularDeXmlTiss(
   // PASSO 1: Deletar APENAS itens XML_TISS com statusConciliacao = 'pendente'
   // Itens já processados (conciliado, divergente, nao_recebido, glosado) são preservados
   const deleteQuery = `
-    DELETE FROM faturamento_unificado 
-    WHERE origemSistema = 'XML_TISS' 
+    DELETE FROM faturamento_unificado
+    WHERE origemSistema = 'XML_TISS'
       AND estabelecimentoId = ${estabelecimentoId}
       AND statusConciliacao = 'pendente'
       ${compFilter}
@@ -573,8 +579,8 @@ export async function popularDeXmlTiss(
       WHERE ft.estabelecimentoId = ${estabelecimentoId}
     ) dedup
     LEFT JOIN convenios c ON dedup.convenioId = c.id
-    LEFT JOIN faturamento_unificado fu 
-      ON fu.origemSistema = 'XML_TISS' 
+    LEFT JOIN faturamento_unificado fu
+      ON fu.origemSistema = 'XML_TISS'
       AND fu.origemId = CAST(dedup.id AS CHAR)
       AND fu.estabelecimentoId = dedup.estabelecimentoId
     WHERE dedup.rn = 1
@@ -589,7 +595,7 @@ export async function popularDeXmlTiss(
 
   // Contar registros inseridos
   const countQuery = `
-    SELECT COUNT(*) as total FROM faturamento_unificado 
+    SELECT COUNT(*) as total FROM faturamento_unificado
     WHERE origemSistema = 'XML_TISS' AND estabelecimentoId = ${estabelecimentoId}
     ${dataReferencia ? `AND competencia = '${dataReferencia.replace(/'/g, "''")}'` : ''}
   `;
@@ -788,7 +794,7 @@ export async function popularFaturamentoUnificado(
   competencia?: string
 ): Promise<{ warleine: { inseridos: number; total: number }; xmlTiss: { inseridos: number; total: number }; tasyStaging: { total: number }; totalGeral: number }> {
   const warleine = await popularDeIntegFaturado(estabelecimentoId, competencia);
-  
+
   // Se o estabelecimento tem dados do Warleine, NÃO popular do XML TISS para evitar duplicação
   // O Warleine é a fonte primária e mais completa para esses estabelecimentos
   let xmlTiss = { inseridos: 0, total: 0 };
@@ -796,7 +802,7 @@ export async function popularFaturamentoUnificado(
     // Só popular do XML TISS se não houver dados do Warleine
     xmlTiss = await popularDeXmlTiss(estabelecimentoId, competencia);
   }
-  
+
   const tasyStaging = await contarTasyStaging(estabelecimentoId, competencia);
 
   return {
@@ -1191,7 +1197,7 @@ export async function vincularGuiaManual(params: {
 
   const ids = params.faturamentoIds.join(',');
   const query = `
-    UPDATE faturamento_unificado 
+    UPDATE faturamento_unificado
     SET statusConciliacao = 'conciliado',
         recebimentoVinculadoId = ${params.recebimentoId},
         recebimentoOrigem = '${params.recebimentoOrigem}',
@@ -1228,7 +1234,7 @@ export async function buscarRecebimentosCandidatos(params: {
   }
 
   const query = `
-    SELECT 
+    SELECT
       re.id,
       re.numero_guia as numeroGuia,
       re.beneficiario,
@@ -1287,14 +1293,14 @@ export interface ConciliacaoResultado {
 
 /**
  * Executa a conciliação automática cruzando faturamento_unificado com recebimentos_excel.
- * 
+ *
  * Estratégia de matching (em ordem de prioridade):
  * 1. Match exato: numero_guia + codigoItem
  * 2. Match TUSS: numero_guia + codigoItemTuss
  * 3. Match com vinculacao_codigos (tabela de-para): numero_guia + código traduzido
  * 4. Match por paciente: pacienteNome + codigoItem (fallback quando guia diverge)
  * 5. Match por carteira: carteiraBeneficiario + codigoItem (fallback quando guias são incompatíveis)
- * 
+ *
  * Status resultante:
  * - conciliado: match encontrado e valores compatíveis (diferença < 1%)
  * - divergente: match encontrado mas valores diferentes (diferença >= 1%)
@@ -1540,7 +1546,7 @@ export async function executarConciliacaoAutomatica(params: {
   }
 
   const queryFaturamento = `
-    SELECT 
+    SELECT
       fu.id, fu.codigoItem, fu.codigoItemTuss, fu.numeroGuia, fu.numeroGuiaOperadora, fu.contaNumero,
       fu.pacienteNome, fu.carteiraBeneficiario, fu.convenioId, fu.competencia,
       fu.convenio, fu.origemSistema, fu.descricaoItem, fu.tipoItem,
@@ -1567,7 +1573,7 @@ export async function executarConciliacaoAutomatica(params: {
   // são considerados terceiros e não devem ser glosados
   // -------------------------------------------------------
   const [propriosRows] = await db.execute(sql.raw(
-    `SELECT DISTINCT codigoPrestador FROM convenioEstabelecimentoPrestador 
+    `SELECT DISTINCT codigoPrestador FROM convenioEstabelecimentoPrestador
      WHERE estabelecimentoId = ${params.estabelecimentoId} AND tipoPrestador = 'proprio' AND ativo = 'sim'`
   ));
   const codigosProprios = new Set((propriosRows as unknown as any[]).map(r => String(r.codigoPrestador)));
@@ -1579,7 +1585,7 @@ export async function executarConciliacaoAutomatica(params: {
   // Otimização: filtra recebimentos apenas pelas guias presentes no faturamento
   // para evitar carregar 100k+ registros na memória
   // -------------------------------------------------------
-  
+
   // Extrair guias únicas do faturamento para filtrar recebimentos
   // Incluir AMBAS as guias (prestador + operadora) para garantir match com demonstrativo
   const guiasSet = new Set<string>();
@@ -1590,12 +1596,12 @@ export async function executarConciliacaoAutomatica(params: {
   }
   const guiasUnicas = [...guiasSet];
   const carteirasUnicas = [...new Set(itensFaturamento.map((f: any) => String(f.carteiraBeneficiario || '').trim()).filter(Boolean))];
-  
+
   let whereRec = `WHERE re.estabelecimentoId = ${params.estabelecimentoId}`;
   if (params.convenioId) {
     whereRec += ` AND re.convenioId = ${params.convenioId}`;
   }
-  
+
   // Filtrar por guias conhecidas OU carteiras conhecidas para reduzir volume
   // Isso reduz de 100k+ para apenas os recebimentos relevantes
   if (guiasUnicas.length > 0 && guiasUnicas.length <= 10000) {
@@ -1607,7 +1613,7 @@ export async function executarConciliacaoAutomatica(params: {
   }
 
   const queryRecebimentos = `
-    SELECT 
+    SELECT
       re.id, re.numero_guia as numeroGuia, re.item as codigoItem,
       re.nome_beneficiario as nomeBeneficiario, re.beneficiario as carteira,
       COALESCE(re.valor_pagamento, 0) as valorPago,
@@ -1641,7 +1647,7 @@ export async function executarConciliacaoAutomatica(params: {
     whereDem += ` AND d.numero_guia IN (${guiasEsc})`;
   }
   const queryDemonstrativo = `
-    SELECT 
+    SELECT
       d.id, d.numero_guia as numeroGuia, d.codigo_item as codigoItem,
       d.nome_beneficiario as nomeBeneficiario, d.carteira_beneficiario as carteira,
       COALESCE(d.valor_pago, 0) as valorPago,
@@ -1871,17 +1877,17 @@ export async function executarConciliacaoAutomatica(params: {
   // -------------------------------------------------------
   const guiasPagasInteiras = new Map<string, { valorPago: number; recId: number; origem: string }>(); // guia -> valorPago total
   const guiasGlosadasInteiras = new Map<string, { valorGlosa: number; codigoGlosa: string | null; recId: number; origem: string }>();
-  
+
   for (const rec of itensRecebimento) {
     const guia = String(rec.numeroGuia || '').trim();
     const codigo = normalizarCodigo(String(rec.codigoItem || ''));
     const situacao = String(rec.situacao || '').toUpperCase().trim();
-    
+
     // Regra: item do demonstrativo SEM codigo_item = pagamento/glosa por guia inteira
     if (guia && (!codigo || codigo === 'NULL' || codigo === 'null' || codigo === '')) {
       const valorPago = Number(rec.valorPago) || 0;
       const valorGlosa = Number(rec.valorGlosa) || 0;
-      
+
       if (situacao === 'PAGO' && valorPago > 0) {
         const existing = guiasPagasInteiras.get(guia);
         guiasPagasInteiras.set(guia, {
@@ -1902,7 +1908,7 @@ export async function executarConciliacaoAutomatica(params: {
       }
     }
   }
-  
+
   if (guiasPagasInteiras.size > 0 || guiasGlosadasInteiras.size > 0) {
     console.log(`[Conciliacao] Regra Bradesco: ${guiasPagasInteiras.size} guias pagas por inteiro, ${guiasGlosadasInteiras.size} guias glosadas por inteiro`);
   }
@@ -1963,7 +1969,7 @@ export async function executarConciliacaoAutomatica(params: {
     const guiaGlosadaInteira = guiasCandidatas
       .map(guiaCandidata => guiasGlosadasInteiras.get(guiaCandidata))
       .find(registro => registro !== undefined);
-    
+
     if (guiaPagaInteira && !guiaGlosadaInteira) {
       // Guia paga por inteiro: todos os itens são conciliados
       const descricaoFat = String(fat.descricaoItem || '');
@@ -2001,7 +2007,7 @@ export async function executarConciliacaoAutomatica(params: {
       resultado.detalhes.conciliadosPorGuiaCodigo++;
       continue;
     }
-    
+
     if (guiaGlosadaInteira) {
       // Guia glosada por inteiro: todos os itens são glosados
       // Se também tem pagamento parcial, calcular proporção
@@ -2217,7 +2223,7 @@ export async function executarConciliacaoAutomatica(params: {
 
     if (matchEncontrado && recMatch) {
       recebimentosUsados.add(chaveUnicaRecebimentoConciliacao(recMatch));
-      
+
       // Registros antigos da Vivacom podem estar marcados como GLOSADO mesmo
       // trazendo simultaneamente valor pago e valor de glosa. Essa combinação
       // representa glosa parcial e não pode zerar o pagamento real.
@@ -2226,7 +2232,7 @@ export async function executarConciliacaoAutomatica(params: {
       const valorGlosaInformado = Number(recMatch.valorGlosa) || 0;
       const temPagamentoEGlosa = valorPagoInformado > 0 && valorGlosaInformado > 0;
       const isGlosadoTotal = situacaoItem === 'GLOSADO' && !temPagamentoEGlosa;
-      
+
       const valorRecebido = isGlosadoTotal ? 0 : valorPagoInformado;
       const diferenca = valorFaturado - valorRecebido;
       const _pctRaw = valorFaturado > 0 ? (Math.abs(diferenca) / valorFaturado) * 100 : (valorRecebido > 0 ? 100 : 0);
@@ -2338,12 +2344,12 @@ export async function executarConciliacaoAutomatica(params: {
       // REGRA 3: Código é NULL mas outros itens da mesma guia têm código próprio
       const codPrestExec = baseInsert.codigoPrestadorExecutante;
       let isTerceiro = false;
-      
+
       // REGRA 1: Campo receber='N' do Warleine (pagamento direto ao médico)
       if (fat.receber === 'N') {
         isTerceiro = true;
       }
-      
+
       // REGRA 2 e 3: Verificação por código de prestador
       if (!isTerceiro && codigosProprios.size > 0) {
         if (codPrestExec && !codigosProprios.has(codPrestExec)) {
@@ -2358,7 +2364,7 @@ export async function executarConciliacaoAutomatica(params: {
           }
         }
       }
-      
+
       if (isTerceiro) {
         // Item de terceiro: convênio paga diretamente ao terceiro, não é glosa
         // Zerar valorFaturado para não inflar totais do hospital
@@ -2394,7 +2400,7 @@ export async function executarConciliacaoAutomatica(params: {
   // agrupado foi consumido por apenas 1 item do grupo)
   const candidatosAgrupamento = inserts
     .map((ins, idx) => ({ ins, idx }))
-    .filter(({ ins }) => 
+    .filter(({ ins }) =>
       (ins.statusConciliacao === 'sem_pagamento' && ins.recebimentoId === null) ||
       (ins.statusConciliacao === 'acrescimo' && ins.diferenca < 0) // Pagamento a Maior
     );
@@ -2588,8 +2594,8 @@ export async function executarConciliacaoAutomatica(params: {
 
     // Calcular glosa correta: se há glosa explícita do demonstrativo, usar ela;
     // caso contrário, calcular como diferença entre faturado e pago
-    let somaValorGlosa = somaValorGlosaReal > 0 
-      ? somaValorGlosaReal 
+    let somaValorGlosa = somaValorGlosaReal > 0
+      ? somaValorGlosaReal
       : Math.max(0, ins.valorFaturado - somaValorPago);
 
     // Verificar se a soma dos recebimentos agrupados é mais próxima do faturado
@@ -2729,12 +2735,12 @@ export async function executarConciliacaoAutomatica(params: {
 
   const acrescimosDetectados: any[] = [];
   let acrescimosIgnoradosPorData = 0;
-  
+
   for (const rec of itensRecebimento) {
     if (recebimentosUsados.has(chaveUnicaRecebimentoConciliacao(rec))) continue; // Já usado em algum match
     const chave = `${rec.numeroGuia}|${rec.codigoItem}`;
     if (codigosFaturados.has(chave)) continue; // Código existe no faturamento (pode ser match futuro)
-    
+
     // Item do demonstrativo que NÃO existe no faturamento = ACRÉSCIMO
     const valorPago = Number(rec.valorPago) || 0;
     const valorGlosa = Number(rec.valorGlosa) || 0;
@@ -2761,11 +2767,11 @@ export async function executarConciliacaoAutomatica(params: {
         // permitir o acréscimo (não temos como filtrar)
       }
     }
-    
+
     const guiaAcrescimo = String(rec.numeroGuia || '');
     // Herdar contaNumero da mesma guia para não duplicar na tela
     const contaNumeroHerdado = guiaContaMap.get(guiaAcrescimo) || null;
-    
+
     const origemRec = rec._origem === 'demonstrativo' ? 'demonstrativo' : 'excel';
     acrescimosDetectados.push({
       faturamentoUnificadoId: 0, // Sentinela: não existe no faturamento
@@ -2798,7 +2804,7 @@ export async function executarConciliacaoAutomatica(params: {
     recebimentosUsados.add(chaveUnicaRecebimentoConciliacao(rec));
     resultado.totalAcrescimos++;
   }
-  
+
   if (acrescimosDetectados.length > 0) {
     console.log(`[Conciliacao] ${acrescimosDetectados.length} itens acréscimo detectados (presentes no demonstrativo, ausentes no faturamento)`);
     inserts.push(...acrescimosDetectados);
@@ -2816,12 +2822,12 @@ export async function executarConciliacaoAutomatica(params: {
   if (itensSemPagamento.length > 0) {
     // Coletar guias únicas sem pagamento
     const guiasSemPagamento = [...new Set(itensSemPagamento.map(ins => ins.numeroGuia).filter(Boolean))];
-    
+
     if (guiasSemPagamento.length > 0 && guiasSemPagamento.length <= 5000) {
       // Buscar no demonstrativo de OUTRAS competências se essas guias foram pagas
       const guiasEsc = guiasSemPagamento.map(g => `'${String(g).replace(/'/g, "''")}'`).join(',');
       const buscaCruzadaQuery = `
-        SELECT 
+        SELECT
           d.numero_guia,
           d.codigo_item,
           d.valor_pago,
@@ -2834,12 +2840,12 @@ export async function executarConciliacaoAutomatica(params: {
           AND DATE_FORMAT(a.dataReferencia, '%Y-%m') != '${params.competencia}'
         ORDER BY a.dataReferencia DESC
       `;
-      
+
       try {
         const [rowsCruzada] = await db.execute(sql.raw(buscaCruzadaQuery));
         if (!Array.isArray(rowsCruzada)) throw new Error("Resultado de pagamentos cruzados indisponível.");
         const pagamentosCruzados = rowsCruzada;
-        
+
         if (pagamentosCruzados.length > 0) {
           // Indexar por guia+codigo para lookup rápido
           const indexPagCruzado = new Map<string, string>(); // guia|codigo -> competenciaPagamento
@@ -2849,7 +2855,7 @@ export async function executarConciliacaoAutomatica(params: {
               indexPagCruzado.set(chave, pc.competenciaPagamento);
             }
           }
-          
+
           // Marcar itens sem_pagamento que foram pagos em outra competência
           let totalCruzados = 0;
           for (const ins of itensSemPagamento) {
@@ -2860,7 +2866,7 @@ export async function executarConciliacaoAutomatica(params: {
               totalCruzados++;
             }
           }
-          
+
           if (totalCruzados > 0) {
             console.log(`[Conciliacao] ${totalCruzados} itens sem_pagamento encontrados pagos em outras competências`);
           }
@@ -2883,7 +2889,7 @@ export async function executarConciliacaoAutomatica(params: {
       guiasComRetorno.add(String(ins.numeroGuia));
     }
   }
-  
+
   let totalReclassificados = 0;
   for (const ins of inserts) {
     if (ins.statusConciliacao === 'sem_pagamento' && ins.numeroGuia && guiasComRetorno.has(String(ins.numeroGuia))) {
@@ -3032,7 +3038,7 @@ export async function resetarConciliacao(params: {
     `SELECT DISTINCT faturamentoUnificadoId FROM conciliados_automatico ${whereClause}`
   ));
   const idsAfetados = (idsRows as unknown as any[]).map((r: any) => r.faturamentoUnificadoId).filter(Boolean);
-  
+
   if (idsAfetados.length > 0) {
     // Atualizar em batches de 500
     for (let i = 0; i < idsAfetados.length; i += 500) {
@@ -3099,7 +3105,7 @@ export async function listarConciliadosAutomatico(params: {
 
   // Buscar itens
   const query = `
-    SELECT 
+    SELECT
       ca.id, ca.faturamentoUnificadoId, ca.contaNumero, ca.numeroGuia,
       ca.pacienteNome, ca.convenio, ca.convenioId, ca.competencia,
       ca.codigoItem, ca.codigoItemTuss, ca.descricaoItem, ca.tipoItem, ca.origemSistema,
@@ -3167,7 +3173,7 @@ export async function resumoConciliadosAutomatico(params: {
   }
 
   const query = `
-    SELECT 
+    SELECT
       ca.statusConciliacao,
       COUNT(*) as total,
       COALESCE(SUM(ca.valorFaturado), 0) as valorFaturado,
@@ -3431,7 +3437,7 @@ export async function resumoConciliadosPorGuia(params: {
 
   // Buscar guias agrupadas
   const query = `
-    SELECT 
+    SELECT
       COALESCE(ca.numeroGuia, ca.contaNumero) as guia,
       ca.numeroGuia,
       ca.contaNumero,
@@ -3516,7 +3522,7 @@ export async function itensConciliadosPorGuia(params: {
   }
 
   const query = sql`
-    SELECT 
+    SELECT
       ca.id, ca.faturamentoUnificadoId, ca.contaNumero, ca.numeroGuia,
       ca.pacienteNome, ca.convenio, ca.convenioId, ca.competencia,
       ca.codigoItem, ca.codigoItemTuss,
@@ -3613,7 +3619,7 @@ export async function glosarItens(params: {
   const ids = params.ids.join(',');
 
   const query = `
-    UPDATE conciliados_automatico 
+    UPDATE conciliados_automatico
     SET statusConciliacao = 'glosa_total',
         valorGlosa = CASE WHEN valorFaturado > 0 AND valorPago > 0 AND valorPago < valorFaturado THEN valorFaturado - valorPago ELSE valorFaturado END,
         valorPago = CASE WHEN statusConciliacao IN ('divergente','acrescimo') THEN valorPago ELSE 0 END,
@@ -3655,7 +3661,7 @@ export async function glosarTodosNaoRecebidosPorGuia(params: {
   }
 
   const query = `
-    UPDATE conciliados_automatico 
+    UPDATE conciliados_automatico
     SET statusConciliacao = 'glosa_total',
         valorGlosa = CASE WHEN valorFaturado > 0 AND valorPago > 0 AND valorPago < valorFaturado THEN valorFaturado - valorPago ELSE valorFaturado END,
         valorPago = CASE WHEN statusConciliacao IN ('divergente','acrescimo') THEN valorPago ELSE 0 END,
@@ -3687,7 +3693,7 @@ export async function reverterGlosa(params: {
 
   // Reverter glosa: volta para 'sem_pagamento' (itens sem pagamento)
   const query = `
-    UPDATE conciliados_automatico 
+    UPDATE conciliados_automatico
     SET statusConciliacao = 'sem_pagamento',
         valorGlosa = 0,
         diferenca = valorFaturado,
@@ -3725,9 +3731,9 @@ export async function vincularItensManual(params: {
 
   // Verificar se todos os itens existem e pertencem ao mesmo estabelecimento
   const [rows] = await db.execute(sql.raw(`
-    SELECT id, numeroGuia, contaNumero, statusConciliacao, codigoItem, descricaoItem, 
+    SELECT id, numeroGuia, contaNumero, statusConciliacao, codigoItem, descricaoItem,
            valorFaturado, valorPago, recebimentoId, faturamentoUnificadoId, codigoGlosa, motivoGlosa
-    FROM conciliados_automatico 
+    FROM conciliados_automatico
     WHERE id IN (${allIds.join(',')})
       AND estabelecimentoId = ${params.estabelecimentoId}
   `));
@@ -3773,7 +3779,7 @@ export async function vincularItensManual(params: {
 
   // Marcar TODOS os itens de acréscimo como 'absorvido'
   await db.execute(sql.raw(`
-    UPDATE conciliados_automatico 
+    UPDATE conciliados_automatico
     SET statusConciliacao = 'absorvido',
         metodoConciliacao = 'manual',
         vinculadoAoId = ${params.itemGlosaId},
@@ -3787,9 +3793,9 @@ export async function vincularItensManual(params: {
   // Item faturado: atualizar com valor pago real (soma dos acréscimos) e glosa calculada
   const statusFinal = glosaReal > 0 ? 'glosa_parcial' : 'conciliado_manual';
   const primeiroRecebimentoId = itensAcrescimo.find((i: any) => i.recebimentoId)?.recebimentoId || null;
-  
+
   await db.execute(sql.raw(`
-    UPDATE conciliados_automatico 
+    UPDATE conciliados_automatico
     SET statusConciliacao = '${statusFinal}',
         metodoConciliacao = 'manual',
         vinculadoAoId = ${params.itemAcrescimoIds[0]},
@@ -3806,9 +3812,9 @@ export async function vincularItensManual(params: {
   `));
 
   const codigosAcrescimo = itensAcrescimo.map((i: any) => i.codigoItem).join(', ');
-  return { 
-    sucesso: true, 
-    mensagem: `Vinculado: ${itemGlosa.codigoItem} (faturado R$ ${valorFaturadoGlosa.toFixed(2)}) ↔ ${itensAcrescimo.length} acréscimo(s) [${codigosAcrescimo}] (pago R$ ${valorPagoTotal.toFixed(2)})${glosaReal > 0 ? ` | Glosa: R$ ${glosaReal.toFixed(2)}` : ''}` 
+  return {
+    sucesso: true,
+    mensagem: `Vinculado: ${itemGlosa.codigoItem} (faturado R$ ${valorFaturadoGlosa.toFixed(2)}) ↔ ${itensAcrescimo.length} acréscimo(s) [${codigosAcrescimo}] (pago R$ ${valorPagoTotal.toFixed(2)})${glosaReal > 0 ? ` | Glosa: R$ ${glosaReal.toFixed(2)}` : ''}`
   };
 }
 
@@ -3825,7 +3831,7 @@ export async function desvincularItensManual(params: {
   // Buscar o item e seu par vinculado
   const [rows] = await db.execute(sql.raw(`
     SELECT id, vinculadoAoId, statusConciliacao, faturamentoUnificadoId, recebimentoId, metodoConciliacao
-    FROM conciliados_automatico 
+    FROM conciliados_automatico
     WHERE id = ${params.itemId}
       AND estabelecimentoId = ${params.estabelecimentoId}
   `));
@@ -3843,11 +3849,11 @@ export async function desvincularItensManual(params: {
 
   // Reverter o item atual
   const eraAcrescimo = !item.faturamentoUnificadoId || item.faturamentoUnificadoId === 0;
-  
+
   if (eraAcrescimo || item.statusConciliacao === 'absorvido') {
     // Reverter para acréscimo (era item absorvido)
     await db.execute(sql.raw(`
-      UPDATE conciliados_automatico 
+      UPDATE conciliados_automatico
       SET statusConciliacao = 'acrescimo',
           metodoConciliacao = NULL,
           vinculadoAoId = NULL,
@@ -3860,7 +3866,7 @@ export async function desvincularItensManual(params: {
   } else {
     // Reverter para glosa_total (era item faturado que recebeu pagamento via vinculação)
     await db.execute(sql.raw(`
-      UPDATE conciliados_automatico 
+      UPDATE conciliados_automatico
       SET statusConciliacao = 'glosa_total',
           metodoConciliacao = NULL,
           vinculadoAoId = NULL,
@@ -3879,7 +3885,7 @@ export async function desvincularItensManual(params: {
   // Reverter o par vinculado (se existir)
   if (parId) {
     const [parRows] = await db.execute(sql.raw(`
-      SELECT id, faturamentoUnificadoId, statusConciliacao FROM conciliados_automatico 
+      SELECT id, faturamentoUnificadoId, statusConciliacao FROM conciliados_automatico
       WHERE id = ${parId} AND estabelecimentoId = ${params.estabelecimentoId}
     `));
     const par = (parRows as any[])[0];
@@ -3887,7 +3893,7 @@ export async function desvincularItensManual(params: {
       const parEraAcrescimo = !par.faturamentoUnificadoId || par.faturamentoUnificadoId === 0 || par.statusConciliacao === 'absorvido';
       if (parEraAcrescimo) {
         await db.execute(sql.raw(`
-          UPDATE conciliados_automatico 
+          UPDATE conciliados_automatico
           SET statusConciliacao = 'acrescimo',
               metodoConciliacao = NULL,
               vinculadoAoId = NULL,
@@ -3899,7 +3905,7 @@ export async function desvincularItensManual(params: {
         `));
       } else {
         await db.execute(sql.raw(`
-          UPDATE conciliados_automatico 
+          UPDATE conciliados_automatico
           SET statusConciliacao = 'glosa_total',
               metodoConciliacao = NULL,
               vinculadoAoId = NULL,
@@ -4195,7 +4201,7 @@ export async function itensGlosadosParaRecurso(params: {
       MAX(ca.xmlRecursoGerado) as xmlGerado,
       MAX(ca.dataExecucao) as dataExecucao,
       GROUP_CONCAT(DISTINCT ca.codigoGlosa ORDER BY ca.codigoGlosa SEPARATOR ', ') as codigosGlosa,
-      CASE 
+      CASE
         WHEN SUM(CASE WHEN ca.statusRecursoItem IS NOT NULL THEN 1 ELSE 0 END) = 0 THEN 'pendente'
         WHEN SUM(CASE WHEN ca.statusRecursoItem IS NULL THEN 1 ELSE 0 END) = 0 THEN 'finalizado'
         ELSE 'iniciado'
@@ -4320,7 +4326,7 @@ export async function itensGlosadosParaRecurso(params: {
 
   // Resumo totais
   const resumoQuery = `
-    SELECT 
+    SELECT
       COUNT(*) as totalItens,
       COUNT(DISTINCT ca.numeroGuia) as totalGuias,
       SUM(COALESCE(ca.valorFaturado, 0)) as totalValorFaturado,
@@ -4422,7 +4428,7 @@ export async function itensGlosadosDetalheGuia(params: {
   }
 
   const query = sql`
-    SELECT 
+    SELECT
       ca.id,
       ca.convenioId,
       ca.codigoItem,
@@ -4523,7 +4529,7 @@ export async function gerarExcelRecursoConciliacao(params: {
   }
 
   const query = sql`
-    SELECT 
+    SELECT
       ca.id,
       ca.numeroGuia,
       ca.codigoItem,
@@ -4642,17 +4648,52 @@ export async function gerarJustificativasIA(params: {
   if (!Array.isArray(params.itens) || params.itens.length === 0) {
     return { justificativas: [] };
   }
+  if (!params.userId || !Number.isSafeInteger(params.userId) || params.userId <= 0) {
+    throw new Error("Autor obrigatório para geração de justificativas IA");
+  }
+  if (params.itens.some((i) => !Number.isSafeInteger(Number(i?.id)) || Number(i.id) <= 0)) {
+    throw new Error("Identificador de item inválido para geração de justificativas IA");
+  }
   const db = await getDb();
   if (!db) throw new Error("Contexto de negócio indisponível; geração de IA bloqueada.");
+  if (typeof (db as any).transaction !== "function") {
+    throw new Error("Transação obrigatória indisponível; geração de IA bloqueada.");
+  }
+
+  // 0. Validar autor, transação e seleção persistida integral sob lock ANTES de invocar IA
+  const itensPersistidos = await preflightSelecaoConciliacaoIA(db, {
+    estabelecimentoId: params.estabelecimentoId,
+    userId: params.userId,
+    itemIds: params.itens.map((i) => Number(i.id)),
+  });
+  const mapaPersistidos = new Map<number, Record<string, any>>(
+    itensPersistidos.map((r: Record<string, any>) => [Number(r.id), r]),
+  );
+  const itensValidados = params.itens.map((i) => {
+    const p = mapaPersistidos.get(Number(i.id))!;
+    return {
+      ...i,
+      id: Number(p.id),
+      codigoItem: String(p.codigoItem ?? i.codigoItem ?? ""),
+      descricaoItem: String(p.descricaoItem ?? i.descricaoItem ?? ""),
+      codigoGlosa: p.codigoGlosa ? String(p.codigoGlosa) : i.codigoGlosa,
+      motivoGlosa: p.motivoGlosa ? String(p.motivoGlosa) : i.motivoGlosa,
+      valorFaturado: p.valorFaturado !== undefined && p.valorFaturado !== null ? String(p.valorFaturado) : i.valorFaturado,
+      valorPago: p.valorPago !== undefined && p.valorPago !== null ? String(p.valorPago) : i.valorPago,
+      valorGlosa: p.valorGlosa !== undefined && p.valorGlosa !== null ? String(p.valorGlosa) : i.valorGlosa,
+      dataExecucao: p.dataExecucao ?? i.dataExecucao,
+      convenioId: p.convenioId !== undefined && p.convenioId !== null ? Number(p.convenioId) : i.convenioId,
+    };
+  });
 
   // 1. Buscar dicionário de glosas para os códigos presentes
-  const codigosGlosa = [...new Set(params.itens.map(i => i.codigoGlosa).filter(Boolean))];
+  const codigosGlosa = [...new Set(itensValidados.map(i => i.codigoGlosa).filter(Boolean))];
   let dicionarioInfo: Record<string, any> = {};
-  
+
   if (codigosGlosa.length > 0) {
     const [dicionario] = await db.execute(sql`
       SELECT codigo, descricao, descricaoSimplificada, argumentoContestacao, grupo, probabilidadeSucesso
-       FROM motivosGlosa 
+       FROM motivosGlosa
        WHERE codigo IN (${sql.join(codigosGlosa.map(codigo => sql`${codigo}`), sql`, `)}) AND ativo = 'sim'
     `).catch(() => { throw new Error("Contexto de negócio indisponível; geração de IA bloqueada."); });
     for (const d of dicionario as any[]) {
@@ -4678,23 +4719,23 @@ export async function gerarJustificativasIA(params: {
 
   // 3. Buscar contexto contratual (contratos ativos, cláusulas de PDFs importados, tabelas de preço e regras de negócio)
   const { obterContextoContratualParaGlosa } = await import("./contratosConveniosPdfService");
-  const conveniosDosItens = new Set(params.itens.map(item => item.convenioId ?? params.convenioId).filter(id => id !== undefined));
+  const conveniosDosItens = new Set(itensValidados.map(item => item.convenioId ?? params.convenioId).filter(id => id !== undefined));
   const convenioDivergente = conveniosDosItens.size > 1 ||
     (params.convenioId !== undefined && [...conveniosDosItens].some(id => id !== params.convenioId)) ||
-    (params.convenioId === undefined && conveniosDosItens.size > 0 && params.itens.some(item => item.convenioId === undefined));
+    (params.convenioId === undefined && conveniosDosItens.size > 0 && itensValidados.some(item => item.convenioId === undefined));
   const contextoContratual = await obterContextoContratualParaGlosa({
     estabelecimentoId: params.estabelecimentoId,
     convenioId: convenioDivergente ? undefined : params.convenioId ?? [...conveniosDosItens][0],
     convenioNome: params.convenioNome,
-    codigosProcedimento: params.itens.map(i => i.codigoItem).filter(Boolean),
-    dataReferencia: convenioDivergente ? undefined : dataReferenciaUnica(params.itens.map(item => item.dataExecucao)),
+    codigosProcedimento: itensValidados.map(i => i.codigoItem).filter(Boolean),
+    dataReferencia: convenioDivergente ? undefined : dataReferenciaUnica(itensValidados.map(item => item.dataExecucao)),
   });
   const mapaTabelaPorCodigo = new Map(
     contextoContratual.itensTabelaNegociada.map(it => [it.codigoProcedimento, it])
   );
 
   // 4. Preparar contexto para a IA
-  const itensContexto = params.itens.map(item => {
+  const itensContexto = itensValidados.map(item => {
     const dic = item.codigoGlosa ? dicionarioInfo[item.codigoGlosa] : null;
     const itemTabela = mapaTabelaPorCodigo.get(String(item.codigoItem || "").trim());
     return {
@@ -4785,23 +4826,28 @@ Responda APENAS com JSON válido.`
   }
 
   const resultado = JSON.parse(content);
-  const idsPermitidos = new Set(params.itens.map(i => Number(i.id)).filter(n => Number.isSafeInteger(n) && n > 0));
+  const idsPermitidos = new Set(itensValidados.map(i => Number(i.id)));
+  const loteParaGravar: Array<{ conciliadoId: number; justificativa: string }> = [];
   if (Array.isArray(resultado?.justificativas)) {
-    resultado.justificativas = resultado.justificativas.filter((j: any) => idsPermitidos.has(Number(j?.id)));
-  }
-  if (Array.isArray(resultado?.justificativas) && resultado.justificativas.length > 0 && params.userId && typeof (db as any).transaction === "function") {
+    const vistosResposta = new Set<number>();
+    const filtradas: Array<{ id: number; justificativa: string }> = [];
     for (const j of resultado.justificativas) {
       const idNum = Number(j?.id);
       const texto = String(j?.justificativa ?? "").trim().slice(0, 1000);
-      if (!idsPermitidos.has(idNum) || !texto) continue;
-      await salvarJustificativaConciliacaoSegura(db, {
-        estabelecimentoId: params.estabelecimentoId,
-        conciliadoId: idNum,
-        justificativa: texto,
-        userId: params.userId,
-        origem: "ia",
-      });
+      if (!idsPermitidos.has(idNum) || !texto || vistosResposta.has(idNum)) continue;
+      vistosResposta.add(idNum);
+      filtradas.push({ id: idNum, justificativa: texto });
+      loteParaGravar.push({ conciliadoId: idNum, justificativa: texto });
     }
+    resultado.justificativas = filtradas;
+  }
+  if (loteParaGravar.length > 0) {
+    await salvarLoteJustificativasConciliacaoSegura(db, {
+      estabelecimentoId: params.estabelecimentoId,
+      userId: params.userId,
+      origem: "ia",
+      itens: loteParaGravar,
+    });
   }
   return {
     ...resultado,
@@ -4940,77 +4986,26 @@ export async function replicarJustificativas(params: {
   convenioId?: number;
   userId?: number;
 }) {
-  const { estabelecimentoId, justificativasPorMotivo, justificativasPorItem, guiaOrigem, competencia, convenioId } = params;
-  if (!Number.isSafeInteger(estabelecimentoId) || estabelecimentoId <= 0) {
+  if (!Number.isSafeInteger(params.estabelecimentoId) || params.estabelecimentoId <= 0) {
     throw new Error("Estabelecimento inválido para replicação de justificativas");
   }
-  if (typeof guiaOrigem !== "string" || !guiaOrigem.trim()) {
+  if (!params.userId || !Number.isSafeInteger(params.userId) || params.userId <= 0) {
+    throw new Error("Autor obrigatório para replicar justificativas");
+  }
+  if (typeof params.guiaOrigem !== "string" || !params.guiaOrigem.trim()) {
     throw new Error("Guia de origem inválida para replicação");
   }
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-
-  // Buscar todos os itens glosados (exceto a guia de origem) que tenham mesmo motivo ou item
-  let whereClause = `WHERE ca.estabelecimentoId = ${estabelecimentoId}
-    AND ca.statusConciliacao IN ('glosa_total', 'glosa_parcial')
-    AND ca.numeroGuia != '${guiaOrigem.replace(/'/g, "''")}'`;
-  
-  if (competencia) {
-    whereClause += ` AND ca.competencia LIKE '${competencia.replace(/'/g, "''")}%'`;
-  }
-  if (convenioId) {
-    whereClause += ` AND ca.convenioId = ${convenioId}`;
-  }
-
-  const [itens] = await db.execute(sql.raw(`
-    SELECT ca.id, ca.codigoItem, ca.codigoGlosa, ca.numeroGuia
-    FROM conciliados_automatico ca
-    ${whereClause}
-  `));
-
-  const itensArray = itens as unknown as any[];
-  let totalReplicados = 0;
-  const guiasAfetadas = new Set<string>();
-  const idsParaAtualizar: { id: number; justificativa: string }[] = [];
-
-  for (const item of itensArray) {
-    // Tentar match por motivo+item primeiro
-    const keyMotivo = `${item.codigoGlosa || ''}-${item.codigoItem || ''}`;
-    if (justificativasPorMotivo[keyMotivo]) {
-      idsParaAtualizar.push({ id: item.id, justificativa: justificativasPorMotivo[keyMotivo] });
-      guiasAfetadas.add(item.numeroGuia);
-      totalReplicados++;
-      continue;
-    }
-    // Depois tentar match por item
-    if (item.codigoItem && justificativasPorItem[item.codigoItem]) {
-      idsParaAtualizar.push({ id: item.id, justificativa: justificativasPorItem[item.codigoItem] });
-      guiasAfetadas.add(item.numeroGuia);
-      totalReplicados++;
-    }
-  }
-
-  // Salvar as justificativas replicadas no banco (tabela recursos_glosa se existir, ou na conciliados_automatico)
-  // Por agora, salvar na tabela recursos_glosa_justificativas
-  if (idsParaAtualizar.length > 0) {
-    if (!params.userId || !Number.isSafeInteger(params.userId) || params.userId <= 0) {
-      throw new Error("Autor obrigatório para replicar justificativas");
-    }
-    for (const alvo of idsParaAtualizar) {
-      await salvarJustificativaConciliacaoSegura(db, {
-        estabelecimentoId,
-        conciliadoId: Number(alvo.id),
-        justificativa: String(alvo.justificativa).trim(),
-        userId: params.userId,
-        origem: "replicacao",
-      });
-    }
-  }
-
-  return {
-    totalReplicados,
-    totalGuias: guiasAfetadas.size,
-  };
+  return replicarJustificativasConciliacaoAtomica(db, {
+    estabelecimentoId: params.estabelecimentoId,
+    userId: params.userId,
+    guiaOrigem: params.guiaOrigem,
+    justificativasPorMotivo: params.justificativasPorMotivo,
+    justificativasPorItem: params.justificativasPorItem,
+    competencia: params.competencia,
+    convenioId: params.convenioId,
+  });
 }
 
 
@@ -5028,7 +5023,7 @@ export async function criarLoteRecurso(params: {
   justificativasItens?: Record<number, string>;
 }) {
   const { estabelecimentoId, convenioId, convenioNome, competencia, guias, statusRecurso, criadoPor, xmlUrl, justificativasItens } = params;
-  
+
   // Buscar itens glosados das guias selecionadas
   const guiasIn = guias.map(g => `'${g.replace(/'/g, "''")}'`).join(',');
   const [itens] = await db.execute(sql.raw(`
@@ -5038,7 +5033,7 @@ export async function criarLoteRecurso(params: {
       AND numeroGuia IN (${guiasIn})
       AND statusConciliacao IN ('glosa_total', 'glosa_parcial')
   `));
-  
+
   const itensArray = itens as unknown as any[];
   const totalItens = itensArray.length;
   const valorTotalGlosa = itensArray.reduce((sum: number, i: any) => sum + Number(i.valorGlosa || 0), 0);
@@ -5049,9 +5044,9 @@ export async function criarLoteRecurso(params: {
     INSERT INTO recursos_glosa_lotes (estabelecimentoId, convenioId, convenioNome, competencia, statusRecurso, totalGuias, totalItens, valorTotalGlosa, valorTotalRecursado, xmlUrl, criadoPor)
     VALUES (${estabelecimentoId}, ${convenioId || 'NULL'}, ${convenioNome ? `'${convenioNome.replace(/'/g, "''")}'` : 'NULL'}, ${competencia ? `'${competencia}'` : 'NULL'}, '${statusRecurso}', ${guias.length}, ${totalItens}, ${valorTotalGlosa}, ${valorTotalRecursado}, ${xmlUrl ? `'${xmlUrl}'` : 'NULL'}, '${criadoPor.replace(/'/g, "''")}')
   `));
-  
+
   const loteId = (result as any).insertId;
-  
+
   // Vincular itens ao lote
   if (itensArray.length > 0) {
     const values = itensArray.map((i: any) => {
@@ -5059,13 +5054,13 @@ export async function criarLoteRecurso(params: {
       const valorRecursado = statusRecurso === 'total' ? Number(i.valorGlosa) : Number(i.valorGlosa) * 0.5;
       return `(${loteId}, ${i.id}, 'recurso_${statusRecurso}', '${justificativa.replace(/'/g, "''")}', ${valorRecursado})`;
     }).join(',');
-    
+
     await db.execute(sql.raw(`
       INSERT INTO recursos_glosa_itens (loteId, conciliadoId, statusItem, justificativa, valorRecursado)
       VALUES ${values}
     `));
   }
-  
+
   return { loteId, totalItens, totalGuias: guias.length, valorTotalGlosa, valorTotalRecursado };
 }
 
@@ -5077,22 +5072,22 @@ export async function listarLotesRecurso(params: {
   offset?: number;
 }) {
   const { estabelecimentoId, convenioId, statusRecurso, limit = 20, offset = 0 } = params;
-  
+
   let whereClause = `WHERE estabelecimentoId = ${estabelecimentoId}`;
   if (convenioId) whereClause += ` AND convenioId = ${convenioId}`;
   if (statusRecurso) whereClause += ` AND statusRecurso = '${statusRecurso}'`;
-  
+
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM recursos_glosa_lotes
     ${whereClause}
     ORDER BY criadoEm DESC
     LIMIT ${limit} OFFSET ${offset}
   `));
-  
+
   const [countResult] = await db.execute(sql.raw(`
     SELECT COUNT(*) as total FROM recursos_glosa_lotes ${whereClause}
   `));
-  
+
   return {
     items: rows as unknown as any[],
     total: Number((countResult as unknown as any[])[0]?.total || 0),
@@ -5103,7 +5098,7 @@ export async function detalheLoteRecurso(loteId: number) {
   const [lote] = await db.execute(sql.raw(`
     SELECT * FROM recursos_glosa_lotes WHERE id = ${loteId}
   `));
-  
+
   const [itens] = await db.execute(sql.raw(`
     SELECT rgi.*, ca.codigoItem, ca.descricaoItem, ca.numeroGuia, ca.pacienteNome, ca.codigoGlosa, ca.motivoGlosa, ca.valorFaturado, ca.valorPago, ca.valorGlosa, ca.dataExecucao
     FROM recursos_glosa_itens rgi
@@ -5111,7 +5106,7 @@ export async function detalheLoteRecurso(loteId: number) {
     WHERE rgi.loteId = ${loteId}
     ORDER BY ca.numeroGuia, ca.codigoItem
   `));
-  
+
   return {
     lote: (lote as unknown as any[])[0] || null,
     itens: itens as unknown as any[],
@@ -5121,11 +5116,11 @@ export async function detalheLoteRecurso(loteId: number) {
 export async function atualizarStatusLote(loteId: number, statusRecurso: string, observacao?: string) {
   let setClause = `statusRecurso = '${statusRecurso}'`;
   if (observacao) setClause += `, observacao = '${observacao.replace(/'/g, "''")}'`;
-  
+
   await db.execute(sql.raw(`
     UPDATE recursos_glosa_lotes SET ${setClause} WHERE id = ${loteId}
   `));
-  
+
   return { success: true };
 }
 
@@ -5163,7 +5158,7 @@ export async function itensGlosadosDetalhePorItem(params: {
   }
 
   const query = sql`
-    SELECT 
+    SELECT
       ca.id,
       ca.convenioId,
       ca.codigoItem,
@@ -5258,7 +5253,7 @@ export async function itensGlosadosDetalhePorMotivo(params: {
   }
 
   const query = sql`
-    SELECT 
+    SELECT
       ca.id,
       ca.convenioId,
       ca.codigoItem,
@@ -5495,13 +5490,13 @@ export async function marcarGlosaAceita(conciliadoId: number, aceita: boolean, u
   await db.execute(sql`SELECT glosaAceita, glosaAceitaPor, glosaAceitaEm, valorRecurso, statusRecursoItem FROM conciliados_automatico LIMIT 0`);
   if (aceita) {
     await db.execute(sql.raw(`
-      UPDATE conciliados_automatico 
+      UPDATE conciliados_automatico
       SET glosaAceita = 1, glosaAceitaPor = '${usuario.replace(/'/g, "''")}', glosaAceitaEm = NOW(), statusRecursoItem = 'aceita', valorRecurso = 0
       WHERE id = ${conciliadoId}
     `));
   } else {
     await db.execute(sql.raw(`
-      UPDATE conciliados_automatico 
+      UPDATE conciliados_automatico
       SET glosaAceita = 0, glosaAceitaPor = NULL, glosaAceitaEm = NULL, statusRecursoItem = NULL, valorRecurso = NULL
       WHERE id = ${conciliadoId}
     `));
@@ -5519,7 +5514,7 @@ export async function salvarValorRecurso(conciliadoId: number, valorRecurso: num
 
   await db.execute(sql`SELECT valorRecurso, statusRecursoItem FROM conciliados_automatico LIMIT 0`);
   await db.execute(sql.raw(`
-    UPDATE conciliados_automatico 
+    UPDATE conciliados_automatico
     SET valorRecurso = ${valorRecurso}, statusRecursoItem = COALESCE(statusRecursoItem, 'iniciado')
     WHERE id = ${conciliadoId}
   `));
@@ -5541,13 +5536,13 @@ export async function marcarGlosaAceitaEmLote(conciliadoIds: number[], aceita: b
 
   if (aceita) {
     await db.execute(sql.raw(`
-      UPDATE conciliados_automatico 
+      UPDATE conciliados_automatico
       SET glosaAceita = 1, glosaAceitaPor = '${usuario.replace(/'/g, "''")}', glosaAceitaEm = NOW(), statusRecursoItem = 'aceita', valorRecurso = 0
       WHERE id IN (${idsStr})
     `));
   } else {
     await db.execute(sql.raw(`
-      UPDATE conciliados_automatico 
+      UPDATE conciliados_automatico
       SET glosaAceita = 0, glosaAceitaPor = NULL, glosaAceitaEm = NULL, statusRecursoItem = NULL, valorRecurso = NULL
       WHERE id IN (${idsStr})
     `));
@@ -5683,7 +5678,7 @@ export async function itensGlosadosDemonstrativo(params: {
 
   // Subquery unificada - agora usa apenas tabela demonstrativo
   const montarSubquery = (whereClause: string) => `(
-    SELECT 
+    SELECT
       d.id as id, 'demo' as fonte,
       d.numero_guia as guia, d.nome_beneficiario as paciente,
       d.protocolo, d.lote_prestador as lote, d.carteira_beneficiario as carteirinha,
@@ -5698,7 +5693,7 @@ export async function itensGlosadosDemonstrativo(params: {
       ${CODIGO_GLOSA_DEMONSTRATIVO_SQL('d')} as codigoGlosa,
       d.classificacao_glosa as classificacaoGlosa,
       ${decisaoApresentacaoDemonstrativoSql("d")} as decisaoStatus,
-      CASE 
+      CASE
         WHEN ${aceiteExpr} THEN 'aceita'
         WHEN d.justificativa_recurso IS NOT NULL AND d.justificativa_recurso != '' AND NOT ${aceiteExpr} THEN 'recursado'
         WHEN rg_d.id IS NOT NULL THEN 'recurso_criado'
@@ -5731,7 +5726,7 @@ export async function itensGlosadosDemonstrativo(params: {
 
   if (agrupamento === 'guia') {
     query = `
-      SELECT 
+      SELECT
         u.guia,
         MAX(u.paciente) as paciente,
         MAX(u.protocolo) as protocolo,
@@ -5761,7 +5756,7 @@ export async function itensGlosadosDemonstrativo(params: {
     countQuery = `SELECT COUNT(DISTINCT d.numero_guia) as total ${fonteCount}`;
   } else if (agrupamento === 'item') {
     query = `
-      SELECT 
+      SELECT
         u.codigo,
         MAX(u.descricao) as descricao,
         MAX(u.tipo) as tipo,
@@ -5784,7 +5779,7 @@ export async function itensGlosadosDemonstrativo(params: {
   } else {
     // motivo
     query = `
-      SELECT 
+      SELECT
         COALESCE(u.codigoGlosa, 'SEM_CODIGO') as codigoGlosa,
         MAX(mg.descricao) as motivoGlosa,
         MAX(u.convenio) as convenio,
@@ -5808,7 +5803,7 @@ export async function itensGlosadosDemonstrativo(params: {
 
   // Query de resumo para KPIs
   const resumoQuery = `
-    SELECT 
+    SELECT
       COUNT(*) as totalItens,
       COUNT(DISTINCT u.guia) as totalGuias,
       SUM(u.valorFaturado) as totalValorFaturado,
@@ -5886,7 +5881,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
-      SELECT 
+      SELECT
         d.id, 'demo' as fonte,
         d.numero_guia as guia,
         d.convenio_id as convenioId,
@@ -5946,7 +5941,7 @@ export async function itensGlosadosDetalheGuiaDemonstrativo(params: {
     // Buscar itens do envio para essa guia
     const guiaEscaped = guia.replace(/'/g, "''");
     const [envioRows] = await db.execute(sql.raw(`
-      SELECT 
+      SELECT
         ft.id as id, 'envio-informativo' as fonte,
         ft.numero_guia_prestador as guia,
         ${results[0]?.convenioId ?? 'NULL'} as convenioId,
@@ -6029,7 +6024,7 @@ export async function itensGlosadosDetalhePorItemDemonstrativo(params: {
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
-      SELECT 
+      SELECT
         d.id, 'demo' as fonte,
         d.numero_guia as guia,
         d.convenio_id as convenioId,
@@ -6110,7 +6105,7 @@ export async function itensGlosadosDetalhePorMotivoDemonstrativo(params: {
 
   const [rows] = await db.execute(sql.raw(`
     SELECT * FROM (
-      SELECT 
+      SELECT
         d.id, 'demo' as fonte,
         d.numero_guia as guia,
         d.convenio_id as convenioId,
@@ -6310,7 +6305,7 @@ export async function marcarGlosaAceitaEmLoteDemonstrativo(
   const allIds = recorte.recebimentoIds!;
   const escapedUser = usuario.replace(/'/g, "''");
   let result: unknown;
-  
+
   if (aceita) {
     [result] = await db.execute(sql.raw(
       `UPDATE demonstrativo
@@ -6585,7 +6580,7 @@ export async function replicarJustificativasDemonstrativo(params: {
 
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
-  
+
   const { item, codigoGlosa, justificativa } = params;
   const escapedJust = justificativa.replace(/'/g, "''");
   let totalAffected = 0;
@@ -6635,7 +6630,7 @@ export async function gerarJustificativasIADemonstrativo(params: {
 
   const db = await getDb();
   if (!db) throw new Error("Contexto de negócio indisponível; geração de IA bloqueada.");
-  
+
   const ids = recorte.recebimentoIds;
   // Unificado: usa tabela demonstrativo + convênio para vincular contratos
   const [rows] = await db.execute(sql.raw(`
@@ -6648,10 +6643,10 @@ export async function gerarJustificativasIADemonstrativo(params: {
     LEFT JOIN convenios c ON c.id = d.convenio_id
     WHERE d.estabelecimentoId = ${recorte.estabelecimentoId} AND d.id IN (${ids.join(',')})
   `)).catch(() => { throw new Error("Contexto de negócio indisponível; geração de IA bloqueada."); });
-  
+
   const items = rows as any[];
   if (items.length === 0) return { justificativas: [] };
-  
+
   // Carregar contexto contratual do convênio (contratos, PDFs importados e tabelas negociadas)
   const { obterContextoContratualParaGlosa } = await import("./contratosConveniosPdfService");
   const primeiroComConvenio = items.find((i: any) => i.convenioId || i.convenioNome);
@@ -6670,7 +6665,7 @@ export async function gerarJustificativasIADemonstrativo(params: {
 
   // Usar LLM para gerar justificativas
   const { invokeLLM } = await import("./_core/llm");
-  
+
   const prompt = items.map((item: any) => {
     const tab = mapaTabela.get(String(item.item || '').trim());
     const infoTabela = tab ? ` | Valor Contratado (${tab.nomeTabela}): R$ ${Number(tab.valorContratado).toFixed(2)}` : '';
@@ -6681,7 +6676,7 @@ export async function gerarJustificativasIADemonstrativo(params: {
   const blocoContrato = contextoContratual.resumoPrompt
     ? `\n\nBASE CONTRATUAL DO CONVÊNIO (usar apenas quando status disponível; nunca aplicar cláusulas ou preços atuais a contexto indeterminado):\n${contextoContratual.resumoPrompt}`
     : '';
-  
+
   const response = await invokeLLM({
     messages: [
       { role: "system", content: "Você é um especialista em faturamento hospitalar e recursos de glosa. Gere justificativas técnicas, formais e fundamentadas nas cláusulas contratuais do convênio, tabelas acordadas (CBHPM/TUSS/Brasíndice/Simpro/Pacotes) e normas TISS/ANS para cada item glosado. Responda em JSON com array de objetos {id, justificativa}. Cada justificativa deve ter no máximo 150 caracteres e ser específica ao motivo da glosa e ao contrato." },
@@ -6714,12 +6709,12 @@ export async function gerarJustificativasIADemonstrativo(params: {
       }
     }
   });
-  
+
   const content = response.choices?.[0]?.message?.content;
   if (!content) return { justificativas: [] };
-  
+
   const parsed = JSON.parse(content);
-  
+
   // Salvar as justificativas no banco (unificado: tabela demonstrativo)
   const idsSelecionados = new Set(ids);
   const idsEncontrados = new Set(items.map((item: any) => item.id));
@@ -6746,7 +6741,7 @@ export async function gerarJustificativasIADemonstrativo(params: {
         : `UPDATE demonstrativo SET justificativa_recurso = '${escapedIA}', recurso_status = 'recurso_criado' WHERE estabelecimentoId = ${recorte.estabelecimentoId} AND id = ${j.id}`
     ));
   }
-  
+
   return {
     ...parsed,
     justificativas,

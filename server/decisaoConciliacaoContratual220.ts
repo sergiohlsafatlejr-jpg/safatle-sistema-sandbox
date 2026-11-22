@@ -127,3 +127,185 @@ export async function aplicarSugestaoConciliacaoSegura(db: any, params: {
     return { aplicados: itensAtualizados.length, valorTotalSugerido: total.toNumber(), itensAtualizados };
   });
 }
+
+
+export async function preflightSelecaoConciliacaoIA(db: any, params: {
+  estabelecimentoId: number;
+  userId: number;
+  itemIds: number[];
+}): Promise<Array<Record<string, any>>> {
+  id(params.estabelecimentoId);
+  id(params.userId);
+  if (!Array.isArray(params.itemIds) || !params.itemIds.length || params.itemIds.length > 500) {
+    throw new Error("Seleção inválida para geração de justificativas IA");
+  }
+  params.itemIds.forEach(id);
+  const idsOrdenados = [...new Set(params.itemIds)].sort((a, b) => a - b);
+  if (idsOrdenados.length !== params.itemIds.length) {
+    throw new Error("Seleção duplicada de itens para geração de justificativas IA");
+  }
+  if (typeof db?.transaction !== "function") {
+    throw new Error("Transação obrigatória indisponível para geração de justificativas IA");
+  }
+  return db.transaction(async (tx: any) => {
+    await exigirAcessoEstabelecimento(params.userId, params.estabelecimentoId, "editar", tx);
+    await preflightJustificativasConciliacao(tx, params.estabelecimentoId, true);
+    const persistidos: Array<Record<string, any>> = [];
+    for (const itemId of idsOrdenados) {
+      persistidos.push(await lerItem(tx, params.estabelecimentoId, itemId));
+    }
+    return persistidos;
+  });
+}
+
+export async function salvarLoteJustificativasConciliacaoSegura(db: any, params: {
+  estabelecimentoId: number;
+  userId: number;
+  origem: "manual" | "contrato" | "ia" | "replicacao" | "lote";
+  itens: Array<{ conciliadoId: number; justificativa: string }>;
+}) {
+  id(params.estabelecimentoId);
+  id(params.userId);
+  if (!Array.isArray(params.itens) || !params.itens.length || params.itens.length > 500) {
+    throw new Error("Lote de justificativas inválido");
+  }
+  const vistos = new Set<number>();
+  for (const entry of params.itens) {
+    id(entry.conciliadoId);
+    if (vistos.has(entry.conciliadoId)) throw new Error("Item duplicado no lote de justificativas");
+    vistos.add(entry.conciliadoId);
+    if (typeof entry.justificativa !== "string" || !entry.justificativa.trim() || entry.justificativa.length > 1000) {
+      throw new Error("Justificativa inválida no lote");
+    }
+  }
+  if (typeof db?.transaction !== "function") {
+    throw new Error("Transação obrigatória indisponível");
+  }
+  const ordenados = [...params.itens].sort((a, b) => a.conciliadoId - b.conciliadoId);
+  return db.transaction(async (tx: any) => {
+    await exigirAcessoEstabelecimento(params.userId, params.estabelecimentoId, "editar", tx);
+    const compat = await preflightJustificativasConciliacao(tx, params.estabelecimentoId, true);
+    const itensBloqueados: Array<Record<string, any>> = [];
+    for (const entry of ordenados) {
+      itensBloqueados.push(await lerItem(tx, params.estabelecimentoId, entry.conciliadoId));
+    }
+    for (let i = 0; i < ordenados.length; i++) {
+      const item = itensBloqueados[i];
+      const texto = ordenados[i].justificativa.trim();
+      const antes = await lerJustificativaBloqueada(tx, compat, item);
+      const valor = item.valorRecurso == null ? null : moeda(item.valorRecurso).toFixed(2);
+      const depois = await atualizarItem(tx, item, texto, valor, false);
+      await gravarJustificativaCompativel(tx, compat, item, antes, texto, params.userId, params.origem, valor);
+      await auditar(
+        tx,
+        item,
+        params.userId,
+        { justificativa: antes.texto, statusRecursoItem: item.statusRecursoItem, valorRecurso: valor },
+        { justificativa: texto, statusRecursoItem: depois.statusRecursoItem, valorRecurso: valor },
+      );
+    }
+    return { totalAtualizados: ordenados.length };
+  });
+}
+
+export async function replicarJustificativasConciliacaoAtomica(db: any, params: {
+  estabelecimentoId: number;
+  userId: number;
+  guiaOrigem: string;
+  justificativasPorMotivo: Record<string, string>;
+  justificativasPorItem: Record<string, string>;
+  competencia?: string;
+  convenioId?: number;
+}) {
+  id(params.estabelecimentoId);
+  id(params.userId);
+  if (typeof params.guiaOrigem !== "string" || !params.guiaOrigem.trim() || params.guiaOrigem.trim().length > 50) {
+    throw new Error("Guia de origem inválida para replicação");
+  }
+  if (params.convenioId !== undefined) id(params.convenioId);
+  const todasEntradas = [
+    ...Object.values(params.justificativasPorMotivo ?? {}),
+    ...Object.values(params.justificativasPorItem ?? {}),
+  ].filter((t) => typeof t === "string" && t.trim().length > 0);
+  if (todasEntradas.some((t) => t.length > 1000)) {
+    throw new Error("Justificativa inválida para replicação");
+  }
+  if (typeof db?.transaction !== "function") {
+    throw new Error("Transação obrigatória indisponível para replicação de justificativas");
+  }
+  if (todasEntradas.length === 0) {
+    return { totalReplicados: 0, totalGuias: 0 };
+  }
+
+  return db.transaction(async (tx: any) => {
+    await exigirAcessoEstabelecimento(params.userId, params.estabelecimentoId, "editar", tx);
+    const compat = await preflightJustificativasConciliacao(tx, params.estabelecimentoId, true);
+
+    const filtroComp = params.competencia
+      ? sql` AND ca.competencia LIKE ${`${params.competencia}%`}`
+      : sql``;
+    const filtroConv = params.convenioId !== undefined
+      ? sql` AND ca.convenioId = ${params.convenioId}`
+      : sql``;
+
+    const [candidatosRows] = await tx.execute(sql`
+      SELECT ca.id, ca.codigoItem, ca.codigoGlosa, ca.numeroGuia
+      FROM conciliados_automatico ca
+      WHERE ca.estabelecimentoId = ${params.estabelecimentoId}
+        AND ca.statusConciliacao IN ('glosa_total', 'glosa_parcial')
+        AND ca.numeroGuia != ${params.guiaOrigem.trim()}
+        AND (ca.glosaAceita IS NULL OR ca.glosaAceita = 0)
+        AND (ca.xmlRecursoGerado IS NULL OR ca.xmlRecursoGerado = 0)
+        AND ca.xmlRecursoLoteId IS NULL
+        AND (ca.statusRecursoItem IS NULL OR ca.statusRecursoItem IN ('', 'iniciado'))${filtroComp}${filtroConv}
+      ORDER BY ca.id ASC
+      FOR UPDATE
+    `);
+
+    const candidatos = linhasConfirmadas(candidatosRows);
+    const alvos: Array<{ id: number; justificativa: string; numeroGuia: string }> = [];
+    const guiasAfetadas = new Set<string>();
+
+    for (const c of candidatos) {
+      const keyMotivo = `${c.codigoGlosa || ''}-${c.codigoItem || ''}`;
+      const porMotivo = params.justificativasPorMotivo?.[keyMotivo]?.trim();
+      const porItem = c.codigoItem ? params.justificativasPorItem?.[c.codigoItem]?.trim() : undefined;
+      const escolhida = porMotivo || porItem;
+      if (escolhida) {
+        alvos.push({ id: Number(c.id), justificativa: escolhida, numeroGuia: String(c.numeroGuia) });
+        guiasAfetadas.add(String(c.numeroGuia));
+      }
+    }
+
+    if (alvos.length === 0) {
+      return { totalReplicados: 0, totalGuias: 0 };
+    }
+
+    alvos.sort((a, b) => a.id - b.id);
+    const itensBloqueados: Array<Record<string, any>> = [];
+    for (const alvo of alvos) {
+      itensBloqueados.push(await lerItem(tx, params.estabelecimentoId, alvo.id));
+    }
+
+    for (let i = 0; i < alvos.length; i++) {
+      const item = itensBloqueados[i];
+      const texto = alvos[i].justificativa;
+      const antes = await lerJustificativaBloqueada(tx, compat, item);
+      const valor = item.valorRecurso == null ? null : moeda(item.valorRecurso).toFixed(2);
+      const depois = await atualizarItem(tx, item, texto, valor, false);
+      await gravarJustificativaCompativel(tx, compat, item, antes, texto, params.userId, "replicacao", valor);
+      await auditar(
+        tx,
+        item,
+        params.userId,
+        { justificativa: antes.texto, statusRecursoItem: item.statusRecursoItem, valorRecurso: valor },
+        { justificativa: texto, statusRecursoItem: depois.statusRecursoItem, valorRecurso: valor },
+      );
+    }
+
+    return {
+      totalReplicados: alvos.length,
+      totalGuias: guiasAfetadas.size,
+    };
+  });
+}

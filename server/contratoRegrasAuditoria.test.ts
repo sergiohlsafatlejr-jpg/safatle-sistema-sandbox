@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+vi.mock("./recursoGlosaPermissions", () => ({
+  exigirConvenioDoEstabelecimento: vi.fn().mockResolvedValue(undefined),
+  exigirAcessoEstabelecimento: vi.fn().mockResolvedValue(undefined),
+}));
 import {
   avaliarGlosaContraRegraContratual,
   avaliarItemXmlContraRegraContratual,
@@ -379,8 +383,9 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
       });
     };
 
-    return {
+    const mockDb: any = {
       store,
+      transaction: vi.fn(async (fn: any) => fn(mockDb)),
       select: vi.fn(() => ({
         from: (table: unknown) => {
           if (table === contratosConvenios) return makeChain(dados.contratos ?? []);
@@ -416,6 +421,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
         }),
       })),
     };
+    return mockDb;
   }
 
   it("salva e recarrega regras estruturadas via CRUD de contrato_regras_auditoria", async () => {
@@ -742,11 +748,16 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
       return Object.assign(resolved, {
         where: (cond: any) => {
           const filtered = filtrarRows(table, rows, cond);
+          const sliceChain = (n: number) =>
+            Object.assign(Promise.resolve(filtered.slice(0, n)), {
+              for: async () => filtered.slice(0, n),
+            });
           return Object.assign(Promise.resolve(filtered), {
-            limit: async (n: number) => filtered.slice(0, n),
+            for: async () => filtered,
+            limit: (n: number) => sliceChain(n),
             orderBy: () =>
               Object.assign(Promise.resolve(filtered), {
-                limit: async (n: number) => filtered.slice(0, n),
+                limit: (n: number) => sliceChain(n),
               }),
           });
         },
@@ -754,8 +765,9 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
       });
     };
 
-    return {
+    const vigDb: any = {
       store,
+      transaction: vi.fn(async (fn: any) => fn(vigDb)),
       select: vi.fn(() => ({
         from: (table: unknown) => {
           if (table === contratosConvenios) return makeChain(table, store.contratos);
@@ -769,7 +781,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
           if (table === contratoRegrasAuditoria) {
             store.regrasSalvas.push({ id: store.regrasSalvas.length + 1, ...val });
           }
-          return [{ insertId: store.regrasSalvas.length, affectedRows: 1 }];
+          return [{ insertId: store.regrasSalvas.length || 1, affectedRows: 1 }];
         },
       })),
       update: vi.fn((table: unknown) => ({
@@ -784,6 +796,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
         }),
       })),
     };
+    return vigDb;
   }
 
   it("seleciona regra retroativa pela dataReferencia entre contrato 2025 (renovado) e 2026 (ativo)", async () => {
@@ -841,13 +854,65 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
     expect(cloneOk.regra?.simproMargemDeflator).toBe(35);
     expect(cloneOk.regra?.prazoEnvioDias).toBe(60);
 
+    db.store.contratos.push(
+      {
+        id: 30,
+        estabelecimentoId: 3,
+        convenioId: 56,
+        numeroContrato: "CTR-30",
+        status: "ativo",
+        dataInicio: new Date("2026-01-01T00:00:00Z"),
+        dataFim: new Date("2026-12-31T00:00:00Z"),
+      },
+      {
+        id: 31,
+        estabelecimentoId: 3,
+        convenioId: 56,
+        numeroContrato: "CTR-31",
+        status: "ativo",
+        dataInicio: new Date("2027-01-01T00:00:00Z"),
+        dataFim: new Date("2027-12-31T00:00:00Z"),
+      },
+      {
+        id: 99,
+        estabelecimentoId: 9,
+        convenioId: 55,
+        numeroContrato: "CTR-OUTRO-HOSP",
+        status: "ativo",
+        dataInicio: new Date("2027-01-01T00:00:00Z"),
+        dataFim: new Date("2027-12-31T00:00:00Z"),
+      },
+    );
+
     const cloneSemRegra = await clonarRegrasParaNovaVigencia(db, {
       contratoOrigemId: 30,
       contratoDestinoId: 31,
       estabelecimentoId: 3,
       convenioId: 56,
+      atualizadoPorId: 1,
     });
     expect(cloneSemRegra.copiadas).toBe(false);
     expect(cloneSemRegra.regra).toBeNull();
+
+    // Cross-hospital e cross-convênio bloqueados integralmente antes de gravar
+    await expect(
+      clonarRegrasParaNovaVigencia(db, {
+        contratoOrigemId: 20,
+        contratoDestinoId: 99,
+        estabelecimentoId: 3,
+        convenioId: 55,
+        atualizadoPorId: 1,
+      }),
+    ).rejects.toThrow("Escopo divergente");
+
+    await expect(
+      clonarRegrasParaNovaVigencia(db, {
+        contratoOrigemId: 20,
+        contratoDestinoId: 31,
+        estabelecimentoId: 3,
+        convenioId: 55,
+        atualizadoPorId: 1,
+      }),
+    ).rejects.toThrow("Escopo divergente");
   });
 });

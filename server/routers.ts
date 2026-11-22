@@ -17,7 +17,12 @@ import {
   pagamentoRecursoManualSchema,
 } from "./recursoPagamentoManual";
 import { importarDecisoesGlosaPlanilha } from "./importDecisoesGlosaPlanilhaService";
-import { publicarTabelaPreco220 } from "./publicarTabelaPreco220";
+import {
+  publicarTabelaPreco220,
+  criarItemTabelaPreco220,
+  atualizarItemTabelaPreco220,
+  desativarItemTabelaPreco220,
+} from "./publicarTabelaPreco220";
 import { parsePlanilhaTabelaPrecoConvenio } from "./tabelasPrecoImportService";
 import { importarDecisoesPlanilhaSchema, sanitizarErroImportacao } from "./importDecisoesGlosaGuardas";
 import { COOKIE_NAME, SAFATLE_ESTABELECIMENTO_ID } from "@shared/const";
@@ -3887,46 +3892,56 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
-        const vigenciaInicio = new Date(input.vigenciaInicio);
-
-        const id = await db.createTabelaPreco({
-          convenioId: input.convenioId,
-          estabelecimentoId: input.estabelecimentoId || null,
-          tipo: input.tipo,
-          codigo: input.codigo,
-          codigoAlternativo: input.codigoAlternativo?.trim() || null,
-          nome: input.nome,
-          valor: input.valor,
-          vigenciaInicio,
-          procedimentoFonte:
-            input.tipo === "procedimentos"
-              ? input.procedimentoFonte || "site"
-              : null,
-          porte: input.tipo === "procedimentos" ? input.porte || null : null,
-          numeroAuxiliares:
-            input.tipo === "procedimentos"
-              ? (input.numeroAuxiliares ?? null)
-              : null,
-          tipoBeneficiario:
-            input.tipo === "procedimentos"
-              ? input.tipoBeneficiario || null
-              : null,
-          unidade: input.unidade,
-          observacao: input.observacao,
-        });
-
-        // Registrar histórico de criação
-        if (id) {
-          await db.registrarHistoricoPreco({
-            tabelaPrecoId: id,
-            userId: ctx.user.id,
-            tipoAlteracao: "criacao",
-            valorNovo: input.valor,
-            vigenciaInicioNovo: vigenciaInicio,
-            nomeNovo: input.nome,
-            codigoNovo: input.codigo,
+        if (!input.estabelecimentoId) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "Selecione o hospital explícito antes de cadastrar item na tabela de preços.",
           });
         }
+        const dbConn = await db.getDb();
+        if (!dbConn) {
+          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Banco de dados indisponível" });
+        }
+        const vigenciaInicio = new Date(input.vigenciaInicio);
+        const id = await criarItemTabelaPreco220(dbConn, {
+          userId: ctx.user.id,
+          estabelecimentoId: input.estabelecimentoId,
+          item: {
+            convenioId: input.convenioId,
+            estabelecimentoId: input.estabelecimentoId,
+            tipo: input.tipo,
+            codigo: input.codigo,
+            codigoAlternativo: input.codigoAlternativo?.trim() || null,
+            nome: input.nome,
+            valor: input.valor,
+            vigenciaInicio,
+            procedimentoFonte:
+              input.tipo === "procedimentos"
+                ? input.procedimentoFonte || "site"
+                : null,
+            porte: input.tipo === "procedimentos" ? input.porte || null : null,
+            numeroAuxiliares:
+              input.tipo === "procedimentos"
+                ? (input.numeroAuxiliares ?? null)
+                : null,
+            tipoBeneficiario:
+              input.tipo === "procedimentos"
+                ? input.tipoBeneficiario || null
+                : null,
+            unidade: input.unidade,
+            observacao: input.observacao,
+          },
+        });
+
+        await db.registrarHistoricoPreco({
+          tabelaPrecoId: id,
+          userId: ctx.user.id,
+          tipoAlteracao: "criacao",
+          valorNovo: input.valor,
+          vigenciaInicioNovo: vigenciaInicio,
+          nomeNovo: input.nome,
+          codigoNovo: input.codigo,
+        });
 
         return { id };
       }),
@@ -3951,9 +3966,10 @@ export const appRouter = router({
       )
       .mutation(async ({ input, ctx }) => {
         const { id, ...data } = input;
-
-        // Buscar dados anteriores para o histórico
-        const itemAnterior = await db.getTabelaPrecoById(id);
+        const dbConn = await db.getDb();
+        if (!dbConn) {
+          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Banco de dados indisponível" });
+        }
 
         const updateData: any = {};
         if (data.codigo) updateData.codigo = data.codigo;
@@ -3974,20 +3990,21 @@ export const appRouter = router({
         if (data.observacao !== undefined)
           updateData.observacao = data.observacao;
 
-        const success = await db.updateTabelaPreco(id, updateData);
+        const { success, itemAnterior } = await atualizarItemTabelaPreco220(dbConn, {
+          id,
+          userId: ctx.user.id,
+          updateData,
+        });
 
-        // Registrar histórico de edição
         if (success && itemAnterior) {
           await db.registrarHistoricoPreco({
             tabelaPrecoId: id,
             userId: ctx.user.id,
             tipoAlteracao: "edicao",
-            // Valores anteriores
             valorAnterior: itemAnterior.valor,
             vigenciaInicioAnterior: itemAnterior.vigenciaInicio,
             nomeAnterior: itemAnterior.nome,
             codigoAnterior: itemAnterior.codigo,
-            // Valores novos
             valorNovo: data.valor || itemAnterior.valor,
             vigenciaInicioNovo: data.vigenciaInicio
               ? new Date(data.vigenciaInicio)
@@ -4004,12 +4021,15 @@ export const appRouter = router({
     delete: trackedProtectedProcedure
       .input(z.object({ id: z.number() }))
       .mutation(async ({ input, ctx }) => {
-        // Buscar dados anteriores para o histórico
-        const itemAnterior = await db.getTabelaPrecoById(input.id);
+        const dbConn = await db.getDb();
+        if (!dbConn) {
+          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Banco de dados indisponível" });
+        }
+        const { success, itemAnterior } = await desativarItemTabelaPreco220(dbConn, {
+          id: input.id,
+          userId: ctx.user.id,
+        });
 
-        const success = await db.deleteTabelaPreco(input.id);
-
-        // Registrar histórico de exclusão
         if (success && itemAnterior) {
           await db.registrarHistoricoPreco({
             tabelaPrecoId: input.id,
@@ -4356,16 +4376,19 @@ export const appRouter = router({
               observacao: null,
             }));
 
-            if (input.substituirExistentes) {
-              await db.desativarTabelasPreco(
-                input.convenioId,
-                "procedimentos",
-                input.procedimentoFonte || "site",
-                input.estabelecimentoId ?? null
-              );
+            if (normalized.errors.length > 0) {
+              throw new Error("Planilha Unimed com erros: publicação parcial proibida");
             }
-
-            const resultado = await db.createTabelasPrecoEmLote(tabelaItems);
+            const dbUnimed = await db.getDb();
+            if (!dbUnimed) throw new Error("Database não disponível");
+            const resultado = await publicarTabelaPreco220(dbUnimed, {
+              convenioId: input.convenioId,
+              estabelecimentoId: input.estabelecimentoId,
+              userId: ctx.user.id,
+              substituir: input.substituirExistentes,
+              itens: tabelaItems,
+              permitirFontesProcedimentos: true,
+            });
             await db.updateImportacaoTabela(importacaoId, {
               status: "concluido",
               totalItens: rawItemsUnimed.length,
@@ -4482,6 +4505,13 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
+        if (!input.estabelecimentoId) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "Selecione hospital explícito antes de importar o lote de procedimentos.",
+          });
+        }
+        await exigirConvenioDoEstabelecimento(ctx.user.id, input.convenioId, input.estabelecimentoId, "editar");
         const importacaoId = await db.createImportacaoTabela({
           convenioId: input.convenioId,
           userId: ctx.user.id,
@@ -4557,7 +4587,8 @@ export const appRouter = router({
             tabelaItems,
             input.convenioId,
             input.estabelecimentoId,
-            input.substituirExistentes
+            input.substituirExistentes,
+            ctx.user.id
           );
 
           await db.updateImportacaoTabela(importacaoId, {

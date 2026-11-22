@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import Decimal from "decimal.js";
 import {
+  auditLog,
   contratosConvenios,
   contratosConveniosDocumentos,
   contratoRegrasAuditoria,
@@ -21,6 +22,7 @@ import {
 import { normalizarDataExecucao } from "./contratosPrecoAplicavel";
 import { regrasContrato220Schema } from "../shared/contratoRegras220";
 import { confirmarAfetados } from "./justificativasConciliacaoCompat";
+import { exigirConvenioDoEstabelecimento } from "./recursoGlosaPermissions";
 
 export type TipoTabelaMatMedConvenio =
   | "tabela_propria"
@@ -1412,19 +1414,102 @@ export async function clonarRegrasParaNovaVigencia(
     atualizadoPorNome?: string | null;
   }
 ): Promise<{ copiadas: boolean; regra: RegraAuditoriaContratoConfig | null }> {
-  try {
-    const origem = await obterRegrasAuditoriaContrato(db, {
-      contratoId: params.contratoOrigemId,
-      estabelecimentoId: params.estabelecimentoId,
-      convenioId: params.convenioId,
-    });
+  if (
+    !Number.isSafeInteger(params.contratoOrigemId) || params.contratoOrigemId <= 0 ||
+    !Number.isSafeInteger(params.contratoDestinoId) || params.contratoDestinoId <= 0 ||
+    params.contratoOrigemId === params.contratoDestinoId ||
+    !Number.isSafeInteger(params.estabelecimentoId) || params.estabelecimentoId <= 0 ||
+    !Number.isSafeInteger(params.convenioId) || params.convenioId <= 0
+  ) {
+    throw new Error("Identidades contratuais inválidas para clonagem de regras");
+  }
+  if (!params.atualizadoPorId || !Number.isSafeInteger(params.atualizadoPorId) || params.atualizadoPorId <= 0) {
+    throw new Error("Autor obrigatório para clonagem de regras contratuais");
+  }
+  if (!db || typeof db.transaction !== "function") {
+    throw new Error("Transação obrigatória indisponível para clonagem de regras contratuais");
+  }
+
+  return db.transaction(async (tx: any) => {
+    await exigirConvenioDoEstabelecimento(
+      params.atualizadoPorId!,
+      params.convenioId,
+      params.estabelecimentoId,
+      "gerenciar",
+      tx,
+    );
+
+    const contratosMap = new Map<number, { id: number; estabelecimentoId: number; convenioId: number }>();
+    for (const cid of [params.contratoOrigemId, params.contratoDestinoId].sort((a, b) => a - b)) {
+      const qCtr = tx
+        .select({
+          id: contratosConvenios.id,
+          estabelecimentoId: contratosConvenios.estabelecimentoId,
+          convenioId: contratosConvenios.convenioId,
+        })
+        .from(contratosConvenios)
+        .where(eq(contratosConvenios.id, cid))
+        .limit(1);
+      const rows = await (typeof qCtr.for === "function" ? qCtr.for("update") : qCtr);
+      if (rows.length !== 1) {
+        throw new Error(`Contrato ${cid} não encontrado para clonagem de regras`);
+      }
+      contratosMap.set(cid, {
+        id: Number(rows[0].id),
+        estabelecimentoId: Number(rows[0].estabelecimentoId),
+        convenioId: Number(rows[0].convenioId),
+      });
+    }
+
+    const origemCtr = contratosMap.get(params.contratoOrigemId)!;
+    const destinoCtr = contratosMap.get(params.contratoDestinoId)!;
     if (
-      !origem ||
-      (!origem.salvaNoBanco && origem.origemConfiguracao === "padrao_sistema")
+      origemCtr.estabelecimentoId !== params.estabelecimentoId ||
+      destinoCtr.estabelecimentoId !== params.estabelecimentoId ||
+      origemCtr.convenioId !== params.convenioId ||
+      destinoCtr.convenioId !== params.convenioId ||
+      origemCtr.estabelecimentoId !== destinoCtr.estabelecimentoId ||
+      origemCtr.convenioId !== destinoCtr.convenioId
     ) {
+      throw new Error("Escopo divergente entre contrato de origem e contrato de destino");
+    }
+
+    const qRegraOrigem = tx
+      .select()
+      .from(contratoRegrasAuditoria)
+      .where(eq(contratoRegrasAuditoria.contratoId, params.contratoOrigemId));
+    const origemRows = (await (typeof qRegraOrigem.for === "function"
+      ? qRegraOrigem.for("update")
+      : qRegraOrigem)) as ContratoRegraAuditoria[];
+    if (origemRows.length > 1) {
+      throw new Error("Regra contratual de origem ambígua");
+    }
+    const origemRow = origemRows[0];
+    if (!origemRow || origemRow.origemConfiguracao !== "manual") {
       return { copiadas: false, regra: null };
     }
-    const regra = await salvarRegrasAuditoriaContrato(db, {
+    if (
+      Number(origemRow.estabelecimentoId) !== params.estabelecimentoId ||
+      Number(origemRow.convenioId) !== params.convenioId
+    ) {
+      throw new Error("Escopo persistido da regra de origem diverge do contrato");
+    }
+
+    const qRegraDestino = tx
+      .select()
+      .from(contratoRegrasAuditoria)
+      .where(eq(contratoRegrasAuditoria.contratoId, params.contratoDestinoId));
+    const destinoAntes = (await (typeof qRegraDestino.for === "function"
+      ? qRegraDestino.for("update")
+      : qRegraDestino)) as ContratoRegraAuditoria[];
+    if (destinoAntes.length > 1) {
+      throw new Error("Regra contratual de destino ambígua");
+    }
+
+    const tipoMatMed = await carregarTipoTabelaMatMedConvenio(tx, params.convenioId);
+    const origem = mapRowParaConfig(origemRow, tipoMatMed);
+
+    const regra = await salvarRegrasAuditoriaContrato(tx, {
       contratoId: params.contratoDestinoId,
       matMedBasePreco: origem.matMedBasePreco,
       brasindiceMargemDeflator: origem.brasindiceMargemDeflator,
@@ -1440,16 +1525,40 @@ export async function clonarRegrasParaNovaVigencia(
       horarioEspecialFds: origem.horarioEspecialFds,
       aplicaAcrescimoEm: origem.aplicaAcrescimoEm,
       observacoesRegra: origem.observacoesRegra ?? null,
-      atualizadoPorId: params.atualizadoPorId ?? null,
+      atualizadoPorId: params.atualizadoPorId,
       atualizadoPorNome: params.atualizadoPorNome ?? null,
     });
-    return { copiadas: true, regra };
-  } catch (error) {
-    if (isMissingCatalogoTissTableError(error)) {
-      return { copiadas: false, regra: null };
+
+    if (
+      regra.contratoId !== params.contratoDestinoId ||
+      regra.estabelecimentoId !== params.estabelecimentoId ||
+      regra.convenioId !== params.convenioId ||
+      !regra.salvaNoBanco ||
+      regra.origemConfiguracao !== "manual"
+    ) {
+      throw new Error("Scope de regra clonada não confirmado");
     }
-    throw error;
-  }
+
+    confirmarAfetados(
+      await tx.insert(auditLog).values({
+        tabela: "contrato_regras_auditoria",
+        registroId: params.contratoDestinoId,
+        tipoAcao: "clone",
+        usuarioId: params.atualizadoPorId!,
+        usuarioNome: params.atualizadoPorNome ?? null,
+        estabelecimentoId: params.estabelecimentoId,
+        valoresAnteriores: destinoAntes[0] ?? null,
+        valoresNovos: {
+          contratoOrigemId: params.contratoOrigemId,
+          contratoDestinoId: params.contratoDestinoId,
+          regra,
+        },
+      }),
+      1,
+    );
+
+    return { copiadas: true, regra };
+  });
 }
 
 /**

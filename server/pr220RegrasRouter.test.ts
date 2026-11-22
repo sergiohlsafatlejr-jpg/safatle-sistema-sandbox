@@ -2,10 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TRPCError } from "@trpc/server";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { regrasContrato220Schema } from "../shared/contratoRegras220";
-const m = vi.hoisted(() => ({ db: vi.fn(), permission: vi.fn(), access: vi.fn(), obter: vi.fn(), salvar: vi.fn() }));
+const m = vi.hoisted(() => ({ db: vi.fn(), permission: vi.fn(), access: vi.fn(), obter: vi.fn(), salvar: vi.fn(), clonar: vi.fn() }));
 vi.mock("./db", () => ({ getDb: m.db, verificarPermissaoEstabelecimento: m.permission }));
 vi.mock("./recursoGlosaPermissions", () => ({ exigirConvenioDoEstabelecimento: m.access }));
-vi.mock("./contratoRegrasAuditoriaService", () => ({ obterRegrasAuditoriaContrato: m.obter, salvarRegrasAuditoriaContrato: m.salvar }));
+vi.mock("./contratoRegrasAuditoriaService", () => ({ obterRegrasAuditoriaContrato: m.obter, salvarRegrasAuditoriaContrato: m.salvar, clonarRegrasParaNovaVigencia: m.clonar }));
 vi.mock("./contratosConveniosPdfService", () => ({}));
 vi.mock("./contratosConveniosDossieService", () => ({}));
 import { contratosConveniosRouter } from "./routers/contratosConveniosRouter";
@@ -67,5 +67,22 @@ describe("PR220 R12 API regras estruturadas — isolamento e confirmação", () 
     for (const value of physical.contratoAplicaAcrescimoEnum) expect(regrasContrato220Schema.safeParse({ ...input, aplicaAcrescimoEm: value }).success).toBe(true);
     expect(physical.contratoMatMedBaseEnum).toEqual(["pf", "pmc", "pmvg", "auto"]);
     expect(physical.contratoAplicaAcrescimoEnum).toEqual(["todos_procedimentos", "honorarios_e_sadt", "consultas_ps"]);
+  });
+  it("clonarRegrasPreco exige sessão humana, contratos distintos, transação e encaminha autor real", async () => {
+    await expect(caller(null).clonarRegrasPreco({ contratoOrigemId: 10, contratoDestinoId: 11, estabelecimentoId: 7, convenioId: 8 })).rejects.toBeInstanceOf(TRPCError);
+    await expect(caller().clonarRegrasPreco({ contratoOrigemId: 11, contratoDestinoId: 11, estabelecimentoId: 7, convenioId: 8 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(m.clonar).not.toHaveBeenCalled();
+    const a = banco();
+    m.clonar.mockResolvedValueOnce({ copiadas: true, regra: { ...input, convenioId: 8, salvaNoBanco: true, origemConfiguracao: "manual" } });
+    const res = await caller().clonarRegrasPreco({ contratoOrigemId: 10, contratoDestinoId: 11, estabelecimentoId: 7, convenioId: 8 });
+    expect(res.copiadas).toBe(true);
+    expect(m.clonar).toHaveBeenCalledWith(a, {
+      contratoOrigemId: 10,
+      contratoDestinoId: 11,
+      estabelecimentoId: 7,
+      convenioId: 8,
+      atualizadoPorId: 42,
+      atualizadoPorNome: null,
+    });
   });
 });

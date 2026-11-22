@@ -1,5 +1,9 @@
 import { regrasContrato220Schema } from "../../shared/contratoRegras220";
-import { obterRegrasAuditoriaContrato, salvarRegrasAuditoriaContrato } from "../contratoRegrasAuditoriaService";
+import {
+  clonarRegrasParaNovaVigencia,
+  obterRegrasAuditoriaContrato,
+  salvarRegrasAuditoriaContrato,
+} from "../contratoRegrasAuditoriaService";
 import { exigirConvenioDoEstabelecimento } from "../recursoGlosaPermissions";
 import { confirmarAfetados, linhasConfirmadas } from "../justificativasConciliacaoCompat";
 import { TRPCError } from "@trpc/server";
@@ -156,6 +160,34 @@ export const contratosConveniosRouter = router({
           VALUES ('contrato_regras_auditoria', ${input.contratoId}, 'update', ${ctx.user.id}, ${estabelecimentoId},
             ${JSON.stringify(anteriores[0] ?? null)}, ${JSON.stringify(regra)})`), 1);
         return regra;
+      });
+    }),
+  clonarRegrasPreco: protectedProcedure
+    .input(
+      z
+        .object({
+          contratoOrigemId: z.number().int().positive().safe(),
+          contratoDestinoId: z.number().int().positive().safe(),
+          estabelecimentoId: z.number().int().positive().safe(),
+          convenioId: z.number().int().positive().safe(),
+        })
+        .strict()
+        .refine((v) => v.contratoOrigemId !== v.contratoDestinoId, {
+          message: "Contrato de origem e destino devem ser distintos",
+        }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      const db = dbObrigatorio(await getDb());
+      if (typeof db.transaction !== "function") {
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Transação contratual indisponível" });
+      }
+      return clonarRegrasParaNovaVigencia(db, {
+        contratoOrigemId: input.contratoOrigemId,
+        contratoDestinoId: input.contratoDestinoId,
+        estabelecimentoId: input.estabelecimentoId,
+        convenioId: input.convenioId,
+        atualizadoPorId: ctx.user.id,
+        atualizadoPorNome: ctx.user.name,
       });
     }),
   listar: protectedProcedure

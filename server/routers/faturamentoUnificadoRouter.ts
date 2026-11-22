@@ -502,7 +502,7 @@ export const faturamentoUnificadoRouter = router({
       await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await xmlRecursoService.gerarXmlRecurso({
         ...input,
-        userId: ctx.user?.id,
+        userId: ctx.user.id,
       });
     }),
 
@@ -517,7 +517,8 @@ export const faturamentoUnificadoRouter = router({
       limit: z.number().optional(),
       offset: z.number().optional(),
     }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "visualizar");
       return await xmlRecursoService.listarXmlsGerados(input);
     }),
 
@@ -535,7 +536,8 @@ export const faturamentoUnificadoRouter = router({
       limit: z.number().optional(),
       offset: z.number().optional(),
     }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "visualizar");
       return await xmlRecursoService.guiasGlosadasDisponiveis(input);
     }),
 
@@ -545,9 +547,17 @@ export const faturamentoUnificadoRouter = router({
   downloadXmlRecurso: protectedProcedure
     .input(z.object({
       id: z.number(),
+      estabelecimentoId: z.number().int().positive().optional(),
     }))
-    .query(async ({ input }) => {
-      return await xmlRecursoService.downloadXmlRecurso(input.id);
+    .query(async ({ input, ctx }) => {
+      if (input.estabelecimentoId !== undefined) {
+        await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "visualizar");
+      }
+      const res = await xmlRecursoService.downloadXmlRecurso(input.id, input.estabelecimentoId);
+      if (res.estabelecimentoId !== undefined) {
+        await exigirAcessoEstabelecimento(ctx.user.id, res.estabelecimentoId, "visualizar");
+      }
+      return { url: res.url, nomeArquivo: res.nomeArquivo };
     }),
 
   /**
@@ -716,7 +726,7 @@ export const faturamentoUnificadoRouter = router({
       await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await xmlRecursoService.gerarXmlRecurso({
         ...input,
-        userId: ctx.user?.id,
+        userId: ctx.user.id,
       });
     }),
 

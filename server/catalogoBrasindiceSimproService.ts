@@ -11,11 +11,11 @@ import { XMLParser } from "fast-xml-parser";
 import * as XLSX from "xlsx";
 import yauzl from "yauzl";
 import {
+  auditLog,
   estabelecimentos,
   arquivos,
   faturamentoTiss,
   catalogoBrasindiceSimpro,
-  estabelecimentos,
   xmlItensAuditoriaTiss,
   type CatalogoBrasindiceSimpro,
   type CatalogoFonte,
@@ -1099,6 +1099,48 @@ function mergeCatalogoItemsInMemory(itens: CatalogoItemNormalizado[]): {
   };
 }
 
+function confirmarAfetadosCatalogo(res: unknown, esperado: number, codigoErro: string): void {
+  const hdr = Array.isArray(res) ? res[0] : res;
+  if (
+    !hdr ||
+    typeof hdr !== "object" ||
+    !("affectedRows" in hdr) ||
+    Number((hdr as { affectedRows?: unknown }).affectedRows) !== esperado
+  ) {
+    throw new Error(codigoErro);
+  }
+}
+
+async function registrarAuditoriaCatalogoEmTransacao(
+  tx: BancoCatalogoTiss,
+  params: {
+    registroId: number;
+    tipoAcao: string;
+    usuarioId?: number | null;
+    usuarioNome?: string | null;
+    estabelecimentoId: number | null;
+    valoresAnteriores?: Record<string, unknown> | null;
+    valoresNovos: Record<string, unknown>;
+  },
+): Promise<void> {
+  const res = await tx.insert(auditLog).values({
+    tabela: "catalogo_brasindice_simpro",
+    registroId: params.registroId,
+    tipoAcao: params.tipoAcao,
+    usuarioId:
+      typeof params.usuarioId === "number" &&
+      Number.isSafeInteger(params.usuarioId) &&
+      params.usuarioId > 0
+        ? params.usuarioId
+        : 0,
+    usuarioNome: params.usuarioNome?.slice(0, 255) ?? null,
+    estabelecimentoId: params.estabelecimentoId,
+    valoresAnteriores: params.valoresAnteriores ?? null,
+    valoresNovos: params.valoresNovos,
+  });
+  confirmarAfetadosCatalogo(res, 1, "AUDITORIA_CATALOGO_NAO_CONFIRMADA");
+}
+
 async function persistirLoteCatalogoMerge(
   db: BancoCatalogoTiss,
   lote: CatalogoItemNormalizado[],
@@ -1118,7 +1160,7 @@ async function persistirLoteCatalogoMerge(
       ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
       : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
 
-  const existentes = (await db
+  const qExistentes = db
     .select({
       id: catalogoBrasindiceSimpro.id,
       uf: catalogoBrasindiceSimpro.uf,
@@ -1141,7 +1183,10 @@ async function persistirLoteCatalogoMerge(
         escopoCondicao,
         eq(catalogoBrasindiceSimpro.fonte, params.fonte),
       ),
-    )) as Array<{
+    );
+  const existentes = (await (typeof qExistentes.for === "function"
+    ? qExistentes.for("update")
+    : qExistentes)) as Array<{
     id: number;
     uf?: string | null;
     edicao: string;
@@ -1170,7 +1215,8 @@ async function persistirLoteCatalogoMerge(
   const paraInserir: InsertCatalogoBrasindiceSimpro[] = [];
 
   for (const item of lote) {
-    const existing = mapaExistentes.get(`${item.uf}::${item.edicao}::${item.codigo}`);
+    const chaveItem = `${normalizarIdentidadeCatalogo(item.uf || "BR")}::${normalizarIdentidadeCatalogo(item.edicao)}::${normalizarIdentidadeCatalogo(item.codigo)}`;
+    const existing = mapaExistentes.get(chaveItem);
     const payloadBase: InsertCatalogoBrasindiceSimpro = {
       estabelecimentoId: params.estabelecimentoId,
       fonte: item.fonte,
@@ -1209,7 +1255,7 @@ async function persistirLoteCatalogoMerge(
     };
 
     if (existing !== undefined) {
-      await db
+      const updRes = await db
         .update(catalogoBrasindiceSimpro)
         .set({
           aliquotaIcms: payloadBase.aliquotaIcms,
@@ -1239,7 +1285,8 @@ async function persistirLoteCatalogoMerge(
           importadoPorId: payloadBase.importadoPorId,
           importadoPorNome: payloadBase.importadoPorNome,
         })
-        .where(eq(catalogoBrasindiceSimpro.id, existing.id));
+        .where(and(escopoCondicao, eq(catalogoBrasindiceSimpro.id, existing.id)));
+      confirmarAfetadosCatalogo(updRes, 1, "ATUALIZACAO_CATALOGO_NAO_CONFIRMADA");
       atualizados += 1;
     } else {
       paraInserir.push(payloadBase);
@@ -1247,8 +1294,41 @@ async function persistirLoteCatalogoMerge(
   }
 
   if (paraInserir.length > 0) {
-    await db.insert(catalogoBrasindiceSimpro).values(paraInserir);
+    const insRes = await db.insert(catalogoBrasindiceSimpro).values(paraInserir);
+    confirmarAfetadosCatalogo(insRes, paraInserir.length, "INSERCAO_CATALOGO_NAO_CONFIRMADA");
     inseridos += paraInserir.length;
+  }
+
+  const qReadback = db
+    .select({
+      uf: catalogoBrasindiceSimpro.uf,
+      edicao: catalogoBrasindiceSimpro.edicao,
+      codigo: catalogoBrasindiceSimpro.codigo,
+      ativo: catalogoBrasindiceSimpro.ativo,
+    })
+    .from(catalogoBrasindiceSimpro)
+    .where(and(escopoCondicao, eq(catalogoBrasindiceSimpro.fonte, params.fonte)));
+  const lidos = (await (typeof qReadback.for === "function"
+    ? qReadback.for("update")
+    : qReadback)) as Array<{
+    uf?: string | null;
+    edicao: string;
+    codigo: string;
+    ativo?: string | null;
+  }>;
+  const chavesConfirmadas = new Set(
+    lidos
+      .filter((r) => (r.ativo ?? "sim") === "sim")
+      .map(
+        (r) =>
+          `${normalizarIdentidadeCatalogo(r.uf || "BR")}::${normalizarIdentidadeCatalogo(r.edicao)}::${normalizarIdentidadeCatalogo(r.codigo)}`,
+      ),
+  );
+  for (const item of lote) {
+    const chaveEsperada = `${normalizarIdentidadeCatalogo(item.uf || "BR")}::${normalizarIdentidadeCatalogo(item.edicao)}::${normalizarIdentidadeCatalogo(item.codigo)}`;
+    if (!chavesConfirmadas.has(chaveEsperada)) {
+      throw new Error("READBACK_CATALOGO_NAO_CONFIRMADO");
+    }
   }
 
   return { inseridos, atualizados };
@@ -1352,6 +1432,7 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
     tipoItemPadrao?: CatalogoTipoItem;
     importadoPorId?: number;
     importadoPorNome?: string;
+    autorizarGlobalAdmin?: boolean;
   },
 ): Promise<ResultadoImportacaoCatalogo> {
 
@@ -1404,21 +1485,11 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
 
       if (!db.transaction) throw new Error("TRANSACAO_IMPORTACAO_CATALOGO_OBRIGATORIA");
       await db.transaction(async (tx) => {
-        const baseAnchorQuery = tx.select({ id: estabelecimentos.id }).from(estabelecimentos);
-        const scopedAnchorQuery =
-          params.estabelecimentoId === null
-            ? (typeof baseAnchorQuery.orderBy === "function"
-                ? baseAnchorQuery.orderBy(asc(estabelecimentos.id))
-                : baseAnchorQuery)
-            : baseAnchorQuery.where(eq(estabelecimentos.id, params.estabelecimentoId));
-        const [anchor] = await scopedAnchorQuery.limit(1).for("update");
-        if (!anchor) {
-          throw new Error(
-            params.estabelecimentoId === null
-              ? "ANCORA_ESTABELECIMENTO_GLOBAL_NAO_ENCONTRADA"
-              : "ESTABELECIMENTO_CATALOGO_NAO_ENCONTRADO",
-          );
-        }
+        const anchorId = await adquirirAncoraCatalogoEmTransacao(
+          tx,
+          params.estabelecimentoId,
+          params.autorizarGlobalAdmin,
+        );
         while (totalLidas < totalRegistros) {
           const records = (await dbf.readRecords(READ_CHUNK)) as Record<string, unknown>[];
           if (!records.length) break;
@@ -1465,6 +1536,21 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
             atualizados += gravado.atualizados;
           }
         }
+        await registrarAuditoriaCatalogoEmTransacao(tx, {
+          registroId: anchorId,
+          tipoAcao: "import",
+          usuarioId: params.importadoPorId,
+          usuarioNome: params.importadoPorNome,
+          estabelecimentoId: params.estabelecimentoId,
+          valoresNovos: {
+            fonte: "simpro",
+            uf: ufResolvida,
+            edicao: params.edicao.trim(),
+            inseridos,
+            atualizados,
+            ignorados,
+          },
+        });
       });
 
       return {
@@ -1603,33 +1689,39 @@ export async function importarCatalogoBrasindiceSimpro(
   if (parsed.totalErros) throw new Error("Edição inválida: nenhuma linha será publicada.");
   try {
     await db.transaction(async tx => {
-      const baseAnchorQuery = tx.select({ id: estabelecimentos.id }).from(estabelecimentos);
-      const scopedAnchorQuery =
-        params.estabelecimentoId === null
-          ? (typeof baseAnchorQuery.orderBy === "function"
-              ? baseAnchorQuery.orderBy(asc(estabelecimentos.id))
-              : baseAnchorQuery)
-          : baseAnchorQuery.where(eq(estabelecimentos.id, params.estabelecimentoId));
-      const [anchor] = await scopedAnchorQuery.limit(1).for("update");
-      if (!anchor) {
-        throw new Error(
-          params.estabelecimentoId === null
-            ? "ANCORA_ESTABELECIMENTO_GLOBAL_NAO_ENCONTRADA"
-            : "ESTABELECIMENTO_CATALOGO_NAO_ENCONTRADO",
-        );
+      const anchorId = await adquirirAncoraCatalogoEmTransacao(
+        tx,
+        params.estabelecimentoId,
+        params.autorizarGlobalAdmin,
+      );
+      for (let i = 0; i < itensUnicos.length; i += CHUNK_SIZE) {
+        const lote = itensUnicos.slice(i, i + CHUNK_SIZE);
+        const gravado = await persistirLoteCatalogoMerge(tx, lote, {
+          estabelecimentoId: params.estabelecimentoId,
+          fonte: params.fonte,
+          nomeArquivo: params.nomeArquivo,
+          importadoPorId: params.importadoPorId,
+          importadoPorNome: params.importadoPorNome,
+          autorizarGlobalAdmin: params.autorizarGlobalAdmin,
+        });
+        inseridos += gravado.inseridos;
+        atualizados += gravado.atualizados;
       }
-    for (let i = 0; i < itensUnicos.length; i += CHUNK_SIZE) {
-      const lote = itensUnicos.slice(i, i + CHUNK_SIZE);
-      const gravado = await persistirLoteCatalogoMerge(tx, lote, {
+      await registrarAuditoriaCatalogoEmTransacao(tx, {
+        registroId: anchorId,
+        tipoAcao: "import",
+        usuarioId: params.importadoPorId,
+        usuarioNome: params.importadoPorNome,
         estabelecimentoId: params.estabelecimentoId,
-        fonte: params.fonte,
-        nomeArquivo: params.nomeArquivo,
-        importadoPorId: params.importadoPorId,
-        importadoPorNome: params.importadoPorNome,
+        valoresNovos: {
+          fonte: params.fonte,
+          uf: itensUnicos[0]?.uf ?? params.uf ?? "BR",
+          edicao: params.edicao.trim(),
+          inseridos,
+          atualizados,
+          ignorados,
+        },
       });
-      inseridos += gravado.inseridos;
-      atualizados += gravado.atualizados;
-    }
     });
   } catch (error) {
     if (isMissingCatalogoTissTableError(error)) {
@@ -1825,15 +1917,80 @@ export async function resumoCatalogoBrasindiceSimpro(
   }
 }
 
+async function adquirirAncoraCatalogoEmTransacao(
+  tx: BancoCatalogoTiss,
+  estabelecimentoId: number | null,
+  autorizarGlobalAdmin?: boolean,
+): Promise<number> {
+  if (estabelecimentoId === null && autorizarGlobalAdmin !== true) {
+    throw new Error("Operação global de catálogo bloqueada sem autorização explícita de administrador (F07).");
+  }
+  const baseAnchorQuery = tx.select({ id: estabelecimentos.id }).from(estabelecimentos);
+  const scopedAnchorQuery =
+    estabelecimentoId === null
+      ? (typeof baseAnchorQuery.orderBy === "function"
+          ? baseAnchorQuery.orderBy(asc(estabelecimentos.id))
+          : baseAnchorQuery)
+      : baseAnchorQuery.where(eq(estabelecimentos.id, estabelecimentoId));
+  const [anchor] = await scopedAnchorQuery.limit(1).for("update");
+  if (!anchor || !Number.isSafeInteger(Number(anchor.id)) || Number(anchor.id) <= 0) {
+    throw new Error(
+      estabelecimentoId === null
+        ? "ANCORA_ESTABELECIMENTO_GLOBAL_NAO_ENCONTRADA"
+        : "ESTABELECIMENTO_CATALOGO_NAO_ENCONTRADO",
+    );
+  }
+  return Number(anchor.id);
+}
+
 export async function desativarItemCatalogoBrasindiceSimpro(
   db: BancoCatalogoTiss,
-  params: { id: number; ativo: "sim" | "nao" },
+  params: {
+    id: number;
+    ativo: "sim" | "nao";
+    estabelecimentoId?: number | null;
+    autorizarGlobalAdmin?: boolean;
+    usuarioId?: number | null;
+    usuarioNome?: string | null;
+  },
 ) {
-  await db
-    .update(catalogoBrasindiceSimpro)
-    .set({ ativo: params.ativo })
-    .where(eq(catalogoBrasindiceSimpro.id, params.id));
-  return { sucesso: true };
+  if (!db.transaction) throw new Error("TRANSACAO_CATALOGO_OBRIGATORIA");
+  return db.transaction(async (tx) => {
+    const qItem = tx
+      .select({
+        id: catalogoBrasindiceSimpro.id,
+        estabelecimentoId: catalogoBrasindiceSimpro.estabelecimentoId,
+        ativo: catalogoBrasindiceSimpro.ativo,
+      })
+      .from(catalogoBrasindiceSimpro)
+      .where(eq(catalogoBrasindiceSimpro.id, params.id))
+      .limit(1);
+    const [atual] = await (typeof qItem.for === "function" ? qItem.for("update") : qItem);
+    if (!atual) throw new Error("ITEM_CATALOGO_NAO_ENCONTRADO");
+    if (params.estabelecimentoId !== undefined && atual.estabelecimentoId !== params.estabelecimentoId) {
+      throw new Error("ESCOPO_CATALOGO_DIVERGENTE");
+    }
+    await adquirirAncoraCatalogoEmTransacao(tx, atual.estabelecimentoId ?? null, params.autorizarGlobalAdmin);
+    const escopo =
+      atual.estabelecimentoId === null
+        ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
+        : eq(catalogoBrasindiceSimpro.estabelecimentoId, atual.estabelecimentoId);
+    const res = await tx
+      .update(catalogoBrasindiceSimpro)
+      .set({ ativo: params.ativo })
+      .where(and(eq(catalogoBrasindiceSimpro.id, params.id), escopo));
+    confirmarAfetadosCatalogo(res, 1, "ATUALIZACAO_CATALOGO_NAO_CONFIRMADA");
+    await registrarAuditoriaCatalogoEmTransacao(tx, {
+      registroId: params.id,
+      tipoAcao: "status",
+      usuarioId: params.usuarioId,
+      usuarioNome: params.usuarioNome,
+      estabelecimentoId: atual.estabelecimentoId ?? null,
+      valoresAnteriores: { ativo: atual.ativo ?? null },
+      valoresNovos: { ativo: params.ativo },
+    });
+    return { sucesso: true };
+  });
 }
 
 export async function excluirEdicaoCatalogoBrasindiceSimpro(
@@ -1843,24 +2000,62 @@ export async function excluirEdicaoCatalogoBrasindiceSimpro(
     fonte: CatalogoFonte;
     edicao: string;
     uf?: string | null;
+    autorizarGlobalAdmin?: boolean;
+    usuarioId?: number | null;
+    usuarioNome?: string | null;
   },
 ) {
-  const escopo =
-    params.estabelecimentoId === null
-      ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
-      : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
-
-  const conds: SQL[] = [
-    escopo,
-    eq(catalogoBrasindiceSimpro.fonte, params.fonte),
-    eq(catalogoBrasindiceSimpro.edicao, params.edicao),
-  ];
-  if (params.uf?.trim()) {
-    conds.push(eq(catalogoBrasindiceSimpro.uf, params.uf.trim().toUpperCase()));
-  }
-
-  await db.delete(catalogoBrasindiceSimpro).where(and(...conds));
-  return { sucesso: true };
+  if (!db.transaction) throw new Error("TRANSACAO_CATALOGO_OBRIGATORIA");
+  const edicaoNorm = normalizarIdentidadeCatalogo(params.edicao);
+  const ufFiltro = params.uf?.trim() ? normalizarIdentidadeCatalogo(params.uf) : null;
+  return db.transaction(async (tx) => {
+    const anchorId = await adquirirAncoraCatalogoEmTransacao(
+      tx,
+      params.estabelecimentoId,
+      params.autorizarGlobalAdmin,
+    );
+    const escopo =
+      params.estabelecimentoId === null
+        ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
+        : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
+    const conds: SQL[] = [escopo, eq(catalogoBrasindiceSimpro.fonte, params.fonte)];
+    if (ufFiltro) conds.push(eq(catalogoBrasindiceSimpro.uf, ufFiltro));
+    const qRows = tx
+      .select({
+        id: catalogoBrasindiceSimpro.id,
+        edicao: catalogoBrasindiceSimpro.edicao,
+        uf: catalogoBrasindiceSimpro.uf,
+      })
+      .from(catalogoBrasindiceSimpro)
+      .where(and(...conds));
+    const rows = (await (typeof qRows.for === "function" ? qRows.for("update") : qRows)) as Array<{
+      id: number;
+      edicao: string;
+      uf?: string | null;
+    }>;
+    const ids = rows
+      .filter(
+        (r) =>
+          normalizarIdentidadeCatalogo(r.edicao) === edicaoNorm &&
+          (!ufFiltro || normalizarIdentidadeCatalogo(r.uf || "BR") === ufFiltro),
+      )
+      .map((r) => r.id);
+    if (ids.length === 0) return { sucesso: true, removidos: 0 };
+    const res = await tx
+      .delete(catalogoBrasindiceSimpro)
+      .where(and(escopo, inArray(catalogoBrasindiceSimpro.id, ids)));
+    confirmarAfetadosCatalogo(res, ids.length, "EXCLUSAO_CATALOGO_NAO_CONFIRMADA");
+    await registrarAuditoriaCatalogoEmTransacao(tx, {
+      registroId: anchorId,
+      tipoAcao: "delete_edition",
+      usuarioId: params.usuarioId,
+      usuarioNome: params.usuarioNome,
+      estabelecimentoId: params.estabelecimentoId,
+      valoresAnteriores: { ids, edicao: edicaoNorm, uf: ufFiltro, fonte: params.fonte },
+      valoresNovos: { removidos: ids.length },
+    });
+    return { sucesso: true, removidos: ids.length };
+  });
 }
 
 export function inferirFontePorCodigoTabelaTiss(

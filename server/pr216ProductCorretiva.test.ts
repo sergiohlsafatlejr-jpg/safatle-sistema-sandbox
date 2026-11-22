@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
-import { arquivos, catalogoBrasindiceSimpro, estabelecimentos, faturamentoTiss, xmlItensAuditoriaTiss } from "../drizzle/schema";
+import { arquivos, auditLog, catalogoBrasindiceSimpro, estabelecimentos, faturamentoTiss, xmlItensAuditoriaTiss } from "../drizzle/schema";
 const state = vi.hoisted(() => ({ db: null as any, mods: ["relatoriosGlosasBi"], perms: [] as any[] }));
 vi.mock("./db", () => ({
   getDb: async () => state.db, getRawPool: async () => null,
@@ -10,7 +10,7 @@ vi.mock("./db", () => ({
 import { catalogoMatMedRouter } from "./routers/catalogoMatMedRouter";
 import { gerarRelatorioInteligente } from "./services/relatoriosInteligentes/relatoriosInteligentesEngine";
 import { relatoriosInteligentesRouter } from "./routers/relatoriosInteligentesRouter";
-import { sequencialItemTissPorArquivo, importarCatalogoBrasindiceSimpro, substituirXmlItensAuditoriaTissPorArquivo, persistirXmlItensAuditoriaTissEmTransacao, lerXmlItensAuditoriaTissPorArquivo } from "./catalogoBrasindiceSimproService";
+import { sequencialItemTissPorArquivo, importarCatalogoBrasindiceSimpro, desativarItemCatalogoBrasindiceSimpro, excluirEdicaoCatalogoBrasindiceSimpro, substituirXmlItensAuditoriaTissPorArquivo, persistirXmlItensAuditoriaTissEmTransacao, lerXmlItensAuditoriaTissPorArquivo } from "./catalogoBrasindiceSimproService";
 const user = { id: 42, role: "user", name: "SINTETICO", email: "synthetic@example.invalid" };
 const ctx = { user, req: {}, res: {} } as any;
 const dialect = new MySqlDialect();
@@ -91,6 +91,84 @@ describe("PR216 produto: controles de segurança", () => {
     await expect(relatoriosInteligentesRouter.createCaller(ctx).salvarAssinatura({ id: 777, estabelecimentoId: 10, targetUserId: 42, tiposRelatorios: ["glosas_bi"] })).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(update).not.toHaveBeenCalled();
   });
+  for (const affectedRows of [1, 0]) {
+    it(`F03 DELETE assinatura usa CAS por owner e affectedRows=${affectedRows}`, async () => {
+      const captured: any[] = [];
+      state.db = {
+        select: () => builder([{ id: 777, estabelecimentoId: 10, userId: 42 }]),
+        delete: () => ({ where: async (c: any) => { captured.push(query(c)); return [{ affectedRows }]; } }),
+      };
+      const pending = relatoriosInteligentesRouter.createCaller(ctx).excluirAssinatura({ id: 777, estabelecimentoId: 10 });
+      if (affectedRows === 1) expect(await pending).toEqual({ ok: true });
+      else await expect(pending).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(captured[0].params).toEqual([777, 10, 42]);
+    });
+  }
+  it("F07 GLOBAL sob Repeatable Read usa SELECT ... FOR UPDATE (current read) e não duplica identidade", async () => {
+    const committed: any[] = [];
+    let locked = false;
+    const queue: Array<() => void> = [];
+    const acquire = async () => { if (locked) await new Promise<void>(r => queue.push(r)); locked = true; };
+    const release = () => { const next = queue.shift(); if (next) next(); else locked = false; };
+    const db: any = {
+      transaction: async (fn: any) => {
+        // Snapshot inicial vazio capturado ANTES da âncora (semântica Repeatable Read)
+        const rrSnapshot = committed.slice();
+        let held = false;
+        const tx: any = {
+          select: () => ({
+            from: (table: any) => {
+              if (table === estabelecimentos) {
+                const b: any = { orderBy: () => b, where: () => b, limit: () => b, for: async () => { await acquire(); held = true; return [{ id: 1 }]; } };
+                return b;
+              }
+              // Sem .for("update") leria rrSnapshot (vazio!); COM .for("update") lê committed (current read!)
+              const b: any = {
+                where: () => b,
+                for: async (mode: string) => { expect(mode).toBe("update"); expect(held).toBe(true); return committed.slice(); },
+                then: (ok: any) => Promise.resolve(rrSnapshot).then(ok),
+              };
+              return b;
+            },
+          }),
+          insert: (table: any) => ({ values: async (rows: any) => { expect(held).toBe(true); if (table === auditLog) return [{ affectedRows: 1 }]; committed.push(...rows.map((r: any, i: number) => ({ ...r, id: committed.length + i + 1 }))); return [{ affectedRows: rows.length }]; } }),
+          update: () => ({ set: (payload: any) => ({ where: async () => { Object.assign(committed[0], payload); return [{ affectedRows: 1 }]; } }) }),
+        };
+        try { return await fn(tx); } finally { if (held) release(); }
+      },
+    };
+    const base = { estabelecimentoId: null, autorizarGlobalAdmin: true, fonte: "brasindice" as const, edicao: "2050", vigenciaInicio: "2026-01-01", itensManuais: [{ codigo: " glb-rr ", descricao: "Dipirona", pf: "10" }] };
+    const res = await Promise.all([importarCatalogoBrasindiceSimpro(db, base), importarCatalogoBrasindiceSimpro(db, { ...base, itensManuais: [{ codigo: "GLB-RR", descricao: "Dipirona 2", pf: "12" }] })]);
+    expect(committed).toHaveLength(1);
+    expect(res.map(r => r.inseridos).sort()).toEqual([0, 1]);
+    expect(res.map(r => r.atualizados).sort()).toEqual([0, 1]);
+  });
+  it("F07 desativarItem e excluirEdicao exigem transação e tomam âncora FOR UPDATE", async () => {
+    await expect(desativarItemCatalogoBrasindiceSimpro({} as any, { id: 1, ativo: "nao" })).rejects.toThrow("TRANSACAO");
+    await expect(excluirEdicaoCatalogoBrasindiceSimpro({} as any, { estabelecimentoId: null, fonte: "brasindice", edicao: "2050" })).rejects.toThrow("TRANSACAO");
+    let anchorLocks = 0;
+    const rows = [{ id: 5, estabelecimentoId: 10, edicao: "2050", fonte: "brasindice", ativo: "sim" }];
+    const db: any = {
+      transaction: async (fn: any) => fn({
+        select: () => ({
+          from: (table: any) => {
+            if (table === estabelecimentos) {
+              const b: any = { where: () => b, orderBy: () => b, limit: () => b, for: async () => { ++anchorLocks; return [{ id: 10 }]; } };
+              return b;
+            }
+            const b: any = { where: () => b, limit: () => b, for: async () => rows.slice() };
+            return b;
+          },
+        }),
+        insert: () => ({ values: async () => [{ affectedRows: 1 }] }),
+        update: () => ({ set: () => ({ where: async () => [{ affectedRows: 1 }] }) }),
+        delete: () => ({ where: async () => [{ affectedRows: 1 }] }),
+      }),
+    };
+    await desativarItemCatalogoBrasindiceSimpro(db, { id: 5, ativo: "nao", estabelecimentoId: 10 });
+    await excluirEdicaoCatalogoBrasindiceSimpro(db, { estabelecimentoId: 10, fonte: "brasindice", edicao: " 2050 " });
+    expect(anchorLocks).toBe(2);
+  });
   it("F07 global bloqueado sem DML nem âncora inventada", async () => {
     const transaction = vi.fn();
     await expect(importarCatalogoBrasindiceSimpro({ transaction } as any, { estabelecimentoId: null, fonte: "brasindice", edicao: "S", vigenciaInicio: "2026-01-01", itensManuais: [{ codigo: "S1", descricao: "SINTETICO", pf: "10" }] })).rejects.toThrow("global bloqueada");
@@ -110,7 +188,7 @@ describe("PR216 produto: controles de segurança", () => {
             return builder(persisted);
           },
         }),
-        insert: () => ({ values: async (rows: any[]) => { persisted.push(...rows); } }),
+        insert: (table: any) => ({ values: async (rows: any) => { if (table === auditLog) return [{ affectedRows: 1 }]; persisted.push(...rows); return [{ affectedRows: rows.length }]; } }),
       }),
     };
     const adminCtx = { user: { ...user, role: "admin" }, req: {}, res: {} } as any;
@@ -127,7 +205,7 @@ describe("PR216 produto: controles de segurança", () => {
   });
   it("F07 rollback do segundo chunk preserva edição e usa âncora persistente", async () => {
     let saved: any[] = [], count = 0, locks = 0;
-    const tx: any = { select: () => { const b = builder([{ id: 10 }]); b.from = (table: any) => { const x = builder(table === estabelecimentos ? [{ id: 10 }] : []); x.for = () => { ++locks; return x; }; return x; }; return b; }, insert: () => ({ values: async (rows: any[]) => { if (++count === 2) throw new Error("SEGUNDO_CHUNK"); saved.push(...rows); } }) };
+    const tx: any = { select: () => { const b = builder([{ id: 10 }]); b.from = (table: any) => { const x = builder(table === estabelecimentos ? [{ id: 10 }] : saved); x.for = () => { if (table === estabelecimentos) ++locks; return x; }; return x; }; return b; }, insert: (table: any) => ({ values: async (rows: any) => { if (table === auditLog) return [{ affectedRows: 1 }]; if (++count === 2) throw new Error("SEGUNDO_CHUNK"); saved.push(...rows); return [{ affectedRows: rows.length }]; } }) };
     const db: any = { transaction: async (fn: any) => { const before = saved.slice(); try { return await fn(tx); } catch (err) { saved = before; throw err; } } };
     await expect(importarCatalogoBrasindiceSimpro(db, { estabelecimentoId: 10, fonte: "brasindice", edicao: "S", vigenciaInicio: "2026-01-01", itensManuais: Array.from({ length: 201 }, (_, i) => ({ codigo: `S${i}`, descricao: "S", pf: "10" })) })).rejects.toThrow("SEGUNDO_CHUNK");
     expect(saved).toEqual([]); expect(count).toBe(2); expect(locks).toBe(1);
@@ -166,10 +244,10 @@ describe("PR216 produto: controles de segurança", () => {
           if (table === estabelecimentos) {
             const b: any = { where: () => b, limit: () => b, for: async () => { await acquire(); anchorHeld = true; return [{ id: 10 }]; } }; return b;
           }
-          const b: any = { where: () => b, then: async (ok: any) => { expect(anchorHeld).toBe(true); return ok(persisted.slice()); } }; return b;
+          const b: any = { where: () => b, for: () => b, then: async (ok: any) => { expect(anchorHeld).toBe(true); return ok(persisted.slice()); } }; return b;
         } }),
-        insert: () => ({ values: async (rows: any[]) => { expect(anchorHeld).toBe(true); await new Promise(r => setTimeout(r, 5)); persisted.push(...rows.map((row, i) => ({ ...row, id: persisted.length + i + 1 }))); } }),
-        update: () => ({ set: (payload: any) => ({ where: async () => Object.assign(persisted[0], payload) }) }),
+        insert: (table: any) => ({ values: async (rows: any) => { expect(anchorHeld).toBe(true); if (table === auditLog) return [{ affectedRows: 1 }]; await new Promise(r => setTimeout(r, 5)); persisted.push(...rows.map((row: any, i: number) => ({ ...row, id: persisted.length + i + 1 }))); return [{ affectedRows: rows.length }]; } }),
+        update: () => ({ set: (payload: any) => ({ where: async () => { Object.assign(persisted[0], payload); return [{ affectedRows: 1 }]; } }) }),
       };
       try { return await fn(tx); } finally { if (anchorHeld) release(); }
     } };

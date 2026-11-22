@@ -41,7 +41,7 @@ function formatarTamanho(bytes: number): string {
 }
 
 export default function ContratosConvenios() {
-  const [regraContrato, setRegraContrato] = useState<{ id: number; estabelecimentoId: number } | null>(null);
+  const [regraContrato, setRegraContrato] = useState<{ id: number; estabelecimentoId: number; convenioId?: number } | null>(null);
   const [modalAberto, setModalAberto] = useState(false);
   const [contratoEditando, setContratoEditando] = useState<any>(null);
   const [busca, setBusca] = useState("");
@@ -63,11 +63,11 @@ export default function ContratosConvenios() {
   const [criacaoContratoIncerta, setCriacaoContratoIncerta] = useState(false);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const arquivoInputRef = useRef<HTMLInputElement>(null);
-  
+
   const utils = trpc.useUtils();
-  const convenios = trpc.convenios.list.useQuery({}); 
+  const convenios = trpc.convenios.list.useQuery({});
   const { estabelecimentoAtual, estabelecimentos } = useEstabelecimento();
-  
+
   // Se "Todos os estabelecimentos" (id 0) estiver selecionado, pode-se usar undefined para o query ou forçar o padrão nas criações
   const estabelecimentoIdFiltro = estabelecimentoAtual?.id === 0 ? undefined : estabelecimentoAtual?.id;
   const estabelecimentoIdMutacao = estabelecimentoAtual?.id === 0 ? estabelecimentos?.[0]?.id : estabelecimentoAtual?.id;
@@ -104,7 +104,7 @@ export default function ContratosConvenios() {
     { id: documentoDetalheId ?? 0 },
     { enabled: documentoDetalheId !== null, retry: false },
   );
-  
+
   const criar = trpc.contratosConvenios.criar.useMutation({
     onSuccess: () => {
       utils.contratosConvenios.invalidate();
@@ -471,7 +471,7 @@ export default function ContratosConvenios() {
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Button variant="outline" size="sm" onClick={() => setRegraContrato({ id: c.id, estabelecimentoId: c.estabelecimentoId })}>Parâmetros de preço</Button>
+                          <Button variant="outline" size="sm" onClick={() => setRegraContrato({ id: c.id, estabelecimentoId: c.estabelecimentoId, convenioId: c.convenioId })}>Parâmetros de preço</Button>
                           <Button
                             variant="default"
                             size="sm"
@@ -502,11 +502,11 @@ export default function ContratosConvenios() {
                         <Badge className={`${conf.color} border-none`}>{conf.label}</Badge>
                       </TableCell>
                       <TableCell className="text-right flex justify-end gap-1">
-                        <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => { 
-                          setContratoEditando(c); 
+                        <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => {
+                          setContratoEditando(c);
                           setConvenioSelecionado(c.convenioId?.toString() || "");
                           setStatusSelecionado(c.status || "ativo");
-                          setModalAberto(true); 
+                          setModalAberto(true);
                         }}>
                           <Pencil className="h-4 w-4 text-blue-600" />
                         </Button>
@@ -525,7 +525,23 @@ export default function ContratosConvenios() {
         </CardContent>
       </Card>
 
-      {regraContrato && <RegrasPrecoContrato220 contratoId={regraContrato.id} estabelecimentoId={regraContrato.estabelecimentoId} open onClose={() => setRegraContrato(null)} />}
+      {regraContrato && (
+        <RegrasPrecoContrato220
+          contratoId={regraContrato.id}
+          estabelecimentoId={regraContrato.estabelecimentoId}
+          convenioId={regraContrato.convenioId}
+          contratosMesmoConvenio={(contratos.data ?? [])
+            .filter(
+              (x) =>
+                x.id !== regraContrato.id &&
+                x.estabelecimentoId === regraContrato.estabelecimentoId &&
+                x.convenioId === regraContrato.convenioId,
+            )
+            .map((x) => ({ id: x.id, numeroContrato: x.numeroContrato }))}
+          open
+          onClose={() => setRegraContrato(null)}
+        />
+      )}
       <Dialog open={documentosModalAberto} onOpenChange={(open) => {
         if (!open) { uploadAbortRef.current?.abort(); ocr.revogar(); setDocumentoDetalheId(null); }
         setDocumentosModalAberto(open);
@@ -905,7 +921,7 @@ export default function ContratosConvenios() {
                 <Label>Nº do Contrato / Referência</Label>
                 <Input name="numeroContrato" defaultValue={contratoEditando?.numeroContrato || ""} placeholder="Ex: CT-2026/001" />
               </div>
-              
+
               <div className="space-y-2">
                 <Label>Data de Início Vigência</Label>
                 <Input type="date" name="dataInicio" defaultValue={contratoEditando?.dataInicio ? new Date(contratoEditando.dataInicio).toISOString().split('T')[0] : ""} />
@@ -930,7 +946,7 @@ export default function ContratosConvenios() {
                   </Select>
                 </div>
               )}
-              
+
               <div className="space-y-2 col-span-2">
                 <Label>Observações Internas (Não vai no email)</Label>
                 <Textarea name="observacoes" defaultValue={contratoEditando?.observacoes || ""} rows={2} placeholder="Anotações internas..." />
@@ -942,7 +958,7 @@ export default function ContratosConvenios() {
               <h3 className="font-semibold text-sm mb-4 flex items-center gap-2">
                 <Mail className="h-4 w-4" /> Automação de Reajuste Contratual
               </h3>
-              
+
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
                   <Label>Email do Negociador no Convênio</Label>
@@ -960,10 +976,10 @@ export default function ContratosConvenios() {
                 </div>
                 <div className="space-y-2 col-span-2">
                   <Label>Template do E-mail</Label>
-                  <Textarea 
-                    name="modeloEmailProposta" 
-                    defaultValue={contratoEditando?.modeloEmailProposta || "Olá Equipe de Credenciamento,\n\nTendo em vista a defasagem dos custos frente ao INPC/IGPM do período, vimos por meio desta apresentar a proposta de reajuste contratual para as tabelas do ano vigente, no valor de {{REAJUSTE}}%, a partir de {{DATA_VENCIMENTO}}..."} 
-                    rows={4} 
+                  <Textarea
+                    name="modeloEmailProposta"
+                    defaultValue={contratoEditando?.modeloEmailProposta || "Olá Equipe de Credenciamento,\n\nTendo em vista a defasagem dos custos frente ao INPC/IGPM do período, vimos por meio desta apresentar a proposta de reajuste contratual para as tabelas do ano vigente, no valor de {{REAJUSTE}}%, a partir de {{DATA_VENCIMENTO}}..."}
+                    rows={4}
                   />
                   <p className="text-xs text-muted-foreground mt-1">
                     Variáveis disponíveis: <code className="bg-muted px-1 rounded">{"{{REAJUSTE}}"}</code> <code className="bg-muted px-1 rounded">{"{{DATA_VENCIMENTO}}"}</code>

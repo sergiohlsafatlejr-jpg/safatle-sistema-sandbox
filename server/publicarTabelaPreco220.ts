@@ -5,14 +5,40 @@ import { exigirConvenioDoEstabelecimento } from "./recursoGlosaPermissions";
 import { confirmarAfetados, linhasConfirmadas } from "./justificativasConciliacaoCompat";
 import { normalizarDataExecucao } from "./contratosPrecoAplicavel";
 
+function validarMoedaPositivaPreco(valor: unknown): string {
+  const s = String(valor ?? "").trim();
+  if (!/^\d+(?:\.\d{1,4})?$/.test(s)) throw new Error("Staging de preço inválido");
+  const d = new Decimal(s);
+  if (!d.isFinite() || !d.gt(0) || d.gt("9999999999.99")) {
+    throw new Error("Staging de preço inválido");
+  }
+  return s;
+}
+
+async function adquirirLockConvenioPreco(
+  tx: any,
+  userId: number,
+  convenioId: number,
+  estabelecimentoId: number,
+) {
+  await exigirConvenioDoEstabelecimento(userId, convenioId, estabelecimentoId, "editar", tx);
+  const [conv] = await tx.execute(sql`SELECT id FROM convenios WHERE id = ${convenioId}
+    AND (estabelecimentoId = ${estabelecimentoId} OR estabelecimentoId IS NULL) FOR UPDATE`);
+  if (linhasConfirmadas(conv).length !== 1) throw new Error("Convênio não confirmado");
+}
+
 /** Staging em memória validado, staging físico inativo e publicação na mesma tx.
  * Versões históricas anteriores não são desativadas. Sem vigenciaFim, uma
  * substituição retroativa de versão com sucessor é bloqueada (decisão produto).
  * Todos os escritores devem respeitar o lock do convênio antes da liberação.
  */
 export async function publicarTabelaPreco220(db: any, params: {
-  convenioId: number; estabelecimentoId: number; userId: number; substituir: boolean;
+  convenioId: number;
+  estabelecimentoId: number;
+  userId: number;
+  substituir: boolean;
   itens: InsertTabelaPreco[];
+  permitirFontesProcedimentos?: boolean;
 }) {
   if (!Number.isSafeInteger(params.convenioId) || params.convenioId <= 0 ||
       !Number.isSafeInteger(params.estabelecimentoId) || params.estabelecimentoId <= 0 ||
@@ -27,8 +53,9 @@ export async function publicarTabelaPreco220(db: any, params: {
         !/^\d+(?:\.\d{1,2})?$/.test(String(item.valor)) || !new Decimal(item.valor).gt(0) ||
         new Decimal(item.valor).gt("9999999999.99") ||
         (item.codigoAlternativo && item.codigoAlternativo.length > 50)) throw new Error("Staging de preço inválido");
+    const sufixoBenef = params.permitirFontesProcedimentos ? `::${item.tipoBeneficiario ?? ""}` : "";
     for (const cod of new Set([item.codigo.trim(), item.codigoAlternativo?.trim()].filter(Boolean))) {
-      const chave = String(cod);
+      const chave = `${String(cod)}${sufixoBenef}`;
       if (vistos.has(chave)) throw new Error("Código/alias duplicado no staging");
       vistos.add(chave);
     }
@@ -39,17 +66,14 @@ export async function publicarTabelaPreco220(db: any, params: {
   const data = [...datas][0];
   const tipos = [...new Set(params.itens.map(i => i.tipo))];
   return db.transaction(async (tx: any) => {
-    await exigirConvenioDoEstabelecimento(params.userId, params.convenioId, params.estabelecimentoId, "editar", tx);
-    const [conv] = await tx.execute(sql`SELECT id FROM convenios WHERE id = ${params.convenioId}
-      AND (estabelecimentoId = ${params.estabelecimentoId} OR estabelecimentoId IS NULL) FOR UPDATE`);
-    if (linhasConfirmadas(conv).length !== 1) throw new Error("Convênio não confirmado");
+    await adquirirLockConvenioPreco(tx, params.userId, params.convenioId, params.estabelecimentoId);
     const [anteriores] = await tx.execute(sql`SELECT id, tipo, procedimentoFonte, codigo, codigoAlternativo,
       vigenciaInicio FROM tabelasPreco WHERE convenioId = ${params.convenioId}
       AND estabelecimentoId = ${params.estabelecimentoId} AND ativo = 'sim'
       AND tipo IN (${sql.join(tipos.map(t => sql`${t}`), sql`, `)}) FOR UPDATE`);
     const antigos = linhasConfirmadas(anteriores);
     if (antigos.some(r => !normalizarDataExecucao(r.vigenciaInicio) || normalizarDataExecucao(r.vigenciaInicio)! > data ||
-        (r.tipo === "procedimentos" && r.procedimentoFonte !== "site"))) {
+        (!params.permitirFontesProcedimentos && r.tipo === "procedimentos" && r.procedimentoFonte !== "site"))) {
       throw new Error("Publicação retroativa ou mistura de fontes exige decisão produto; nada substituído");
     }
     const mesmos = antigos.filter(r => normalizarDataExecucao(r.vigenciaInicio) === data);
@@ -92,5 +116,136 @@ export async function publicarTabelaPreco220(db: any, params: {
         ${JSON.stringify({ idsSubstituidos: params.substituir ? mesmos.map(r => r.id) : [] })},
         ${JSON.stringify({ ids, data, tipos })})`), 1);
     return { inseridos: ids.length, erros: 0 };
+  });
+}
+
+export async function criarItemTabelaPreco220(db: any, params: {
+  userId: number;
+  estabelecimentoId: number;
+  item: InsertTabelaPreco;
+}) {
+  if (!Number.isSafeInteger(params.userId) || params.userId <= 0 ||
+      !Number.isSafeInteger(params.estabelecimentoId) || params.estabelecimentoId <= 0 ||
+      !Number.isSafeInteger(params.item.convenioId) || params.item.convenioId <= 0) {
+    throw new Error("Escopo inválido para criação de tabela de preço");
+  }
+  const data = normalizarDataExecucao(params.item.vigenciaInicio);
+  if (!data || !params.item.codigo?.trim() || params.item.codigo.length > 50 || !params.item.nome?.trim()) {
+    throw new Error("Dados de preço inválidos");
+  }
+  validarMoedaPositivaPreco(params.item.valor);
+  if (typeof db?.transaction !== "function") throw new Error("Transação obrigatória indisponível");
+  return db.transaction(async (tx: any) => {
+    await adquirirLockConvenioPreco(tx, params.userId, params.item.convenioId, params.estabelecimentoId);
+    const codigoLimpo = params.item.codigo.trim();
+    const aliasLimpo = params.item.codigoAlternativo?.trim() || null;
+    const [dups] = await tx.execute(sql`SELECT id FROM tabelasPreco
+      WHERE convenioId = ${params.item.convenioId}
+        AND estabelecimentoId = ${params.estabelecimentoId}
+        AND ativo = 'sim'
+        AND DATE(vigenciaInicio) = ${data}
+        AND (codigo = ${codigoLimpo} OR (${aliasLimpo} IS NOT NULL AND (codigo = ${aliasLimpo} OR codigoAlternativo = ${aliasLimpo})) OR codigoAlternativo = ${codigoLimpo})
+      FOR UPDATE`);
+    if (linhasConfirmadas(dups).length > 0) {
+      throw new Error("Preço/alias já existe ativo nesta vigência para este hospital e convênio");
+    }
+    const res = await tx.insert(tabelasPreco).values({
+      ...params.item,
+      estabelecimentoId: params.estabelecimentoId,
+      codigo: codigoLimpo,
+      codigoAlternativo: aliasLimpo,
+      ativo: "sim",
+    });
+    confirmarAfetados(res, 1);
+    const id = Number(res?.[0]?.insertId);
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Criação de item de preço não confirmada");
+    const [lidoRows] = await tx.execute(sql`SELECT id, codigo, valor FROM tabelasPreco
+      WHERE id = ${id} AND convenioId = ${params.item.convenioId} AND estabelecimentoId = ${params.estabelecimentoId} AND ativo = 'sim' FOR UPDATE`);
+    const lidos = linhasConfirmadas(lidoRows);
+    if (lidos.length !== 1 || lidos[0].codigo !== codigoLimpo || !new Decimal(lidos[0].valor).eq(params.item.valor)) {
+      throw new Error("Readback de criação de preço divergente");
+    }
+    confirmarAfetados(await tx.execute(sql`INSERT INTO auditLog
+      (tabela, registroId, tipoAcao, usuarioId, estabelecimentoId, valoresAnteriores, valoresNovos)
+      VALUES ('tabelasPreco', ${id}, 'create', ${params.userId}, ${params.estabelecimentoId}, NULL,
+        ${JSON.stringify({ convenioId: params.item.convenioId, codigo: codigoLimpo, valor: params.item.valor, vigenciaInicio: data })})`), 1);
+    return id;
+  });
+}
+
+export async function atualizarItemTabelaPreco220(db: any, params: {
+  id: number;
+  userId: number;
+  updateData: Partial<InsertTabelaPreco>;
+}) {
+  if (!Number.isSafeInteger(params.id) || params.id <= 0 ||
+      !Number.isSafeInteger(params.userId) || params.userId <= 0) {
+    throw new Error("Identidade inválida para atualização de preço");
+  }
+  if (params.updateData.valor !== undefined) validarMoedaPositivaPreco(params.updateData.valor);
+  if (params.updateData.vigenciaInicio !== undefined && !normalizarDataExecucao(params.updateData.vigenciaInicio)) {
+    throw new Error("Data de vigência inválida");
+  }
+  if (typeof db?.transaction !== "function") throw new Error("Transação obrigatória indisponível");
+  return db.transaction(async (tx: any) => {
+    const [antRows] = await tx.execute(sql`SELECT * FROM tabelasPreco WHERE id = ${params.id} FOR UPDATE`);
+    const anteriores = linhasConfirmadas(antRows);
+    if (anteriores.length !== 1) throw new Error("Item de preço não encontrado");
+    const itemAnterior = anteriores[0];
+    const estabId = Number(itemAnterior.estabelecimentoId);
+    const convId = Number(itemAnterior.convenioId);
+    if (!Number.isSafeInteger(estabId) || estabId <= 0 || !Number.isSafeInteger(convId) || convId <= 0) {
+      throw new Error("Item global ou sem escopo hospitalar exige governança dedicada");
+    }
+    await adquirirLockConvenioPreco(tx, params.userId, convId, estabId);
+    const updRes = await tx.update(tabelasPreco).set(params.updateData).where(sql`id = ${params.id} AND convenioId = ${convId} AND estabelecimentoId = ${estabId}`);
+    confirmarAfetados(updRes, 1);
+    const [depRows] = await tx.execute(sql`SELECT * FROM tabelasPreco WHERE id = ${params.id} AND convenioId = ${convId} AND estabelecimentoId = ${estabId} FOR UPDATE`);
+    const depois = linhasConfirmadas(depRows);
+    if (depois.length !== 1) throw new Error("Readback de atualização de preço não confirmado");
+    confirmarAfetados(await tx.execute(sql`INSERT INTO auditLog
+      (tabela, registroId, tipoAcao, usuarioId, estabelecimentoId, valoresAnteriores, valoresNovos)
+      VALUES ('tabelasPreco', ${params.id}, 'update', ${params.userId}, ${estabId},
+        ${JSON.stringify({ codigo: itemAnterior.codigo, valor: itemAnterior.valor, vigenciaInicio: itemAnterior.vigenciaInicio })},
+        ${JSON.stringify({ codigo: depois[0].codigo, valor: depois[0].valor, vigenciaInicio: depois[0].vigenciaInicio })})`), 1);
+    return { success: true, itemAnterior };
+  });
+}
+
+export async function desativarItemTabelaPreco220(db: any, params: {
+  id: number;
+  userId: number;
+}) {
+  if (!Number.isSafeInteger(params.id) || params.id <= 0 ||
+      !Number.isSafeInteger(params.userId) || params.userId <= 0) {
+    throw new Error("Identidade inválida para exclusão de preço");
+  }
+  if (typeof db?.transaction !== "function") throw new Error("Transação obrigatória indisponível");
+  return db.transaction(async (tx: any) => {
+    const [antRows] = await tx.execute(sql`SELECT * FROM tabelasPreco WHERE id = ${params.id} FOR UPDATE`);
+    const anteriores = linhasConfirmadas(antRows);
+    if (anteriores.length !== 1) throw new Error("Item de preço não encontrado");
+    const itemAnterior = anteriores[0];
+    const estabId = Number(itemAnterior.estabelecimentoId);
+    const convId = Number(itemAnterior.convenioId);
+    if (!Number.isSafeInteger(estabId) || estabId <= 0 || !Number.isSafeInteger(convId) || convId <= 0) {
+      throw new Error("Item global ou sem escopo hospitalar exige governança dedicada");
+    }
+    await adquirirLockConvenioPreco(tx, params.userId, convId, estabId);
+    if (itemAnterior.ativo !== "nao") {
+      const delRes = await tx.execute(sql`UPDATE tabelasPreco SET ativo = 'nao' WHERE id = ${params.id} AND convenioId = ${convId} AND estabelecimentoId = ${estabId} AND ativo = 'sim'`);
+      confirmarAfetados(delRes, 1);
+    }
+    const [depRows] = await tx.execute(sql`SELECT ativo FROM tabelasPreco WHERE id = ${params.id} AND convenioId = ${convId} AND estabelecimentoId = ${estabId} FOR UPDATE`);
+    const depois = linhasConfirmadas(depRows);
+    if (depois.length !== 1 || depois[0].ativo !== "nao") {
+      throw new Error("Readback de desativação de preço não confirmado");
+    }
+    confirmarAfetados(await tx.execute(sql`INSERT INTO auditLog
+      (tabela, registroId, tipoAcao, usuarioId, estabelecimentoId, valoresAnteriores, valoresNovos)
+      VALUES ('tabelasPreco', ${params.id}, 'delete', ${params.userId}, ${estabId},
+        ${JSON.stringify({ codigo: itemAnterior.codigo, valor: itemAnterior.valor, ativo: itemAnterior.ativo })},
+        ${JSON.stringify({ ativo: 'nao' })})`), 1);
+    return { success: true, itemAnterior };
   });
 }

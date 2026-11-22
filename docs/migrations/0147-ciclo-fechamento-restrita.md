@@ -1,40 +1,16 @@
-# Procedimento Restrito — Migração `0147_ciclo_fechamento_convenios_esteira`
+# Migração Restrita 0147 — Ciclo de Fechamento por Convênio na Esteira
 
-## Escopo estrutural exato
+- **Tag:** `0147_ciclo_fechamento_convenios_esteira`
+- **Marker (`when`):** `1795005130058`
+- **SQL SHA-256:** `30cdcf0740aed4c23031633863c27a812fb4fed344e57375ccc44a571537a5b8`
+- **Contrato físico exato:** `{"statements":16,"newTables":1,"newTableColumns":11,"alteredTables":2,"addedColumns":12,"primaryKeys":1,"uniqueIndexes":1,"secondaryIndexes":3,"emptyNewTables":true}`
+- **Executor restrito (modelo 0146):** `scripts/migrations/0147-ciclo-fechamento-restrita.mjs`
+- **Suíte offline inerte + negativos 0146:** `tests/scripts/0147-ciclo-fechamento-restrita.test.mjs`
 
-- **Tag no Drizzle Journal:** `0147_ciclo_fechamento_convenios_esteira` (`idx: 147`, `when: 1795005130058`)
-- **Arquivo SQL imutável:** `drizzle/0147_ciclo_fechamento_convenios_esteira.sql`
-- **SHA-256 SQL:** `30cdcf0740aed4c23031633863c27a812fb4fed344e57375ccc44a571537a5b8`
-- **Executor restrito:** `scripts/migrations/0147-ciclo-fechamento-restrita.mjs`
-- **Natureza das operações:** **100% aditiva** (`0` `DROP`, `0` `TRUNCATE`, `0` `DELETE`, `0` `UPDATE` em massa, `0` DDL em runtime/startup).
+## Controles materiais preservados (modelo 0146)
 
-### Objetos criados / estendidos (16 statements DDL)
-
-1. **Nova tabela `convenio_calendario_fechamento`** (11 colunas, PK `id`, `UNIQUE uq_conv_cal_fechamento (convenio_id, competencia, janela)`, índices `idx_conv_cal_comp` e `idx_conv_cal_estab`).
-2. **Tabela `convenios` (+6 colunas compatíveis com defaults seguros):**
-   - `modo_fechamento` (`enum('mes_civil','regra_fixa','calendario_mensal') NOT NULL DEFAULT 'mes_civil'`)
-   - `periodicidade_fechamento` (`enum('mensal','quinzenal') NOT NULL DEFAULT 'mensal'`)
-   - `dia_fechamento_1` (`int NULL`)
-   - `dia_fechamento_2` (`int NULL`)
-   - `sla_minimo_hospital_horas` (`int NOT NULL DEFAULT 60`)
-   - `prazo_vencimento_guia_dias` (`int NOT NULL DEFAULT 25`)
-3. **Tabela `fabrica_contas` (+6 colunas compatíveis + 1 índice composto):**
-   - `competencia_origem` (`varchar(7) NULL`)
-   - `data_corte_origem` (`date NULL`)
-   - `competencia_faturamento` (`varchar(7) NULL`)
-   - `janela_fechamento` (`int DEFAULT 1`)
-   - `data_corte_convenio` (`date NULL`)
-   - `motivo_represamento_janela` (`enum('nenhum','atraso_hospital_pos_corte','atraso_hospital_sla_curto','atraso_esteira_safatle') NOT NULL DEFAULT 'nenhum'`)
-   - Índice `idx_fab_contas_comp_fat (competencia_faturamento, data_corte_convenio)`
-
-> **Preservação de registros históricos:** contas anteriores permanecem intactas com colunas de janela nulas e são avaliadas dinamicamente em memória por `avaliarCicloFechamentoConta` sem necessidade de backfill massivo durante a janela de DDL.
-
-## Controles obrigatórios de execução (Issue #34)
-
-1. **Proibição de migrador geral:** não executar `pnpm db:migrate` nem `pnpm db:push` em produção enquanto o histórico legado do Drizzle permanecer divergente.
-2. **Reserva única na Issue #34:** registrar `MIGRAÇÃO RESERVADA` exclusivamente para `0147_ciclo_fechamento_convenios_esteira`, vinculada ao SHA exato aprovado por Sergio.
-3. **Ordem de implantação em produção:**
-   - Executar `preflightRestricted0147` (somente leitura em duas conexões TLS independentes TiDB).
-   - Sob janela exclusiva e backup/exceção autorizada por Sergio, executar `applyRestricted0147` uma única vez.
-   - Confirmar retorno `applied_and_independently_verified` e registrar `MIGRAÇÃO LIBERADA` na Issue #34 antes de publicar (`Publish`) o código da Onda 2 no WebDev.
-4. **Parada fechada em incidente:** se qualquer um dos 16 statements falhar, o executor interrompe imediatamente sem gravar o marker em `__drizzle_migrations` e bloqueia nova tentativa no processo (`noRetry: true`), preservando evidências para inspeção manual.
+1. Import 100% inerte; árvore Git limpa (`status --porcelain=v1 --untracked-files=all`) e pins SHA-256 imutáveis.
+2. Validação integral do layout de `__drizzle_migrations`, do digest histórico (`ddba1fe0...`) das 107 linhas anteriores e da preservação linha a linha pós-`COMMIT`.
+3. Certificado TLS X.509 conferido contra hostname/fingerprint, sessões independentes registradas e `BEGIN PESSIMISTIC`.
+4. Inspeção física completa (`ORDINAL_POSITION`, `COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT`, `EXTRA`, `SEQ_IN_INDEX`, `NON_UNIQUE`, `SUB_PART`, `INDEX_TYPE`, `referential_constraints`, `COUNT(*) = 0`) e conservação integral de colunas/índices preexistentes.
+5. Revalidação contínua de janela, revisão, artefatos e manifesto antes de cada DDL, antes do `FOR UPDATE`/`INSERT` do marker e antes do `COMMIT`, diferenciando ACKs enviados (`ddlCount`) de prova física independente (`ddlVerifiedCount`).

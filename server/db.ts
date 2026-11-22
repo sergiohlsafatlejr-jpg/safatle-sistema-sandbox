@@ -127,15 +127,15 @@ let _rawPool: Pool | null = null;
 // Enriquece codigo de glosa com descricao do dicionario
 export function enriquecerCodigoGlosa(codigoGlosaStr: string): string {
   if (!codigoGlosaStr) return 'Nao informado';
-  
+
   const codigoMatch = codigoGlosaStr.match(/^(\d+)/);
   const codigoNum = codigoMatch ? codigoMatch[1] : codigoGlosaStr;
-  
+
   const glosaInfo = GLOSAS_TISS[codigoNum];
   if (glosaInfo) {
     return glosaInfo.descricaoSimplificada || glosaInfo.descricao;
   }
-  
+
   return codigoGlosaStr;
 }
 
@@ -331,11 +331,11 @@ export async function getConvenios(ativo?: "sim" | "nao", estabelecimentoId?: nu
   if (!db) return [];
 
   const conditions = [];
-  
+
   if (ativo) {
     conditions.push(eq(convenios.ativo, ativo));
   }
-  
+
   // Filtrar por estabelecimento: mostrar convênios do estabelecimento ou convênios globais (estabelecimentoId = null)
   if (estabelecimentoId) {
     conditions.push(
@@ -345,7 +345,7 @@ export async function getConvenios(ativo?: "sim" | "nao", estabelecimentoId?: nu
       )
     );
   }
-  
+
   if (conditions.length > 0) {
     return db.select().from(convenios).where(and(...conditions)).orderBy(desc(convenios.createdAt));
   }
@@ -1340,7 +1340,7 @@ export interface FaturamentoPorMes {
 }
 
 export async function getFaturamentoPorConvenio(
-  userId?: number, 
+  userId?: number,
   estabelecimentoId?: number,
   mesReferencia?: number,
   anoReferencia?: number,
@@ -1355,7 +1355,7 @@ export async function getFaturamentoPorConvenio(
     convConditions.push(eq(convenios.estabelecimentoId, estabelecimentoId));
   }
   const convList = await db.select().from(convenios).where(and(...convConditions));
-  
+
   const resultado: FaturamentoConvenio[] = [];
 
   for (const conv of convList) {
@@ -1365,7 +1365,7 @@ export async function getFaturamentoPorConvenio(
       eq(arquivos.direcao, "enviado"),
       eq(arquivos.status, "processado"),
     ];
-    
+
     if (userId) {
       conditionsEnviados.push(eq(arquivos.userId, userId));
     }
@@ -1396,7 +1396,7 @@ export async function getFaturamentoPorConvenio(
       eq(arquivos.direcao, "retornado"),
       eq(arquivos.status, "processado"),
     ];
-    
+
     if (userId) {
       conditionsRetornados.push(eq(arquivos.userId, userId));
     }
@@ -1592,7 +1592,7 @@ export async function getFaturamentoPorMes(
 }
 
 export async function getResumoGeral(
-  userId?: number, 
+  userId?: number,
   estabelecimentoId?: number,
   mesReferencia?: number,
   anoReferencia?: number,
@@ -1653,13 +1653,13 @@ export async function getResumoGeral(
     const enviadosIds = arquivosEnviados.map(a => a.id);
     const fatConditions: any[] = [inArray(faturamentoTiss.arquivoId, enviadosIds)];
     const fatStats = await db
-      .select({ 
+      .select({
         count: sql<number>`count(*)`,
         valorTotal: sql<number>`COALESCE(SUM(CAST(${faturamentoTiss.valorFaturado} AS DECIMAL(15,2))), 0)`
       })
       .from(faturamentoTiss)
       .where(and(...fatConditions));
-    
+
     valorTotalEnviado = Number(fatStats[0]?.valorTotal) || 0;
     totalProcedimentosEnviados = Number(fatStats[0]?.count) || 0;
   }
@@ -1686,14 +1686,14 @@ export async function getResumoGeral(
     const retornadosIds = arquivosRetornados.map(a => a.id);
     const demoConditions: any[] = [inArray(demonstrativo.arquivoId, retornadosIds)];
     const demoStats = await db
-      .select({ 
+      .select({
         count: sql<number>`count(*)`,
         valorPago: sql<number>`COALESCE(SUM(CAST(${demonstrativo.valorPago} AS DECIMAL(15,2))), 0)`,
         valorGlosa: sql<number>`COALESCE(SUM(CAST(${demonstrativo.valorGlosa} AS DECIMAL(15,2))), 0)`
       })
       .from(demonstrativo)
       .where(and(...demoConditions));
-    
+
     valorTotalRetornado = Number(demoStats[0]?.valorPago) || 0;
     totalProcedimentosRetornados = Number(demoStats[0]?.count) || 0;
   }
@@ -1716,8 +1716,8 @@ export async function getResumoGeral(
     .where(compConditions.length > 0 ? and(...compConditions) : undefined);
 
   // Calcular glosa baseado nos valores reais
-  const valorGlosado = valorTotalEnviado > valorTotalRetornado 
-    ? valorTotalEnviado - valorTotalRetornado 
+  const valorGlosado = valorTotalEnviado > valorTotalRetornado
+    ? valorTotalEnviado - valorTotalRetornado
     : 0;
 
   return {
@@ -2117,7 +2117,7 @@ export async function marcarProcedimentosComRecurso(procedimentoIds: number[], r
 
   await db
     .update(demonstrativo)
-    .set({ 
+    .set({
       recursoStatus: "recurso_criado",
       recursoId: recursoId || null
     })
@@ -2126,7 +2126,7 @@ export async function marcarProcedimentosComRecurso(procedimentoIds: number[], r
 
 // Atualizar status de recurso nos procedimentos quando o recurso mudar de status
 export async function atualizarStatusRecursoProcedimentos(
-  recursoId: number, 
+  recursoId: number,
   novoStatus: "recurso_enviado" | "recurso_deferido" | "recurso_indeferido"
 ): Promise<void> {
   const db = await getDb();
@@ -2350,7 +2350,7 @@ export async function getRecursosParaExportacao(
   const convenioIds = Array.from(new Set(recursos.map(r => r.convenioId)));
   const estabelecimentoIds = Array.from(new Set(recursos.filter(r => r.estabelecimentoId).map(r => r.estabelecimentoId!)));
 
-  const conveniosList = convenioIds.length > 0 
+  const conveniosList = convenioIds.length > 0
     ? await db.select().from(convenios).where(inArray(convenios.id, convenioIds))
     : [];
   const convenioMap = new Map(conveniosList.map(c => [c.id, c.nome]));
@@ -2501,7 +2501,7 @@ export async function getConciliacaoPorConvenio(filters: {
     eq(arquivos.direcao, "enviado"),
     eq(arquivos.status, "processado"),
   ];
-  
+
   // Filtrar por estabelecimento se informado
   if (filters.estabelecimentoId) {
     arquivosEnviadosConditions.push(eq(arquivos.estabelecimentoId, filters.estabelecimentoId));
@@ -2539,7 +2539,7 @@ export async function getConciliacaoPorConvenio(filters: {
     eq(arquivos.direcao, "retornado"),
     eq(arquivos.status, "processado"),
   ];
-  
+
   // Filtrar por estabelecimento se informado
   if (filters.estabelecimentoId) {
     arquivosRetornadosConditions.push(eq(arquivos.estabelecimentoId, filters.estabelecimentoId));
@@ -2573,7 +2573,7 @@ export async function getConciliacaoPorConvenio(filters: {
 
   // Buscar itens faturados (enviados) - OTIMIZADO: query única com IN
   const arquivosEnviadosIds = arquivosEnviados.map(a => a.id);
-  const procedimentosEnviados = arquivosEnviadosIds.length > 0 
+  const procedimentosEnviados = arquivosEnviadosIds.length > 0
     ? await db
         .select()
         .from(faturamentoTiss)
@@ -2592,7 +2592,7 @@ export async function getConciliacaoPorConvenio(filters: {
   // Criar mapa de procedimentos retornados por chave composta
   // Chave: GUIA + LOTE + CÓDIGO + QUANTIDADE + DATA
   const retornadosMap = new Map<string, any[]>();
-  
+
   // Função para gerar chave composta (suporta campos de faturamentoTiss e demonstrativo)
   const gerarChaveComposta = (proc: any): string => {
     const guia = (proc.numeroGuiaPrestador || proc.numeroGuia || proc.guiaNumero || "").toString().toLowerCase().trim();
@@ -2609,7 +2609,7 @@ export async function getConciliacaoPorConvenio(filters: {
     }
     return `${guia}|${lote}|${codigo}|${quantidade}|${dataStr}`;
   };
-  
+
   // Função para gerar chave simplificada (fallback sem lote e data)
   const gerarChaveSimplificada = (proc: any): string => {
     const guia = (proc.numeroGuiaPrestador || proc.numeroGuia || proc.guiaNumero || "").toString().toLowerCase().trim();
@@ -2617,19 +2617,19 @@ export async function getConciliacaoPorConvenio(filters: {
     const quantidade = (proc.quantidade || 1).toString();
     return `${guia}|${codigo}|${quantidade}`;
   };
-  
+
   // Mapa adicional para busca simplificada (fallback) - OTIMIZAÇÃO: evita iteração O(n²)
   const retornadosMapSimplificado = new Map<string, any[]>();
-  
+
   for (const proc of procedimentosRetornados) {
     const chave = gerarChaveComposta(proc);
     const chaveSimples = gerarChaveSimplificada(proc);
-    
+
     if (!retornadosMap.has(chave)) {
       retornadosMap.set(chave, []);
     }
     retornadosMap.get(chave)!.push(proc);
-    
+
     // Também indexar pela chave simplificada
     if (!retornadosMapSimplificado.has(chaveSimples)) {
       retornadosMapSimplificado.set(chaveSimples, []);
@@ -2657,11 +2657,11 @@ export async function getConciliacaoPorConvenio(filters: {
     // Usar chave composta para buscar correspondência exata
     const chaveComposta = gerarChaveComposta(env);
     const chaveSimplificada = gerarChaveSimplificada(env);
-    
+
     // Primeiro tenta buscar pela chave composta (mais precisa)
     let retornados = retornadosMap.get(chaveComposta) || [];
     let chaveUsada = chaveComposta;
-    
+
     // Se não encontrou, tenta pela chave simplificada (fallback) - OTIMIZADO: lookup O(1)
     if (retornados.length === 0) {
       const procsSimplificados = retornadosMapSimplificado.get(chaveSimplificada) || [];
@@ -2683,7 +2683,7 @@ export async function getConciliacaoPorConvenio(filters: {
         }
       }
     }
-    
+
     chavesProcessadas.add(chaveUsada);
     totalEnviados++;
 
@@ -2692,9 +2692,9 @@ export async function getConciliacaoPorConvenio(filters: {
 
     if (retornados.length === 0) {
       // Não encontrado no retorno - usar regra configurada ou fallback para Bradesco
-      const comportamento = regra?.itensNaoEncontrados || 
+      const comportamento = regra?.itensNaoEncontrados ||
         (convenio.nome.toLowerCase().includes("bradesco") ? "pago" : "glosado");
-      
+
       if (comportamento === "pago") {
         // Itens não encontrados são considerados pagos
         itensConciliados.push({
@@ -2759,15 +2759,15 @@ export async function getConciliacaoPorConvenio(filters: {
       // Encontrado - comparar valores
       const ret = retornados[0];
       const valorRetornado = parseFloat(ret.valorPago || "0");
-      
+
       // Extrair motivo de glosa e valor glosado do demonstrativo
       let motivoGlosa = ret.codigoGlosa || "";
       let valorGlosadoExplicito = parseFloat(ret.valorGlosa || "0") || 0;
-      
+
       // Verificar se o convênio é Bradesco ou similar (retorno só lista glosas)
-      const isBradescoStyle = convenio.nome.toLowerCase().includes("bradesco") || 
+      const isBradescoStyle = convenio.nome.toLowerCase().includes("bradesco") ||
                               regra?.formatoRetorno === "excel_glosas";
-      
+
       // Para Bradesco: se item aparece no XML com valorGlosado > 0 = glosado, senão = pago
       // Para outros: comparar valores normalmente
       if (isBradescoStyle && valorGlosadoExplicito > 0) {
@@ -2775,7 +2775,7 @@ export async function getConciliacaoPorConvenio(filters: {
         const valorPago = valorEnviado - valorGlosadoExplicito;
         valorTotalPago += valorPago;
         valorTotalGlosado += valorGlosadoExplicito;
-        
+
         itensConciliados.push({
           guiaNumero: env.numeroGuiaPrestador || "",
           numeroLote: env.numeroLote || "",
@@ -2796,7 +2796,7 @@ export async function getConciliacaoPorConvenio(filters: {
       } else if (isBradescoStyle && valorGlosadoExplicito === 0) {
         // Item aparece no retorno sem glosa = pago integralmente
         valorTotalPago += valorEnviado;
-        
+
         itensConciliados.push({
           guiaNumero: env.numeroGuiaPrestador || "",
           numeroLote: env.numeroLote || "",
@@ -2888,7 +2888,7 @@ export async function getConciliacaoPorConvenio(filters: {
       for (const ret of itens) {
         const valorRetornado = parseFloat(ret.valorPago || "0");
         valorTotalPago += valorRetornado;
-        
+
         itensConciliados.push({
           guiaNumero: ret.numeroGuia || "",
           numeroLote: ret.lotePrestador || "",
@@ -2970,26 +2970,26 @@ export interface ContaConciliacao {
 // Cada lote do XML e cada Protocolo TISS do Demonstrativo gera uma conta separada
 function gerarChaveAgrupamento(item: ItemConciliacao): string {
   // Validação dos campos
-  const loteValido = item.numeroLote && 
-    item.numeroLote !== 'null' && 
-    item.numeroLote !== 'undefined' && 
+  const loteValido = item.numeroLote &&
+    item.numeroLote !== 'null' &&
+    item.numeroLote !== 'undefined' &&
     item.numeroLote !== '-' &&
     String(item.numeroLote).trim() !== '';
-  
-  const protocoloValido = item.protocoloTISS && 
-    String(item.protocoloTISS).trim() !== '' && 
+
+  const protocoloValido = item.protocoloTISS &&
+    String(item.protocoloTISS).trim() !== '' &&
     item.protocoloTISS !== 'null' &&
     item.protocoloTISS !== '-';
-  
+
   const guia = item.guiaNumero || 'sem_guia';
   // Normalizar nome do paciente para evitar duplicações por diferenças de case/espaços
   const paciente = (item.pacienteNome || '').trim().toLowerCase().replace(/\s+/g, '_');
-  
+
   // Lógica de agrupamento para tela principal:
   // 1. Se tiver lote válido (XML): agrupa por guia + lote
   // 2. Se tiver protocolo válido (Demonstrativo): agrupa por guia + protocolo
   // Isso garante que cada Alta Administrativa (lote) e cada Demonstrativo (protocolo) seja uma conta separada
-  
+
   // Se tiver lote válido (XML)
   if (loteValido) {
     return `${guia}_lote_${item.numeroLote}`;
@@ -3039,13 +3039,13 @@ export async function getConciliacaoAgrupadaPorConta(filters: {
   for (const item of resultado.itens) {
     const chave = gerarChaveAgrupamento(item);
     const guia = item.guiaNumero || 'SEM_GUIA';
-    
+
     // Rastrear transações por guia para identificar Alta Administrativa
     if (!guiaTransacoes.has(guia)) {
       guiaTransacoes.set(guia, new Set());
     }
     guiaTransacoes.get(guia)!.add(chave);
-    
+
     if (!contasMap.has(chave)) {
       contasMap.set(chave, {
         chave,
@@ -3137,12 +3137,12 @@ export async function getItensNaoRecebidos(filters: {
   if (filters.convenioId) {
     conveniosConditions.push(eq(convenios.id, filters.convenioId));
   }
-  
+
   const listaConvenios = await db.select().from(convenios).where(conveniosConditions.length > 0 ? and(...conveniosConditions) : undefined);
-  
+
   const todosItensNaoRecebidos: ItemConciliacao[] = [];
   const porConvenio: { convenioId: number; convenioNome: string; totalItens: number; valorTotal: number }[] = [];
-  
+
   for (const convenio of listaConvenios) {
     // Buscar conciliação para cada convênio
     const resultado = await getConciliacaoPorConvenio({
@@ -3154,10 +3154,10 @@ export async function getItensNaoRecebidos(filters: {
       pagina: 1,
       itensPorPagina: 10000, // Buscar todos para filtrar
     });
-    
+
     // Filtrar apenas itens não recebidos
     const itensNaoRecebidos = resultado.itens.filter(item => item.status === "nao_recebido");
-    
+
     if (itensNaoRecebidos.length > 0) {
       const valorTotalConvenio = itensNaoRecebidos.reduce((acc, item) => acc + item.valorFaturado, 0);
       porConvenio.push({
@@ -3169,21 +3169,21 @@ export async function getItensNaoRecebidos(filters: {
       todosItensNaoRecebidos.push(...itensNaoRecebidos);
     }
   }
-  
+
   // Ordenar por valor faturado (maior primeiro)
   todosItensNaoRecebidos.sort((a, b) => b.valorFaturado - a.valorFaturado);
-  
+
   // Calcular totais
   const totalItens = todosItensNaoRecebidos.length;
   const valorTotal = todosItensNaoRecebidos.reduce((acc, item) => acc + item.valorFaturado, 0);
-  
+
   // Aplicar paginação
   const pagina = filters.pagina || 1;
   const itensPorPagina = filters.itensPorPagina || 50;
   const inicio = (pagina - 1) * itensPorPagina;
   const fim = inicio + itensPorPagina;
   const itensPaginados = todosItensNaoRecebidos.slice(inicio, fim);
-  
+
   return {
     itens: itensPaginados,
     resumo: {
@@ -3338,7 +3338,7 @@ export async function getTendenciasGlosa(filters: {
       const mes = data.getMonth();
       const ano = data.getFullYear();
       const chave = `${ano}-${String(mes + 1).padStart(2, "0")}`;
-      
+
       dadosPorMes[chave] = {
         mes: MESES_PT[mes],
         ano,
@@ -3404,11 +3404,11 @@ export async function getTendenciasGlosa(filters: {
 
     for (const chave of Object.keys(dadosPorMes).sort()) {
       const dados = dadosPorMes[chave];
-      
+
       // Calcular glosa como diferença entre faturado e pago
       dados.valorGlosado = Math.max(0, dados.valorFaturado - dados.valorPago);
-      dados.percentualGlosa = dados.valorFaturado > 0 
-        ? (dados.valorGlosado / dados.valorFaturado) * 100 
+      dados.percentualGlosa = dados.valorFaturado > 0
+        ? (dados.valorGlosado / dados.valorFaturado) * 100
         : 0;
       dados.quantidadeGlosados = dados.valorGlosado > 0 ? 1 : 0;
 
@@ -3472,7 +3472,7 @@ export async function getTendenciaGeral(filters: {
     const mes = data.getMonth();
     const ano = data.getFullYear();
     const chave = `${ano}-${String(mes + 1).padStart(2, "0")}`;
-    
+
     dadosPorMes[chave] = {
       mes: MESES_PT[mes],
       ano,
@@ -3568,8 +3568,8 @@ export async function getTendenciaGeral(filters: {
   for (const chave of Object.keys(dadosPorMes).sort()) {
     const dados = dadosPorMes[chave];
     dados.valorGlosado = Math.max(0, dados.valorFaturado - dados.valorPago);
-    dados.percentualGlosa = dados.valorFaturado > 0 
-      ? (dados.valorGlosado / dados.valorFaturado) * 100 
+    dados.percentualGlosa = dados.valorFaturado > 0
+      ? (dados.valorGlosado / dados.valorFaturado) * 100
       : 0;
     tendencias.push(dados);
   }
@@ -3680,13 +3680,13 @@ export async function getRepasseData(filters: {
 
   // Criar mapa de procedimentos retornados
   const retornadosMap = new Map<string, any>();
-  
+
   for (const arq of arquivosRetornados) {
     const procs = await db
       .select()
       .from(demonstrativo)
       .where(eq(demonstrativo.arquivoId, arq.id));
-    
+
     for (const proc of procs) {
       const chave = `${proc.codigoItem}|${proc.numeroGuia || ""}`.toLowerCase();
       if (!retornadosMap.has(chave)) {
@@ -3706,7 +3706,7 @@ export async function getRepasseData(filters: {
   const items: RepasseItem[] = allProcsEnviados.map((proc: any) => {
     const chave = `${proc.codigoItem}|${proc.numeroGuiaPrestador || ""}`.toLowerCase();
     const retornado = retornadosMap.get(chave);
-    
+
     const valorFaturado = parseFloat(proc.valorFaturado || "0");
     let valorPago = 0;
     let valorGlosado = 0;
@@ -3772,9 +3772,9 @@ export async function getRepasseData(filters: {
 // ============ HISTÓRICO DE CONTESTAÇÕES E IA ============
 
 import { invokeLLM } from "./_core/llm";
-import { 
-  obterInfoGlosa, 
-  obterArgumentoContestacao, 
+import {
+  obterInfoGlosa,
+  obterArgumentoContestacao,
   obterAcoesRecomendadas,
   obterDocumentosSugeridos,
   traduzirCodigoGlosa
@@ -3799,7 +3799,7 @@ export async function registrarHistoricoContestacao(data: {
 }) {
   const db = await getDb();
   if (!db) return null;
-  
+
   const result = await db.insert(historicoContestacoes).values({
     recursoId: data.recursoId,
     convenioId: data.convenioId,
@@ -3831,11 +3831,11 @@ export async function getHistoricoContestacoes(params: {
 }) {
   const db = await getDb();
   if (!db) return { items: [], total: 0, page: 1, totalPages: 0 };
-  
+
   const conditions: SQL[] = [
     eq(recursosGlosa.estabelecimentoId, params.estabelecimentoId),
   ];
-  
+
   if (params.convenioId) {
     conditions.push(eq(historicoContestacoes.convenioId, params.convenioId));
   }
@@ -3896,12 +3896,12 @@ export async function getEstatisticasContestacaoPorCodigo(params: {
 }) {
   const db = await getDb();
   if (!db) return { codigoGlosa: params.codigoGlosa, descricao: '', total: 0, deferidos: 0, deferidosParcial: 0, indeferidos: 0, pendentes: 0, taxaSucesso: 0, valorTotalGlosado: 0, valorTotalRecuperado: 0 };
-  
+
   const conditions: SQL[] = [
     eq(historicoContestacoes.codigoGlosa, params.codigoGlosa),
     eq(recursosGlosa.estabelecimentoId, params.estabelecimentoId),
   ];
-  
+
   if (params.convenioId) {
     conditions.push(eq(historicoContestacoes.convenioId, params.convenioId));
   }
@@ -3923,7 +3923,7 @@ export async function getEstatisticasContestacaoPorCodigo(params: {
   const total = stats[0]?.total || 0;
   const deferidos = stats[0]?.deferidos || 0;
   const deferidosParcial = stats[0]?.deferidosParcial || 0;
-  
+
   return {
     codigoGlosa: params.codigoGlosa,
     descricao: traduzirCodigoGlosa(params.codigoGlosa),
@@ -3953,14 +3953,14 @@ export async function getMelhoresArgumentos(params: {
       eq(historicoContestacoes.resultado, "deferido_parcial")
     )!,
   ];
-  
+
   if (params.convenioId) {
     conditions.push(eq(historicoContestacoes.convenioId, params.convenioId));
   }
 
   const db = await getDb();
   if (!db) return [];
-  
+
   const argumentos = await db
     .select({
       argumentoUtilizado: historicoContestacoes.argumentoUtilizado,
@@ -3993,7 +3993,7 @@ export async function sugerirArgumentoComIA(params: {
   const argumentoPadrao = obterArgumentoContestacao(params.codigoGlosa);
   const acoesRecomendadas = obterAcoesRecomendadas(params.codigoGlosa);
   const documentosSugeridos = obterDocumentosSugeridos(params.codigoGlosa);
-  
+
   // Buscar histórico de argumentos bem-sucedidos
   const argumentosSucesso = await getMelhoresArgumentos({
     codigoGlosa: params.codigoGlosa,
@@ -4002,7 +4002,7 @@ export async function sugerirArgumentoComIA(params: {
     estabelecimentoId: params.estabelecimentoId,
     limit: 3,
   });
-  
+
   // Buscar estatísticas
   const estatisticas = await getEstatisticasContestacaoPorCodigo({
     codigoGlosa: params.codigoGlosa,
@@ -4010,7 +4010,7 @@ export async function sugerirArgumentoComIA(params: {
     userId: params.userId,
     estabelecimentoId: params.estabelecimentoId,
   });
-  
+
   // Buscar nome do convênio
   const convenio = await getConvenioById(params.convenioId);
 
@@ -4040,7 +4040,7 @@ export async function sugerirArgumentoComIA(params: {
       confianca: infoGlosa?.probabilidadeSucesso || 50,
     };
   }
-  
+
   // Usar IA para gerar argumento personalizado (incorporando contratos + histórico)
   try {
     const prompt = `Você é um especialista em recursos de glosa hospitalar. Gere um argumento de contestação para a seguinte situação:
@@ -4197,7 +4197,7 @@ export async function deleteEstabelecimento(id: number): Promise<{ success: bool
 export async function getRegrasConciliacao() {
   const db = await getDb();
   if (!db) return [];
-  
+
   const regras = await db
     .select({
       id: regrasConciliacao.id,
@@ -4219,27 +4219,27 @@ export async function getRegrasConciliacao() {
     .from(regrasConciliacao)
     .leftJoin(convenios, eq(regrasConciliacao.convenioId, convenios.id))
     .orderBy(convenios.nome);
-  
+
   return regras;
 }
 
 export async function getRegraConciliacaoPorConvenio(convenioId: number) {
   const db = await getDb();
   if (!db) return null;
-  
+
   const [regra] = await db
     .select()
     .from(regrasConciliacao)
     .where(eq(regrasConciliacao.convenioId, convenioId))
     .limit(1);
-  
+
   return regra || null;
 }
 
 export async function createRegraConciliacao(regra: InsertRegraConciliacao) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   const result = await db.insert(regrasConciliacao).values(regra);
   return { id: Number(result[0].insertId) };
 }
@@ -4247,19 +4247,19 @@ export async function createRegraConciliacao(regra: InsertRegraConciliacao) {
 export async function updateRegraConciliacao(id: number, regra: Partial<InsertRegraConciliacao>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   await db
     .update(regrasConciliacao)
     .set(regra)
     .where(eq(regrasConciliacao.id, id));
-  
+
   return { success: true };
 }
 
 export async function deleteRegraConciliacao(id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   await db.delete(regrasConciliacao).where(eq(regrasConciliacao.id, id));
   return { success: true };
 }
@@ -4267,10 +4267,10 @@ export async function deleteRegraConciliacao(id: number) {
 export async function upsertRegraConciliacao(regra: InsertRegraConciliacao) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   // Verificar se já existe regra para este convênio
   const existente = await getRegraConciliacaoPorConvenio(regra.convenioId);
-  
+
   if (existente) {
     await updateRegraConciliacao(existente.id, regra);
     return { id: existente.id, updated: true };
@@ -4348,20 +4348,20 @@ function determinarTipoProcedimento(codigo: string, descricao?: string): "exame"
   // 7xxxxx - Materiais
   // 8xxxxx - Taxas e diárias
   // 9xxxxx - Pacotes
-  
+
   const codigoNum = codigo.replace(/\D/g, '');
   const primeiroDigito = codigoNum.charAt(0);
   const doisPrimeiros = codigoNum.substring(0, 2);
-  
+
   // Verificar descrição para mat-med
   const descLower = (descricao || '').toLowerCase();
-  if (descLower.includes('medicamento') || descLower.includes('droga') || 
+  if (descLower.includes('medicamento') || descLower.includes('droga') ||
       descLower.includes('ampola') || descLower.includes('frasco') ||
       descLower.includes('comprimido') || descLower.includes('injetavel') ||
       descLower.includes('solucao') || descLower.includes('soro')) {
     return 'mat_med';
   }
-  
+
   if (descLower.includes('material') || descLower.includes('cateter') ||
       descLower.includes('seringa') || descLower.includes('agulha') ||
       descLower.includes('equipo') || descLower.includes('luva') ||
@@ -4369,12 +4369,12 @@ function determinarTipoProcedimento(codigo: string, descricao?: string): "exame"
       descLower.includes('implante')) {
     return 'mat_med';
   }
-  
+
   // Verificar por código
   if (primeiroDigito === '6' || primeiroDigito === '7') {
     return 'mat_med';
   }
-  
+
   if (primeiroDigito === '2' || doisPrimeiros === '40') {
     // Exames laboratoriais e de imagem
     if (descLower.includes('exame') || descLower.includes('dosagem') ||
@@ -4386,7 +4386,7 @@ function determinarTipoProcedimento(codigo: string, descricao?: string): "exame"
     }
     return 'exame';
   }
-  
+
   if (primeiroDigito === '8') {
     if (descLower.includes('diaria') || descLower.includes('internacao') ||
         descLower.includes('acomodacao') || descLower.includes('leito')) {
@@ -4394,11 +4394,11 @@ function determinarTipoProcedimento(codigo: string, descricao?: string): "exame"
     }
     return 'taxa';
   }
-  
+
   if (primeiroDigito === '3' || primeiroDigito === '4' || primeiroDigito === '5') {
     return 'procedimento';
   }
-  
+
   return 'outros';
 }
 
@@ -4418,9 +4418,9 @@ export async function getItensGlosados(filters: {
   pageSize: number;
 }): Promise<{ items: ItemGlosado[]; total: number; resumo: ResumoItensGlosados; alertasPrazo: Array<{ convenio: string; convenioId: number; quantidade: number; valor: number; diasRestantes: number; dataLimite: Date }> }> {
   const db = await getDb();
-  const emptyResult = { 
-    items: [], 
-    total: 0, 
+  const emptyResult = {
+    items: [],
+    total: 0,
     resumo: { totalItens: 0, totalValorGlosado: 0, totalValorCobrado: 0, percentualGlosa: 0, porTipo: [], porMotivo: [] },
     alertasPrazo: []
   };
@@ -4514,7 +4514,7 @@ export async function getItensGlosados(filters: {
   // Buscar nomes dos arquivos
   const arquivoIdsSet = new Set(allRows.map(r => r.arquivoId));
   const arquivoIdsList = Array.from(arquivoIdsSet);
-  let arquivoMap = new Map<number, { nome: string; dataPagamento: Date | null }>(); 
+  let arquivoMap = new Map<number, { nome: string; dataPagamento: Date | null }>();
   if (arquivoIdsList.length > 0) {
     const arqList = await db.select({ id: arquivos.id, nome: arquivos.nome, dataPagamento: arquivos.dataPagamento }).from(arquivos).where(inArray(arquivos.id, arquivoIdsList));
     arquivoMap = new Map(arqList.map(a => [a.id, { nome: a.nome, dataPagamento: a.dataPagamento }]));
@@ -4737,7 +4737,7 @@ export async function atualizarClassificacaoProcedimento(
       classificacaoConfianca: confianca || null,
       classificacaoMotivo: motivo || null,
     };
-    
+
     // Se for aceitar, registrar o motivo do aceite e a data
     if (classificacao === "aceitar" || classificacao === "auto_aceitar") {
       updateData.motivoAceite = motivoAceite || null;
@@ -4747,7 +4747,7 @@ export async function atualizarClassificacaoProcedimento(
       updateData.motivoAceite = null;
       updateData.dataAceite = null;
     }
-    
+
     await db.update(demonstrativo)
       .set(updateData)
       .where(eq(demonstrativo.id, procedimentoId));
@@ -4777,7 +4777,7 @@ export async function atualizarClassificacaoDemonstrativo(
       classificacaoConfianca: confianca || null,
       classificacaoMotivo: motivo || null,
     };
-    
+
     if (classificacao === "aceitar" || classificacao === "auto_aceitar") {
       updateData.motivoAceite = motivoAceite || null;
       updateData.dataAceite = new Date();
@@ -4785,7 +4785,7 @@ export async function atualizarClassificacaoDemonstrativo(
       updateData.motivoAceite = null;
       updateData.dataAceite = null;
     }
-    
+
     await db.update(demonstrativo)
       .set(updateData)
       .where(eq(demonstrativo.id, demonstrativoId));
@@ -5109,7 +5109,7 @@ export async function getTabelasPreco(filtros: {
 
   try {
     const conditions = [];
-    
+
     if (filtros.convenioId) {
       conditions.push(eq(tabelasPreco.convenioId, filtros.convenioId));
     }
@@ -5151,7 +5151,7 @@ export async function getTabelasPreco(filtros: {
     conditions.push(eq(tabelasPreco.ativo, "sim"));
 
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
-    
+
     // Contar total
     const countResult = await dbConn.select({ count: sql<number>`count(*)` })
       .from(tabelasPreco)
@@ -5401,7 +5401,7 @@ export async function getHistoricoPreco(tabelaPrecoId: number): Promise<any[]> {
       .leftJoin(users, eq(historicoPrecos.userId, users.id))
       .where(eq(historicoPrecos.tabelaPrecoId, tabelaPrecoId))
       .orderBy(desc(historicoPrecos.createdAt));
-    
+
     return result;
   } catch (error) {
     console.error("[Database] Erro ao buscar histórico de preço:", error);
@@ -5432,16 +5432,16 @@ export async function getHistoricoPrecosPorConvenio(
     const tabelasIds = await dbConn.select({ id: tabelasPreco.id })
       .from(tabelasPreco)
       .where(eq(tabelasPreco.convenioId, convenioId));
-    
+
     if (tabelasIds.length === 0) {
       return { items: [], total: 0 };
     }
 
     const ids = tabelasIds.map(t => t.id);
-    
+
     // Construir condições de filtro
     const conditions: any[] = [inArray(historicoPrecos.tabelaPrecoId, ids)];
-    
+
     if (filtros?.dataInicio) {
       conditions.push(gte(historicoPrecos.createdAt, filtros.dataInicio));
     }
@@ -5580,7 +5580,7 @@ export async function getImportacoesTabela(convenioId?: number) {
 
   try {
     const conditions = convenioId ? [eq(importacoesTabela.convenioId, convenioId)] : [];
-    
+
     const result = await dbConn.select()
       .from(importacoesTabela)
       .where(conditions.length > 0 ? and(...conditions) : undefined)
@@ -5606,12 +5606,12 @@ export async function contarItensTabelaPreco(convenioId: number, estabelecimento
       eq(tabelasPreco.convenioId, convenioId),
       eq(tabelasPreco.ativo, "sim")
     ];
-    
+
     // Filtrar por estabelecimento se especificado
     if (estabelecimentoId) {
       conditions.push(eq(tabelasPreco.estabelecimentoId, estabelecimentoId));
     }
-    
+
     const result = await dbConn.select({
       tipo: tabelasPreco.tipo,
       count: sql<number>`count(*)`
@@ -5761,7 +5761,7 @@ export async function getItensGlosadosAceitos(filters: {
     const codigoGlosaStr = row.codigoGlosa || '';
     const codigoGlosaEfetivoAceito = codigoGlosaStr || erroTissStrAceito;
     const codigoGlosaNum = codigoGlosaEfetivoAceito.match(/^(\d+)/)?.[1] || '';
-    
+
     let motivoGlosaAceito: string;
     if (codigoGlosaStr) {
       motivoGlosaAceito = enriquecerCodigoGlosa(codigoGlosaStr);
@@ -5770,7 +5770,7 @@ export async function getItensGlosadosAceitos(filters: {
     } else {
       motivoGlosaAceito = 'Não informado';
     }
-    
+
     itensAceitos.push({
       id: row.id,
       codigo: row.codigoItem || '',
@@ -5810,7 +5810,7 @@ export async function getItensGlosadosAceitos(filters: {
 export async function createRegraNegocio(data: InsertRegraNegocio) {
   const db = await getDb();
   if (!db) return null;
-  
+
   const result = await db.insert(regrasNegocio).values(data);
   return result[0].insertId;
 }
@@ -5823,31 +5823,31 @@ export async function getRegrasNegocio(filters: {
 }) {
   const db = await getDb();
   if (!db) return [];
-  
+
   const conditions = [];
-  
+
   if (filters.convenioId) {
     conditions.push(or(
       eq(regrasNegocio.convenioId, filters.convenioId),
       isNull(regrasNegocio.convenioId)
     ));
   }
-  
+
   if (filters.estabelecimentoId) {
     conditions.push(or(
       eq(regrasNegocio.estabelecimentoId, filters.estabelecimentoId),
       isNull(regrasNegocio.estabelecimentoId)
     ));
   }
-  
+
   if (filters.ativo) {
     conditions.push(eq(regrasNegocio.ativo, filters.ativo));
   }
-  
+
   const query = conditions.length > 0
     ? db.select().from(regrasNegocio).where(and(...conditions)).orderBy(regrasNegocio.prioridade)
     : db.select().from(regrasNegocio).orderBy(regrasNegocio.prioridade);
-  
+
   return await query;
 }
 
@@ -5855,12 +5855,12 @@ export async function getRegrasNegocio(filters: {
 export async function getRegraNegocioById(id: number) {
   const db = await getDb();
   if (!db) return null;
-  
+
   const regra = await db.select().from(regrasNegocio).where(eq(regrasNegocio.id, id)).limit(1);
   if (regra.length === 0) return null;
-  
+
   const itens = await db.select().from(itensRegraNegocio).where(eq(itensRegraNegocio.regraId, id));
-  
+
   return { ...regra[0], itens };
 }
 
@@ -5868,7 +5868,7 @@ export async function getRegraNegocioById(id: number) {
 export async function updateRegraNegocio(id: number, data: Partial<InsertRegraNegocio>) {
   const db = await getDb();
   if (!db) return false;
-  
+
   await db.update(regrasNegocio).set(data).where(eq(regrasNegocio.id, id));
   return true;
 }
@@ -5877,7 +5877,7 @@ export async function updateRegraNegocio(id: number, data: Partial<InsertRegraNe
 export async function deleteRegraNegocio(id: number) {
   const db = await getDb();
   if (!db) return false;
-  
+
   // Excluir itens primeiro
   await db.delete(itensRegraNegocio).where(eq(itensRegraNegocio.regraId, id));
   // Excluir regra
@@ -5889,14 +5889,14 @@ export async function deleteRegraNegocio(id: number) {
 export async function addItemRegraNegocio(data: InsertItemRegraNegocio) {
   const db = await getDb();
   if (!db) return null;
-  
+
   // Garantir que toleranciaValor seja uma string válida ou undefined
   const cleanData = {
     ...data,
     toleranciaValor: data.toleranciaValor ? String(data.toleranciaValor) : undefined,
     valorEsperado: data.valorEsperado ? String(data.valorEsperado) : undefined,
   };
-  
+
   const result = await db.insert(itensRegraNegocio).values(cleanData);
   return result[0].insertId;
 }
@@ -5905,7 +5905,7 @@ export async function addItemRegraNegocio(data: InsertItemRegraNegocio) {
 export async function removeItemRegraNegocio(id: number) {
   const db = await getDb();
   if (!db) return false;
-  
+
   await db.delete(itensRegraNegocio).where(eq(itensRegraNegocio.id, id));
   return true;
 }
@@ -5916,7 +5916,7 @@ export async function removeItemRegraNegocio(id: number) {
 export async function createAlertaDivergencia(data: InsertAlertaDivergencia) {
   const db = await getDb();
   if (!db) return null;
-  
+
   const result = await db.insert(alertasDivergencia).values(data);
   return result[0].insertId;
 }
@@ -5925,7 +5925,7 @@ export async function createAlertaDivergencia(data: InsertAlertaDivergencia) {
 export async function createAlertasDivergenciaBatch(alertas: InsertAlertaDivergencia[]) {
   const db = await getDb();
   if (!db || alertas.length === 0) return 0;
-  
+
   const result = await db.insert(alertasDivergencia).values(alertas);
   return alertas.length;
 }
@@ -5934,7 +5934,7 @@ export async function createAlertasDivergenciaBatch(alertas: InsertAlertaDiverge
 export async function getAlertasByArquivo(arquivoId: number) {
   const db = await getDb();
   if (!db) return [];
-  
+
   return await db.select()
     .from(alertasDivergencia)
     .where(eq(alertasDivergencia.arquivoId, arquivoId))
@@ -5951,20 +5951,20 @@ export async function getAlertasPendentes(filters: {
 }) {
   const db = await getDb();
   if (!db) return { items: [], total: 0 };
-  
+
   const page = filters.page || 1;
   const pageSize = filters.pageSize || 50;
-  
+
   const conditions = [eq(alertasDivergencia.status, "pendente")];
-  
+
   if (filters.tipoAlerta) {
     conditions.push(eq(alertasDivergencia.tipoAlerta, filters.tipoAlerta as any));
   }
-  
+
   if (filters.severidade) {
     conditions.push(eq(alertasDivergencia.severidade, filters.severidade as any));
   }
-  
+
   // Se filtrar por convênio, fazer join com arquivos
   let query;
   if (filters.convenioId) {
@@ -5986,14 +5986,14 @@ export async function getAlertasPendentes(filters: {
       .limit(pageSize)
       .offset((page - 1) * pageSize);
   }
-  
+
   const items = await query;
-  
+
   // Contar total
   const countResult = await db.select({ count: sql<number>`count(*)` })
     .from(alertasDivergencia)
     .where(and(...conditions));
-  
+
   return { items, total: countResult[0]?.count || 0 };
 }
 
@@ -6006,15 +6006,15 @@ export async function updateAlertaStatus(
 ) {
   const db = await getDb();
   if (!db) return false;
-  
+
   const updateData: any = { status };
-  
+
   if (status === "corrigido" || status === "ignorado" || status === "aceito") {
     updateData.resolvidoPor = userId;
     updateData.dataResolucao = new Date();
     updateData.observacaoResolucao = observacao;
   }
-  
+
   await db.update(alertasDivergencia).set(updateData).where(eq(alertasDivergencia.id, id));
   return true;
 }
@@ -6025,13 +6025,13 @@ export async function updateAlertaStatus(
 export async function compararComTabelaPrecos(arquivoId: number) {
   const db = await getDb();
   if (!db) return { alertas: [], resumo: { total: 0, divergencias: 0, valorDiferenca: 0 } };
-  
+
   // Buscar arquivo e convênio
   const arquivo = await db.select().from(arquivos).where(eq(arquivos.id, arquivoId)).limit(1);
   if (arquivo.length === 0) return { alertas: [], resumo: { total: 0, divergencias: 0, valorDiferenca: 0 } };
-  
+
   const convenioId = arquivo[0].convenioId;
-  
+
   // LIMPAR alertas antigos de comparação de preços para este arquivo antes de criar novos
   await db.delete(alertasDivergencia).where(
     and(
@@ -6042,10 +6042,10 @@ export async function compararComTabelaPrecos(arquivoId: number) {
       )
     )
   );
-  
+
   // Buscar procedimentos do arquivo
   const procs = await db.select().from(faturamentoTiss).where(eq(faturamentoTiss.arquivoId, arquivoId));
-  
+
   // Buscar tabela de preços do convênio (sem filtro de vigência para incluir todas as tabelas ativas)
   // O filtro de vigência pode ser aplicado posteriormente se necessário
   const tabela = await db.select()
@@ -6054,7 +6054,7 @@ export async function compararComTabelaPrecos(arquivoId: number) {
       eq(tabelasPreco.convenioId, convenioId),
       eq(tabelasPreco.ativo, "sim")
     ));
-  
+
   // Criar mapa de preços por código
   const precoMap = new Map<string, { valor: number; nome: string; tipo: string }>();
   for (const item of tabela) {
@@ -6064,15 +6064,15 @@ export async function compararComTabelaPrecos(arquivoId: number) {
       tipo: item.tipo
     });
   }
-  
+
   const alertasParaCriar: InsertAlertaDivergencia[] = [];
   let totalDivergencias = 0;
   let valorTotalDiferenca = 0;
-  
+
   for (const proc of procs) {
     const precoTabela = precoMap.get(proc.codigoItem || "");
     const valorCobrado = parseFloat(proc.valorUnitario || proc.valorFaturado || "0");
-    
+
     if (!precoTabela) {
       // Código não encontrado na tabela
       alertasParaCriar.push({
@@ -6094,7 +6094,7 @@ export async function compararComTabelaPrecos(arquivoId: number) {
       // Valor divergente
       const diferenca = valorCobrado - precoTabela.valor;
       valorTotalDiferenca += Math.abs(diferenca);
-      
+
       alertasParaCriar.push({
         arquivoId,
         procedimentoId: proc.id,
@@ -6108,7 +6108,7 @@ export async function compararComTabelaPrecos(arquivoId: number) {
         valorCobrado: valorCobrado.toString(),
         valorEsperado: precoTabela.valor.toString(),
         diferenca: diferenca.toString(),
-        sugestaoCorrecao: diferenca > 0 
+        sugestaoCorrecao: diferenca > 0
           ? `Reduzir o valor para R$ ${precoTabela.valor.toFixed(2)} conforme tabela.`
           : `Valor cobrado abaixo da tabela. Verificar se está correto.`,
         status: "pendente"
@@ -6116,12 +6116,12 @@ export async function compararComTabelaPrecos(arquivoId: number) {
       totalDivergencias++;
     }
   }
-  
+
   // Criar alertas em batch
   if (alertasParaCriar.length > 0) {
     await createAlertasDivergenciaBatch(alertasParaCriar);
   }
-  
+
   return {
     alertas: alertasParaCriar,
     resumo: {
@@ -6136,17 +6136,17 @@ export async function compararComTabelaPrecos(arquivoId: number) {
 export async function verificarRegrasNegocio(arquivoId: number) {
   const db = await getDb();
   if (!db) return { alertas: [], resumo: { total: 0, violacoes: 0 } };
-  
+
   // Buscar arquivo e convênio
   const arquivo = await db.select().from(arquivos).where(eq(arquivos.id, arquivoId)).limit(1);
   if (arquivo.length === 0) return { alertas: [], resumo: { total: 0, violacoes: 0 } };
-  
+
   const convenioId = arquivo[0].convenioId;
   const estabelecimentoId = arquivo[0].estabelecimentoId;
-  
+
   // Buscar procedimentos do arquivo
   const procs = await db.select().from(faturamentoTiss).where(eq(faturamentoTiss.arquivoId, arquivoId));
-  
+
   // Criar mapa de códigos presentes na conta
   const codigosPresentes = new Map<string, { quantidade: number; valor: number; descricao: string }>();
   for (const proc of procs) {
@@ -6163,7 +6163,7 @@ export async function verificarRegrasNegocio(arquivoId: number) {
       });
     }
   }
-  
+
   // Buscar regras aplicáveis
   const regras = await db.select()
     .from(regrasNegocio)
@@ -6179,24 +6179,24 @@ export async function verificarRegrasNegocio(arquivoId: number) {
       )
     ))
     .orderBy(regrasNegocio.prioridade);
-  
+
   const alertasParaCriar: InsertAlertaDivergencia[] = [];
   let totalViolacoes = 0;
-  
+
   for (const regra of regras) {
     // Verificar se o procedimento principal está na conta
     const procPrincipal = codigosPresentes.get(regra.codigoProcedimentoPrincipal);
-    
+
     if (!procPrincipal) continue; // Regra não se aplica a esta conta
-    
+
     // Buscar itens da regra
     const itensRegra = await db.select()
       .from(itensRegraNegocio)
       .where(eq(itensRegraNegocio.regraId, regra.id));
-    
+
     for (const itemRegra of itensRegra) {
       const itemPresente = codigosPresentes.get(itemRegra.codigoItem);
-      
+
       if (regra.tipoVerificacao === "deve_conter" && itemRegra.obrigatorio === "sim") {
         if (!itemPresente) {
           // Item obrigatório não encontrado
@@ -6266,12 +6266,12 @@ export async function verificarRegrasNegocio(arquivoId: number) {
       }
     }
   }
-  
+
   // Criar alertas em batch
   if (alertasParaCriar.length > 0) {
     await createAlertasDivergenciaBatch(alertasParaCriar);
   }
-  
+
   return {
     alertas: alertasParaCriar,
     resumo: {
@@ -6287,7 +6287,7 @@ export async function verificarRegrasNegocio(arquivoId: number) {
 export async function atualizarPadroesContas(convenioId: number, estabelecimentoId?: number) {
   const db = await getDb();
   if (!db) return;
-  
+
   // Buscar arquivos do convênio
   const arquivosConvenio = await db.select()
     .from(arquivos)
@@ -6297,15 +6297,15 @@ export async function atualizarPadroesContas(convenioId: number, estabelecimento
       eq(arquivos.status, "processado")
     ))
     .limit(100); // Últimos 100 arquivos
-  
+
   if (arquivosConvenio.length === 0) return;
-  
+
   // Buscar todos os procedimentos desses arquivos
   const arquivoIds = arquivosConvenio.map(a => a.id);
   const todosProcs = await db.select()
     .from(faturamentoTiss)
     .where(inArray(faturamentoTiss.arquivoId, arquivoIds));
-  
+
   // Agrupar por guia para identificar contas
   const contasPorGuia = new Map<string, typeof todosProcs>();
   for (const proc of todosProcs) {
@@ -6314,7 +6314,7 @@ export async function atualizarPadroesContas(convenioId: number, estabelecimento
     existing.push(proc);
     contasPorGuia.set(guia, existing);
   }
-  
+
   // Analisar padrões
   const padroes = new Map<string, {
     codigoPrincipal: string;
@@ -6323,13 +6323,13 @@ export async function atualizarPadroesContas(convenioId: number, estabelecimento
     totalOcorrencias: number;
     valorTotalContas: number;
   }>();
-  
+
   for (const [guia, procsGuia] of Array.from(contasPorGuia)) {
     // Identificar procedimento principal (maior valor ou primeiro)
-    const procPrincipal = procsGuia.reduce((a: any, b: any) => 
+    const procPrincipal = procsGuia.reduce((a: any, b: any) =>
       parseFloat(a.valorTotal || "0") > parseFloat(b.valorTotal || "0") ? a : b
     );
-    
+
     const key = procPrincipal.codigoItem || "";
     const padrao = padroes.get(key) || {
       codigoPrincipal: procPrincipal.codigoItem || "",
@@ -6338,14 +6338,14 @@ export async function atualizarPadroesContas(convenioId: number, estabelecimento
       totalOcorrencias: 0,
       valorTotalContas: 0
     };
-    
+
     padrao.totalOcorrencias++;
     padrao.valorTotalContas += procsGuia.reduce((sum: number, p: any) => sum + parseFloat(p.valorTotal || "0"), 0);
-    
+
     // Registrar itens associados
     for (const proc of procsGuia) {
       if (proc.codigoItem === procPrincipal.codigoItem) continue;
-      
+
       const item = padrao.itensAssociados.get(proc.codigoItem || "") || {
         codigo: proc.codigoItem || "",
         descricao: proc.descricaoItem || "",
@@ -6356,14 +6356,14 @@ export async function atualizarPadroesContas(convenioId: number, estabelecimento
       item.valorTotal += parseFloat(proc.valorFaturado || "0");
       padrao.itensAssociados.set(proc.codigoItem || "", item);
     }
-    
+
     padroes.set(key || "", padrao);
   }
-  
+
   // Salvar padrões no banco
   for (const [codigo, padrao] of Array.from(padroes)) {
     if (padrao.totalOcorrencias < 3) continue; // Ignorar padrões com poucas ocorrências
-    
+
     type ItemAssociado = { codigo: string; descricao: string; ocorrencias: number; valorTotal: number };
     const itensArray = (Array.from(padrao.itensAssociados.values()) as ItemAssociado[])
       .filter(item => item.ocorrencias >= 2) // Itens que aparecem em pelo menos 2 contas
@@ -6374,7 +6374,7 @@ export async function atualizarPadroesContas(convenioId: number, estabelecimento
         valorMedio: item.valorTotal / item.ocorrencias
       }))
       .sort((a, b) => b.frequencia - a.frequencia);
-    
+
     // Verificar se já existe padrão
     const existente = await db.select()
       .from(padroesContas)
@@ -6383,7 +6383,7 @@ export async function atualizarPadroesContas(convenioId: number, estabelecimento
         eq(padroesContas.codigoProcedimentoPrincipal, codigo)
       ))
       .limit(1);
-    
+
     if (existente.length > 0) {
       // Atualizar
       await db.update(padroesContas)
@@ -6413,19 +6413,19 @@ export async function atualizarPadroesContas(convenioId: number, estabelecimento
 export async function sugerirItensFaltantes(arquivoId: number) {
   const db = await getDb();
   if (!db) return [];
-  
+
   // Buscar arquivo e convênio
   const arquivo = await db.select().from(arquivos).where(eq(arquivos.id, arquivoId)).limit(1);
   if (arquivo.length === 0) return [];
-  
+
   const convenioId = arquivo[0].convenioId;
-  
+
   // Buscar procedimentos do arquivo
   const procs = await db.select().from(faturamentoTiss).where(eq(faturamentoTiss.arquivoId, arquivoId));
-  
+
   // Criar set de códigos presentes
   const codigosPresentes = new Set(procs.map(p => p.codigoItem));
-  
+
   // Buscar padrões para os procedimentos principais
   const sugestoes: Array<{
     codigoPrincipal: string;
@@ -6435,7 +6435,7 @@ export async function sugerirItensFaltantes(arquivoId: number) {
     valorMedio: number;
     motivo: string;
   }> = [];
-  
+
   for (const proc of procs) {
     const padrao = await db.select()
       .from(padroesContas)
@@ -6444,16 +6444,16 @@ export async function sugerirItensFaltantes(arquivoId: number) {
         eq(padroesContas.codigoProcedimentoPrincipal, proc.codigoItem || "")
       ))
       .limit(1);
-    
+
     if (padrao.length === 0) continue;
-    
+
     const itensAssociados = padrao[0].itensAssociados as Array<{
       codigo: string;
       descricao: string;
       frequencia: number;
       valorMedio: number;
     }> || [];
-    
+
     for (const item of itensAssociados) {
       if (item.frequencia >= 70 && !codigosPresentes.has(item.codigo)) {
         sugestoes.push({
@@ -6467,7 +6467,7 @@ export async function sugerirItensFaltantes(arquivoId: number) {
       }
     }
   }
-  
+
   return sugestoes;
 }
 
@@ -6475,11 +6475,11 @@ export async function sugerirItensFaltantes(arquivoId: number) {
 export async function getResumoAlertasArquivo(arquivoId: number) {
   const db = await getDb();
   if (!db) return null;
-  
+
   const alertas = await db.select()
     .from(alertasDivergencia)
     .where(eq(alertasDivergencia.arquivoId, arquivoId));
-  
+
   const resumo = {
     total: alertas.length,
     pendentes: 0,
@@ -6489,20 +6489,20 @@ export async function getResumoAlertasArquivo(arquivoId: number) {
     porSeveridade: {} as Record<string, number>,
     valorTotalDivergencia: 0
   };
-  
+
   for (const alerta of alertas) {
     if (alerta.status === "pendente") resumo.pendentes++;
     else if (alerta.status === "corrigido") resumo.corrigidos++;
     else if (alerta.status === "ignorado") resumo.ignorados++;
-    
+
     resumo.porTipo[alerta.tipoAlerta] = (resumo.porTipo[alerta.tipoAlerta] || 0) + 1;
     resumo.porSeveridade[alerta.severidade] = (resumo.porSeveridade[alerta.severidade] || 0) + 1;
-    
+
     if (alerta.diferenca) {
       resumo.valorTotalDivergencia += Math.abs(parseFloat(alerta.diferenca));
     }
   }
-  
+
   return resumo;
 }
 
@@ -6532,7 +6532,7 @@ export async function salvarHistoricoValidacao(dados: {
 }) {
   const db = await getDb();
   if (!db) return null;
-  
+
   const result = await db.insert(historicoValidacoes).values({
     arquivoId: dados.arquivoId,
     convenioId: dados.convenioId,
@@ -6545,7 +6545,7 @@ export async function salvarHistoricoValidacao(dados: {
     detalhes: dados.detalhes,
     status: "concluida"
   });
-  
+
   return result;
 }
 
@@ -6556,9 +6556,9 @@ export async function listarHistoricoValidacoes(filtros?: {
 }) {
   const db = await getDb();
   if (!db) return [];
-  
+
   let query = db.select().from(historicoValidacoes);
-  
+
   const conditions = [];
   if (filtros?.convenioId) {
     conditions.push(eq(historicoValidacoes.convenioId, filtros.convenioId));
@@ -6566,27 +6566,27 @@ export async function listarHistoricoValidacoes(filtros?: {
   if (filtros?.arquivoId) {
     conditions.push(eq(historicoValidacoes.arquivoId, filtros.arquivoId));
   }
-  
+
   if (conditions.length > 0) {
     query = query.where(and(...conditions)) as any;
   }
-  
+
   const result = await query
     .orderBy(desc(historicoValidacoes.createdAt))
     .limit(filtros?.limit || 50);
-  
+
   return result;
 }
 
 export async function getHistoricoValidacao(id: number) {
   const db = await getDb();
   if (!db) return null;
-  
+
   const result = await db.select()
     .from(historicoValidacoes)
     .where(eq(historicoValidacoes.id, id))
     .limit(1);
-  
+
   return result[0] || null;
 }
 
@@ -6606,7 +6606,7 @@ export async function salvarHistoricoValidacaoXml(dados: {
 }) {
   const db = await getDb();
   if (!db) return null;
-  
+
   try {
     // Usar raw SQL via Drizzle
     const result = await db.execute(
@@ -6636,7 +6636,7 @@ export async function salvarHistoricoValidacaoXml(dados: {
         )
       `
     );
-    
+
     return { success: true };
   } catch (error) {
     console.error('[DB] Erro ao salvar histórico de validação XML:', error);
@@ -6654,45 +6654,45 @@ export async function listarHistoricoValidacoesXml(filtros?: {
 }) {
   const db = await getDb();
   if (!db) return [];
-  
+
   try {
     const conditions: any[] = [];
-    
+
     if (filtros?.estabelecimentoId) {
       conditions.push(sql`estabelecimentoId = ${filtros.estabelecimentoId}`);
     }
-    
+
     if (filtros?.usuarioId) {
       conditions.push(sql`usuarioId = ${filtros.usuarioId}`);
     }
-    
+
     if (filtros?.dataInicio) {
       conditions.push(sql`dataProcessamento >= ${filtros.dataInicio}`);
     }
-    
+
     if (filtros?.dataFim) {
       conditions.push(sql`dataProcessamento <= ${filtros.dataFim}`);
     }
-    
+
     let query = sql`SELECT * FROM historicoValidacaoXml`;
-    
+
     if (conditions.length > 0) {
       query = sql`SELECT * FROM historicoValidacaoXml WHERE ${conditions[0]}`;
       for (let i = 1; i < conditions.length; i++) {
         query = sql`${query} AND ${conditions[i]}`;
       }
     }
-    
+
     query = sql`${query} ORDER BY dataProcessamento DESC`;
-    
+
     if (filtros?.limit) {
       query = sql`${query} LIMIT ${filtros.limit}`;
-      
+
       if (filtros?.offset) {
         query = sql`${query} OFFSET ${filtros.offset}`;
       }
     }
-    
+
     const result = await db.execute(query);
     return (result as any)?.[0] || [];
   } catch (error) {
@@ -6704,23 +6704,23 @@ export async function listarHistoricoValidacoesXml(filtros?: {
 export async function obterDetalhesValidacaoXml(id: number) {
   const db = await getDb();
   if (!db) return null;
-  
+
   try {
     const result = await db.execute(
       sql`SELECT * FROM historicoValidacaoXml WHERE id = ${id} LIMIT 1`
     );
-    
+
     const rows = (result as any)?.[0];
     if (rows && rows.length > 0) {
       const row = rows[0];
       return {
         ...row,
-        resultadoCompleto: typeof row.resultadoCompleto === 'string' 
-          ? JSON.parse(row.resultadoCompleto) 
+        resultadoCompleto: typeof row.resultadoCompleto === 'string'
+          ? JSON.parse(row.resultadoCompleto)
           : row.resultadoCompleto
       };
     }
-    
+
     return null;
   } catch (error) {
     console.error('[DB] Erro ao obter detalhes de validação XML:', error);
@@ -6731,7 +6731,7 @@ export async function obterDetalhesValidacaoXml(id: number) {
 export async function obterEstatisticasValidacaoXml(estabelecimentoId: number) {
   const db = await getDb();
   if (!db) return null;
-  
+
   try {
     const result = await db.execute(
       sql`
@@ -6746,12 +6746,12 @@ export async function obterEstatisticasValidacaoXml(estabelecimentoId: number) {
         WHERE estabelecimentoId = ${estabelecimentoId}
       `
     );
-    
+
     const rows = (result as any)?.[0];
     if (rows && rows.length > 0) {
       return rows[0];
     }
-    
+
     return null;
   } catch (error) {
     console.error('[DB] Erro ao obter estatísticas de validação XML:', error);
@@ -7526,7 +7526,7 @@ export async function getDadosConsolidados(userId: number) {
 
     if (arquivosEst.length > 0) {
       const arquivoIds = arquivosEst.map(a => a.id);
-      
+
       const procs = await db
         .select({
           count: sql<number>`count(*)`,
@@ -7571,7 +7571,7 @@ export async function getDadosConsolidados(userId: number) {
 
   // Calcular percentual de glosa total
   if (dadosConsolidados.totais.valorTotalFaturado > 0) {
-    dadosConsolidados.totais.percentualGlosa = 
+    dadosConsolidados.totais.percentualGlosa =
       (dadosConsolidados.totais.valorTotalGlosado / dadosConsolidados.totais.valorTotalFaturado) * 100;
   }
 
@@ -7598,7 +7598,7 @@ export async function getComparativoGlosasEstabelecimentos(userId: number, perio
 
   for (const est of todosEstabelecimentos) {
     const conditions: any[] = [eq(arquivos.estabelecimentoId, est.id)];
-    
+
     if (periodo) {
       conditions.push(gte(arquivos.dataReferencia, periodo.inicio));
       conditions.push(lte(arquivos.dataReferencia, periodo.fim));
@@ -7729,11 +7729,11 @@ export async function getMetricasProdutividade(filters: {
 
   // Buscar decisões de glosa
   const conditions: any[] = [];
-  
+
   if (filters.dataInicio) {
     conditions.push(gte(decisoesGlosa.createdAt, filters.dataInicio));
   }
-  
+
   if (filters.dataFim) {
     conditions.push(lte(decisoesGlosa.createdAt, filters.dataFim));
   }
@@ -7803,9 +7803,9 @@ export async function getMetricasProdutividade(filters: {
     // Por usuário
     if (decisao.userId) {
       if (!porUsuarioMap[decisao.userId]) {
-        porUsuarioMap[decisao.userId] = { 
-          totalClassificados: 0, aceitas: 0, recursadas: 0, 
-          valorAceito: 0, valorRecursado: 0, timestamps: [] 
+        porUsuarioMap[decisao.userId] = {
+          totalClassificados: 0, aceitas: 0, recursadas: 0,
+          valorAceito: 0, valorRecursado: 0, timestamps: []
         };
       }
       porUsuarioMap[decisao.userId].totalClassificados++;
@@ -7881,8 +7881,8 @@ export async function getMetricasProdutividade(filters: {
   }
 
   const totalClassificados = totalAceitas + totalRecursadas;
-  const taxaClassificacao = (totalClassificados + totalPendentes) > 0 
-    ? (totalClassificados / (totalClassificados + totalPendentes)) * 100 
+  const taxaClassificacao = (totalClassificados + totalPendentes) > 0
+    ? (totalClassificados / (totalClassificados + totalPendentes)) * 100
     : 0;
 
   return {
@@ -7915,7 +7915,7 @@ export async function getMotivosGlosa(params: {
   search?: string;
 }) {
   const conditions = [];
-  
+
   // Filtrar por estabelecimento (null = disponível para todos)
   if (params.estabelecimentoId) {
     conditions.push(
@@ -7925,15 +7925,15 @@ export async function getMotivosGlosa(params: {
       )
     );
   }
-  
+
   if (params.tipoOrigem) {
     conditions.push(eq(motivosGlosa.tipoOrigem, params.tipoOrigem));
   }
-  
+
   if (params.ativo) {
     conditions.push(eq(motivosGlosa.ativo, params.ativo));
   }
-  
+
   if (params.search) {
     const searchTerm = `%${params.search}%`;
     conditions.push(
@@ -7945,15 +7945,15 @@ export async function getMotivosGlosa(params: {
       )
     );
   }
-  
+
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
-  const result = whereClause 
+  const result = whereClause
     ? await db.select().from(motivosGlosa).where(whereClause).orderBy(motivosGlosa.grupo, motivosGlosa.codigo)
     : await db.select().from(motivosGlosa).orderBy(motivosGlosa.grupo, motivosGlosa.codigo);
-  
+
   return result;
 }
 
@@ -7963,7 +7963,7 @@ export async function getMotivosGlosa(params: {
 export async function getMotivoGlosaPorCodigo(codigo: string, estabelecimentoId?: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   if (estabelecimentoId) {
     const result = await db
       .select()
@@ -8020,7 +8020,7 @@ export async function criarMotivoGlosa(data: {
     estabelecimentoId: data.estabelecimentoId,
     criadoPor: data.criadoPor,
   });
-  
+
   return result;
 }
 
@@ -8040,7 +8040,7 @@ export async function atualizarMotivoGlosa(id: number, data: {
   ativo?: "sim" | "nao";
 }) {
   const updateData: any = {};
-  
+
   if (data.codigo !== undefined) updateData.codigo = data.codigo;
   if (data.grupo !== undefined) updateData.grupo = data.grupo;
   if (data.descricao !== undefined) updateData.descricao = data.descricao;
@@ -8051,7 +8051,7 @@ export async function atualizarMotivoGlosa(id: number, data: {
   if (data.dificuldadeReversao !== undefined) updateData.dificuldadeReversao = data.dificuldadeReversao;
   if (data.probabilidadeSucesso !== undefined) updateData.probabilidadeSucesso = data.probabilidadeSucesso;
   if (data.ativo !== undefined) updateData.ativo = data.ativo;
-  
+
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   await db
@@ -8082,11 +8082,11 @@ export async function getMotivoGlosaCombinado(codigo: string, estabelecimentoId?
       fonte: "banco" as const,
     };
   }
-  
+
   // Se não encontrou, busca no dicionário TISS estático
   const { GLOSAS_TISS } = await import("../shared/glossaryGlosas");
   const motivoTiss = GLOSAS_TISS[codigo];
-  
+
   if (motivoTiss) {
     return {
       id: null,
@@ -8108,7 +8108,7 @@ export async function getMotivoGlosaCombinado(codigo: string, estabelecimentoId?
       fonte: "tiss" as const,
     };
   }
-  
+
   return null;
 }
 
@@ -8117,7 +8117,7 @@ export async function getMotivoGlosaCombinado(codigo: string, estabelecimentoId?
  */
 export async function getGruposMotivosGlosa(estabelecimentoId?: number) {
   const conditions = [];
-  
+
   if (estabelecimentoId) {
     conditions.push(
       or(
@@ -8126,9 +8126,9 @@ export async function getGruposMotivosGlosa(estabelecimentoId?: number) {
       )
     );
   }
-  
+
   conditions.push(eq(motivosGlosa.ativo, "sim"));
-  
+
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   const result = await db
@@ -8136,15 +8136,15 @@ export async function getGruposMotivosGlosa(estabelecimentoId?: number) {
     .from(motivosGlosa)
     .where(and(...conditions))
     .orderBy(motivosGlosa.grupo);
-  
+
   // Combinar com grupos do dicionário TISS
   const { GLOSAS_TISS } = await import("../shared/glossaryGlosas");
   const gruposTiss: string[] = Object.values(GLOSAS_TISS).map(g => g.grupo);
   const gruposBanco: string[] = result.map((r: { grupo: string }) => r.grupo);
-  
+
   const todosGruposSet = new Set<string>([...gruposTiss, ...gruposBanco]);
   const todosGrupos = Array.from(todosGruposSet).sort();
-  
+
   return todosGrupos;
 }
 
@@ -8252,13 +8252,13 @@ export async function getMetricasEnvioXML(filters: {
 
   for (const arq of arquivosEnviados) {
     const dataArq = arq.createdAt ? new Date(arq.createdAt).toISOString().split('T')[0] : 'N/A';
-    
+
     // Buscar procedimentos do arquivo
     const procs = await db
       .select()
       .from(faturamentoTiss)
       .where(eq(faturamentoTiss.arquivoId, arq.id));
-    
+
     const qtdProcedimentos = procs.length;
     const valorArquivo = procs.reduce((sum, p) => sum + parseFloat(String(p.valorFaturado || 0)), 0);
 
@@ -8582,9 +8582,9 @@ import { gruposServico, logAuditoriaPermissoes, InsertGrupoServico, InsertLogAud
 export async function listarGruposServico(estabelecimentoId?: number) {
   const db = await getDb();
   if (!db) return [];
-  
+
   const conditions: SQL[] = [eq(gruposServico.ativo, "sim")];
-  
+
   // Filtrar por estabelecimento ou grupos globais
   if (estabelecimentoId) {
     conditions.push(
@@ -8594,13 +8594,13 @@ export async function listarGruposServico(estabelecimentoId?: number) {
       )!
     );
   }
-  
+
   const grupos = await db
     .select()
     .from(gruposServico)
     .where(and(...conditions))
     .orderBy(gruposServico.nome);
-  
+
   return grupos;
 }
 
@@ -8610,7 +8610,7 @@ export async function listarGruposServico(estabelecimentoId?: number) {
 export async function criarGrupoServico(dados: InsertGrupoServico) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   const result = await db.insert(gruposServico).values(dados);
   return result[0].insertId;
 }
@@ -8621,7 +8621,7 @@ export async function criarGrupoServico(dados: InsertGrupoServico) {
 export async function atualizarGrupoServico(id: number, dados: Partial<InsertGrupoServico>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   await db.update(gruposServico)
     .set(dados)
     .where(eq(gruposServico.id, id));
@@ -8633,13 +8633,13 @@ export async function atualizarGrupoServico(id: number, dados: Partial<InsertGru
 export async function excluirGrupoServico(id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   // Verificar se é grupo do sistema
   const grupo = await db.select().from(gruposServico).where(eq(gruposServico.id, id)).limit(1);
   if (grupo[0]?.sistemaGrupo === "sim") {
     throw new Error("Não é possível excluir grupos do sistema");
   }
-  
+
   await db.update(gruposServico)
     .set({ ativo: "nao" })
     .where(eq(gruposServico.id, id));
@@ -8651,13 +8651,13 @@ export async function excluirGrupoServico(id: number) {
 export async function buscarGrupoServicoPorId(id: number) {
   const db = await getDb();
   if (!db) return null;
-  
+
   const grupos = await db
     .select()
     .from(gruposServico)
     .where(eq(gruposServico.id, id))
     .limit(1);
-  
+
   return grupos[0] || null;
 }
 
@@ -8671,7 +8671,7 @@ export async function buscarGrupoServicoPorId(id: number) {
 export async function registrarLogAuditoria(dados: InsertLogAuditoriaPermissoes) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   await db.insert(logAuditoriaPermissoes).values({
     ...dados,
     valoresNovos: markRhPermissionAuditOnly(dados.tipoAcao, dados.valoresNovos),
@@ -8693,9 +8693,9 @@ export async function listarLogsAuditoria(filtros: {
 }) {
   const db = await getDb();
   if (!db) return { logs: [], total: 0 };
-  
+
   const conditions: SQL[] = [];
-  
+
   if (filtros.estabelecimentoId) {
     conditions.push(eq(logAuditoriaPermissoes.estabelecimentoId, filtros.estabelecimentoId));
   }
@@ -8714,32 +8714,32 @@ export async function listarLogsAuditoria(filtros: {
   if (filtros.dataFim) {
     conditions.push(lte(logAuditoriaPermissoes.createdAt, filtros.dataFim));
   }
-  
+
   const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
-  
+
   // Contar total
   const countResult = await db
     .select({ count: sql<number>`count(*)` })
     .from(logAuditoriaPermissoes)
     .where(whereClause);
   const total = countResult[0]?.count || 0;
-  
+
   // Buscar logs
   let query = db
     .select()
     .from(logAuditoriaPermissoes)
     .where(whereClause)
     .orderBy(desc(logAuditoriaPermissoes.createdAt));
-  
+
   if (filtros.limite) {
     query = query.limit(filtros.limite) as any;
   }
   if (filtros.offset) {
     query = query.offset(filtros.offset) as any;
   }
-  
+
   const logs = await query;
-  
+
   return { logs, total };
 }
 
@@ -8753,7 +8753,7 @@ export async function criarUsuario(dados: {
 }) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   const emailCanonical = dados.email.trim().toLowerCase();
   // Verificar identidade canônica para impedir duplicidades por caixa ou espaços.
   const existente = await db
@@ -8761,11 +8761,11 @@ export async function criarUsuario(dados: {
     .from(users)
     .where(sql`LOWER(TRIM(${users.email})) = ${emailCanonical}`)
     .limit(1);
-  
+
   if (existente.length > 0) {
     throw new Error("Email já cadastrado no sistema");
   }
-  
+
   const result = await db.insert(users).values({
     name: dados.name,
     email: dados.email.trim(),
@@ -8773,7 +8773,7 @@ export async function criarUsuario(dados: {
     role: dados.role || "user",
     openId: `manual_${Date.now()}`, // Placeholder até login OAuth
   });
-  
+
   return result[0].insertId;
 }
 
@@ -8787,10 +8787,10 @@ import bcrypt from "bcryptjs";
 export async function setUserPassword(userId: number, newPassword: string): Promise<boolean> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   // Hash da senha com bcrypt (12 rounds)
   const passwordHash = await bcrypt.hash(newPassword, 12);
-  
+
   await db
     .update(users)
     .set({
@@ -8798,7 +8798,7 @@ export async function setUserPassword(userId: number, newPassword: string): Prom
       sessionVersion: sql`${users.sessionVersion} + 1`,
     })
     .where(eq(users.id, userId));
-  
+
   return true;
 }
 
@@ -8808,17 +8808,17 @@ export async function setUserPassword(userId: number, newPassword: string): Prom
 export async function verifyUserPassword(userId: number, password: string): Promise<boolean> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   const [user] = await db
     .select({ passwordHash: users.passwordHash })
     .from(users)
     .where(eq(users.id, userId))
     .limit(1);
-  
+
   if (!user || !user.passwordHash) {
     return false;
   }
-  
+
   return bcrypt.compare(password, user.passwordHash);
 }
 
@@ -8828,13 +8828,13 @@ export async function verifyUserPassword(userId: number, password: string): Prom
 export async function hasUserPassword(userId: number): Promise<boolean> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   const [user] = await db
     .select({ passwordHash: users.passwordHash })
     .from(users)
     .where(eq(users.id, userId))
     .limit(1);
-  
+
   return !!user?.passwordHash;
 }
 
@@ -8842,16 +8842,16 @@ export async function hasUserPassword(userId: number): Promise<boolean> {
  * Altera a senha do usuário (requer senha atual)
  */
 export async function changeUserPassword(
-  userId: number, 
-  currentPassword: string, 
+  userId: number,
+  currentPassword: string,
   newPassword: string
 ): Promise<{ success: boolean; message: string }> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  
+
   // Verificar se o usuário tem senha definida
   const hasPassword = await hasUserPassword(userId);
-  
+
   if (hasPassword) {
     // Se tem senha, verificar a senha atual
     const isValid = await verifyUserPassword(userId, currentPassword);
@@ -8859,15 +8859,15 @@ export async function changeUserPassword(
       return { success: false, message: "Senha atual incorreta" };
     }
   }
-  
+
   // Validar nova senha
   if (newPassword.length < 6) {
     return { success: false, message: "A nova senha deve ter pelo menos 6 caracteres" };
   }
-  
+
   // Definir nova senha
   await setUserPassword(userId, newPassword);
-  
+
   return { success: true, message: "Senha alterada com sucesso" };
 }
 
@@ -9075,11 +9075,11 @@ export async function listarLotesRecurso(params: {
         .from(recursosGlosa)
         .where(and(eq(recursosGlosa.loteId, lote.id), eq(recursosGlosa.estabelecimentoId, lote.estabelecimentoId!), eq(recursosGlosa.convenioId, lote.convenioId)));
       const guiasUnicas = [...new Set(guias.map(g => g.guiaNumero).filter(Boolean))];
-      
+
       if (guiasUnicas.length === 0) {
         return { ...lote, totalProtocolos: 0, protocolos: [] as string[] };
       }
-      
+
       // Buscar protocolos distintos do demonstrativo para essas guias
       const protocolosResult = await db
         .selectDistinct({ protocolo: demonstrativo.protocolo })
@@ -9093,7 +9093,7 @@ export async function listarLotesRecurso(params: {
             sql`${demonstrativo.protocolo} IS NOT NULL AND ${demonstrativo.protocolo} != ''`
           )
         );
-      
+
       const protocolos = protocolosResult.map(p => p.protocolo).filter(Boolean) as string[];
       return { ...lote, totalProtocolos: protocolos.length || 1, protocolos };
     })
@@ -9835,7 +9835,7 @@ export async function salvarPadraoCobranca(dados: InsertPadraoCobranca): Promise
     if (dados.convenioId) {
       conditions.push(eq(padroesCobranca.convenioId, dados.convenioId));
     }
-    
+
     const existente = await db
       .select()
       .from(padroesCobranca)
@@ -10269,15 +10269,15 @@ export async function getMetricasAcuraciaIA(params: {
 
   // Calcular evolução mensal
   const porMes = new Map<string, { aceitos: number; rejeitados: number; total: number }>();
-  
+
   for (const insight of allInsights) {
     const data = insight.createdAt ? new Date(insight.createdAt) : new Date();
     const mes = `${data.getFullYear()}-${String(data.getMonth() + 1).padStart(2, "0")}`;
-    
+
     if (!porMes.has(mes)) {
       porMes.set(mes, { aceitos: 0, rejeitados: 0, total: 0 });
     }
-    
+
     const dados = porMes.get(mes)!;
     dados.total++;
     if (insight.status === "aceito") dados.aceitos++;
@@ -10298,14 +10298,14 @@ export async function getMetricasAcuraciaIA(params: {
 
   // Calcular por tipo de insight
   const porTipo = new Map<string, { total: number; aceitos: number; rejeitados: number }>();
-  
+
   for (const insight of allInsights) {
     const tipo = insight.tipoInsight || "outro";
-    
+
     if (!porTipo.has(tipo)) {
       porTipo.set(tipo, { total: 0, aceitos: 0, rejeitados: 0 });
     }
-    
+
     const dados = porTipo.get(tipo)!;
     dados.total++;
     if (insight.status === "aceito") dados.aceitos++;
@@ -10498,7 +10498,7 @@ export async function getRecursosAgrupadosPorConvenio(params: {
 
   // FONTE 1: Buscar itens do demonstrativo com recurso_status = 'recurso_criado' e sem lote
   const [demoRows] = await db.execute(sql.raw(`
-    SELECT 
+    SELECT
       d.id,
       d.convenio_id as convenioId,
       d.numero_guia as guiaNumero,
@@ -10525,7 +10525,7 @@ export async function getRecursosAgrupadosPorConvenio(params: {
 
   // FONTE 2: Buscar itens da conciliação com statusRecursoItem = 'iniciado' e sem lote
   const [concRows] = await db.execute(sql.raw(`
-    SELECT 
+    SELECT
       ca.id,
       ca.convenioId,
       ca.numeroGuia as guiaNumero,
@@ -10824,7 +10824,7 @@ export async function getRecursosDoConvenio(params: {
   }
 
   const [demoRows] = await db.execute(sql.raw(`
-    SELECT 
+    SELECT
       d.id,
       d.convenio_id as convenioId,
       d.numero_guia as guiaNumero,
@@ -10856,7 +10856,7 @@ export async function getRecursosDoConvenio(params: {
   }
 
   const [concRows] = await db.execute(sql.raw(`
-    SELECT 
+    SELECT
       ca.id,
       ca.convenioId,
       ca.numeroGuia as guiaNumero,
@@ -11235,30 +11235,30 @@ const MAPEAMENTO_GLOSA_TEXTO_PARA_CODIGO: Record<string, string> = {
  */
 function mapearCodigoGlosa(textoGlosa: string): string {
   if (!textoGlosa) return "1813"; // default: sem justificativa
-  
+
   // Se já é numérico, retornar direto
   const matchNumerico = textoGlosa.match(/^(\d{4})/);
   if (matchNumerico) return matchNumerico[1];
-  
+
   // Normalizar texto para busca
   const textoNormalizado = textoGlosa.trim().toUpperCase();
-  
+
   // Busca exata
   if (MAPEAMENTO_GLOSA_TEXTO_PARA_CODIGO[textoNormalizado]) {
     return MAPEAMENTO_GLOSA_TEXTO_PARA_CODIGO[textoNormalizado];
   }
-  
+
   // Busca parcial (contém)
   for (const [texto, codigo] of Object.entries(MAPEAMENTO_GLOSA_TEXTO_PARA_CODIGO)) {
     if (textoNormalizado.includes(texto) || texto.includes(textoNormalizado)) {
       return codigo;
     }
   }
-  
+
   // Fallback: tentar extrair código numérico de qualquer posição
   const matchQualquer = textoGlosa.match(/(\d{4})/);
   if (matchQualquer) return matchQualquer[1];
-  
+
   // Default: "Cobrança de procedimento sem justificativa"
   return "1813";
 }
@@ -11323,7 +11323,7 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
       AND convenio_id = ${lote.convenioId}
     ORDER BY numero_guia, codigo_item
   `));
-  
+
   exigirLoteDemonstrativoSemAceites194(demoRows);
 
   // Também buscar da conciliados_automatico (xmlRecursoLoteId = loteId)
@@ -11346,7 +11346,7 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
   let recursosDoLote: any[] = [];
   const demoArray = (demoRows as any[]) || [];
   const concArray = (concRows as any[]) || [];
-  
+
   if (demoArray.length > 0 || concArray.length > 0) {
     // Unificar ambas as fontes no mesmo formato
     recursosDoLote = [...demoArray, ...concArray];
@@ -11432,14 +11432,14 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
   const nomeOperadora = convenio?.nome?.trim() || "OPERADORA";
   const dataAtual = new Date().toISOString().split('T')[0];
   const horaAtual = new Date().toTimeString().split(' ')[0];
-  
+
   // TISS 3.02: sequencialTransacao deve ser numérico e max 10 dígitos (IPASGO aceita max 6)
   // Gerar sequencial numérico a partir do ID do lote (max 10 dígitos)
   const sequencialTransacao = String(lote.id).padStart(6, '0').slice(-10);
-  
+
   // TISS 3.02: numeroLote deve ser numérico e max 12 chars
   const numeroLoteNumerico = apenasNumeros(lote.numeroLote || String(lote.id)).slice(0, 12);
-  
+
   // TISS 3.02: numeroGuiaRecGlosaPrestador deve ser numérico, max 20 chars
   const numeroGuiaRecGlosa = apenasNumeros(lote.numeroLote || String(lote.id)).slice(0, 20);
 
@@ -11542,11 +11542,11 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
   // Se o lote tem protocoloEnvio numérico E todas as guias pertencem ao mesmo protocolo, gera um único XML
   // Caso contrário, separa por protocolo do demonstrativo
   const guiasPorProtocolo: Record<string, string[]> = {};
-  
+
   // Verificar se o lote tem um protocolo numérico manual
   const protocoloEnvioLote = lote.protocoloEnvio || "";
   const protocoloManualNumerico = /^\d+$/.test(protocoloEnvioLote) ? protocoloEnvioLote : "";
-  
+
   if (protocoloManualNumerico) {
     // Protocolo numérico informado manualmente: todas as guias vão para um único XML
     guiasPorProtocolo[protocoloManualNumerico] = guiasDoLote.filter(g => !!g);
@@ -11572,7 +11572,7 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
   // Gerar um XML por protocolo
   const xmlsPorProtocolo: XmlPorProtocolo[] = [];
   const protocolos = Object.entries(guiasPorProtocolo);
-  
+
   for (let protIdx = 0; protIdx < protocolos.length; protIdx++) {
     const [protocoloAtual, guiasDoProtocolo] = protocolos[protIdx];
     let valorTotalRecursado = 0;
@@ -11699,15 +11699,15 @@ export async function gerarXmlsRecursoGlosaPorProtocolo(loteId: number): Promise
 
   // Montar tags opcionais com o protocolo DESTE grupo
   const protocoloEnvio = protocoloAtual !== "SEM_PROTOCOLO" ? protocoloAtual : (lote.protocoloEnvio || "");
-  const guiaRecGlosaOperadoraTag = protocoloEnvio 
+  const guiaRecGlosaOperadoraTag = protocoloEnvio
     ? `
-                <ans:numeroGuiaRecGlosaOperadora>${escapeXml(protocoloEnvio)}</ans:numeroGuiaRecGlosaOperadora>` 
+                <ans:numeroGuiaRecGlosaOperadora>${escapeXml(protocoloEnvio)}</ans:numeroGuiaRecGlosaOperadora>`
     : "";
   // TISS 3.02: numeroProtocolo é st_numerico12 (apenas dígitos)
   const protocoloNumerico = protocoloEnvio ? apenasNumeros(protocoloEnvio).slice(0, 12) : "";
-  const protocoloTag = protocoloNumerico 
+  const protocoloTag = protocoloNumerico
     ? `
-                <ans:numeroProtocolo>${protocoloNumerico}</ans:numeroProtocolo>` 
+                <ans:numeroProtocolo>${protocoloNumerico}</ans:numeroProtocolo>`
     : "";
 
   // Montar o corpo do XML (sem epílogo ainda, para calcular o hash)
@@ -11831,7 +11831,7 @@ export async function getDetalhesConta(params: DetalhesContaParams) {
     eq(arquivos.direcao, "enviado"),
     eq(arquivos.status, "processado"),
   ];
-  
+
   if (userId) {
     conditionsEnviados.push(eq(arquivos.userId, userId));
   }
@@ -11877,7 +11877,7 @@ export async function getDetalhesConta(params: DetalhesContaParams) {
     eq(arquivos.direcao, "retornado"),
     eq(arquivos.status, "processado"),
   ];
-  
+
   if (userId) {
     conditionsRetornados.push(eq(arquivos.userId, userId));
   }
@@ -11928,18 +11928,18 @@ export async function getDetalhesConta(params: DetalhesContaParams) {
   for (const procEnv of procsEnviados) {
     const valorFaturado = parseFloat(String(procEnv.valorFaturado || 0));
     valorTotalFaturado += valorFaturado;
-    
+
     if (!pacienteNome && procEnv.carteiraBeneficiario) {
       pacienteNome = procEnv.carteiraBeneficiario;
     }
     if (!dataExecucao && procEnv.dataExecucao) {
-      dataExecucao = procEnv.dataExecucao instanceof Date 
+      dataExecucao = procEnv.dataExecucao instanceof Date
         ? procEnv.dataExecucao.toLocaleDateString("pt-BR")
         : String(procEnv.dataExecucao);
     }
 
     const procRet = retornadosMap.get(procEnv.codigoItem || "");
-    
+
     let valorPago = 0;
     let valorGlosado = 0;
     let motivoGlosa = "";
@@ -11964,7 +11964,7 @@ export async function getDetalhesConta(params: DetalhesContaParams) {
     itens.push({
       guiaNumero: procEnv.numeroGuiaPrestador || guiaNumero,
       numeroLote: procEnv.numeroLote || "",
-      dataExecucao: procEnv.dataExecucao instanceof Date 
+      dataExecucao: procEnv.dataExecucao instanceof Date
         ? procEnv.dataExecucao.toLocaleDateString("pt-BR")
         : String(procEnv.dataExecucao || ""),
       codigo: procEnv.codigoItem,
@@ -11988,7 +11988,7 @@ export async function getDetalhesConta(params: DetalhesContaParams) {
 
   return {
     guiaNumero,
-    numeroLote: procsEnviados[0]?.numeroLote || "",  
+    numeroLote: procsEnviados[0]?.numeroLote || "",
     pacienteNome,
     dataExecucao,
     valorTotalFaturado,
@@ -12013,7 +12013,7 @@ export async function getEstatisticasPorCodigo(estabelecimentoId: number, conven
     sql`${arquivos.estabelecimentoId} = ${estabelecimentoId}`,
     sql`${arquivos.direcao} = 'retornado'`,
   ];
-  
+
   if (convenioId) {
     whereConditions.push(sql`${arquivos.convenioId} = ${convenioId}`);
   }
@@ -12044,7 +12044,7 @@ export async function getEstatisticasPorCodigo(estabelecimentoId: number, conven
 export async function getContasOutliers(estabelecimentoId: number, convenioId?: number, limiteDesvio: number = 2) {
   // Primeiro, obtém as estatísticas por código
   const estatisticas = await getEstatisticasPorCodigo(estabelecimentoId, convenioId);
-  
+
   // Cria um mapa para lookup rápido
   const statsMap = new Map<string, typeof estatisticas[0]>();
   for (const stat of estatisticas) {
@@ -12061,7 +12061,7 @@ export async function getContasOutliers(estabelecimentoId: number, convenioId?: 
     sql`${arquivos.direcao} = 'enviado'`,
     sql`${arquivos.createdAt} >= ${dataLimite}`,
   ];
-  
+
   if (convenioId) {
     whereConditions.push(sql`${arquivos.convenioId} = ${convenioId}`);
   }
@@ -12098,15 +12098,15 @@ export async function getContasOutliers(estabelecimentoId: number, convenioId?: 
   for (const proc of procedimentosRecentes) {
     const key = `${proc.codigo}-${proc.convenioId}`;
     const stat = statsMap.get(key);
-    
+
     if (stat && stat.desvioPadrao && stat.valorMedio) {
       const valor = Number(proc.valorTotal) || 0;
       const media = Number(stat.valorMedio);
       const desvio = Number(stat.desvioPadrao);
-      
+
       if (desvio > 0) {
         const zScore = Math.abs((valor - media) / desvio);
-        
+
         if (zScore >= limiteDesvio) {
           const diferencaPercentual = ((valor - media) / media) * 100;
           outliers.push({
@@ -12171,8 +12171,8 @@ export async function getPadroesErroPorFuncionario(estabelecimentoId: number) {
   // Calcula métricas e identifica padrões
   const resultado = errosPorUsuario.map((erro: { userId: number; totalContas: number; totalProcedimentos: number; totalGlosados: number; valorTotalFaturado: number; valorTotalGlosado: number }) => {
     const user = userMap.get(erro.userId);
-    const taxaGlosa = erro.totalProcedimentos > 0 
-      ? (erro.totalGlosados / erro.totalProcedimentos) * 100 
+    const taxaGlosa = erro.totalProcedimentos > 0
+      ? (erro.totalGlosados / erro.totalProcedimentos) * 100
       : 0;
     const valorGlosaPercentual = erro.valorTotalFaturado > 0
       ? (erro.valorTotalGlosado / erro.valorTotalFaturado) * 100
@@ -12265,7 +12265,7 @@ export async function calcularRiscoGlosa(estabelecimentoId: number, arquivoId?: 
     sql`${arquivos.estabelecimentoId} = ${estabelecimentoId}`,
     sql`${arquivos.direcao} = 'enviado'`,
   ];
-  
+
   if (arquivoId) {
     whereConditions.push(sql`${arquivos.id} = ${arquivoId}`);
   } else {
@@ -12382,11 +12382,11 @@ export async function gerarAlertasIA(estabelecimentoId: number) {
       regraOutlierAcima?.limiteDesvioAcima || 2
     );
     const outliers = await getContasOutliers(estabelecimentoId, undefined, limiteDesvio);
-    
+
     if (regraOutlierAbaixo) {
       const maxResultados = regraOutlierAbaixo.maxResultados || 5;
       const outliersAbaixo = outliers.filter(o => o.tipo === 'abaixo_media').slice(0, maxResultados);
-      
+
       if (outliersAbaixo.length > 0) {
         alertas.push({
           tipo: (regraOutlierAbaixo.tipoAlerta as 'critico' | 'alerta' | 'info') || 'alerta',
@@ -12401,7 +12401,7 @@ export async function gerarAlertasIA(estabelecimentoId: number) {
     if (regraOutlierAcima) {
       const maxResultados = regraOutlierAcima.maxResultados || 5;
       const outliersAcima = outliers.filter(o => o.tipo === 'acima_media').slice(0, maxResultados);
-      
+
       if (outliersAcima.length > 0) {
         alertas.push({
           tipo: (regraOutlierAcima.tipoAlerta as 'critico' | 'alerta' | 'info') || 'info',
@@ -12419,10 +12419,10 @@ export async function gerarAlertasIA(estabelecimentoId: number) {
     const taxaMinima = regraPadraoErro.taxaGlosaMinima || 20;
     const minProcedimentos = regraPadraoErro.minimoProcedimentos || 50;
     const maxResultados = regraPadraoErro.maxResultados || 10;
-    
+
     const padroes = await getPadroesErroPorFuncionario(estabelecimentoId);
     const funcionariosProblematicos = padroes
-      .filter((p: { taxaGlosa: number; totalProcedimentos: number }) => 
+      .filter((p: { taxaGlosa: number; totalProcedimentos: number }) =>
         p.taxaGlosa > taxaMinima && p.totalProcedimentos >= minProcedimentos
       )
       .slice(0, maxResultados);
@@ -12442,7 +12442,7 @@ export async function gerarAlertasIA(estabelecimentoId: number) {
   if (regraRiscoGlosa) {
     const scoreMinimo = regraRiscoGlosa.scoreRiscoMinimo || 30;
     const maxResultados = regraRiscoGlosa.maxResultados || 10;
-    
+
     const contasRisco = await calcularRiscoGlosa(estabelecimentoId);
     const contasAltoRisco = contasRisco
       .filter(c => c.riscoMaximo > scoreMinimo)
@@ -12543,7 +12543,7 @@ export async function inicializarRegrasPadrao(estabelecimentoId?: number) {
       .where(
         and(
           eq(regrasIA.codigo, regra.codigo),
-          estabelecimentoId 
+          estabelecimentoId
             ? eq(regrasIA.estabelecimentoId, estabelecimentoId)
             : isNull(regrasIA.estabelecimentoId)
         )
@@ -12570,7 +12570,7 @@ export async function getRegrasIA(estabelecimentoId?: number) {
   await inicializarRegrasPadrao(estabelecimentoId);
 
   const conditions = [];
-  
+
   if (estabelecimentoId) {
     // Busca regras do estabelecimento ou regras globais
     conditions.push(
@@ -12614,7 +12614,7 @@ export async function getRegraIAPorCodigo(codigo: string, estabelecimentoId?: nu
   if (!db) throw new Error('Database connection failed');
 
   let whereCondition;
-  
+
   if (estabelecimentoId) {
     whereCondition = and(
       eq(regrasIA.codigo, codigo),
@@ -12734,7 +12734,7 @@ export async function restaurarRegraPadrao(codigo: string, estabelecimentoId?: n
  */
 export async function getParametrosRegra(codigo: string, estabelecimentoId?: number) {
   const regra = await getRegraIAPorCodigo(codigo, estabelecimentoId);
-  
+
   if (!regra || regra.ativo !== 'sim') {
     return null;
   }
@@ -12861,27 +12861,27 @@ export async function insertDadosTasyBatch(
   const chavesSet = new Set(chavesParaVerificar);
   const chavesUnicas: string[] = [];
   chavesSet.forEach(c => chavesUnicas.push(c));
-  
+
   // Busca atendimentos existentes em lotes de 1000
   const atendimentosExistentes = new Set<string>();
   const BATCH_VERIFICACAO = 1000;
-  
+
   for (let i = 0; i < chavesUnicas.length; i += BATCH_VERIFICACAO) {
     const loteChaves = chavesUnicas.slice(i, i + BATCH_VERIFICACAO);
     const atendimentosLote = loteChaves.map(c => c.split('|')[0]);
-    
+
     try {
       const existentes = await db
-        .select({ 
-          atendimento: dadosTasy.atendimento, 
-          sequencia: dadosTasy.sequencia 
+        .select({
+          atendimento: dadosTasy.atendimento,
+          sequencia: dadosTasy.sequencia
         })
         .from(dadosTasy)
         .where(and(
           eq(dadosTasy.estabelecimentoId, estabelecimentoId),
           inArray(dadosTasy.atendimento, atendimentosLote)
         ));
-      
+
       for (const e of existentes) {
         atendimentosExistentes.add(`${e.atendimento}|${e.sequencia || ''}`);
       }
@@ -12902,10 +12902,10 @@ export async function insertDadosTasyBatch(
 
   // OTIMIZAÇÃO 3: Inserir em lotes grandes (1000 registros por vez)
   const BATCH_INSERT = 1000;
-  
+
   for (let i = 0; i < registrosNovos.length; i += BATCH_INSERT) {
     const batch = registrosNovos.slice(i, i + BATCH_INSERT);
-    
+
     try {
       // Bulk insert - insere todos de uma vez
       await db.insert(dadosTasy).values(batch);
@@ -12913,7 +12913,7 @@ export async function insertDadosTasyBatch(
     } catch (error: any) {
       // Se falhar o bulk insert, tenta inserir um por um para identificar o problema
       console.error('Erro no bulk insert, tentando individualmente:', error.message);
-      
+
       for (const registro of batch) {
         try {
           await db.insert(dadosTasy).values(registro);
@@ -13094,10 +13094,10 @@ export async function deleteImportacaoTasy(id: number) {
 
   // Primeiro exclui os dados
   await deleteDadosTasyPorImportacao(id);
-  
+
   // Depois exclui o registro de importação
   await db.delete(importacoesTasy).where(eq(importacoesTasy.id, id));
-  
+
   return { success: true };
 }
 
@@ -13378,7 +13378,7 @@ export async function compararTasyComXML(
   // Verifica itens do Tasy
   for (const [codigo, itensTasy] of Array.from(tasyPorCodigo.entries())) {
     const itensXML = xmlPorCodigo.get(codigo);
-    
+
     if (!itensXML || itensXML.length === 0) {
       // Item existe no Tasy mas não no XML
       apenasNoTasy.push(...itensTasy.map(item => ({
@@ -13571,7 +13571,7 @@ export async function validarDadosTasyComRegras(
     // Verifica cada regra
     for (const regra of regras) {
       const itensRegra = itensPorRegra.get(regra.id) || [];
-      
+
       // Verifica se o procedimento principal está no atendimento
       // Suporte a padrões combinados: "CODIGO_A + CODIGO_B"
       const codigosRegraCombo = (regra.codigoProcedimentoPrincipal || "").includes(" + ")
@@ -13682,7 +13682,7 @@ export async function validarDadosTasyComRegras(
               const valorAtual = parseFloat(itemEncontrado.valorTotal) || 0;
               const valorEsperado = parseFloat(itemRegra.valorEsperado as string) || 0;
               const tolerancia = parseFloat(itemRegra.toleranciaValor as string) || 0;
-              
+
               if (Math.abs(valorAtual - valorEsperado) > tolerancia) {
                 alerta = {
                   tipo: 'valor_divergente',
@@ -13805,7 +13805,7 @@ export async function getResumoValidacaoTasyPorConvenio(estabelecimentoId: numbe
   const resultados = [];
   for (const conv of dadosPorConvenio) {
     if (!conv.convenio) continue;
-    
+
     const validacao = await validarDadosTasyComRegras(estabelecimentoId, {
       convenio: conv.convenio,
     });
@@ -13894,7 +13894,7 @@ export async function atualizarDashboard(
   if (!db) throw new Error('Database connection failed');
 
   const updateData: any = {};
-  
+
   if (dados.nome !== undefined) updateData.nome = dados.nome;
   if (dados.descricao !== undefined) updateData.descricao = dados.descricao;
   if (dados.configuracao !== undefined) updateData.configuracao = JSON.stringify(dados.configuracao);
@@ -14020,7 +14020,7 @@ export async function getDadosTasyComparativo(
 
     // Agrupa os dados conforme solicitado
     const agrupado = new Map<string, { quantidade: number; valorTotal: number; registros: number }>();
-    
+
     for (const item of dados) {
       let chave = '';
       switch (agrupamento) {
@@ -14043,7 +14043,7 @@ export async function getDadosTasyComparativo(
       if (!agrupado.has(chave)) {
         agrupado.set(chave, { quantidade: 0, valorTotal: 0, registros: 0 });
       }
-      
+
       const atual = agrupado.get(chave)!;
       atual.quantidade += parseFloat(item.quantidade as string || '0') || 0;
       atual.valorTotal += parseFloat(item.valorTotal as string || '0') || 0;
@@ -14070,8 +14070,8 @@ export async function getDadosTasyComparativo(
     const p2 = dadosPeriodo2.find(d => d.chave === chave) || { quantidade: 0, valorTotal: 0, registros: 0 };
 
     const diferencaValor = p2.valorTotal - p1.valorTotal;
-    const variacaoPercentual = p1.valorTotal > 0 
-      ? ((p2.valorTotal - p1.valorTotal) / p1.valorTotal) * 100 
+    const variacaoPercentual = p1.valorTotal > 0
+      ? ((p2.valorTotal - p1.valorTotal) / p1.valorTotal) * 100
       : (p2.valorTotal > 0 ? 100 : 0);
 
     return {
@@ -14125,7 +14125,7 @@ export async function getDadosTasyComparativo(
 export async function criarAlertaVariacao(data: InsertAlertaVariacao) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   const result = await db.insert(alertasVariacao).values(data);
   return result[0].insertId;
 }
@@ -14136,12 +14136,12 @@ export async function criarAlertaVariacao(data: InsertAlertaVariacao) {
 export async function listarAlertasVariacao(userId: number, estabelecimentoId?: number) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   const conditions = [eq(alertasVariacao.userId, userId)];
   if (estabelecimentoId) {
     conditions.push(eq(alertasVariacao.estabelecimentoId, estabelecimentoId));
   }
-  
+
   return db.select().from(alertasVariacao).where(and(...conditions)).orderBy(desc(alertasVariacao.createdAt));
 }
 
@@ -14151,11 +14151,11 @@ export async function listarAlertasVariacao(userId: number, estabelecimentoId?: 
 export async function atualizarAlertaVariacao(id: number, userId: number, data: Partial<InsertAlertaVariacao>) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   await db.update(alertasVariacao)
     .set({ ...data, updatedAt: new Date() })
     .where(and(eq(alertasVariacao.id, id), eq(alertasVariacao.userId, userId)));
-  
+
   return true;
 }
 
@@ -14165,7 +14165,7 @@ export async function atualizarAlertaVariacao(id: number, userId: number, data: 
 export async function excluirAlertaVariacao(id: number, userId: number) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   await db.delete(alertasVariacao).where(and(eq(alertasVariacao.id, id), eq(alertasVariacao.userId, userId)));
   return true;
 }
@@ -14176,21 +14176,21 @@ export async function excluirAlertaVariacao(id: number, userId: number) {
 export async function verificarAlertasVariacao(estabelecimentoId: number) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   // Buscar alertas ativos do estabelecimento
   const alertas = await db.select().from(alertasVariacao)
     .where(and(
       eq(alertasVariacao.estabelecimentoId, estabelecimentoId),
       eq(alertasVariacao.ativo, 'sim')
     ));
-  
+
   const alertasDisparados: any[] = [];
   const hoje = new Date();
   const mesAtual = hoje.getMonth() + 1;
   const anoAtual = hoje.getFullYear();
   const mesAnterior = mesAtual === 1 ? 12 : mesAtual - 1;
   const anoAnterior = mesAtual === 1 ? anoAtual - 1 : anoAtual;
-  
+
   for (const alerta of alertas) {
     // Buscar dados comparativos
     const comparativo = await getDadosTasyComparativo(
@@ -14199,14 +14199,14 @@ export async function verificarAlertasVariacao(estabelecimentoId: number) {
       { mes: mesAtual, ano: anoAtual },
       alerta.agrupamento || 'convenio'
     );
-    
+
     // Verificar variação total
     const valorAnterior = comparativo.totais.periodo1.valorTotal;
     const valorAtual = comparativo.totais.periodo2.valorTotal;
-    const variacao = valorAnterior > 0 
-      ? ((valorAtual - valorAnterior) / valorAnterior) * 100 
+    const variacao = valorAnterior > 0
+      ? ((valorAtual - valorAnterior) / valorAnterior) * 100
       : 0;
-    
+
     let disparar = false;
     if (alerta.tipoAlerta === 'queda' && variacao < -alerta.percentualLimite) {
       disparar = true;
@@ -14215,7 +14215,7 @@ export async function verificarAlertasVariacao(estabelecimentoId: number) {
     } else if (alerta.tipoAlerta === 'ambos' && Math.abs(variacao) > alerta.percentualLimite) {
       disparar = true;
     }
-    
+
     if (disparar) {
       // Registrar no histórico
       await db.insert(historicoAlertasVariacao).values({
@@ -14232,7 +14232,7 @@ export async function verificarAlertasVariacao(estabelecimentoId: number) {
           dadosDetalhados: comparativo.dados.slice(0, 10), // Top 10
         }),
       });
-      
+
       alertasDisparados.push({
         alerta,
         variacao,
@@ -14240,13 +14240,13 @@ export async function verificarAlertasVariacao(estabelecimentoId: number) {
         valorAtual,
       });
     }
-    
+
     // Atualizar última verificação
     await db.update(alertasVariacao)
       .set({ ultimaVerificacao: new Date() })
       .where(eq(alertasVariacao.id, alerta.id));
   }
-  
+
   return alertasDisparados;
 }
 
@@ -14260,12 +14260,12 @@ export async function listarHistoricoAlertasVariacao(
 ) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   const conditions = [eq(historicoAlertasVariacao.estabelecimentoId, estabelecimentoId)];
   if (apenasNaoVisualizados) {
     conditions.push(eq(historicoAlertasVariacao.visualizado, 'nao'));
   }
-  
+
   return db.select().from(historicoAlertasVariacao)
     .where(and(...conditions))
     .orderBy(desc(historicoAlertasVariacao.createdAt))
@@ -14278,11 +14278,11 @@ export async function listarHistoricoAlertasVariacao(
 export async function marcarAlertaVisualizado(id: number) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   await db.update(historicoAlertasVariacao)
     .set({ visualizado: 'sim' })
     .where(eq(historicoAlertasVariacao.id, id));
-  
+
   return true;
 }
 
@@ -14299,7 +14299,7 @@ export async function compartilharDashboard(
 ) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   // Verificar se o dashboard pertence ao usuário
   const dashboard = await db.select().from(dashboardsSalvos)
     .where(and(
@@ -14307,11 +14307,11 @@ export async function compartilharDashboard(
       eq(dashboardsSalvos.userId, compartilhadoPorId)
     ))
     .limit(1);
-  
+
   if (dashboard.length === 0) {
     throw new Error('Dashboard não encontrado ou você não tem permissão');
   }
-  
+
   // Verificar se já existe compartilhamento
   const existente = await db.select().from(compartilhamentosDashboard)
     .where(and(
@@ -14319,7 +14319,7 @@ export async function compartilharDashboard(
       eq(compartilhamentosDashboard.compartilhadoComId, compartilhadoComId)
     ))
     .limit(1);
-  
+
   if (existente.length > 0) {
     // Atualizar permissão
     await db.update(compartilhamentosDashboard)
@@ -14327,7 +14327,7 @@ export async function compartilharDashboard(
       .where(eq(compartilhamentosDashboard.id, existente[0].id));
     return existente[0].id;
   }
-  
+
   // Criar novo compartilhamento
   const result = await db.insert(compartilhamentosDashboard).values({
     dashboardId,
@@ -14335,7 +14335,7 @@ export async function compartilharDashboard(
     compartilhadoComId,
     permissao,
   });
-  
+
   return result[0].insertId;
 }
 
@@ -14345,7 +14345,7 @@ export async function compartilharDashboard(
 export async function listarDashboardsCompartilhadosComigo(userId: number, estabelecimentoId?: number) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   const compartilhamentos = await db.select({
     compartilhamento: compartilhamentosDashboard,
     dashboard: dashboardsSalvos,
@@ -14353,12 +14353,12 @@ export async function listarDashboardsCompartilhadosComigo(userId: number, estab
     .from(compartilhamentosDashboard)
     .innerJoin(dashboardsSalvos, eq(compartilhamentosDashboard.dashboardId, dashboardsSalvos.id))
     .where(eq(compartilhamentosDashboard.compartilhadoComId, userId));
-  
+
   // Filtrar por estabelecimento se necessário
   if (estabelecimentoId) {
     return compartilhamentos.filter(c => c.dashboard.estabelecimentoId === estabelecimentoId);
   }
-  
+
   return compartilhamentos;
 }
 
@@ -14368,7 +14368,7 @@ export async function listarDashboardsCompartilhadosComigo(userId: number, estab
 export async function listarCompartilhamentosDashboard(dashboardId: number, userId: number) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   // Verificar se o dashboard pertence ao usuário
   const dashboard = await db.select().from(dashboardsSalvos)
     .where(and(
@@ -14376,11 +14376,11 @@ export async function listarCompartilhamentosDashboard(dashboardId: number, user
       eq(dashboardsSalvos.userId, userId)
     ))
     .limit(1);
-  
+
   if (dashboard.length === 0) {
     throw new Error('Dashboard não encontrado ou você não tem permissão');
   }
-  
+
   const compartilhamentos = await db.select({
     compartilhamento: compartilhamentosDashboard,
     usuario: users,
@@ -14388,7 +14388,7 @@ export async function listarCompartilhamentosDashboard(dashboardId: number, user
     .from(compartilhamentosDashboard)
     .innerJoin(users, eq(compartilhamentosDashboard.compartilhadoComId, users.id))
     .where(eq(compartilhamentosDashboard.dashboardId, dashboardId));
-  
+
   return compartilhamentos.map(c => ({
     id: c.compartilhamento.id,
     usuarioId: c.usuario.id,
@@ -14405,25 +14405,25 @@ export async function listarCompartilhamentosDashboard(dashboardId: number, user
 export async function removerCompartilhamentoDashboard(compartilhamentoId: number, userId: number) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   // Buscar compartilhamento
   const compartilhamento = await db.select().from(compartilhamentosDashboard)
     .where(eq(compartilhamentosDashboard.id, compartilhamentoId))
     .limit(1);
-  
+
   if (compartilhamento.length === 0) {
     throw new Error('Compartilhamento não encontrado');
   }
-  
+
   // Verificar se o usuário é o dono do dashboard
   const dashboard = await db.select().from(dashboardsSalvos)
     .where(eq(dashboardsSalvos.id, compartilhamento[0].dashboardId))
     .limit(1);
-  
+
   if (dashboard.length === 0 || dashboard[0].userId !== userId) {
     throw new Error('Você não tem permissão para remover este compartilhamento');
   }
-  
+
   await db.delete(compartilhamentosDashboard).where(eq(compartilhamentosDashboard.id, compartilhamentoId));
   return true;
 }
@@ -14434,7 +14434,7 @@ export async function removerCompartilhamentoDashboard(compartilhamentoId: numbe
 export async function listarUsuariosParaCompartilhamento(estabelecimentoId: number, userId: number) {
   const db = await getDb();
   if (!db) throw new Error('Database connection failed');
-  
+
   // Buscar usuários com permissão no estabelecimento (exceto o próprio usuário)
   const permissoes = await db.select({
     usuario: users,
@@ -14445,7 +14445,7 @@ export async function listarUsuariosParaCompartilhamento(estabelecimentoId: numb
       eq(permissoesEstabelecimento.estabelecimentoId, estabelecimentoId),
       sql`${users.id} != ${userId}`
     ));
-  
+
   return permissoes.map(p => ({
     id: p.usuario.id,
     nome: p.usuario.name,
@@ -14546,7 +14546,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
   // A competência base é a da conta (importação/sistema do hospital), não a do item individual.
   // Isso garante consistência com a tela Conta Convênio.
   let itensFaturados: any[] = [];
-  
+
   if (competenciaFiltro || anoReferencia) {
     // Filtrar por competência da CONTA (via contas_convenio_resumo)
     // Usa subquery para encontrar as guias da competência selecionada
@@ -14559,7 +14559,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
     if (convenioId) subqueryParts.push('AND ccr.convenioId = ' + convenioId);
     if (competenciaFiltro) subqueryParts.push(`AND ccr.competencia = '${competenciaFiltro}'`);
     else if (anoReferencia) subqueryParts.push(`AND ccr.competencia LIKE '${anoReferencia}/%'`);
-    
+
     const sqlParts: string[] = [
       'SELECT ft.* FROM faturamento_tiss ft',
       'WHERE ft.estabelecimentoId = ' + (estabelecimentoId || 0),
@@ -14570,7 +14570,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
     // Isso garante que TODOS os itens das guias do convênio sejam incluídos,
     // mesmo que alguns itens tenham convenioId diferente no faturamento_tiss
     // (ex: itens de competências anteriores importados via outro arquivo XML)
-    
+
     const rawResult = await db.execute(sql.raw(sqlParts.join(' ')));
     // sql.raw retorna colunas em snake_case, mas o código espera camelCase
     // Mapear para manter compatibilidade com o restante da função
@@ -14601,7 +14601,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
       itensFaturados = await db
         .select()
         .from(faturamentoTiss)
-        .where(estabelecimentoId && estabelecimentoId > 0 
+        .where(estabelecimentoId && estabelecimentoId > 0
           ? eq(faturamentoTiss.estabelecimentoId, estabelecimentoId)
           : sql`1=1`);
     }
@@ -14614,11 +14614,11 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
     eq(arquivos.status, "processado"),
     eq(arquivos.direcao, "retornado"),
   ];
-  
+
   if (estabelecimentoId && estabelecimentoId > 0) {
     arquivosConditions.push(eq(arquivos.estabelecimentoId, estabelecimentoId));
   }
-  
+
   if (convenioId) {
     arquivosConditions.push(eq(arquivos.convenioId, convenioId));
   }
@@ -14647,7 +14647,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
     .select()
     .from(arquivos)
     .where(and(...arquivosConditions));
-  
+
   console.log('[getDadosBI] Arquivos retornados encontrados:', arquivosRetornados.length);
 
   const retornadosIds = arquivosRetornados.map(a => a.id);
@@ -14734,7 +14734,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
   }
 
   const totalPendente = totalFaturado - totalRecebido - totalGlosado;
-  
+
   // Calcular novas métricas
   const totalGuias = guiasSet.size;
   const ticketMedio = totalGuias > 0 ? totalFaturado / totalGuias : 0;
@@ -14893,22 +14893,22 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
   // Usa CÓDIGO DO ITEM como chave de agrupamento para garantir match correto
   const porDescricaoMap = new Map<string, DadosBIAgrupado & { codigo?: string }>();
   const codigoDescricaoMap = new Map<string, string>();
-  
+
   // Primeiro, adicionar dados dos arquivos enviados (faturamento_tiss)
   for (const item of itensFaturadosFiltrados) {
     const codigo = item.codigoItem || 'SEM_CODIGO';
     const descOriginal = item.descricaoItem || 'Sem Descrição';
-    
+
     if (!porDescricaoMap.has(codigo)) {
-      porDescricaoMap.set(codigo, { 
-        chave: descOriginal, 
+      porDescricaoMap.set(codigo, {
+        chave: descOriginal,
         codigo: codigo,
-        valorFaturado: 0, 
-        valorRecebido: 0, 
-        valorGlosado: 0, 
-        valorPendente: 0, 
-        quantidade: 0, 
-        registros: 0 
+        valorFaturado: 0,
+        valorRecebido: 0,
+        valorGlosado: 0,
+        valorPendente: 0,
+        quantidade: 0,
+        registros: 0
       });
       codigoDescricaoMap.set(codigo, descOriginal);
     }
@@ -14917,22 +14917,22 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
     entry.quantidade += parseFloat(String(item.quantidade || "1"));
     entry.registros++;
   }
-  
+
   // Depois, adicionar dados dos demonstrativos - criar novos itens se não existirem
   for (const item of itensRecebidosFiltrados) {
     const codigo = item.codigoItem || 'SEM_CODIGO';
     const descOriginal = item.descricaoItem || 'Sem Descrição';
-    
+
     if (!porDescricaoMap.has(codigo)) {
-      porDescricaoMap.set(codigo, { 
-        chave: descOriginal, 
+      porDescricaoMap.set(codigo, {
+        chave: descOriginal,
         codigo: codigo,
-        valorFaturado: 0, 
-        valorRecebido: 0, 
-        valorGlosado: 0, 
-        valorPendente: 0, 
-        quantidade: 0, 
-        registros: 0 
+        valorFaturado: 0,
+        valorRecebido: 0,
+        valorGlosado: 0,
+        valorPendente: 0,
+        quantidade: 0,
+        registros: 0
       });
       codigoDescricaoMap.set(codigo, descOriginal);
     }
@@ -14950,7 +14950,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
       entry.registros++;
     }
   }
-  
+
   // Atualizar chave para mostrar código + descrição para melhor identificação
   for (const entry of Array.from(porDescricaoMap.values())) {
     if (entry.codigo && entry.codigo !== 'SEM_CODIGO') {
@@ -14986,7 +14986,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
 
   // Agrupar por motivo de glosa (do demonstrativo)
   // Usar enriquecerCodigoGlosa para buscar descrição do dicionário GLOSAS_TISS
-  
+
   const porMotivoGlosaMap = new Map<string, DadosBIAgrupado>();
   for (const item of itensRecebidosFiltrados) {
     const valorGlosa = parseFloat(item.valorGlosa || "0");
@@ -14995,7 +14995,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
       // Buscar descrição do motivo no dicionário GLOSAS_TISS
       const descricaoMotivo = enriquecerCodigoGlosa(codigoGlosa);
       const chave = descricaoMotivo;
-      
+
       if (!porMotivoGlosaMap.has(chave)) {
         porMotivoGlosaMap.set(chave, { chave, valorFaturado: 0, valorRecebido: 0, valorGlosado: 0, valorPendente: 0, quantidade: 0, registros: 0 });
       }
@@ -15016,7 +15016,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
     const valorGlosa = parseFloat(item.valorGlosa || "0");
     if (valorGlosa > 0) {
       const chave = item.classificacaoGlosa || 'pendente';
-      const chaveFormatada = chave === 'aceitar' ? 'Glosa Aceita' 
+      const chaveFormatada = chave === 'aceitar' ? 'Glosa Aceita'
         : chave === 'recursar' ? 'Glosa Recursada'
         : chave === 'auto_aceitar' ? 'Aceita (Auto)'
         : chave === 'auto_recursar' ? 'Recursada (Auto)'
@@ -15033,7 +15033,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
 
   // Buscar dados de recursos de glosa
   const recursosGlosaData = await db.select().from(recursosGlosa).where(
-    estabelecimentoId && estabelecimentoId > 0 
+    estabelecimentoId && estabelecimentoId > 0
       ? eq(recursosGlosa.estabelecimentoId, estabelecimentoId)
       : sql`1=1`
   );
@@ -15041,7 +15041,7 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
   // Calcular totais de recursos
   let totalRecursado = 0;
   let totalRecuperado = 0;
-  
+
   // Agrupar por status do recurso
   const porRecursoGlosaMap = new Map<string, DadosBIAgrupado>();
   for (const recurso of recursosGlosaData) {
@@ -15061,12 +15061,12 @@ export async function getDadosBI(filtros: DadosBIFiltros): Promise<{
     item.valorGlosado += valorGlosadoRecurso;
     item.valorRecebido += valorRecuperadoRecurso;
     item.registros++;
-    
+
     // Acumular totais de recursos
     totalRecursado += valorGlosadoRecurso;
     totalRecuperado += valorRecuperadoRecurso;
   }
-  
+
   // Distribuir valorRecursado por convênio
   for (const recurso of recursosGlosaData) {
     const convId = recurso.convenioId;
@@ -15216,7 +15216,7 @@ export async function getOpcoesFiltroBi(estabelecimentoId: number): Promise<{
 
   // Buscar meses disponíveis a partir do campo competencia da faturamento_tiss
   const mesesSet = new Set<string>();
-  
+
   // Buscar competências únicas diretamente da faturamento_tiss
   if (arquivoIds.length > 0) {
     const competenciasResult = await db
@@ -15233,7 +15233,7 @@ export async function getOpcoesFiltroBi(estabelecimentoId: number): Promise<{
       }
     }
   }
-  
+
   // Fallback: também incluir meses dos arquivos (para demonstrativos)
   for (const arq of arquivosEstab) {
     if (arq.dataReferencia) {
@@ -15467,7 +15467,7 @@ export async function getConciliacaoTasyCompleta(
 
   // 1. Buscar dados faturados do Tasy
   const conditionsFaturado = [eq(dadosTasy.estabelecimentoId, estabelecimentoId)];
-  
+
   // Filtro por mês/ano da data faturado
   if (filtros?.mesAno) {
     const [ano, mes] = filtros.mesAno.split('-').map(Number);
@@ -15501,7 +15501,7 @@ export async function getConciliacaoTasyCompleta(
 
   // 2. Buscar contas pagas
   const conditionsPagas = [eq(contasPagasTasy.estabelecimentoId, estabelecimentoId)];
-  
+
   if (filtros?.dataInicio) {
     conditionsPagas.push(gte(contasPagasTasy.dataRecebimento, filtros.dataInicio));
   }
@@ -15578,7 +15578,7 @@ export async function getConciliacaoTasyCompleta(
   for (const cp of contasPagas) {
     const pagoConta = parseFloat(cp.pagoConta?.toString() || '0');
     const glosaConta = parseFloat(cp.glosaConta?.toString() || '0');
-    
+
     // Mapear por nrConta
     if (cp.nrConta) {
       contasPagasMap.set(cp.nrConta, { pagoConta, glosaConta });
@@ -15600,7 +15600,7 @@ export async function getConciliacaoTasyCompleta(
     glosaItem: number;
     motivoGlosa: string | null;
   }>>();
-  
+
   for (const ip of itensPagos) {
     const itemPago = {
       procedimento: ip.procedimento || '',
@@ -15608,7 +15608,7 @@ export async function getConciliacaoTasyCompleta(
       glosaItem: parseFloat(ip.glosaItem?.toString() || '0'),
       motivoGlosa: ip.motivoGlosa || null,
     };
-    
+
     // Mapear por conta
     if (ip.conta) {
       if (!itensPagosMap.has(ip.conta)) {
@@ -15665,26 +15665,26 @@ export async function getConciliacaoTasyCompleta(
 
   for (const [chave, contaFat] of Array.from(contasFaturadas.entries())) {
     // Tentar encontrar pagamento por múltiplas chaves
-    const pagamento = contasPagasMap.get(chave) || 
-                      contasPagasMap.get(contaFat.nrConta) || 
+    const pagamento = contasPagasMap.get(chave) ||
+                      contasPagasMap.get(contaFat.nrConta) ||
                       contasPagasMap.get(contaFat.guia);
-    
+
     // Tentar encontrar itens pagos por múltiplas chaves
-    const itensPagosConta = itensPagosMap.get(chave) || 
-                            itensPagosMap.get(contaFat.nrConta) || 
-                            itensPagosMap.get(contaFat.guia) || 
+    const itensPagosConta = itensPagosMap.get(chave) ||
+                            itensPagosMap.get(contaFat.nrConta) ||
+                            itensPagosMap.get(contaFat.guia) ||
                             [];
 
     const valorPago = pagamento?.pagoConta || 0;
-    
+
     // Calcular glosa: primeiro da conta, se não tiver, somar dos itens
     let valorGlosado = pagamento?.glosaConta || 0;
-    
+
     // Se não tiver glosa na conta, somar glosas dos itens
     if (valorGlosado === 0 && itensPagosConta.length > 0) {
       valorGlosado = itensPagosConta.reduce((sum, ip) => sum + (ip.glosaItem || 0), 0);
     }
-    
+
     const valorPendente = contaFat.valorFaturado - valorPago - valorGlosado;
 
     // Determinar status
@@ -15705,7 +15705,7 @@ export async function getConciliacaoTasyCompleta(
     // Mapear itens com valores pagos/glosados
     const itensComPagamento = contaFat.itens.map((item: { codigo: string; descricao: string; tipo: string; quantidade: number; valorFaturado: number }) => {
       // Tentar encontrar item pago correspondente
-      const itemPago = itensPagosConta.find(ip => 
+      const itemPago = itensPagosConta.find(ip =>
         ip.procedimento === item.codigo || ip.material === item.codigo
       );
 
@@ -15831,7 +15831,7 @@ export async function corrigirArquivosTravados(minutosTimeout: number = 10): Pro
   // Atualizar arquivos que estão processando há mais tempo que o timeout
   const result = await db
     .update(arquivos)
-    .set({ 
+    .set({
       status: "erro",
       progresso: 0,
       itensProcessados: 0,
@@ -15845,7 +15845,7 @@ export async function corrigirArquivosTravados(minutosTimeout: number = 10): Pro
     );
 
   const corrigidos = (result as any)[0]?.affectedRows || 0;
-  
+
   if (corrigidos > 0) {
     console.log(`[DB] Corrigidos ${corrigidos} arquivos travados em processando`);
   }
@@ -15914,10 +15914,10 @@ export async function insertProcedimentosTasyBatch(
 
   // Inserir em lotes de 1000
   const BATCH_SIZE = 1000;
-  
+
   for (let i = 0; i < registros.length; i += BATCH_SIZE) {
     const batch = registros.slice(i, i + BATCH_SIZE);
-    
+
     try {
       await db.insert(procedimentosTasy).values(batch);
       inseridos += batch.length;
@@ -15958,10 +15958,10 @@ export async function insertMatMedTasyBatch(
 
   // Inserir em lotes de 1000
   const BATCH_SIZE = 1000;
-  
+
   for (let i = 0; i < registros.length; i += BATCH_SIZE) {
     const batch = registros.slice(i, i + BATCH_SIZE);
-    
+
     try {
       await db.insert(matMedTasy).values(batch);
       inseridos += batch.length;
@@ -16031,7 +16031,7 @@ export async function gerarContasTasyUnificadas(
   // Processar procedimentos
   for (const proc of procedimentos) {
     const chave = `${proc.nrInternoConta || ''}|${proc.guia || ''}`;
-    
+
     if (!contasMap.has(chave)) {
       contasMap.set(chave, {
         nrInternoConta: proc.nrInternoConta || '',
@@ -16048,14 +16048,14 @@ export async function gerarContasTasyUnificadas(
         matMed: [],
       });
     }
-    
+
     contasMap.get(chave)!.procedimentos.push(proc);
   }
 
   // Processar mat/med
   for (const item of matMed) {
     const chave = `${item.nrInternoConta || ''}|${item.guia || ''}`;
-    
+
     if (!contasMap.has(chave)) {
       contasMap.set(chave, {
         nrInternoConta: item.nrInternoConta || '',
@@ -16072,7 +16072,7 @@ export async function gerarContasTasyUnificadas(
         matMed: [],
       });
     }
-    
+
     contasMap.get(chave)!.matMed.push(item);
   }
 
@@ -16196,7 +16196,7 @@ export async function getContasTasy(
   if (filtros?.dataFim) {
     conditions.push(sql`${contasTasy.dataFaturado} <= ${filtros.dataFim}`);
   }
-  
+
   // Filtrar por mês e ano de referência (baseado na data de faturamento)
   if (filtros?.mesReferencia && filtros?.anoReferencia) {
     conditions.push(sql`MONTH(${contasTasy.dataFaturado}) = ${filtros.mesReferencia}`);
@@ -16842,7 +16842,7 @@ export async function listarPrestadoresPorEstabelecimento(estabelecimentoId: num
  * Busca um prestador por convênio e estabelecimento
  */
 export async function getPrestadorPorConvenioEstabelecimento(
-  convenioId: number, 
+  convenioId: number,
   estabelecimentoId: number
 ): Promise<any | null> {
   const db = await getDb();
@@ -16873,7 +16873,7 @@ export async function getPrestadorPorCodigo(
   if (!db) return null;
 
   const conditions = [eq(convenioEstabelecimentoPrestador.codigoPrestador, codigoPrestador)];
-  
+
   if (convenioId) {
     conditions.push(eq(convenioEstabelecimentoPrestador.convenioId, convenioId));
   }
@@ -17012,16 +17012,16 @@ export async function insertFaturadoTasyBatch(
 
   // Inserir em lotes de 1000 registros
   const BATCH_INSERT = 1000;
-  
+
   for (let i = 0; i < registros.length; i += BATCH_INSERT) {
     const batch = registros.slice(i, i + BATCH_INSERT);
-    
+
     try {
       await db.insert(faturadoTasy).values(batch);
       inseridos += batch.length;
     } catch (error: any) {
       console.error('Erro no bulk insert faturadoTasy:', error.message);
-      
+
       // Tenta inserir um por um
       for (const registro of batch) {
         try {
@@ -17232,11 +17232,11 @@ export async function listarCompetenciasFaturadoTasy(
   try {
     // Agrupa por mês/ano (primeiros 7 caracteres: AAAA-MM) usando raw SQL
     const result = await db.execute(
-      sql`SELECT 
+      sql`SELECT
             LEFT(competencia, 7) as competencia,
             COUNT(*) as totalRegistros,
             COALESCE(SUM(CAST(vlFaturado AS DECIMAL(15,2))), 0) as valorFaturado
-          FROM faturadoTasy 
+          FROM faturadoTasy
           WHERE estabelecimentoId = ${estabelecimentoId}
           GROUP BY LEFT(competencia, 7)
           ORDER BY LEFT(competencia, 7) DESC`
@@ -17581,12 +17581,12 @@ export async function getFaturadoTasyParaRelatorio(
   if (filtros?.convenio) {
     conditions.push(sql`${faturadoTasy.convenio} LIKE ${`%${filtros.convenio}%`}`);
   }
-  
+
   if (filtros?.tipo) {
     const tipoFiltro = filtros.tipo === 'MATERIAL' ? 'MAT/MED' : 'PROC/TAXA';
     conditions.push(eq(faturadoTasy.tipoItem, tipoFiltro));
   }
-  
+
   // Filtro de competência - prioriza competência específica (agrupada por mês/ano)
   if (filtros?.competencia) {
     // Competência no formato AAAA-MM - filtra por LIKE para pegar todos os registros do mês
@@ -18162,7 +18162,7 @@ export async function getRecebimentoTiss(filtros?: {
         .select({ count: sql<number>`count(*)` })
         .from(recebimentoTiss)
         .where(whereClause);
-  
+
   const countResult = await countQuery;
   const total = countResult[0]?.count || 0;
 
@@ -18171,19 +18171,19 @@ export async function getRecebimentoTiss(filtros?: {
     .select({
       id: recebimentoTiss.id,
       arquivoId: recebimentoTiss.arquivoId,
-      
+
       // Cabeçalho do Demonstrativo
       registroANS: recebimentoTiss.registroANS,
       numeroDemonstrativo: recebimentoTiss.numeroDemonstrativo,
       nomeOperadora: recebimentoTiss.nomeOperadora,
       cnpjOperadora: recebimentoTiss.cnpjOperadora,
       dataEmissao: recebimentoTiss.dataEmissao,
-      
+
       // Dados do Prestador
       cnes: recebimentoTiss.cnes,
       codigoPrestadorOperadora: recebimentoTiss.codigoPrestadorOperadora,
       nomeContratado: recebimentoTiss.nomeContratado,
-      
+
       // Dados do Protocolo/Lote
       numeroLotePrestador: recebimentoTiss.numeroLotePrestador,
       numeroProtocolo: recebimentoTiss.numeroProtocolo,
@@ -18197,7 +18197,7 @@ export async function getRecebimentoTiss(filtros?: {
       valorProcessadoProtocolo: recebimentoTiss.valorProcessadoProtocolo,
       valorLiberadoProtocolo: recebimentoTiss.valorLiberadoProtocolo,
       valorGlosaProtocoloTotal: recebimentoTiss.valorGlosaProtocoloTotal,
-      
+
       // Dados da Guia
       numeroGuiaPrestador: recebimentoTiss.numeroGuiaPrestador,
       numeroGuiaOperadora: recebimentoTiss.numeroGuiaOperadora,
@@ -18213,7 +18213,7 @@ export async function getRecebimentoTiss(filtros?: {
       valorProcessadoGuia: recebimentoTiss.valorProcessadoGuia,
       valorLiberadoGuia: recebimentoTiss.valorLiberadoGuia,
       valorGlosaGuia: recebimentoTiss.valorGlosaGuia,
-      
+
       // Detalhes do Item
       sequencialItem: recebimentoTiss.sequencialItem,
       dataRealizacao: recebimentoTiss.dataRealizacao,
@@ -18228,26 +18228,26 @@ export async function getRecebimentoTiss(filtros?: {
       valorGlosado: recebimentoTiss.valorGlosado,
       codigoGlosa: recebimentoTiss.codigoGlosa,
       descricaoGlosa: recebimentoTiss.descricaoGlosa,
-      
+
       // Dados de Pagamento
       dataPagamento: recebimentoTiss.dataPagamento,
       formaPagamento: recebimentoTiss.formaPagamento,
       banco: recebimentoTiss.banco,
       agencia: recebimentoTiss.agencia,
-      
+
       // Totais Gerais
       valorInformadoGeral: recebimentoTiss.valorInformadoGeral,
       valorProcessadoGeral: recebimentoTiss.valorProcessadoGeral,
       valorLiberadoGeral: recebimentoTiss.valorLiberadoGeral,
       valorGlosaGeral: recebimentoTiss.valorGlosaGeral,
       valorFinalReceber: recebimentoTiss.valorFinalReceber,
-      
+
       // Metadados
       origemDado: recebimentoTiss.origemDado,
       dataImportacao: recebimentoTiss.dataImportacao,
       dataReferencia: recebimentoTiss.dataReferencia,
       estabelecimentoId: recebimentoTiss.estabelecimentoId,
-      
+
       // Joins
       convenioNome: convenios.nome,
       arquivoNome: arquivos.nome,
@@ -18431,7 +18431,7 @@ export async function getFaturamentoTiss(params: {
   // Buscar contas agrupadas por chave composta (guia + lote)
   // Isso separa as altas administrativas (mesma guia, lotes diferentes)
   const offset = (page - 1) * pageSize;
-  
+
   console.log('[getFaturamentoTiss] Buscando items agrupados, offset:', offset, 'pageSize:', pageSize);
   console.log('[getFaturamentoTiss] whereClause:', whereClause ? 'definido' : 'undefined', 'conditions:', conditions.length);
   let items: any[] = [];
@@ -18471,11 +18471,11 @@ export async function getFaturamentoTiss(params: {
 
   // Contar total de contas agrupadas (usando chave composta)
   const countResult = await db
-    .select({ 
+    .select({
       count: sql<number>`COUNT(DISTINCT CONCAT(
         COALESCE(${faturamentoTiss.numeroGuiaPrestador}, ''), '-',
         COALESCE(${faturamentoTiss.numeroLote}, '')
-      ))` 
+      ))`
     })
     .from(faturamentoTiss)
     .where(whereClause);
@@ -19091,7 +19091,7 @@ export async function getDemonstrativoByConvenioDataRef(
   if (!db) throw new Error("Database not available");
 
   const conditions = [eq(demonstrativo.convenioId, convenioId)];
-  
+
   if (dataReferencia) {
     conditions.push(eq(demonstrativo.dataReferencia, dataReferencia));
   }
@@ -19139,20 +19139,20 @@ export async function getDemonstrativoContas(params: {
   if (!db) return { items: [], total: 0, page: 1, totalPages: 0 };
 
   const conditions: SQL[] = [];
-  
+
   // Filtro por estabelecimento
   if (params.estabelecimentoId) {
     conditions.push(eq(demonstrativo.estabelecimentoId, params.estabelecimentoId));
   }
-  
+
   if (params.convenioId) {
     conditions.push(eq(demonstrativo.convenioId, params.convenioId));
   }
-  
+
   if (params.arquivoId) {
     conditions.push(eq(demonstrativo.arquivoId, params.arquivoId));
   }
-  
+
   // Filtro por mês/ano de referência
   if (params.mesReferencia && params.anoReferencia) {
     const dataInicio = new Date(params.anoReferencia, params.mesReferencia - 1, 1);
@@ -19170,7 +19170,7 @@ export async function getDemonstrativoContas(params: {
       sql`DATE(${demonstrativo.dataPagamento}) = ${params.dataPagamento}`
     );
   }
-  
+
   // Filtro de busca
   if (params.search) {
     conditions.push(
@@ -19226,12 +19226,12 @@ export async function getDemonstrativoContas(params: {
 
   // Contar total de contas (usando chave composta: guia + lote + protocolo)
   const countQuery = db
-    .select({ 
+    .select({
       count: sql<number>`COUNT(DISTINCT CONCAT(
-        COALESCE(${demonstrativo.numeroGuia}, ''), '-', 
+        COALESCE(${demonstrativo.numeroGuia}, ''), '-',
         COALESCE(${demonstrativo.lotePrestador}, ''), '-',
         COALESCE(${demonstrativo.protocolo}, '')
-      ))` 
+      ))`
     })
     .from(demonstrativo)
     .where(conditions.length > 0 ? and(...conditions) : undefined);
@@ -19266,7 +19266,7 @@ export async function getDemonstrativoContas(params: {
     filteredContas = contasComFlag.filter(conta => {
       const valorGlosa = parseFloat(conta.valorGlosado || "0");
       const valorPago = parseFloat(conta.valorTotal || "0");
-      
+
       if (params.statusGlosa === "pago") {
         return valorGlosa === 0 && valorPago > 0;
       } else if (params.statusGlosa === "glosado") {
@@ -19301,15 +19301,15 @@ export async function getDemonstrativoItensPorGuia(params: {
   if (!db) return [];
 
   const conditions: SQL[] = [eq(demonstrativo.numeroGuia, params.numeroGuia)];
-  
+
   if (params.protocolo) {
     conditions.push(eq(demonstrativo.protocolo, params.protocolo));
   }
-  
+
   if (params.convenioId) {
     conditions.push(eq(demonstrativo.convenioId, params.convenioId));
   }
-  
+
   if (params.arquivoId) {
     conditions.push(eq(demonstrativo.arquivoId, params.arquivoId));
   }
@@ -19341,15 +19341,15 @@ export async function getDemonstrativoItensGlosados(params: {
     // Apenas itens com glosa > 0
     gt(sql`COALESCE(${demonstrativo.valorGlosa}, 0)`, 0)
   ];
-  
+
   if (params.convenioId) {
     conditions.push(eq(demonstrativo.convenioId, params.convenioId));
   }
-  
+
   if (params.arquivoId) {
     conditions.push(eq(demonstrativo.arquivoId, params.arquivoId));
   }
-  
+
   // Filtro por data de pagamento (prioridade sobre mês/ano)
   if (params.dataPagamento) {
     conditions.push(eq(demonstrativo.dataPagamento, params.dataPagamento));
@@ -19363,7 +19363,7 @@ export async function getDemonstrativoItensGlosados(params: {
       sql`${demonstrativo.dataReferencia} >= ${dataInicioStr} AND ${demonstrativo.dataReferencia} <= ${dataFimStr}`
     );
   }
-  
+
   // Filtro de busca
   if (params.search) {
     conditions.push(
@@ -19441,16 +19441,16 @@ export async function getDemonstrativoResumo(params: {
   if (!db) return { totalContas: 0, totalItens: 0, valorTotal: 0, valorGlosado: 0, valorPago: 0 };
 
   const conditions: SQL[] = [];
-  
+
   // Filtro por estabelecimento
   if (params.estabelecimentoId) {
     conditions.push(eq(demonstrativo.estabelecimentoId, params.estabelecimentoId));
   }
-  
+
   if (params.convenioId) {
     conditions.push(eq(demonstrativo.convenioId, params.convenioId));
   }
-  
+
   // Filtro por mês/ano de referência
   if (params.mesReferencia && params.anoReferencia) {
     const dataInicio = new Date(params.anoReferencia, params.mesReferencia - 1, 1);
@@ -19503,11 +19503,11 @@ export async function getDemonstrativoCompetencias(params: {
   const conditions: SQL[] = [
     sql`${demonstrativo.dataReferencia} IS NOT NULL`
   ];
-  
+
   if (params.estabelecimentoId) {
     conditions.push(eq(demonstrativo.estabelecimentoId, params.estabelecimentoId));
   }
-  
+
   if (params.convenioId) {
     conditions.push(eq(demonstrativo.convenioId, params.convenioId));
   }
@@ -19553,11 +19553,11 @@ export async function getDemonstrativoDatasPagamento(params: {
   const conditions: SQL[] = [
     sql`${demonstrativo.dataPagamento} IS NOT NULL`
   ];
-  
+
   if (params.estabelecimentoId) {
     conditions.push(eq(demonstrativo.estabelecimentoId, params.estabelecimentoId));
   }
-  
+
   if (params.convenioId) {
     conditions.push(eq(demonstrativo.convenioId, params.convenioId));
   }
@@ -20572,14 +20572,14 @@ export async function salvarPadroesCobrancaTasy(params: {
 
     // Calcular confiança baseada na frequência e total de ocorrências
     const confianca = Math.min(99, Math.round(
-      (padrao.frequenciaPercentual * 0.5) + 
+      (padrao.frequenciaPercentual * 0.5) +
       (Math.min(padrao.totalOcorrencias, 100) * 0.5)
     ));
 
     // Verificar se já existe
     const [existente] = await db.execute(sql.raw(`
-      SELECT id, totalOcorrencias FROM padroesCobranca 
-      WHERE estabelecimentoId = ${params.estabelecimentoId} 
+      SELECT id, totalOcorrencias FROM padroesCobranca
+      WHERE estabelecimentoId = ${params.estabelecimentoId}
         AND codigoProcedimentoPrincipal = '${padrao.codigoProcedimento.replace(/'/g, "''")}'
         ${params.convenioId ? `AND convenioId = ${params.convenioId}` : ''}
       LIMIT 1
@@ -20609,7 +20609,7 @@ export async function salvarPadroesCobrancaTasy(params: {
       const esc = (v: string) => v.replace(/'/g, "''");
       await db.execute(sql.raw(`
         INSERT INTO padroesCobranca (
-          convenioId, estabelecimentoId, codigoProcedimentoPrincipal, 
+          convenioId, estabelecimentoId, codigoProcedimentoPrincipal,
           descricaoProcedimentoPrincipal, tipoProcedimentoPrincipal,
           itensAssociados, totalOcorrencias, valorMedioConta, valorMinConta, valorMaxConta,
           confianca, status, createdAt
@@ -20639,24 +20639,35 @@ export async function publicarProcedimentosConsolidados(
   convenioId: number,
   estabelecimentoId: number | undefined,
   substituirExistentes: boolean,
+  userId?: number,
 ): Promise<{ inseridos: number; desativados: number; auxiliaresRemovidos: number }> {
+  if (!estabelecimentoId || !Number.isSafeInteger(estabelecimentoId) || estabelecimentoId <= 0) {
+    throw new Error("Estabelecimento explícito obrigatório para publicação consolidada.");
+  }
   const dbConn = await getDb();
   if (!dbConn) throw new Error("Banco de dados indisponível.");
+  const { exigirConvenioDoEstabelecimento } = await import("./recursoGlosaPermissions");
+  const { confirmarAfetados, linhasConfirmadas } = await import("./justificativasConciliacaoCompat");
 
   const escopoConvenio = [
     eq(tabelasPreco.convenioId, convenioId),
+    eq(tabelasPreco.estabelecimentoId, estabelecimentoId),
     eq(tabelasPreco.tipo, "procedimentos"),
-  ];
-  const escopoProcedimentos = [
-    ...escopoConvenio,
-    estabelecimentoId === undefined
-      ? isNull(tabelasPreco.estabelecimentoId)
-      : eq(tabelasPreco.estabelecimentoId, estabelecimentoId),
   ];
 
   return dbConn.transaction(async (tx) => {
+    if (userId && userId > 0) {
+      await exigirConvenioDoEstabelecimento(userId, convenioId, estabelecimentoId, "editar", tx);
+    }
+    const [convLock] = await tx.execute(sql`SELECT id FROM convenios
+      WHERE id = ${convenioId} AND (estabelecimentoId = ${estabelecimentoId} OR estabelecimentoId IS NULL) FOR UPDATE`);
+    if (linhasConfirmadas(convLock).length !== 1) {
+      throw new Error("Convênio não confirmado para publicação consolidada.");
+    }
+
     const filtroAuxiliares = and(
       ...escopoConvenio,
+      eq(tabelasPreco.ativo, "sim"),
       or(
         eq(tabelasPreco.procedimentoFonte, "preco_portes"),
         eq(tabelasPreco.procedimentoFonte, "porte_anestesico"),
@@ -20664,31 +20675,46 @@ export async function publicarProcedimentosConsolidados(
     );
     const auxiliares = await tx.select({ id: tabelasPreco.id })
       .from(tabelasPreco)
-      .where(filtroAuxiliares);
+      .where(filtroAuxiliares)
+      .for("update");
 
     if (auxiliares.length > 0) {
-      await tx.delete(tabelasPreco).where(filtroAuxiliares);
+      confirmarAfetados(
+        await tx.update(tabelasPreco).set({ ativo: "nao" }).where(filtroAuxiliares),
+        auxiliares.length,
+      );
     }
 
     let desativados = 0;
     if (substituirExistentes) {
-      const filtroAtivos = and(...escopoProcedimentos, eq(tabelasPreco.ativo, "sim"));
+      const filtroAtivos = and(...escopoConvenio, eq(tabelasPreco.ativo, "sim"));
       const ativos = await tx.select({ id: tabelasPreco.id })
         .from(tabelasPreco)
-        .where(filtroAtivos);
+        .where(filtroAtivos)
+        .for("update");
       if (ativos.length > 0) {
-        await tx.update(tabelasPreco)
-          .set({ ativo: "nao" })
-          .where(filtroAtivos);
+        confirmarAfetados(
+          await tx.update(tabelasPreco).set({ ativo: "nao" }).where(filtroAtivos),
+          ativos.length,
+        );
         desativados = ativos.length;
       }
     }
 
     const batchSize = 500;
     for (let index = 0; index < items.length; index += batchSize) {
-      // Sem fallback por item: qualquer falha faz rollback do lote inteiro.
-      await tx.insert(tabelasPreco).values(items.slice(index, index + batchSize));
+      const slice = items.slice(index, index + batchSize);
+      confirmarAfetados(await tx.insert(tabelasPreco).values(slice), slice.length);
     }
+
+    confirmarAfetados(
+      await tx.execute(sql`INSERT INTO auditLog
+        (tabela, registroId, tipoAcao, usuarioId, estabelecimentoId, valoresAnteriores, valoresNovos)
+        VALUES ('tabelasPreco', ${convenioId}, 'publish_unimed', ${userId ?? 0}, ${estabelecimentoId},
+          ${JSON.stringify({ desativados, auxiliaresDesativados: auxiliares.length })},
+          ${JSON.stringify({ inseridos: items.length })})`),
+      1,
+    );
 
     return {
       inseridos: items.length,

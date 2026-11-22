@@ -1,26 +1,30 @@
 /**
  * Testes para o serviço de geração de XML de recurso de glosa
- * O XML agora inclui TODOS os itens da guia (pagos e glosados)
+ * O XML inclui TODOS os itens da guia (pagos e glosados), com reserva oficial prévia obrigatória
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Mock do banco de dados
-const mockExecute = vi.fn();
-const mockSelectFrom = vi.fn();
-const mockSelectWhere = vi.fn();
-
-vi.mock('./db', () => ({
-  getDb: vi.fn().mockResolvedValue({
+const { mockExecute, mockSelectWhere, mockCriarLoteRecurso, mockDbObj } = vi.hoisted(() => {
+  const mockExecute = vi.fn();
+  const mockSelectWhere = vi.fn();
+  const mockCriarLoteRecurso = vi.fn();
+  const mockDbObj: any = {
     execute: (...args: any[]) => mockExecute(...args),
     select: () => ({
       from: () => ({
         where: (...args: any[]) => mockSelectWhere(...args),
       }),
     }),
-  }),
+    transaction: async (fn: any) => fn(mockDbObj),
+  };
+  return { mockExecute, mockSelectWhere, mockCriarLoteRecurso, mockDbObj };
+});
+
+vi.mock('./db', () => ({
+  getDb: vi.fn().mockResolvedValue(mockDbObj),
+  criarLoteRecurso: (...args: any[]) => mockCriarLoteRecurso(...args),
 }));
 
-// Mock do storage
 vi.mock('./storage', () => ({
   storagePut: vi.fn().mockResolvedValue({
     url: 'https://storage.example.com/xml-recursos/test.xml',
@@ -28,7 +32,6 @@ vi.mock('./storage', () => ({
   }),
 }));
 
-// Mock do schema import
 vi.mock('../drizzle/schema', () => ({
   convenioEstabelecimentoPrestador: {
     codigoPrestador: 'codigoPrestador',
@@ -36,37 +39,35 @@ vi.mock('../drizzle/schema', () => ({
   },
 }));
 
+import { storagePut } from './storage';
 import { gerarXmlRecurso, guiasGlosadasDisponiveis, listarXmlsGerados, downloadXmlRecurso } from './xmlRecursoService';
 
 describe('xmlRecursoService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    // Default: retornar lista vazia para códigos de prestador (sem filtro de terceiros)
     mockSelectWhere.mockResolvedValue([]);
+    mockCriarLoteRecurso.mockResolvedValue({ loteId: 77, numeroLote: 'L20261122001' });
   });
 
   describe('gerarXmlRecurso', () => {
-    it('deve lançar erro quando não há itens encontrados', async () => {
-      // Mock: passo 0 - reset marcação XML
-      mockExecute
-        .mockResolvedValueOnce([{ affectedRows: 0 }])
-        // Mock: retorna vazio para itens
-        .mockResolvedValueOnce([[]])  // buscarDadosGuiasCompletas - itens
-        ;
+    it('deve lançar erro quando não há itens encontrados sem executar reset/storage/reserva', async () => {
+      mockExecute.mockResolvedValueOnce([[]]);
 
       await expect(
         gerarXmlRecurso({
           estabelecimentoId: 6,
           guias: ['99999999'],
+          convenioId: 1,
+          userId: 42,
         })
       ).rejects.toThrow('Nenhum item encontrado');
+      expect(mockCriarLoteRecurso).not.toHaveBeenCalled();
+      expect(storagePut).not.toHaveBeenCalled();
+      expect(mockExecute).toHaveBeenCalledTimes(1);
     });
 
-    it('deve gerar XML com TODOS os itens da guia (pagos e glosados)', async () => {
-      // Mock: passo 0 - reset marcação XML
+    it('deve gerar XML com TODOS os itens da guia (pagos e glosados) após reserva oficial confirmada', async () => {
       mockExecute
-        .mockResolvedValueOnce([{ affectedRows: 0 }])
-        // Mock: TODOS os itens da guia (pagos + glosados)
         .mockResolvedValueOnce([[
           {
             id: 1,
@@ -87,6 +88,8 @@ describe('xmlRecursoService', () => {
             motivoGlosa: null,
             pacienteNome: 'MARIA ABADIA DOS SANTOS',
             codigoPrestadorExecutante: null,
+            glosaAceita: 0,
+            xmlRecursoLoteId: null,
           },
           {
             id: 2,
@@ -107,6 +110,8 @@ describe('xmlRecursoService', () => {
             motivoGlosa: 'Item não recebido no demonstrativo',
             pacienteNome: 'MARIA ABADIA DOS SANTOS',
             codigoPrestadorExecutante: null,
+            glosaAceita: 0,
+            xmlRecursoLoteId: null,
           },
           {
             id: 3,
@@ -127,9 +132,10 @@ describe('xmlRecursoService', () => {
             motivoGlosa: null,
             pacienteNome: 'MARIA ABADIA DOS SANTOS',
             codigoPrestadorExecutante: null,
+            glosaAceita: 0,
+            xmlRecursoLoteId: null,
           },
         ]])
-        // Mock: dados do faturamento_unificado
         .mockResolvedValueOnce([[
           {
             numeroGuia: '18414424',
@@ -143,32 +149,27 @@ describe('xmlRecursoService', () => {
             dataFimFat: '2025-12-15',
           },
         ]])
-        // Mock: faturamento_tiss codigo_tabela
         .mockResolvedValueOnce([[
           { numeroGuia: '18414424', codigoItem: '10101012', codigoTabela: '04' },
           { numeroGuia: '18414424', codigoItem: '30101012', codigoTabela: '04' },
           { numeroGuia: '18414424', codigoItem: '20104294', codigoTabela: '04' },
         ]])
-        // Mock: buscarDadosPrestador
         .mockResolvedValueOnce([[
           { nome: 'HEMOLABOR LTDA', cnpj: '01.234.567/0001-89' },
         ]])
-        // Mock: buscarDadosConvenio
         .mockResolvedValueOnce([[
           { nome: 'IPASGO', codigo: '346659' },
         ]])
-        // Mock: convenioEstabelecimentoPrestador (buscarDadosConvenio)
         .mockResolvedValueOnce([[
           { codigoPrestador: 'PREST001' },
         ]])
-        // Mock: lotePrestador query (step 4)
         .mockResolvedValueOnce([[
           { lotePrestador: 'LOTE001' },
         ]])
-        // Mock: INSERT xml_recursos_gerados
-        .mockResolvedValueOnce([{ insertId: 1 }])
-        // Mock: UPDATE conciliados_automatico (marca todos os itens, não só glosados)
-        .mockResolvedValueOnce([{ affectedRows: 3 }]);
+        .mockResolvedValueOnce([{ affectedRows: 1, insertId: 1 }])
+        .mockResolvedValueOnce([{ affectedRows: 3 }])
+        .mockResolvedValueOnce([{ affectedRows: 1 }])
+        .mockResolvedValueOnce([{ affectedRows: 1 }]);
 
       const result = await gerarXmlRecurso({
         estabelecimentoId: 6,
@@ -176,9 +177,9 @@ describe('xmlRecursoService', () => {
         convenioId: 1,
         registroANS: '346659',
         cnpjOperadora: '01234567000100',
+        userId: 42,
       });
 
-      // Deve incluir TODOS os 3 itens (2 pagos + 1 glosado)
       expect(result.totalGuias).toBe(1);
       expect(result.totalItens).toBe(3);
       expect(result.totalItensGlosados).toBe(1);
@@ -186,13 +187,12 @@ describe('xmlRecursoService', () => {
       expect(result.valorTotalFaturado).toBe(350.00);
       expect(result.xmlUrl).toBe('https://storage.example.com/xml-recursos/test.xml');
       expect(result.nomeArquivo).toContain('recurso_guia_18414424');
+      expect(result.loteRecursoId).toBe(77);
+      expect(result.numeroLote).toBe('L20261122001');
     });
 
     it('deve gerar XML em lote para múltiplas guias com todos os itens', async () => {
-      // Mock: passo 0 - reset marcação XML
       mockExecute
-        .mockResolvedValueOnce([{ affectedRows: 0 }])
-        // Mock: todos os itens de 2 guias
         .mockResolvedValueOnce([[
           {
             id: 1, numeroGuia: '18414424', codigoItem: '10101012',
@@ -201,7 +201,7 @@ describe('xmlRecursoService', () => {
             valorGlosa: 0, quantidade: 1, competencia: '2025-12',
             convenio: 'IPASGO', convenioId: 1, statusConciliacao: 'conciliado',
             codigoGlosa: null, motivoGlosa: null, pacienteNome: 'MARIA',
-            codigoPrestadorExecutante: null,
+            codigoPrestadorExecutante: null, glosaAceita: 0, xmlRecursoLoteId: null,
           },
           {
             id: 2, numeroGuia: '18414424', codigoItem: '30101012',
@@ -210,7 +210,7 @@ describe('xmlRecursoService', () => {
             valorGlosa: 50, quantidade: 1, competencia: '2025-12',
             convenio: 'IPASGO', convenioId: 1, statusConciliacao: 'glosado',
             codigoGlosa: '1015', motivoGlosa: 'Item não recebido', pacienteNome: 'MARIA',
-            codigoPrestadorExecutante: null,
+            codigoPrestadorExecutante: null, glosaAceita: 0, xmlRecursoLoteId: null,
           },
           {
             id: 3, numeroGuia: '18560945', codigoItem: '20101012',
@@ -219,32 +219,68 @@ describe('xmlRecursoService', () => {
             valorGlosa: 80, quantidade: 1, competencia: '2025-12',
             convenio: 'IPASGO', convenioId: 1, statusConciliacao: 'glosado',
             codigoGlosa: '2001', motivoGlosa: 'Procedimento não autorizado', pacienteNome: 'JOAO',
-            codigoPrestadorExecutante: null,
+            codigoPrestadorExecutante: null, glosaAceita: 0, xmlRecursoLoteId: null,
           },
         ]])
         .mockResolvedValueOnce([[
           { numeroGuia: '18414424', numeroGuiaOperadora: '018414424', senha: null, pacienteNome: 'MARIA', carteiraBeneficiario: null, protocolo: null, lotePrestador: 'LOTE1', dataInicioFat: '2025-12-01', dataFimFat: '2025-12-01' },
           { numeroGuia: '18560945', numeroGuiaOperadora: '018560945', senha: null, pacienteNome: 'JOAO', carteiraBeneficiario: null, protocolo: null, lotePrestador: 'LOTE1', dataInicioFat: '2025-12-05', dataFimFat: '2025-12-05' },
         ]])
-        .mockResolvedValueOnce([[]])  // faturamento_tiss
-        .mockResolvedValueOnce([[ { nome: 'HEMOLABOR', cnpj: '01234567000189' } ]])  // prestador
-        .mockResolvedValueOnce([[ { nome: 'IPASGO', codigo: '346659' } ]])  // convênio
-        .mockResolvedValueOnce([[ { codigoPrestador: 'P001' } ]])  // cep
-        .mockResolvedValueOnce([[ { lotePrestador: 'LOTE1' } ]])  // lotePrestador query
-        .mockResolvedValueOnce([{ insertId: 2 }])  // INSERT
-        .mockResolvedValueOnce([{ affectedRows: 3 }]);  // UPDATE
+        .mockResolvedValueOnce([[]])
+        .mockResolvedValueOnce([[ { nome: 'HEMOLABOR', cnpj: '01234567000189' } ]])
+        .mockResolvedValueOnce([[ { nome: 'IPASGO', codigo: '346659' } ]])
+        .mockResolvedValueOnce([[ { codigoPrestador: 'P001' } ]])
+        .mockResolvedValueOnce([[ { lotePrestador: 'LOTE1' } ]])
+        .mockResolvedValueOnce([{ affectedRows: 1, insertId: 2 }])
+        .mockResolvedValueOnce([{ affectedRows: 3 }])
+        .mockResolvedValueOnce([{ affectedRows: 1 }])
+        .mockResolvedValueOnce([{ affectedRows: 1 }]);
 
       const result = await gerarXmlRecurso({
         estabelecimentoId: 6,
         guias: ['18414424', '18560945'],
         convenioId: 1,
+        userId: 42,
       });
 
       expect(result.totalGuias).toBe(2);
-      expect(result.totalItens).toBe(3); // 2 itens guia 1 + 1 item guia 2
-      expect(result.totalItensGlosados).toBe(2); // 1 glosado guia 1 + 1 glosado guia 2
+      expect(result.totalItens).toBe(3);
+      expect(result.totalItensGlosados).toBe(2);
       expect(result.valorTotalGlosado).toBe(130.00);
       expect(result.nomeArquivo).toContain('recurso_lote_2guias');
+      expect(result.loteRecursoId).toBe(77);
+    });
+
+    it('rejeita reserva oficial falha antes de enviar para storage ou gravar flags', async () => {
+      mockExecute
+        .mockResolvedValueOnce([[
+          {
+            id: 2, numeroGuia: '18414424', codigoItem: '30101012',
+            descricaoItem: 'HEMOGRAMA', tipoItem: 'Procedimento',
+            dataExecucao: '2025-12-01', valorFaturado: 50, valorPago: 0,
+            valorGlosa: 50, quantidade: 1, competencia: '2025-12',
+            convenio: 'IPASGO', convenioId: 1, statusConciliacao: 'glosa_total',
+            codigoGlosa: '1015', motivoGlosa: 'Item não recebido', pacienteNome: 'MARIA',
+            codigoPrestadorExecutante: null, glosaAceita: 0, xmlRecursoLoteId: null,
+          },
+        ]])
+        .mockResolvedValueOnce([[]])
+        .mockResolvedValueOnce([[]])
+        .mockResolvedValueOnce([[ { nome: 'HEMOLABOR', cnpj: '01234567000189' } ]])
+        .mockResolvedValueOnce([[ { nome: 'IPASGO', codigo: '346659' } ]])
+        .mockResolvedValueOnce([[ { codigoPrestador: 'P001' } ]])
+        .mockResolvedValueOnce([[]]);
+      mockCriarLoteRecurso.mockRejectedValueOnce(new Error('RESERVA_INDISPONIVEL'));
+
+      await expect(
+        gerarXmlRecurso({
+          estabelecimentoId: 6,
+          guias: ['18414424'],
+          convenioId: 1,
+          userId: 42,
+        })
+      ).rejects.toThrow('RESERVA_INDISPONIVEL');
+      expect(storagePut).not.toHaveBeenCalled();
     });
   });
 
@@ -315,7 +351,7 @@ describe('xmlRecursoService', () => {
   describe('listarXmlsGerados', () => {
     it('deve retornar lista de XMLs gerados', async () => {
       mockExecute
-        .mockResolvedValueOnce([[ { total: 2 } ]])  // COUNT
+        .mockResolvedValueOnce([[ { total: 2 } ]])
         .mockResolvedValueOnce([[
           { id: 1, nomeArquivo: 'recurso_guia_123.xml', convenioNome: 'IPASGO', tipo: 'individual', totalGuias: 1, totalItens: 10, valorTotalGlosado: 500, createdAt: new Date() },
           { id: 2, nomeArquivo: 'recurso_lote_3guias.xml', convenioNome: 'IPASGO', tipo: 'lote', totalGuias: 3, totalItens: 30, valorTotalGlosado: 1500, createdAt: new Date() },

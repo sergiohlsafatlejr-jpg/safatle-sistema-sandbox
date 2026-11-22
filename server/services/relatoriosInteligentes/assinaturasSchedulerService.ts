@@ -388,7 +388,9 @@ export async function excluirAssinaturaAutomatica(params: {
   estabelecimentoId: number;
 }): Promise<{ ok: boolean }> {
   const db = await getDb();
-  if (!db) return { ok: false };
+  if (!db) {
+    throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Banco indisponível." });
+  }
 
   const [existente] = await db
     .select()
@@ -411,9 +413,22 @@ export async function excluirAssinaturaAutomatica(params: {
     });
   }
 
-  await db
+  const result = await db
     .delete(relatoriosAssinaturasAutomaticas)
-    .where(eq(relatoriosAssinaturasAutomaticas.id, params.id));
+    .where(
+      and(
+        eq(relatoriosAssinaturasAutomaticas.id, params.id),
+        eq(relatoriosAssinaturasAutomaticas.estabelecimentoId, params.estabelecimentoId),
+        eq(relatoriosAssinaturasAutomaticas.userId, existente.userId),
+      ),
+    );
+  const header = Array.isArray(result) ? result[0] : result;
+  if (header?.affectedRows !== 1) {
+    throw new TRPCError({
+      code: "CONFLICT",
+      message: "Assinatura alterada ou removida concorrentemente; recarregue.",
+    });
+  }
   return { ok: true };
 }
 

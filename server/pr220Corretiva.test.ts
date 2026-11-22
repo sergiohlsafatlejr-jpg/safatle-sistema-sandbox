@@ -16,7 +16,7 @@ import { obterRegraAuditoriaPorConvenioHospital, construirRegraPadrao, avaliarIt
 import { parseDataVigenciaPlanilha, parsePlanilhaTabelaPrecoConvenio } from "./tabelasPrecoImportService";
 import { enriquecerGlosaContratualDemonstrativo } from "./glosaContratualDemonstrativo";
 import { preflightJustificativasConciliacao } from "./justificativasConciliacaoCompat";
-import { publicarTabelaPreco220 } from "./publicarTabelaPreco220";
+import { publicarTabelaPreco220, criarItemTabelaPreco220, atualizarItemTabelaPreco220, desativarItemTabelaPreco220 } from "./publicarTabelaPreco220";
 import { regrasContrato220Schema } from "../shared/contratoRegras220";
 import { gerarXmlRecurso } from "./xmlRecursoService";
 const dialect = new MySqlDialect();
@@ -382,5 +382,203 @@ describe("PR220 staging/publicação multi-tipo", () => {
   it.each(["failSecondInsert", "zeroPublish", "failAudit"])("R14 %s conserva integralmente conjunto anterior ativo e não confirma sucesso", async key => {
     const db = publicationDb({ [key]: true }); await expect(publicarTabelaPreco220(db, { convenioId: 8, estabelecimentoId: 7, userId: 42, substituir: true, itens: stage() })).rejects.toThrow();
     expect(db.commits).toBe(0); expect(db.rollbacks).toBe(1); expect(db.rows).toHaveLength(3); expect(db.rows.every((r: any) => r.ativo === "sim")).toBe(true);
+  });
+});
+
+
+describe("PR220 rodada final — probes de catálogo, preços coordenados, IA e replicação atômica", () => {
+  it("Catálogo rejeita INSERT com affectedRows=0 sem contar inseridos nem commitar", async () => {
+    let committed = false;
+    const db: any = {
+      transaction: async (fn: any) => {
+        const res = await fn({
+          select: () => ({
+            from: (table: any) => {
+              const name = (table as any)[Symbol.for("drizzle:Name")];
+              const b: any = {
+                where: () => b,
+                orderBy: () => b,
+                limit: () => b,
+                for: async () => (name === "estabelecimentos" ? [{ id: 7 }] : []),
+              };
+              return b;
+            },
+          }),
+          insert: () => ({ values: async () => [{ affectedRows: 0 }] }),
+        });
+        committed = true;
+        return res;
+      },
+    };
+    await expect(
+      importarCatalogoBrasindiceSimpro(db, {
+        estabelecimentoId: 7,
+        fonte: "brasindice",
+        uf: "GO",
+        edicao: "2055",
+        vigenciaInicio: "2026-01-01",
+        itensManuais: [{ codigo: "C-ZERO", descricao: "Sintético", pf: "15.00" }],
+        importadoPorId: 42,
+      }),
+    ).rejects.toThrow("INSERCAO_CATALOGO_NAO_CONFIRMADA");
+    expect(committed).toBe(false);
+  });
+
+  it("Catálogo exige readback pós-INSERT e auditoria confirmada na mesma transação", async () => {
+    const dbSemReadback: any = {
+      transaction: async (fn: any) =>
+        fn({
+          select: () => ({
+            from: (table: any) => {
+              const name = (table as any)[Symbol.for("drizzle:Name")];
+              const b: any = {
+                where: () => b,
+                orderBy: () => b,
+                limit: () => b,
+                for: async () => (name === "estabelecimentos" ? [{ id: 7 }] : []),
+              };
+              return b;
+            },
+          }),
+          insert: () => ({ values: async () => [{ affectedRows: 1 }] }),
+        }),
+    };
+    await expect(
+      importarCatalogoBrasindiceSimpro(dbSemReadback, {
+        estabelecimentoId: 7,
+        fonte: "brasindice",
+        uf: "GO",
+        edicao: "2055",
+        vigenciaInicio: "2026-01-01",
+        itensManuais: [{ codigo: "C-NORB", descricao: "Sintético", pf: "15.00" }],
+        importadoPorId: 42,
+      }),
+    ).rejects.toThrow("READBACK_CATALOGO_NAO_CONFIRMADO");
+  });
+
+  it("Writers manuais de tabelasPreco (create/update/delete) tomam lock FOR UPDATE em convenios e auditam", async () => {
+    const rows: any[] = [];
+    const qlog: string[] = [];
+    let audits = 0;
+    const db: any = {
+      execute: vi.fn(async (q: any) => {
+        const c = compile(q);
+        qlog.push(c.sql);
+        if (c.sql.includes("SELECT id FROM convenios")) return [[{ id: 8 }]];
+        if (c.sql.includes("AND DATE(vigenciaInicio) =")) return [[]];
+        if (c.sql.includes("SELECT id, codigo, valor FROM tabelasPreco")) return [[rows[0]]];
+        if (c.sql.includes("SELECT * FROM tabelasPreco")) return [[rows[0]]];
+        if (c.sql.includes("UPDATE tabelasPreco SET ativo = 'nao'")) {
+          rows[0].ativo = "nao";
+          return [{ affectedRows: 1 }];
+        }
+        if (c.sql.includes("SELECT ativo FROM tabelasPreco")) return [[{ ativo: rows[0].ativo }]];
+        if (c.sql.includes("INSERT INTO auditLog")) {
+          audits++;
+          return [{ affectedRows: 1 }];
+        }
+        throw new Error("UNEXPECTED_PRICE_SQL:" + c.sql);
+      }),
+      insert: () => ({
+        values: async (val: any) => {
+          rows.push({ ...val, id: 501 });
+          return [{ affectedRows: 1, insertId: 501 }];
+        },
+      }),
+      update: () => ({
+        set: (val: any) => ({
+          where: async () => {
+            Object.assign(rows[0], val);
+            return [{ affectedRows: 1 }];
+          },
+        }),
+      }),
+      transaction: async (fn: any) => fn(db),
+    };
+
+    const createdId = await criarItemTabelaPreco220(db, {
+      userId: 42,
+      estabelecimentoId: 7,
+      item: preco({ vigenciaInicio: new Date("2026-01-01") }) as any,
+    });
+    expect(createdId).toBe(501);
+    await atualizarItemTabelaPreco220(db, { id: 501, userId: 42, updateData: { valor: "25.00" } });
+    expect(rows[0].valor).toBe("25.00");
+    await desativarItemTabelaPreco220(db, { id: 501, userId: 42 });
+    expect(rows[0].ativo).toBe("nao");
+    expect(audits).toBe(3);
+    expect(qlog.filter((s) => s.includes("SELECT id FROM convenios") && s.includes("FOR UPDATE"))).toHaveLength(3);
+  });
+
+  it("IA valida autor, transação e seleção persistida integral ANTES de chamar invokeLLM", async () => {
+    const llmMod = await import("./_core/llm");
+    const spyLlm = vi.spyOn(llmMod, "invokeLLM");
+    spyLlm.mockClear();
+
+    // 1. Sem userId -> falha antes de getDb / LLM
+    const a1 = adapter();
+    await expect(
+      gerarJustificativasIA({
+        estabelecimentoId: 7,
+        itens: [{ id: 99, codigoItem: "SYN-1", descricaoItem: "SYN" }],
+      }),
+    ).rejects.toThrow("Autor obrigatório");
+    expect(spyLlm).not.toHaveBeenCalled();
+    expect(a1.execute).not.toHaveBeenCalled();
+
+    // 2. Item 100 inexistente na seleção -> falha no preflight sob lock ANTES de invokeLLM
+    adapter({ items: [item({ id: 99 })] });
+    await expect(
+      gerarJustificativasIA({
+        estabelecimentoId: 7,
+        userId: 42,
+        itens: [
+          { id: 99, codigoItem: "SYN-1", descricaoItem: "SYN" },
+          { id: 100, codigoItem: "SYN-2", descricaoItem: "SYN 2" },
+        ],
+      }),
+    ).rejects.toThrow("Pertencimento");
+    expect(spyLlm).not.toHaveBeenCalled();
+    spyLlm.mockRestore();
+  });
+
+  it("Replicação é atômica no lote inteiro: falha no 2º item faz rollback integral do 1º item", async () => {
+    let insertCount = 0;
+    const a = adapter({
+      items: [
+        item({ id: 99, numeroGuia: "G-DEST-1", codigoItem: "SYN-1", codigoGlosa: "1010" }),
+        item({ id: 100, numeroGuia: "G-DEST-2", codigoItem: "SYN-1", codigoGlosa: "1010" }),
+      ],
+    });
+    const origExec = a.execute;
+    a.execute = vi.fn(async (q: any) => {
+      const c = compile(q);
+      if (c.sql.includes("SELECT ca.id, ca.codigoItem, ca.codigoGlosa, ca.numeroGuia")) {
+        a.queries.push(c);
+        return [a.items.map((r: any) => ({ id: r.id, codigoItem: r.codigoItem, codigoGlosa: r.codigoGlosa, numeroGuia: r.numeroGuia }))];
+      }
+      if (c.sql.includes("INSERT INTO recursos_glosa_conciliacao_justificativas")) {
+        insertCount++;
+        if (insertCount === 2) throw new Error("FALHA_SEGUNDO_ITEM_REPLICACAO");
+      }
+      return origExec(q);
+    });
+
+    await expect(
+      replicarJustificativas({
+        estabelecimentoId: 7,
+        userId: 42,
+        guiaOrigem: "G-ORIGEM",
+        justificativasPorMotivo: { "1010-SYN-1": "Justificativa técnica replicada" },
+        justificativasPorItem: {},
+      }),
+    ).rejects.toThrow("FALHA_SEGUNDO_ITEM_REPLICACAO");
+
+    expect(a.commits).toBe(0);
+    expect(a.rollbacks).toBe(1);
+    expect(a.official).toHaveLength(0);
+    expect(a.legacy).toHaveLength(0);
+    expect(a.items[0].statusRecursoItem).toBeNull();
+    expect(a.items[1].statusRecursoItem).toBeNull();
   });
 });
