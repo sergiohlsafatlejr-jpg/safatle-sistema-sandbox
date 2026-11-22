@@ -24,6 +24,11 @@ describe("contrato recursarItensMarcadosDemonstrativo", () => {
   it("não-admin precisa visualizar e editar", async () => {
     m.permission.mockResolvedValue(false); await expect(caller({ ...user, role: "user" }).recursarItensMarcadosDemonstrativo(input)).rejects.toMatchObject({ code: "FORBIDDEN" }); expect(m.recursar).not.toHaveBeenCalled();
   });
+  it("usuário somente leitura não chega ao banco mesmo com visualização permitida", async () => {
+    m.convenio.mockRejectedValue(new TRPCError({ code: "FORBIDDEN" }));
+    await expect(caller({ ...user, role: "user" }).recursarItensMarcadosDemonstrativo(input)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(m.convenio).toHaveBeenCalledWith(1, 8, 7, "editar"); expect(m.db).not.toHaveBeenCalled(); expect(m.recursar).not.toHaveBeenCalled();
+  });
   it("sanitiza falha da permissão automática anterior ao handler", async () => {
     m.permission.mockRejectedValue(new Error("PRIVATE_SQL_SECRET")); await expect(caller({ ...user, role: "user" }).recursarItensMarcadosDemonstrativo(input)).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR", message: expect.not.stringContaining("PRIVATE_SQL_SECRET") });
   });
@@ -31,7 +36,13 @@ describe("contrato recursarItensMarcadosDemonstrativo", () => {
     expect(await caller().recursarItensMarcadosDemonstrativo({ ...input, protocolo: " 00012 " })).toEqual(result);
     expect(m.recursar).toHaveBeenCalledWith(expect.anything(), { ...input, userId: 1 }); expect(m.convenio).toHaveBeenCalledWith(1, 8, 7, "editar"); expect(m.finalizar).not.toHaveBeenCalled();
   });
-  it.each([{ recebimentoIds: [] }, { recebimentoIds: [0] }, { recebimentoIds: Array.from({ length: 501 }, (_, i) => i + 1) }, { protocolo: " " }, { protocolo: "a".repeat(51) }, { competencia: "2025-06" }, { fonte: "xml" }, { valor: 100 }, { datasPagto: ["2025-02-30"] }])("rejeita entrada inválida %j antes de acesso a dados", async over => {
+  it("preserva contagens reais de aceitos/pendentes e no-op legado sem acionar replicação", async () => {
+    const mixed = { success: true, aplicados: 2, ignorados: { foraDoRecorte: 0, naoAceitos: 1, pagosOuConflito: 0, vinculados: 0 } };
+    m.recursar.mockResolvedValue(mixed);
+    expect(await caller().recursarItensMarcadosDemonstrativo({ ...input, recebimentoIds: [11, 12, 13] })).toEqual(mixed);
+    expect(m.finalizar).not.toHaveBeenCalled(); expect(m.replicar).not.toHaveBeenCalled(); expect(m.recursar).toHaveBeenCalledTimes(1);
+  });
+  it.each([{ recebimentoIds: [] }, { recebimentoIds: [0] }, { recebimentoIds: Array.from({ length: 501 }, (_, i) => i + 1) }, { protocolo: " " }, { protocolo: "a".repeat(51) }, { competencia: "2025-06" }, { fonte: "xml" }, { valor: 100 }, { classificacao_glosa: "pendente" }, { glosa_aceita: 0 }, { justificativa: "Texto" }, { datasPagto: ["2025-02-30"] }])("rejeita entrada inválida %j antes de acesso a dados", async over => {
     await expect(caller().recursarItensMarcadosDemonstrativo({ ...input, ...over } as any)).rejects.toMatchObject({ code: "BAD_REQUEST" }); expect(m.db).not.toHaveBeenCalled();
   });
   it("banco ausente/erro/commit incerto não retornam success ou repetem ação", async () => {
