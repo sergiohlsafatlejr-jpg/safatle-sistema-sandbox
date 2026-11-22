@@ -26,6 +26,7 @@ export function affectedSadt(result: any, expected = 1): void {
 }
 /** Extrai o campo já tipado em dadosExtras, sem alterar parser/dependências globais. */
 export function codigoTabelaSadt(p: ParsedProcedimento): string {
+  if (typeof p.codigoTabela === "string" && p.codigoTabela.trim()) return p.codigoTabela.trim();
   const extras = p.dadosExtras;
   const node = extras?.procedimento;
   const nested = node && typeof node === "object" ? (node as Record<string, unknown>).codigoTabela : undefined;

@@ -1,5 +1,6 @@
 import { useState, useMemo } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import DashboardAtendimentos from "@/components/DashboardAtendimentos";
 import DashboardFilters, { type DashboardFiltersState } from "@/components/dashboard/DashboardFilters";
 import { trpc } from "@/lib/trpc";
@@ -420,7 +421,7 @@ export default function RelatorioAtendimentos() {
     <DashboardLayout>
       <div className="space-y-6">
         {/* Header */}
-        <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+        <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between"><div className="md:order-2"><BotaoRelatorioInteligente tipoRelatorio="atendimentos_bi" /></div>
           <div>
             <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
               <Activity className="h-6 w-6 text-primary" />

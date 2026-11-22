@@ -10,6 +10,7 @@ import {
   type LinhaMatrizGlosaBi,
 } from "@/components/bi-executivo/BiGlosasMatrixTable";
 import { BiPersonalizacaoDialog } from "@/components/bi-executivo/BiPersonalizacaoDialog";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import {
   DEFAULT_BI_CLIENT_CONFIG,
   resolveBiThemePalette,
@@ -1275,6 +1276,15 @@ function RelatoriosGlosasContent({
               Comparar meses
             </Button>
           )}
+
+          <BotaoRelatorioInteligente
+            tipoRelatorio="glosas_bi"
+            competencia={mesPagamento}
+            convenio={convenioSelecionadoNome || undefined}
+            modoFonte={isWarleine ? "WARLEINE" : "OFICIAL"}
+            label="Feedback & Relatório IA"
+            className="h-8 text-xs"
+          />
 
           {podePersonalizar && (
             <Button

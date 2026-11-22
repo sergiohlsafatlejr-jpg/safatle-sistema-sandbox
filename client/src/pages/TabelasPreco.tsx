@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
+import { CatalogoBrasindiceSimproSection } from "@/components/CatalogoBrasindiceSimproSection";
 import { formatDateBR, formatDateTimeBR } from "@/lib/dateUtils";
 import { 
   Plus, 
@@ -71,6 +72,7 @@ const tiposTabela = [
 ];
 
 export default function TabelasPreco() {
+  const [modoVisao, setModoVisao] = useState<"convenio" | "catalogo">("convenio");
   const [convenioId, setConvenioId] = useState<number | undefined>();
   const [tipoSelecionado, setTipoSelecionado] = useState<TipoTabela>("diarias");
   const [procedimentoFonte, setProcedimentoFonte] = useState<ProcedimentoFonte>("site");
@@ -500,25 +502,51 @@ export default function TabelasPreco() {
     <DashboardLayout>
       <div className="space-y-6">
         {/* Header */}
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div>
             <h1 className="text-3xl font-bold">Tabelas de Preços</h1>
             <p className="text-muted-foreground">
-              Cadastre e gerencie tabelas de preços por convênio
+              Cadastre e gerencie tabelas de preços por convênio ou edições Brasíndice/Simpro
             </p>
           </div>
-          <div className="flex gap-2">
-            <Button variant="outline" onClick={() => setHistoryDialogOpen(true)} disabled={!convenioId}>
-              <History className="h-4 w-4 mr-2" />
-              Histórico
-            </Button>
-            <Button variant="outline" onClick={() => refetch()} disabled={!convenioId}>
-              <RefreshCw className="h-4 w-4 mr-2" />
-              Atualizar
-            </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border bg-muted p-1">
+              <Button
+                type="button"
+                variant={modoVisao === "convenio" ? "default" : "ghost"}
+                size="sm"
+                onClick={() => setModoVisao("convenio")}
+              >
+                Tabelas por Convênio
+              </Button>
+              <Button
+                type="button"
+                variant={modoVisao === "catalogo" ? "default" : "ghost"}
+                size="sm"
+                onClick={() => setModoVisao("catalogo")}
+              >
+                Catálogo Brasíndice / Simpro
+              </Button>
+            </div>
+            {modoVisao === "convenio" && (
+              <>
+                <Button variant="outline" onClick={() => setHistoryDialogOpen(true)} disabled={!convenioId}>
+                  <History className="h-4 w-4 mr-2" />
+                  Histórico
+                </Button>
+                <Button variant="outline" onClick={() => refetch()} disabled={!convenioId}>
+                  <RefreshCw className="h-4 w-4 mr-2" />
+                  Atualizar
+                </Button>
+              </>
+            )}
           </div>
         </div>
 
+        {modoVisao === "catalogo" ? (
+          <CatalogoBrasindiceSimproSection />
+        ) : (
+          <>
         {/* Seletor de Convênio */}
         <Card>
           <CardHeader>
@@ -1289,6 +1317,8 @@ export default function TabelasPreco() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
+          </>
+        )}
       </div>
     </DashboardLayout>
   );

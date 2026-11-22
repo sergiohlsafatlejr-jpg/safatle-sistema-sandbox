@@ -1,4 +1,5 @@
 import DashboardLayout from "@/components/DashboardLayout";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -423,6 +424,7 @@ export default function RelatorioOxUti() {
               <p className="text-xs sm:text-sm text-muted-foreground">Análise de diárias, taxas e mat/med por paciente e item</p>
             </div>
           </div>
+          <div className="sm:ml-auto"><BotaoRelatorioInteligente tipoRelatorio="ox_uti" size="default" /></div>
           <Button onClick={exportarExcel} disabled={!data} variant="outline" className="gap-2">
             <Download className="h-4 w-4" />
             Exportar Excel

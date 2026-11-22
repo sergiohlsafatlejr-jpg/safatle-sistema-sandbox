@@ -20,6 +20,7 @@ import { BiSlicerDropdown } from "./BiSlicerDropdown";
 import { BiMatrixTable } from "./BiMatrixTable";
 import { BiEvolucaoComboChart } from "./BiEvolucaoComboChart";
 import { BiPersonalizacaoDialog } from "./BiPersonalizacaoDialog";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import { Button } from "@/components/ui/button";
 import {
   AlertCircle,
@@ -555,6 +556,16 @@ function PainelBiExecutivoEscopo({ modoFonte }: PainelBiExecutivoViewProps) {
                 Importar CSV / XLSX / ZIP
               </Button>
             )}
+
+            <BotaoRelatorioInteligente
+              tipoRelatorio="painel_executivo"
+              competencia={competenciasSel.length === 1 ? competenciasSel[0] : undefined}
+              convenio={conveniosSel.length === 1 ? conveniosSel[0] : undefined}
+              modoFonte={modoFonte}
+              criterioPeriodo={criterioXmlOverride || "AUTO"}
+              label="Relatório Inteligente"
+              className="h-8 text-xs"
+            />
 
             {podePersonalizar && (
               <Button

@@ -1,5 +1,6 @@
 import { useState, useMemo } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import { trpc } from "@/lib/trpc";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
 import { useBiAutoRefresh } from "@/hooks/useBiAutoRefresh";
@@ -151,6 +152,7 @@ export default function ComparativoMesAMes() {
             </p>
           </div>
           <div className="flex items-center gap-3">
+            <BotaoRelatorioInteligente tipoRelatorio="comparativo_mes_a_mes" />
             <Button variant="outline" size="sm" onClick={expandAll}>
               Expandir Todos
             </Button>

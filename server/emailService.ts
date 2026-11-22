@@ -36,11 +36,18 @@ export async function verificarConexaoSMTP(): Promise<{ ok: boolean; error?: str
   }
 }
 
+export interface EmailAnexo {
+  filename: string;
+  content: Buffer;
+  contentType?: string;
+}
+
 export interface EmailNotificacao {
   destinatario: string;
   assunto: string;
   conteudoHtml: string;
   conteudoTexto?: string;
+  anexos?: EmailAnexo[];
 }
 
 export async function enviarEmail(email: EmailNotificacao): Promise<{ ok: boolean; messageId?: string; error?: string }> {
@@ -55,6 +62,11 @@ export async function enviarEmail(email: EmailNotificacao): Promise<{ ok: boolea
       subject: email.assunto,
       html: email.conteudoHtml,
       text: email.conteudoTexto || "",
+      attachments: email.anexos?.map((a) => ({
+        filename: a.filename,
+        content: a.content,
+        contentType: a.contentType || "application/pdf",
+      })),
     });
 
     return { ok: true, messageId: info.messageId };

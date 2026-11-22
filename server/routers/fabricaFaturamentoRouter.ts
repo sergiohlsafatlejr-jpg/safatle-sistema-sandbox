@@ -62,6 +62,7 @@ import {
   normalizarTextoConvenio,
   registrosAnsEquivalentes,
 } from "../convenioAnsCatalogo";
+import { substituirXmlItensAuditoriaTissPorArquivo } from "../catalogoBrasindiceSimproService";
 import { parseContaHonorarios } from "../contaHonorariosParser";
 import { criarServicoContaContextoMedicoParaUsuario } from "../contaContextoMedicoDrizzle";
 import { compararContaComPadroes, executarComparacaoESalvar } from "../services/comparadorPadroes";
@@ -2376,6 +2377,18 @@ export const fabricaFaturamentoRouter = router({
 
       if (tissValues.length > 0) {
         await db.insert(faturamentoTiss).values(tissValues as any);
+        await substituirXmlItensAuditoriaTissPorArquivo(db, {
+          arquivoId,
+          estabelecimentoId: hospitalEstabId,
+          convenioId: convenioIdFinal,
+          itens: procsConta.map((p, idx) => ({
+            sequencialItem: idx + 1,
+            estabelecimentoId: hospitalEstabId,
+            convenioId: convenioIdFinal,
+            codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
+            proc: p,
+          })),
+        });
       }
 
       // 3. Popular `contas_convenio_itens` e `contas_convenio_resumo` no estabelecimento do HOSPITAL
@@ -3971,6 +3984,20 @@ export const fabricaFaturamentoRouter = router({
         for (let i = 0; i < todosTissValues.length; i += BATCH_SIZE) {
           await db.insert(faturamentoTiss).values(todosTissValues.slice(i, i + BATCH_SIZE) as any);
         }
+        if (todosProcs.length > 0 && arquivoId) {
+          await substituirXmlItensAuditoriaTissPorArquivo(db, {
+            arquivoId,
+            estabelecimentoId: hospitalEstabId,
+            convenioId: convenioIdFinal,
+            itens: Array.from(mapaGuias.values()).flat().map((p, idx) => ({
+              sequencialItem: idx + 1,
+              estabelecimentoId: hospitalEstabId,
+              convenioId: convenioIdFinal,
+              codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
+              proc: p,
+            })),
+          });
+        }
         for (let i = 0; i < todosCcItensValues.length; i += BATCH_SIZE) {
           await db
             .insert(contasConvenioItens)
@@ -5381,6 +5408,20 @@ export const fabricaFaturamentoRouter = router({
         const BATCH_SIZE = 200;
         for (let i = 0; i < todosTissValues.length; i += BATCH_SIZE) {
           await db.insert(faturamentoTiss).values(todosTissValues.slice(i, i + BATCH_SIZE) as any);
+        }
+        if (todosProcs.length > 0 && arquivoId) {
+          await substituirXmlItensAuditoriaTissPorArquivo(db, {
+            arquivoId,
+            estabelecimentoId: hospitalEstabId,
+            convenioId: convenioIdFinal,
+            itens: Array.from(mapaGuias.values()).flat().map((p, idx) => ({
+              sequencialItem: idx + 1,
+              estabelecimentoId: hospitalEstabId,
+              convenioId: convenioIdFinal,
+              codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
+              proc: p,
+            })),
+          });
         }
         for (let i = 0; i < todosCcItensValues.length; i += BATCH_SIZE) {
           await db

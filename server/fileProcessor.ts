@@ -1,3 +1,4 @@
+import { substituirXmlItensAuditoriaTissPorArquivo } from "./catalogoBrasindiceSimproService";
 import { assertConsumidorXmlAtivo, type ControleConsumidorXml } from "./xmlImportacaoLoteControle";
 /**
  * Processador de arquivos assíncrono com auto-continuação.
@@ -886,7 +887,7 @@ async function processEnvio(
       tipoItem: mapTipoDespesaParaTipoItem(proc.tipoDespesa),
       sequencialItem: idx + 1,
       dataExecucao: proc.dataExecucao || undefined,
-      codigoTabela: proc.codigoDespesa || undefined,
+      codigoTabela: proc.codigoTabela || proc.codigoDespesa || undefined,
       codigoItem: proc.codigo,
       descricaoItem: proc.descricao || undefined,
         quantidade: proc.quantidade ? String(proc.quantidade) : "1",
@@ -918,6 +919,29 @@ async function processEnvio(
     controle
   );
   assertConsumidorXmlAtivo(controle);
+  if (typeof db.getDb === "function") {
+    const drizzleDb = await db.getDb();
+    await substituirXmlItensAuditoriaTissPorArquivo(drizzleDb, {
+      arquivoId,
+      estabelecimentoId: estabelecimentoPadrao ?? null,
+      itens: (parseResult.procedimentos as any[]).map((proc, idx) => {
+        const codigoPrestador = String(proc?.codigoPrestadorExecutante || "").trim();
+        const estabelecimentoItem = codigoPrestador
+          ? (estabelecimentosPorPrestador.get(codigoPrestador) ?? estabelecimentoPadrao)
+          : estabelecimentoPadrao;
+        const reg = faturamentoRecords[idx] as
+          | { estabelecimentoId?: number | null; convenioId?: number | null }
+          | undefined;
+        return {
+          sequencialItem: idx + 1,
+          estabelecimentoId: reg?.estabelecimentoId ?? estabelecimentoItem ?? null,
+          convenioId: reg?.convenioId ?? null,
+          codigoTabela: proc?.codigoTabela || proc?.codigoDespesa || null,
+          proc,
+        };
+      }),
+    });
+  }
   if (!loteClaim) {
     await db.updateArquivoProgresso(
       arquivoId,
