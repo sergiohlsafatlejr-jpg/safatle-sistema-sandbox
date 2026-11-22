@@ -1,0 +1,1543 @@
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import Decimal from "decimal.js";
+import {
+  contratosConvenios,
+  contratosConveniosDocumentos,
+  contratoRegrasAuditoria,
+  convenios,
+  xmlItensAuditoriaTiss,
+  type CatalogoFonte,
+  type ContratoAplicaAcrescimo,
+  type ContratoMatMedBase,
+  type ContratoRegraAuditoria,
+} from "../drizzle/schema";
+import {
+  buscarReferenciasMatMedPorItens,
+  calcularValorUnitarioReferenciaMatMed,
+  inferirFontePorCodigoTabelaTiss,
+  isMissingCatalogoTissTableError,
+  type ItemCalculoReferencia,
+} from "./catalogoBrasindiceSimproService";
+import { normalizarDataExecucao } from "./contratosPrecoAplicavel";
+import { regrasContrato220Schema } from "../shared/contratoRegras220";
+import { confirmarAfetados } from "./justificativasConciliacaoCompat";
+
+export type TipoTabelaMatMedConvenio =
+  | "tabela_propria"
+  | "brasindice_simpro"
+  | "hibrida"
+  | "somente_brasindice"
+  | "somente_simpro";
+
+const TIPOS_TABELA_MAT_MED_VALIDOS = new Set<string>([
+  "tabela_propria",
+  "brasindice_simpro",
+  "hibrida",
+  "somente_brasindice",
+  "somente_simpro",
+]);
+
+export interface RegraAuditoriaContratoConfig {
+  contratoId: number;
+  estabelecimentoId: number;
+  convenioId: number;
+  tipoTabelaMatMed?: TipoTabelaMatMedConvenio;
+  matMedBasePreco: ContratoMatMedBase;
+  brasindiceMargemDeflator: number;
+  simproMargemDeflator: number;
+  tnummMargemDeflator: number;
+  priorizarTabelaFixaSobreCatalogo: "sim" | "nao";
+  prazoEnvioDias: number | null;
+  alertaPreventivoPercentual: number;
+  permiteAcrescimoUrgencia: "sim" | "nao";
+  percentualAcrescimoUrgencia: number;
+  horaInicioNoturno: string;
+  horaFimNoturno: string;
+  horarioEspecialFds: "sim" | "nao";
+  aplicaAcrescimoEm: ContratoAplicaAcrescimo;
+  origemConfiguracao: "manual" | "inferido_pdf" | "padrao_sistema";
+  observacoesRegra: string | null;
+  salvaNoBanco: boolean;
+}
+
+export interface MetadadosXmlTissItem {
+  arquivoId?: number | null;
+  sequencialItem?: number | null;
+  numeroGuiaPrestador?: string | null;
+  numeroGuiaOperadora?: string | null;
+  codigoTabela?: string | null;
+  codigoItem?: string | null;
+  tipoItem?: string | null;
+  reducaoAcrescimo?: number | null;
+  horaInicial?: string | null;
+  horaFinal?: string | null;
+  viaAcesso?: string | null;
+  tecnicaUtilizada?: string | null;
+  caraterAtendimento?: string | null;
+  dataInicioFaturamento?: string | null;
+  dataFinalFaturamento?: string | null;
+  dataRegistroTransacao?: string | null;
+}
+
+export interface ReferenciaPrecoResolvida {
+  origem: "tabela_portal" | "catalogo_matmed";
+  valorUnitarioBase: number;
+  descricao: string;
+  fonteTexto: string;
+  catalogoFonte?: CatalogoFonte;
+  edicaoCatalogo?: string;
+  baseUtilizada?: "pf" | "pmc" | "pmvg";
+  margemAplicadaPercentual?: number;
+}
+
+export interface AvaliacaoPrazoEnvioResultado {
+  status: "dentro_prazo" | "alerta_preventivo" | "fora_prazo";
+  diasAposAlta: number;
+  prazoMaximoDias: number;
+  dataBaseReferencia: string;
+  dataEnvioComparada: string;
+  mensagem: string;
+}
+
+export interface AvaliacaoItemXmlResultado {
+  valorUnitarioContrato: number | null;
+  valorTotalContrato: number | null;
+  diferencaTotal: number;
+  statusCobranca: "subfaturado" | "acima_contrato" | "conforme" | "sem_tabela";
+  fontePreco: string | null;
+  origemPreco: "tabela_portal" | "catalogo_matmed" | null;
+  alertaRegra: string | null;
+  acrescimoUrgenciaElegivel: boolean;
+  acrescimoUrgenciaMotivo: string | null;
+  acrescimoUrgenciaAplicado: boolean;
+  oportunidadeAcrescimoUrgencia: boolean;
+  valorOportunidadeAcrescimo: number;
+  prazoEnvio: AvaliacaoPrazoEnvioResultado | null;
+}
+
+export interface AvaliacaoGlosaContratualResultado {
+  valorContratadoTabela: number | null;
+  fontePreco: string | null;
+  classificacaoContrato:
+    | "glosa_indevida_abaixo_contrato"
+    | "glosa_total_contestavel"
+    | "ajuste_contratual_legitimo"
+    | "glosa_tecnica_contestavel";
+  valorRecursoSugerido: number;
+  justificativaContratualSugerida: string;
+  fundamentoRegraTipo:
+    | "preco_tabela"
+    | "matmed_catalogo"
+    | "prazo_envio"
+    | "acrescimo_urgencia"
+    | "geral";
+  prazoEnvio: AvaliacaoPrazoEnvioResultado | null;
+  acrescimoUrgenciaMotivo: string | null;
+}
+
+function round2(val: Decimal.Value): number {
+  return Number(new Decimal(val).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toString());
+}
+
+function round4(val: Decimal.Value): number {
+  return Number(new Decimal(val).toDecimalPlaces(4, Decimal.ROUND_HALF_UP).toString());
+}
+
+export function normalizarHoraHHMM(valor: string | null | undefined, fallback: string): string {
+  const raw = String(valor ?? "").trim();
+  const match = raw.match(/(\d{1,2})[:hH]?(\d{2})/);
+  if (!match) return fallback;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return fallback;
+  }
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+function parseMinutosDoDia(hora?: string | null): number | null {
+  const raw = String(hora ?? "").trim();
+  if (!raw) return null;
+  const match = raw.match(/(\d{1,2})[:hH](\d{2})/);
+  const altMatch = !match ? raw.match(/^(\d{2})(\d{2})(?:\d{2})?$/) : null;
+  const picked = match ?? altMatch;
+  if (!picked) return null;
+  const hh = Number(picked[1]);
+  const mm = Number(picked[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return null;
+  }
+  return hh * 60 + mm;
+}
+
+export function estaNoHorarioNoturno(
+  horaInicial: string | null | undefined,
+  horaInicioNoturno: string,
+  horaFimNoturno: string
+): boolean {
+  const atual = parseMinutosDoDia(horaInicial);
+  const inicio = parseMinutosDoDia(horaInicioNoturno);
+  const fim = parseMinutosDoDia(horaFimNoturno);
+  if (atual === null || inicio === null || fim === null) return false;
+  if (inicio === fim) return false;
+  if (inicio > fim) {
+    // Janela noturna que atravessa a meia-noite (ex: 22:00 até 07:00)
+    return atual >= inicio || atual < fim;
+  }
+  return atual >= inicio && atual < fim;
+}
+
+export function ehFimDeSemanaIso(dataIso?: string | null): boolean {
+  const norm = normalizarDataExecucao(dataIso);
+  if (!norm) return false;
+  const [y, m, d] = norm.split("-").map(Number);
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(utc.getTime())) return false;
+  const diaSemana = utc.getUTCDay();
+  return diaSemana === 0 || diaSemana === 6;
+}
+
+export function diferencaDiasIso(dataInicio?: string | null, dataFim?: string | null): number | null {
+  const ini = normalizarDataExecucao(dataInicio);
+  const fim = normalizarDataExecucao(dataFim);
+  if (!ini || !fim) return null;
+  const [y1, m1, d1] = ini.split("-").map(Number);
+  const [y2, m2, d2] = fim.split("-").map(Number);
+  const ms1 = Date.UTC(y1, m1 - 1, d1);
+  const ms2 = Date.UTC(y2, m2 - 1, d2);
+  if (!Number.isFinite(ms1) || !Number.isFinite(ms2)) return null;
+  return Math.round((ms2 - ms1) / 86_400_000);
+}
+
+export function construirRegraPadrao(ids: {
+  contratoId: number;
+  estabelecimentoId: number;
+  convenioId: number;
+  tipoTabelaMatMed?: TipoTabelaMatMedConvenio;
+}): RegraAuditoriaContratoConfig {
+  return {
+    contratoId: ids.contratoId,
+    estabelecimentoId: ids.estabelecimentoId,
+    convenioId: ids.convenioId,
+    tipoTabelaMatMed: ids.tipoTabelaMatMed ?? "hibrida",
+    matMedBasePreco: "pf",
+    brasindiceMargemDeflator: 0,
+    simproMargemDeflator: 0,
+    tnummMargemDeflator: 0,
+    priorizarTabelaFixaSobreCatalogo: "sim",
+    prazoEnvioDias: null,
+    alertaPreventivoPercentual: 80,
+    permiteAcrescimoUrgencia: "nao",
+    percentualAcrescimoUrgencia: 30,
+    horaInicioNoturno: "22:00",
+    horaFimNoturno: "07:00",
+    horarioEspecialFds: "sim",
+    aplicaAcrescimoEm: "honorarios_e_sadt",
+    origemConfiguracao: "padrao_sistema",
+    observacoesRegra: null,
+    salvaNoBanco: false,
+  };
+}
+
+function mapRowParaConfig(
+  row: ContratoRegraAuditoria,
+  tipoTabelaMatMed: TipoTabelaMatMedConvenio = "hibrida"
+): RegraAuditoriaContratoConfig {
+  return {
+    contratoId: Number(row.contratoId),
+    estabelecimentoId: Number(row.estabelecimentoId),
+    convenioId: Number(row.convenioId),
+    tipoTabelaMatMed,
+    matMedBasePreco: row.matMedBasePreco ?? "pf",
+    brasindiceMargemDeflator: Number(row.brasindiceMargemDeflator ?? 0) || 0,
+    simproMargemDeflator: Number(row.simproMargemDeflator ?? 0) || 0,
+    tnummMargemDeflator: Number(row.tnummMargemDeflator ?? 0) || 0,
+    priorizarTabelaFixaSobreCatalogo: row.priorizarTabelaFixaSobreCatalogo ?? "sim",
+    prazoEnvioDias: row.prazoEnvioDias !== null && row.prazoEnvioDias !== undefined
+      ? Number(row.prazoEnvioDias)
+      : null,
+    alertaPreventivoPercentual: Number(row.alertaPreventivoPercentual ?? 80) || 80,
+    permiteAcrescimoUrgencia: row.permiteAcrescimoUrgencia ?? "nao",
+    percentualAcrescimoUrgencia: Number(row.percentualAcrescimoUrgencia ?? 30) || 30,
+    horaInicioNoturno: normalizarHoraHHMM(row.horaInicioNoturno, "22:00"),
+    horaFimNoturno: normalizarHoraHHMM(row.horaFimNoturno, "07:00"),
+    horarioEspecialFds: row.horarioEspecialFds ?? "sim",
+    aplicaAcrescimoEm: row.aplicaAcrescimoEm ?? "honorarios_e_sadt",
+    origemConfiguracao: row.origemConfiguracao ?? "manual",
+    observacoesRegra: row.observacoesRegra ?? null,
+    salvaNoBanco: true,
+  };
+}
+
+function extrairPercentualMargemDeflator(trecho: string, tabelaRegex: RegExp): number | null {
+  const m = trecho.match(tabelaRegex);
+  if (!m) return null;
+  const sinalTexto = String(m[1] || "").toLowerCase();
+  const numStr = String(m[2] || "").replace(",", ".");
+  const valor = Number(numStr);
+  if (!Number.isFinite(valor) || Math.abs(valor) > 200) return null;
+  if (/deflator|desconto|-/.test(sinalTexto)) {
+    return -Math.abs(valor);
+  }
+  return valor;
+}
+
+/**
+ * Infere automaticamente regras estruturadas de Mat/Med, Prazo de Envio e
+ * Acréscimo de Urgência a partir do texto extraído dos PDFs e cláusulas do contrato.
+ */
+export function inferirRegrasAuditoriaDeTextoContrato(params: {
+  contratoId: number;
+  estabelecimentoId: number;
+  convenioId: number;
+  textosDocumentos?: Array<string | null | undefined>;
+  clausulas?: Array<[string, string]>;
+}): RegraAuditoriaContratoConfig {
+  const base = construirRegraPadrao(params);
+  const partes: string[] = [];
+  for (const t of params.textosDocumentos ?? []) {
+    if (t && t.trim()) partes.push(t.trim());
+  }
+  for (const [titulo, desc] of params.clausulas ?? []) {
+    partes.push(`${titulo}: ${desc}`);
+  }
+  const texto = partes.join("\n").slice(0, 120_000);
+  if (!texto.trim()) return base;
+
+  let detectouAlgo = false;
+  const notasInferencia: string[] = [];
+
+  // 1) Mat/Med: Base (PMVG > PMC > PF) + margens Brasíndice/Simpro/TNUMM
+  if (/\bpmvg\b|pre[çc]o\s+m[áa]ximo\s+de\s+venda\s+ao\s+governo/i.test(texto)) {
+    base.matMedBasePreco = "pmvg";
+    detectouAlgo = true;
+    notasInferencia.push("Base Mat/Med inferida: PMVG");
+  } else if (/\bpmc\b|pre[çc]o\s+m[áa]ximo\s+(?:ao\s+)?consumidor/i.test(texto)) {
+    base.matMedBasePreco = "pmc";
+    detectouAlgo = true;
+    notasInferencia.push("Base Mat/Med inferida: PMC");
+  } else if (/\bpf\b|pre[çc]o\s+(?:de\s+)?f[áa]brica|bras[íi]ndice|simpro/i.test(texto)) {
+    base.matMedBasePreco = "pf";
+    detectouAlgo = true;
+  }
+
+  const margemBras = extrairPercentualMargemDeflator(
+    texto,
+    /bras[íi]ndice[^.\n;]{0,60}?(deflator(?:\s+de)?|desconto(?:\s+de)?|acr[ée]scimo(?:\s+de)?|margem(?:\s+de)?|[+\-])\s*(\d{1,3}(?:[.,]\d{1,2})?)\s*%/i
+  );
+  if (margemBras !== null) {
+    base.brasindiceMargemDeflator = margemBras;
+    detectouAlgo = true;
+    notasInferencia.push(`Brasíndice ${margemBras >= 0 ? "+" : ""}${margemBras}%`);
+  }
+
+  const margemSimpro = extrairPercentualMargemDeflator(
+    texto,
+    /simpro[^.\n;]{0,60}?(deflator(?:\s+de)?|desconto(?:\s+de)?|acr[ée]scimo(?:\s+de)?|margem(?:\s+de)?|[+\-])\s*(\d{1,3}(?:[.,]\d{1,2})?)\s*%/i
+  );
+  if (margemSimpro !== null) {
+    base.simproMargemDeflator = margemSimpro;
+    detectouAlgo = true;
+    notasInferencia.push(`Simpro ${margemSimpro >= 0 ? "+" : ""}${margemSimpro}%`);
+  }
+
+  const margemTnumm = extrairPercentualMargemDeflator(
+    texto,
+    /tnumm[^.\n;]{0,60}?(deflator(?:\s+de)?|desconto(?:\s+de)?|acr[ée]scimo(?:\s+de)?|margem(?:\s+de)?|[+\-])\s*(\d{1,3}(?:[.,]\d{1,2})?)\s*%/i
+  );
+  if (margemTnumm !== null) {
+    base.tnummMargemDeflator = margemTnumm;
+    detectouAlgo = true;
+    notasInferencia.push(`TNUMM ${margemTnumm >= 0 ? "+" : ""}${margemTnumm}%`);
+  }
+
+  // 2) Prazo de Envio (evita confundir com prazo de pagamento; tolera quebra de linha logo após subtítulo)
+  const prazoMatch = texto.match(
+    /(?:prazo\s+(?:m[áa]ximo\s+)?(?:de\s+)?(?:envio|apresenta[çc][ãa]o|entrega\s+(?:das\s+)?(?:faturas|contas|guias|xml)|faturamento)(?:[^\n]{0,40}\r?\n)?|(?:realizar|efetuar|fazer)?\s*o?\s*envio\s+(?:das?\s+)?(?:contas|guias|faturas|xml)|enviar\s+(?:as?\s+)?(?:contas|guias|faturas))[^.\n]{0,90}?\b(\d{1,3})\s*(?:\([^)]+\)\s*)?dias/i
+  );
+  if (prazoMatch) {
+    const dias = Number(prazoMatch[1]);
+    if (Number.isInteger(dias) && dias >= 1 && dias <= 365) {
+      base.prazoEnvioDias = dias;
+      detectouAlgo = true;
+      notasInferencia.push(`Prazo envio ${dias} dias`);
+    }
+  }
+
+  // 3) Acréscimo de Urgência / Noturno / FDS
+  const vedadoUrgencia =
+    /(?:vedad[oa]|proibid[oa]|n[ãa]o\s+(?:haver[áa]|ser[áa]\s+devid[oa]|se\s+aplica|se\s+pagar[áa]|cab[ée]vel)|sem\s+(?:direito\s+a\s+)?)[^.\n]{0,45}(?:acr[ée]scimo|adicional)\s*(?:de\s*)?(?:urg[êe]ncia|emerg[êe]ncia|noturno|hor[áa]rio\s*especial)/i.test(
+      texto
+    );
+  const permiteUrgencia =
+    /(?:acr[ée]scimo|adicional|majora[çc][ãa]o)\s*(?:de\s*\d{1,3}\s*%\s*)?(?:para|em|nos\s+casos\s+de|por)?\s*(?:urg[êe]ncia|emerg[êe]ncia|hor[áa]rio\s*(?:noturno|especial)|finais\s*de\s*semana|plant[ãa]o)/i.test(
+      texto
+    ) ||
+    /(?:urg[êe]ncia\s+e\s+emerg[êe]ncia|atendimento\s+noturno)[^.\n]{0,60}?(?:acr[ée]scimo|adicional|\+\s*\d{1,3}\s*%)/i.test(
+      texto
+    );
+
+  if (vedadoUrgencia) {
+    base.permiteAcrescimoUrgencia = "nao";
+    detectouAlgo = true;
+    notasInferencia.push("Contrato veda acréscimo de urgência");
+  } else if (permiteUrgencia) {
+    base.permiteAcrescimoUrgencia = "sim";
+    detectouAlgo = true;
+    const pctMatch = texto.match(
+      /(?:acr[ée]scimo|adicional|majora[çc][ãa]o|urg[êe]ncia|emerg[êe]ncia|hor[áa]rio\s*(?:noturno|especial))[^.\n]{0,55}?(\d{1,3}(?:[.,]\d{1,2})?)\s*%/i
+    );
+    if (pctMatch) {
+      const pct = Number(pctMatch[1].replace(",", "."));
+      if (Number.isFinite(pct) && pct > 0 && pct <= 100) {
+        base.percentualAcrescimoUrgencia = pct;
+      }
+    }
+    const janelaMatch = texto.match(
+      /(?:das|de)\s*(\d{1,2}(?::\d{2}|h\d{0,2}))\s*(?:às|as|até|-)\s*(\d{1,2}(?::\d{2}|h\d{0,2}))/i
+    );
+    if (janelaMatch) {
+      base.horaInicioNoturno = normalizarHoraHHMM(janelaMatch[1].replace(/h$/i, ":00"), "22:00");
+      base.horaFimNoturno = normalizarHoraHHMM(janelaMatch[2].replace(/h$/i, ":00"), "07:00");
+    }
+    if (/consulta\s*(?:em\s*)?(?:pronto[- ]socorro|ps)|somente\s+consultas/i.test(texto)) {
+      base.aplicaAcrescimoEm = "consultas_ps";
+    } else if (/todos\s+os\s+procedimentos/i.test(texto)) {
+      base.aplicaAcrescimoEm = "todos_procedimentos";
+    } else {
+      base.aplicaAcrescimoEm = "honorarios_e_sadt";
+    }
+    notasInferencia.push(
+      `Acréscimo urgência/noturno +${base.percentualAcrescimoUrgencia}% (${base.horaInicioNoturno}-${base.horaFimNoturno})`
+    );
+  }
+
+  if (detectouAlgo) {
+    base.origemConfiguracao = "inferido_pdf";
+    base.observacoesRegra = notasInferencia.join(" · ").slice(0, 1000);
+  }
+  return base;
+}
+
+function itemEhMatMed(params: {
+  codigoTabela?: string | null;
+  tipoItem?: string | null;
+}): boolean {
+  const tab = String(params.codigoTabela ?? "").trim();
+  if (tab === "18" || tab === "19" || tab === "20") return true;
+  const tipo = String(params.tipoItem ?? "").toLowerCase();
+  return (
+    tipo === "medicamento" ||
+    tipo === "material" ||
+    tipo === "opme" ||
+    tipo === "dieta" ||
+    tipo === "gas" ||
+    tipo.includes("medic") ||
+    tipo.includes("mater")
+  );
+}
+
+function itemElegivelPorEscopoAcrescimo(params: {
+  codigoItem?: string | null;
+  codigoTabela?: string | null;
+  tipoItem?: string | null;
+  aplicaAcrescimoEm: ContratoAplicaAcrescimo;
+}): boolean {
+  // Materiais e medicamentos são remunerados via Brasíndice/Simpro, nunca por adicional de 30% de urgência médica
+  if (itemEhMatMed({ codigoTabela: params.codigoTabela, tipoItem: params.tipoItem })) {
+    return false;
+  }
+  const codigoLimpo = String(params.codigoItem ?? "").replace(/\D/g, "");
+  if (params.aplicaAcrescimoEm === "consultas_ps") {
+    return codigoLimpo.startsWith("10101");
+  }
+  if (params.aplicaAcrescimoEm === "honorarios_e_sadt") {
+    const tipo = String(params.tipoItem ?? "").toLowerCase();
+    return !tipo.includes("diaria") && !tipo.includes("diária") && !tipo.includes("taxa");
+  }
+  return true;
+}
+
+export function verificarElegibilidadeAcrescimoUrgencia(
+  params: {
+    codigoItem?: string | null;
+    codigoTabela?: string | null;
+    tipoItem?: string | null;
+    dataExecucao?: string | null;
+    metadados?: MetadadosXmlTissItem | null;
+  },
+  regra: RegraAuditoriaContratoConfig
+): {
+  elegivel: boolean;
+  motivo: string | null;
+  fatorEsperado: number;
+} {
+  const pct = Number(regra.percentualAcrescimoUrgencia) || 0;
+  const fatorEsperado = Number(new Decimal(1).plus(new Decimal(pct).div(100)).toDecimalPlaces(4).toString());
+  if (regra.permiteAcrescimoUrgencia !== "sim" || pct <= 0) {
+    return { elegivel: false, motivo: null, fatorEsperado: 1 };
+  }
+
+  const escopoOk = itemElegivelPorEscopoAcrescimo({
+    codigoItem: params.codigoItem,
+    codigoTabela: params.codigoTabela ?? params.metadados?.codigoTabela,
+    tipoItem: params.tipoItem ?? params.metadados?.tipoItem,
+    aplicaAcrescimoEm: regra.aplicaAcrescimoEm,
+  });
+  if (!escopoOk) {
+    return { elegivel: false, motivo: null, fatorEsperado };
+  }
+
+  const motivos: string[] = [];
+  const carater = String(params.metadados?.caraterAtendimento ?? "").trim();
+  if (carater === "2") {
+    motivos.push("Caráter Urgência/Emergência (TISS 2)");
+  }
+  const horaInicial = params.metadados?.horaInicial;
+  if (horaInicial && estaNoHorarioNoturno(horaInicial, regra.horaInicioNoturno, regra.horaFimNoturno)) {
+    motivos.push(`Horário Noturno (${horaInicial} na janela ${regra.horaInicioNoturno}-${regra.horaFimNoturno})`);
+  }
+  const dataExec = params.dataExecucao ?? params.metadados?.dataFinalFaturamento;
+  if (regra.horarioEspecialFds === "sim" && dataExec && ehFimDeSemanaIso(dataExec)) {
+    motivos.push(`Final de semana (${normalizarDataExecucao(dataExec)})`);
+  }
+
+  if (motivos.length === 0) {
+    return { elegivel: false, motivo: null, fatorEsperado };
+  }
+  return {
+    elegivel: true,
+    motivo: motivos.join(" + "),
+    fatorEsperado,
+  };
+}
+
+export function avaliarPrazoEnvioTiss(params: {
+  dataReferenciaAltaOuExecucao?: string | null;
+  dataEnvioEfetiva?: string | null;
+  regra: RegraAuditoriaContratoConfig;
+}): AvaliacaoPrazoEnvioResultado | null {
+  const { regra } = params;
+  if (regra.prazoEnvioDias === null || regra.prazoEnvioDias <= 0) return null;
+  const dataBase = normalizarDataExecucao(params.dataReferenciaAltaOuExecucao);
+  const dataEnvio = normalizarDataExecucao(params.dataEnvioEfetiva);
+  if (!dataBase || !dataEnvio) return null;
+
+  const dias = diferencaDiasIso(dataBase, dataEnvio);
+  if (dias === null) return null;
+  const diasAposAlta = Math.max(0, dias);
+  const prazoMax = regra.prazoEnvioDias;
+  const limitePreventivo = Math.max(
+    1,
+    Math.floor((prazoMax * (regra.alertaPreventivoPercentual || 80)) / 100)
+  );
+
+  if (diasAposAlta > prazoMax) {
+    return {
+      status: "fora_prazo",
+      diasAposAlta,
+      prazoMaximoDias: prazoMax,
+      dataBaseReferencia: dataBase,
+      dataEnvioComparada: dataEnvio,
+      mensagem: `Envio fora do prazo contratual: ${diasAposAlta} dia(s) após alta/execução (${dataBase} -> ${dataEnvio}; limite do contrato: ${prazoMax} dias).`,
+    };
+  }
+  if (diasAposAlta >= limitePreventivo) {
+    return {
+      status: "alerta_preventivo",
+      diasAposAlta,
+      prazoMaximoDias: prazoMax,
+      dataBaseReferencia: dataBase,
+      dataEnvioComparada: dataEnvio,
+      mensagem: `Atenção preventiva de prazo: ${diasAposAlta}/${prazoMax} dia(s) decorridos entre alta/execução (${dataBase}) e envio (${dataEnvio}).`,
+    };
+  }
+  return {
+    status: "dentro_prazo",
+    diasAposAlta,
+    prazoMaximoDias: prazoMax,
+    dataBaseReferencia: dataBase,
+    dataEnvioComparada: dataEnvio,
+    mensagem: `Dentro do prazo contratual (${diasAposAlta}/${prazoMax} dias).`,
+  };
+}
+
+export function margemContratoPorFonte(
+  fonte: CatalogoFonte,
+  regra: RegraAuditoriaContratoConfig
+): number {
+  if (fonte === "simpro") return Number(regra.simproMargemDeflator) || 0;
+  if (fonte === "tnumm") return Number(regra.tnummMargemDeflator) || 0;
+  return Number(regra.brasindiceMargemDeflator) || 0;
+}
+
+/**
+ * Resolve referências temporais no catálogo Brasíndice/Simpro/TNUMM aplicando
+ * exatamente a base (PF/PMC/PMVG) e a margem/deflator específica da fonte no contrato.
+ */
+export async function resolverReferenciasMatMedParaItens(
+  db: any,
+  params: {
+    estabelecimentoId: number;
+    regra: RegraAuditoriaContratoConfig;
+    itens: Array<{
+      codigoItem: string;
+      dataExecucao: string;
+      codigoTabela?: string | null;
+      tipoItem?: string | null;
+    }>;
+  }
+): Promise<Map<string, ReferenciaPrecoResolvida>> {
+  const resultado = new Map<string, ReferenciaPrecoResolvida>();
+  if (!db || typeof db.select !== "function" || params.itens.length === 0) {
+    return resultado;
+  }
+
+  const modoMatMed = params.regra.tipoTabelaMatMed ?? "hibrida";
+  if (modoMatMed === "tabela_propria") {
+    return resultado;
+  }
+
+  const fontesPermitidas: CatalogoFonte[] | undefined =
+    modoMatMed === "somente_brasindice"
+      ? ["brasindice"]
+      : modoMatMed === "somente_simpro"
+        ? ["simpro"]
+        : modoMatMed === "brasindice_simpro"
+          ? ["brasindice", "simpro"]
+          : undefined;
+
+  const pedidosCatalogo = params.itens
+    .map((it) => {
+      const dataIso = normalizarDataExecucao(it.dataExecucao);
+      const cod = String(it.codigoItem ?? "").trim();
+      if (!cod || !dataIso) return null;
+      const fontePref = inferirFontePorCodigoTabelaTiss(it.codigoTabela, it.tipoItem);
+      return {
+        codigoItem: cod,
+        dataExecucao: dataIso,
+        codigoTabela: it.codigoTabela ?? null,
+        tipoDespesa: it.tipoItem ?? null,
+        fontePreferencial: fontePref,
+      };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+
+  if (pedidosCatalogo.length === 0) return resultado;
+
+  const refsBrutas = await buscarReferenciasMatMedPorItens(db, {
+    estabelecimentoId: params.estabelecimentoId,
+    fontesPermitidas,
+    itens: pedidosCatalogo,
+    basePreco: params.regra.matMedBasePreco,
+    fatorConversaoPercentual: 100,
+    margemOuDeflatorPercentual: 0,
+  });
+
+  const aplicarMargemContrato = (ref: ItemCalculoReferencia): ReferenciaPrecoResolvida | null => {
+    const margem = margemContratoPorFonte(ref.item.fonte, params.regra);
+    const calc = calcularValorUnitarioReferenciaMatMed(ref.item, {
+      basePreco: params.regra.matMedBasePreco,
+      fatorConversaoPercentual: 100,
+      margemOuDeflatorPercentual: margem,
+    });
+    if (!calc) return null;
+    const sinal = margem > 0 ? `+${margem}%` : margem < 0 ? `${margem}%` : "0%";
+    const labelFonte =
+      ref.item.fonte === "brasindice"
+        ? "Brasíndice"
+        : ref.item.fonte === "simpro"
+          ? "Simpro"
+          : "TNUMM";
+    return {
+      origem: "catalogo_matmed",
+      valorUnitarioBase: round4(calc.valorUnitarioCalculado),
+      descricao: ref.item.descricao,
+      fonteTexto: `${labelFonte} Ed. ${ref.item.edicao} (${calc.baseUtilizada.toUpperCase()} ${sinal}; vigência ${normalizarDataExecucao(ref.item.vigenciaInicio)})`,
+      catalogoFonte: ref.item.fonte,
+      edicaoCatalogo: ref.item.edicao,
+      baseUtilizada: calc.baseUtilizada,
+      margemAplicadaPercentual: margem,
+    };
+  };
+
+  for (const [chave, ref] of Array.from(refsBrutas.entries())) {
+    const resolvida = aplicarMargemContrato(ref);
+    if (resolvida) {
+      resultado.set(chave, resolvida);
+      const partes = chave.split("::");
+      if (partes.length >= 2) {
+        const chaveSemFonte = `${partes[0]}::${partes[1]}::`;
+        if (!resultado.has(chaveSemFonte)) {
+          resultado.set(chaveSemFonte, resolvida);
+        }
+      }
+    }
+  }
+  return resultado;
+}
+
+export function buscarReferenciaMatMedNoMapa(
+  mapa: Map<string, ReferenciaPrecoResolvida>,
+  params: {
+    codigoItem: string;
+    dataExecucao?: string | null;
+    codigoTabela?: string | null;
+    tipoItem?: string | null;
+  }
+): ReferenciaPrecoResolvida | undefined {
+  const cod = String(params.codigoItem ?? "").trim();
+  const dataIso = normalizarDataExecucao(params.dataExecucao);
+  if (!cod || !dataIso) return undefined;
+  const fontePref = inferirFontePorCodigoTabelaTiss(params.codigoTabela, params.tipoItem);
+  return (
+    mapa.get(`${cod}::${dataIso}::${fontePref ?? ""}`) ??
+    mapa.get(`${cod}::${dataIso}::`)
+  );
+}
+
+function selecionarFonteBaseItem(params: {
+  tabelaPortal?: ReferenciaPrecoResolvida;
+  catalogoMatMed?: ReferenciaPrecoResolvida;
+  regra: RegraAuditoriaContratoConfig;
+  codigoTabela?: string | null;
+  tipoItem?: string | null;
+}): ReferenciaPrecoResolvida | undefined {
+  const modo = params.regra.tipoTabelaMatMed ?? "hibrida";
+  if (modo === "tabela_propria") {
+    return params.tabelaPortal;
+  }
+
+  const filtrarCatalogo = (
+    ref?: ReferenciaPrecoResolvida
+  ): ReferenciaPrecoResolvida | undefined => {
+    if (!ref) return undefined;
+    if (modo === "somente_brasindice" && ref.catalogoFonte && ref.catalogoFonte !== "brasindice") {
+      return undefined;
+    }
+    if (modo === "somente_simpro" && ref.catalogoFonte && ref.catalogoFonte !== "simpro") {
+      return undefined;
+    }
+    if (
+      modo === "brasindice_simpro" &&
+      ref.catalogoFonte &&
+      ref.catalogoFonte !== "brasindice" &&
+      ref.catalogoFonte !== "simpro"
+    ) {
+      return undefined;
+    }
+    return ref;
+  };
+
+  const catalogoPermitido = filtrarCatalogo(params.catalogoMatMed);
+
+  if (modo === "brasindice_simpro" || modo === "somente_brasindice" || modo === "somente_simpro") {
+    const fonteInferida = inferirFontePorCodigoTabelaTiss(params.codigoTabela, params.tipoItem);
+    const ehMatMedExplicito = fonteInferida !== undefined || Boolean(params.catalogoMatMed);
+    if (ehMatMedExplicito) {
+      return catalogoPermitido;
+    }
+    return params.tabelaPortal;
+  }
+
+  if (params.regra.priorizarTabelaFixaSobreCatalogo === "nao") {
+    return catalogoPermitido ?? params.tabelaPortal;
+  }
+  return params.tabelaPortal ?? catalogoPermitido;
+}
+
+export function avaliarItemXmlContraRegraContratual(params: {
+  codigoItem: string;
+  descricaoItem: string;
+  quantidade: number;
+  valorUnitarioXml: number;
+  valorTotalXml: number;
+  dataExecucao?: string | null;
+  senha?: string | null;
+  tipoItem?: string | null;
+  tabelaPortal?: ReferenciaPrecoResolvida;
+  catalogoMatMed?: ReferenciaPrecoResolvida;
+  metadadosTiss?: MetadadosXmlTissItem | null;
+  regra: RegraAuditoriaContratoConfig;
+  dataEnvioFallback?: string | null;
+}): AvaliacaoItemXmlResultado {
+  const qtd = Number(params.quantidade);
+  if (!Number.isFinite(qtd) || qtd <= 0) throw new Error("Quantidade contratual deve ser positiva");
+  const totalXmlDec = new Decimal(params.valorTotalXml || 0);
+  const baseSelecionada = selecionarFonteBaseItem({
+    tabelaPortal: params.tabelaPortal,
+    catalogoMatMed: params.catalogoMatMed,
+    regra: params.regra,
+    codigoTabela: params.metadadosTiss?.codigoTabela,
+    tipoItem: params.tipoItem ?? params.metadadosTiss?.tipoItem,
+  });
+
+  const elegibilidadeUrgencia = verificarElegibilidadeAcrescimoUrgencia(
+    {
+      codigoItem: params.codigoItem,
+      codigoTabela: params.metadadosTiss?.codigoTabela,
+      tipoItem: params.tipoItem ?? params.metadadosTiss?.tipoItem,
+      dataExecucao: params.dataExecucao,
+      metadados: params.metadadosTiss,
+    },
+    params.regra
+  );
+
+  const dataBasePrazo =
+    params.metadadosTiss?.dataFinalFaturamento ?? params.dataExecucao ?? null;
+  const dataEnvioPrazo =
+    params.metadadosTiss?.dataRegistroTransacao ?? params.dataEnvioFallback ?? null;
+  const prazoEnvio = avaliarPrazoEnvioTiss({
+    dataReferenciaAltaOuExecucao: dataBasePrazo,
+    dataEnvioEfetiva: dataEnvioPrazo,
+    regra: params.regra,
+  });
+
+  const reducaoXml =
+    params.metadadosTiss?.reducaoAcrescimo !== null &&
+    params.metadadosTiss?.reducaoAcrescimo !== undefined
+      ? Number(params.metadadosTiss.reducaoAcrescimo)
+      : null;
+
+  let valorUnitarioContrato: number | null = null;
+  let valorTotalContrato: number | null = null;
+  let diferencaTotal = 0;
+  let statusCobranca: AvaliacaoItemXmlResultado["statusCobranca"] = "sem_tabela";
+  let acrescimoUrgenciaAplicado = false;
+  let oportunidadeAcrescimoUrgencia = false;
+  let valorOportunidadeAcrescimo = 0;
+  const alertas: string[] = [];
+
+  if (baseSelecionada) {
+    const unitBaseDec = new Decimal(baseSelecionada.valorUnitarioBase);
+    const totalBaseDec = unitBaseDec.mul(qtd);
+
+    if (elegibilidadeUrgencia.elegivel) {
+      const fatorDec = new Decimal(elegibilidadeUrgencia.fatorEsperado);
+      const unitUrgDec = unitBaseDec.mul(fatorDec);
+      const totalUrgDec = unitUrgDec.mul(qtd);
+      const totalBaseNum = round2(totalBaseDec);
+      const totalUrgNum = round2(totalUrgDec);
+      const totalXmlNum = round2(totalXmlDec);
+
+      const fatorXmlCobrado =
+        reducaoXml !== null && Number.isFinite(reducaoXml) ? reducaoXml : null;
+      const aplicouFatorNoXml =
+        fatorXmlCobrado !== null && fatorXmlCobrado >= elegibilidadeUrgencia.fatorEsperado - 0.02;
+
+      if (Math.abs(totalXmlNum - totalUrgNum) <= 0.05 || (aplicouFatorNoXml && totalXmlNum >= totalUrgNum - 0.05)) {
+        // Urgência faturada conforme contrato: evita falso positivo de "acima_contrato"
+        acrescimoUrgenciaAplicado = true;
+        valorUnitarioContrato = round2(unitUrgDec);
+        valorTotalContrato = totalUrgNum;
+        diferencaTotal = round2(totalXmlDec.minus(valorTotalContrato));
+        if (Math.abs(diferencaTotal) <= 0.05) {
+          statusCobranca = "conforme";
+          diferencaTotal = 0;
+          alertas.push(
+            `Acréscimo de urgência/horário especial (+${params.regra.percentualAcrescimoUrgencia}% — ${elegibilidadeUrgencia.motivo}) faturado em conformidade com o contrato.`
+          );
+        } else {
+          statusCobranca = "acima_contrato";
+          alertas.push(
+            `Cobrado R$ ${diferencaTotal.toFixed(2)} acima mesmo após acréscimo de urgência (+${params.regra.percentualAcrescimoUrgencia}%); risco de glosa.`
+          );
+        }
+      } else if (totalXmlNum <= totalBaseNum + 0.05 && (!fatorXmlCobrado || fatorXmlCobrado <= 1.01)) {
+        // Omissão do hospital: atendimento elegível faturado no valor base sem o adicional contratual
+        oportunidadeAcrescimoUrgencia = true;
+        valorUnitarioContrato = round2(unitUrgDec);
+        valorTotalContrato = totalUrgNum;
+        const ganhoUrgencia = Decimal.max(0, totalUrgDec.minus(Decimal.max(totalXmlDec, totalBaseDec)));
+        const adicionalFaltante = totalXmlNum + 0.05 < totalBaseNum
+          ? totalUrgDec.minus(totalBaseDec)
+          : totalUrgDec.minus(totalXmlDec);
+        valorOportunidadeAcrescimo = round2(Decimal.max(ganhoUrgencia, adicionalFaltante));
+        diferencaTotal = round2(totalXmlDec.minus(valorTotalContrato));
+        statusCobranca = "subfaturado";
+        alertas.push(
+          `Oportunidade: ${elegibilidadeUrgencia.motivo} elegível a acréscimo contratual (+${params.regra.percentualAcrescimoUrgencia}% = R$ ${valorOportunidadeAcrescimo.toFixed(2)}) NÃO cobrado no XML.`
+        );
+      } else {
+        valorUnitarioContrato = round2(unitUrgDec);
+        valorTotalContrato = totalUrgNum;
+        diferencaTotal = round2(totalXmlDec.minus(valorTotalContrato));
+        if (totalXmlNum + 0.05 < valorTotalContrato) {
+          statusCobranca = "subfaturado";
+          if (!fatorXmlCobrado || fatorXmlCobrado <= 1.01) {
+            oportunidadeAcrescimoUrgencia = true;
+            valorOportunidadeAcrescimo = round2(Decimal.max(0, totalUrgDec.minus(totalXmlDec)));
+          }
+          alertas.push(
+            `Cobrado R$ ${Math.abs(diferencaTotal).toFixed(2)} A MENOR considerando acréscimo contratual de urgência (+${params.regra.percentualAcrescimoUrgencia}%).`
+          );
+        } else if (totalXmlNum > valorTotalContrato + 0.05) {
+          statusCobranca = "acima_contrato";
+          alertas.push(
+            `Cobrado R$ ${diferencaTotal.toFixed(2)} ACIMA do teto contratual (mesmo com adicional de +${params.regra.percentualAcrescimoUrgencia}%).`
+          );
+        } else {
+          statusCobranca = "conforme";
+          acrescimoUrgenciaAplicado = true;
+        }
+      }
+    } else {
+      valorUnitarioContrato = round2(unitBaseDec);
+      valorTotalContrato = round2(totalBaseDec);
+      diferencaTotal = round2(totalXmlDec.minus(valorTotalContrato));
+
+      if (totalXmlDec.plus(0.05).lt(valorTotalContrato)) {
+        statusCobranca = "subfaturado";
+        alertas.push(
+          `Cobrado R$ ${Math.abs(diferencaTotal).toFixed(2)} A MENOR no XML do que o valor pactuado (${baseSelecionada.origem === "catalogo_matmed" ? baseSelecionada.fonteTexto : `R$ ${valorUnitarioContrato.toFixed(2)}/un.`}).`
+        );
+      } else if (totalXmlDec.gt(new Decimal(valorTotalContrato).plus(0.05))) {
+        statusCobranca = "acima_contrato";
+        const extraUrgenciaNaoPermitida =
+          params.regra.permiteAcrescimoUrgencia === "nao" &&
+          ((reducaoXml !== null && reducaoXml > 1.01) ||
+            params.metadadosTiss?.caraterAtendimento === "2")
+            ? " (contrato não autoriza acréscimo de urgência/horário especial)"
+            : "";
+        alertas.push(
+          `Cobrado R$ ${diferencaTotal.toFixed(2)} ACIMA da referência vigente (R$ ${valorUnitarioContrato.toFixed(2)}/un.)${extraUrgenciaNaoPermitida}; risco de glosa.`
+        );
+      } else {
+        statusCobranca = "conforme";
+      }
+    }
+  } else {
+    // Mesmo sem preço cadastrado em tabelas_preco/catálogo, detectar omissão de acréscimo pelo fator TISS
+    if (
+      elegibilidadeUrgencia.elegivel &&
+      totalXmlDec.gt(0) &&
+      (reducaoXml === null || reducaoXml <= 1.01)
+    ) {
+      oportunidadeAcrescimoUrgencia = true;
+      valorOportunidadeAcrescimo = round2(
+        totalXmlDec.mul(params.regra.percentualAcrescimoUrgencia).div(100)
+      );
+      alertas.push(
+        `Oportunidade: ${elegibilidadeUrgencia.motivo} elegível a acréscimo contratual (+${params.regra.percentualAcrescimoUrgencia}% ≈ R$ ${valorOportunidadeAcrescimo.toFixed(2)}) sem indicação de fator no XML (item sem preço base em tabela).`
+      );
+    }
+  }
+
+  if (prazoEnvio && prazoEnvio.status !== "dentro_prazo") {
+    alertas.push(prazoEnvio.mensagem);
+  }
+  if (!params.senha && statusCobranca === "conforme" && alertas.length === 0) {
+    alertas.push("Guia sem senha/autorização informada no XML; conferir exigência contratual.");
+  }
+
+  return {
+    valorUnitarioContrato,
+    valorTotalContrato,
+    diferencaTotal,
+    statusCobranca,
+    fontePreco: baseSelecionada?.fonteTexto ?? null,
+    origemPreco: baseSelecionada?.origem ?? null,
+    alertaRegra: alertas.length > 0 ? alertas.join(" | ") : null,
+    acrescimoUrgenciaElegivel: elegibilidadeUrgencia.elegivel,
+    acrescimoUrgenciaMotivo: elegibilidadeUrgencia.motivo,
+    acrescimoUrgenciaAplicado,
+    oportunidadeAcrescimoUrgencia,
+    valorOportunidadeAcrescimo,
+    prazoEnvio,
+  };
+}
+
+const REGEX_GLOSA_PRAZO =
+  /fora\s*(?:do|de)\s*prazo|intempestiv|prazo\s*(?:de\s*)?(?:envio|apresenta[çc][ãa]o|faturamento|entrega)|entrega\s*tardia|ap[óo]s\s*(?:o\s*)?prazo|\b(?:1005|3001|5001)\b/i;
+
+const REGEX_GLOSA_URGENCIA =
+  /acr[ée]scimo|urg[êe]ncia|emerg[êe]ncia|hor[áa]rio\s*(?:noturno|especial)|noturno|final\s*de\s*semana|plant[ãa]o|adicional\s*(?:de\s*)?urg/i;
+
+export function avaliarGlosaContraRegraContratual(params: {
+  codigoItem: string;
+  descricaoItem: string;
+  numeroGuia: string;
+  quantidade: number;
+  valorFaturado: number;
+  valorPago: number;
+  valorGlosa: number;
+  dataExecucao?: string | null;
+  codigoGlosa?: string | null;
+  motivoGlosa?: string | null;
+  refContrato: string;
+  docRef: string;
+  prazoRecursoGlosa: string;
+  tabelaPortal?: ReferenciaPrecoResolvida;
+  catalogoMatMed?: ReferenciaPrecoResolvida;
+  metadadosTiss?: MetadadosXmlTissItem | null;
+  regra: RegraAuditoriaContratoConfig;
+}): AvaliacaoGlosaContratualResultado {
+  const qtd = Number(params.quantidade);
+  if (!Number.isFinite(qtd) || qtd <= 0) throw new Error("Quantidade contratual deve ser positiva");
+  const vFaturado = Number(params.valorFaturado) || 0;
+  const vPago = Number(params.valorPago) || 0;
+  const vGlosa = Number(params.valorGlosa) || 0;
+
+  const baseSelecionada = selecionarFonteBaseItem({
+    tabelaPortal: params.tabelaPortal,
+    catalogoMatMed: params.catalogoMatMed,
+    regra: params.regra,
+    codigoTabela: params.metadadosTiss?.codigoTabela,
+    tipoItem: params.metadadosTiss?.tipoItem,
+  });
+
+  const elegibilidadeUrgencia = verificarElegibilidadeAcrescimoUrgencia(
+    {
+      codigoItem: params.codigoItem,
+      codigoTabela: params.metadadosTiss?.codigoTabela,
+      tipoItem: params.metadadosTiss?.tipoItem,
+      dataExecucao: params.dataExecucao,
+      metadados: params.metadadosTiss,
+    },
+    params.regra
+  );
+
+  const prazoEnvio = avaliarPrazoEnvioTiss({
+    dataReferenciaAltaOuExecucao:
+      params.metadadosTiss?.dataFinalFaturamento ?? params.dataExecucao,
+    dataEnvioEfetiva: params.metadadosTiss?.dataRegistroTransacao,
+    regra: params.regra,
+  });
+
+  const textoMotivo = `${params.codigoGlosa ?? ""} ${params.motivoGlosa ?? ""}`;
+  const motivoEhPrazo = REGEX_GLOSA_PRAZO.test(textoMotivo);
+  const motivoEhUrgencia = REGEX_GLOSA_URGENCIA.test(textoMotivo);
+
+  let unitContratadoNum: number | null = null;
+  let valorContratadoTotal: number | null = null;
+  if (baseSelecionada) {
+    const unitDec = new Decimal(baseSelecionada.valorUnitarioBase);
+    const efetivoUnit = elegibilidadeUrgencia.elegivel
+      ? unitDec.mul(elegibilidadeUrgencia.fatorEsperado)
+      : unitDec;
+    unitContratadoNum = round2(efetivoUnit);
+    valorContratadoTotal = round2(efetivoUnit.mul(qtd));
+  }
+
+  // 1) Glosa específica de prazo de envio comprovada pelos registros TISS
+  if (motivoEhPrazo && prazoEnvio) {
+    if (prazoEnvio.status === "fora_prazo") {
+      return {
+        valorContratadoTabela: valorContratadoTotal,
+        fontePreco: baseSelecionada?.fonteTexto ?? null,
+        classificacaoContrato: "ajuste_contratual_legitimo",
+        valorRecursoSugerido: 0,
+        justificativaContratualSugerida: `Glosa de prazo procedente frente ao ${params.refContrato}: a guia ${params.numeroGuia} foi transmitida em ${prazoEnvio.dataEnvioComparada}, totalizando ${prazoEnvio.diasAposAlta} dia(s) após a data de alta/execução (${prazoEnvio.dataBaseReferencia}), superando o limite pactuado de ${prazoEnvio.prazoMaximoDias} dias.`,
+        fundamentoRegraTipo: "prazo_envio",
+        prazoEnvio,
+        acrescimoUrgenciaMotivo: elegibilidadeUrgencia.motivo,
+      };
+    }
+    return {
+      valorContratadoTabela: valorContratadoTotal,
+      fontePreco: baseSelecionada?.fonteTexto ?? null,
+      classificacaoContrato: "glosa_indevida_abaixo_contrato",
+      valorRecursoSugerido: round2(vGlosa),
+      justificativaContratualSugerida: `Contestamos a glosa de intempestividade (R$ ${vGlosa.toFixed(2)}) na Guia ${params.numeroGuia}. Conforme ${params.refContrato}${params.docRef}, o prazo contratual de envio é de ${prazoEnvio.prazoMaximoDias} dia(s), e os registros TISS comprovam execução/alta em ${prazoEnvio.dataBaseReferencia} com transmissão em ${prazoEnvio.dataEnvioComparada} (${prazoEnvio.diasAposAlta} dia(s)), rigorosamente dentro do prazo pactuado.`,
+      fundamentoRegraTipo: "prazo_envio",
+      prazoEnvio,
+      acrescimoUrgenciaMotivo: elegibilidadeUrgencia.motivo,
+    };
+  }
+
+  // 2) Glosa específica de acréscimo de urgência / horário noturno / FDS
+  if (motivoEhUrgencia) {
+    if (params.regra.permiteAcrescimoUrgencia === "sim") {
+      const limiteBaseOuTeto =
+        valorContratadoTotal !== null
+          ? round2(Math.max(0, Math.min(vGlosa, valorContratadoTotal - vPago)))
+          : round2(vGlosa);
+      const valorRec = limiteBaseOuTeto > 0 ? limiteBaseOuTeto : round2(vGlosa);
+      const detalheMotivo = elegibilidadeUrgencia.motivo
+        ? ` (${elegibilidadeUrgencia.motivo})`
+        : "";
+      const refTab = baseSelecionada ? ` e referência ${baseSelecionada.fonteTexto}` : "";
+      return {
+        valorContratadoTabela: valorContratadoTotal,
+        fontePreco: baseSelecionada?.fonteTexto ?? null,
+        classificacaoContrato: "glosa_indevida_abaixo_contrato",
+        valorRecursoSugerido: valorRec,
+        justificativaContratualSugerida: `Solicitamos a reversão da glosa de R$ ${valorRec.toFixed(2)} sobre o item ${params.codigoItem || "-"} (${params.descricaoItem || "procedimento"}). O ${params.refContrato}${params.docRef} autoriza expressamente o acréscimo de urgência/horário especial de +${params.regra.percentualAcrescimoUrgencia}% (janela noturna ${params.regra.horaInicioNoturno}-${params.regra.horaFimNoturno}${params.regra.horarioEspecialFds === "sim" ? " e finais de semana" : ""})${detalheMotivo}${refTab}, tornando a cobrança devida.`,
+        fundamentoRegraTipo: "acrescimo_urgencia",
+        prazoEnvio,
+        acrescimoUrgenciaMotivo: elegibilidadeUrgencia.motivo,
+      };
+    }
+
+    if (
+      valorContratadoTotal !== null &&
+      vFaturado > valorContratadoTotal + 0.05 &&
+      Math.abs(vPago - valorContratadoTotal) <= 0.05
+    ) {
+      return {
+        valorContratadoTabela: valorContratadoTotal,
+        fontePreco: baseSelecionada?.fonteTexto ?? null,
+        classificacaoContrato: "ajuste_contratual_legitimo",
+        valorRecursoSugerido: 0,
+        justificativaContratualSugerida: `Glosa procedente quanto ao adicional de urgência: o ${params.refContrato} não prevê acréscimo para urgência/horário especial e o valor pago (R$ ${vPago.toFixed(2)}) corresponde integralmente ao valor contratado na base (${baseSelecionada?.fonteTexto}).`,
+        fundamentoRegraTipo: "acrescimo_urgencia",
+        prazoEnvio,
+        acrescimoUrgenciaMotivo: null,
+      };
+    }
+  }
+
+  // 3) Confronto padrão com referência contratual (Tabela Portal OU Catálogo Mat/Med Brasíndice/Simpro)
+  if (valorContratadoTotal !== null && baseSelecionada) {
+    const tipoFundamento: AvaliacaoGlosaContratualResultado["fundamentoRegraTipo"] =
+      baseSelecionada.origem === "catalogo_matmed"
+        ? "matmed_catalogo"
+        : elegibilidadeUrgencia.elegivel
+          ? "acrescimo_urgencia"
+          : "preco_tabela";
+    const infoUrgencia = elegibilidadeUrgencia.elegivel
+      ? `, já contemplando acréscimo contratual de urgência (+${params.regra.percentualAcrescimoUrgencia}% por ${elegibilidadeUrgencia.motivo})`
+      : "";
+
+    if (vPago + 0.05 < valorContratadoTotal) {
+      const valorRec = round2(Math.max(0, Math.min(vGlosa, valorContratadoTotal - vPago)));
+      return {
+        valorContratadoTabela: valorContratadoTotal,
+        fontePreco: baseSelecionada.fonteTexto,
+        classificacaoContrato: "glosa_indevida_abaixo_contrato",
+        valorRecursoSugerido: valorRec,
+        justificativaContratualSugerida: `Solicitamos a reversão da glosa e o pagamento complementar de R$ ${valorRec.toFixed(2)} referente ao item ${params.codigoItem || "-"} (${params.descricaoItem || baseSelecionada.descricao || "item"}). Conforme ${params.refContrato}${params.docRef} e referência vigente (${baseSelecionada.fonteTexto})${infoUrgencia}, o valor unitário pactuado é de R$ ${unitContratadoNum!.toFixed(2)} (total contratado R$ ${valorContratadoTotal.toFixed(2)} para ${qtd} un.), tendo sido pago apenas R$ ${vPago.toFixed(2)}.`,
+        fundamentoRegraTipo: tipoFundamento,
+        prazoEnvio,
+        acrescimoUrgenciaMotivo: elegibilidadeUrgencia.motivo,
+      };
+    }
+
+    if (vFaturado > valorContratadoTotal + 0.05 && Math.abs(vPago - valorContratadoTotal) <= 0.05) {
+      return {
+        valorContratadoTabela: valorContratadoTotal,
+        fontePreco: baseSelecionada.fonteTexto,
+        classificacaoContrato: "ajuste_contratual_legitimo",
+        valorRecursoSugerido: 0,
+        justificativaContratualSugerida: `Ajuste de tabela contratual: o valor pago (R$ ${vPago.toFixed(2)}) corresponde integralmente ao valor pactuado no ${params.refContrato} (R$ ${valorContratadoTotal.toFixed(2)} via ${baseSelecionada.fonteTexto}). Recomenda-se ajustar a parametrização de faturamento para evitar glosa nominal nos próximos lotes.`,
+        fundamentoRegraTipo: tipoFundamento,
+        prazoEnvio,
+        acrescimoUrgenciaMotivo: elegibilidadeUrgencia.motivo,
+      };
+    }
+
+    return {
+      valorContratadoTabela: valorContratadoTotal,
+      fontePreco: baseSelecionada.fonteTexto,
+      classificacaoContrato: "glosa_tecnica_contestavel",
+      valorRecursoSugerido: round2(vGlosa),
+      justificativaContratualSugerida: `Contestamos a glosa de R$ ${vGlosa.toFixed(2)} sobre o item ${params.codigoItem || "-"} (${params.descricaoItem || baseSelecionada.descricao}). O item foi devidamente executado e faturado em conformidade com o ${params.refContrato}${params.docRef} (${baseSelecionada.fonteTexto}), dentro do prazo regulamentar de recurso (${params.prazoRecursoGlosa}), requerendo-se o pagamento integral.`,
+      fundamentoRegraTipo: tipoFundamento,
+      prazoEnvio,
+      acrescimoUrgenciaMotivo: elegibilidadeUrgencia.motivo,
+    };
+  }
+
+  if (vPago === 0) {
+    return {
+      valorContratadoTabela: null,
+      fontePreco: null,
+      classificacaoContrato: "glosa_total_contestavel",
+      valorRecursoSugerido: round2(vGlosa),
+      justificativaContratualSugerida: `Contestamos a retenção integral (R$ ${vGlosa.toFixed(2)}) do procedimento/item ${params.codigoItem || ""} (${params.descricaoItem || "atendimento hospitalar"}) na Guia ${params.numeroGuia}. Conforme ${params.refContrato}${params.docRef}, os serviços assistenciais prestados e comprovados em prontuário/guia TISS não podem sofrer glosa total imotivada, solicitando-se o deferimento e repasse no prazo contratual (${params.prazoRecursoGlosa}).`,
+      fundamentoRegraTipo: "geral",
+      prazoEnvio,
+      acrescimoUrgenciaMotivo: elegibilidadeUrgencia.motivo,
+    };
+  }
+
+  return {
+    valorContratadoTabela: null,
+    fontePreco: null,
+    classificacaoContrato: "glosa_tecnica_contestavel",
+    valorRecursoSugerido: round2(vGlosa),
+    justificativaContratualSugerida: `Solicitamos revisão e pagamento da glosa parcial de R$ ${vGlosa.toFixed(2)} no item ${params.codigoItem || "-"} (${params.descricaoItem || "procedimento"}), executado em estrita observância às regras de atendimento e faturamento TISS previstas no ${params.refContrato}${params.docRef}.`,
+    fundamentoRegraTipo: "geral",
+    prazoEnvio,
+    acrescimoUrgenciaMotivo: elegibilidadeUrgencia.motivo,
+  };
+}
+
+async function carregarTipoTabelaMatMedConvenio(db: any, convenioId?: number | null): Promise<TipoTabelaMatMedConvenio> {
+  if (!db || typeof db.select !== "function" || !Number.isSafeInteger(convenioId) || Number(convenioId) <= 0) throw new Error("Modo MatMed indisponível");
+  const rows = await db.select({ id: convenios.id, tipoTabelaMatMed: convenios.tipoTabelaMatMed })
+    .from(convenios).where(eq(convenios.id, Number(convenioId))).limit(1);
+  if (!Array.isArray(rows) || rows.length !== 1 || Number(rows[0].id) !== convenioId ||
+      !TIPOS_TABELA_MAT_MED_VALIDOS.has(String(rows[0].tipoTabelaMatMed))) throw new Error("Modo MatMed não confirmado");
+  return rows[0].tipoTabelaMatMed as TipoTabelaMatMedConvenio;
+}
+/**
+ * Busca regra salva na tabela `contrato_regras_auditoria` ou infere automaticamente
+ * pelos textos dos PDFs e cláusulas do contrato. Protegida contra tabela ainda não migrada.
+ */
+export async function obterRegrasAuditoriaContrato(
+  db: any,
+  params: {
+    contratoId: number;
+    estabelecimentoId?: number;
+    convenioId?: number;
+    textosDocumentos?: Array<string | null | undefined>;
+    clausulas?: Array<[string, string]>;
+  }
+): Promise<RegraAuditoriaContratoConfig | null> {
+  if (!db || typeof db.select !== "function") return null;
+
+  let estabId = params.estabelecimentoId;
+  let convId = params.convenioId;
+  if (!estabId || !convId) {
+    const [contrato] = await db
+      .select({
+        estabelecimentoId: contratosConvenios.estabelecimentoId,
+        convenioId: contratosConvenios.convenioId,
+      })
+      .from(contratosConvenios)
+      .where(eq(contratosConvenios.id, params.contratoId))
+      .limit(1);
+    if (!contrato) return null;
+    estabId = Number(contrato.estabelecimentoId);
+    convId = Number(contrato.convenioId);
+  }
+
+  const tipoTabelaMatMed = await carregarTipoTabelaMatMedConvenio(db, convId);
+
+  try {
+    const [salva] = (await db
+      .select()
+      .from(contratoRegrasAuditoria)
+      .where(eq(contratoRegrasAuditoria.contratoId, params.contratoId))
+      .limit(1)) as ContratoRegraAuditoria[];
+    if (salva) {
+      return mapRowParaConfig(salva, tipoTabelaMatMed);
+    }
+  } catch (error) {
+    if (!isMissingCatalogoTissTableError(error)) {
+      throw error;
+    }
+  }
+
+  let textos = params.textosDocumentos;
+  if (!textos) {
+    try {
+      const docs = await db
+        .select({ textoExtraido: contratosConveniosDocumentos.textoExtraido })
+        .from(contratosConveniosDocumentos)
+        .where(eq(contratosConveniosDocumentos.contratoId, params.contratoId));
+      textos = (docs as Array<{ textoExtraido?: string | null }>).map((d) => d.textoExtraido);
+    } catch {
+      textos = [];
+    }
+  }
+
+  const inferida = inferirRegrasAuditoriaDeTextoContrato({
+    contratoId: params.contratoId,
+    estabelecimentoId: estabId,
+    convenioId: convId,
+    textosDocumentos: textos,
+    clausulas: params.clausulas,
+  });
+  return {
+    ...inferida,
+    tipoTabelaMatMed,
+  };
+}
+
+/**
+ * Seleciona a regra de auditoria do contrato vigente do convênio/hospital para uma data
+ * (usada pela esteira ambulatorial antes da transmissão do XML).
+ */
+export async function obterRegraAuditoriaPorConvenioHospital(
+  db: any,
+  params: {
+    estabelecimentoId: number;
+    convenioId: number;
+    dataReferencia?: string | null;
+  }
+): Promise<RegraAuditoriaContratoConfig | null> {
+  if (!db || typeof db.select !== "function") return null;
+  try {
+    const contratosBrutos = await db
+      .select()
+      .from(contratosConvenios)
+      .where(
+        and(
+          eq(contratosConvenios.estabelecimentoId, params.estabelecimentoId),
+          eq(contratosConvenios.convenioId, params.convenioId)
+        )
+      );
+
+    if (!Array.isArray(contratosBrutos) || contratosBrutos.length === 0) return null;
+
+    const dataRef = normalizarDataExecucao(params.dataReferencia);
+    if (!dataRef) return null;
+    const candidatos = contratosBrutos.filter((c: any) => {
+      const ini = normalizarDataExecucao(c.dataInicio);
+      const fim = normalizarDataExecucao(c.dataFim);
+      return Number(c.estabelecimentoId) === params.estabelecimentoId && Number(c.convenioId) === params.convenioId &&
+        Number.isSafeInteger(Number(c.id)) && Number(c.id) > 0 && ini && ini <= dataRef &&
+        ["ativo", "vencendo", "renovado", "vencido"].includes(String(c.status)) &&
+        (fim ? fim >= dataRef : c.dataFim == null && ["ativo", "vencendo"].includes(String(c.status)));
+    });
+    if (candidatos.length !== 1) return null;
+    const escolhido = candidatos[0];
+    return obterRegrasAuditoriaContrato(db, {
+      contratoId: Number(escolhido.id),
+      estabelecimentoId: Number(escolhido.estabelecimentoId),
+      convenioId: Number(escolhido.convenioId),
+    });
+  } catch (error) {
+    if (isMissingCatalogoTissTableError(error)) {
+      return null;
+    }
+    return null;
+  }
+}
+
+export async function salvarRegrasAuditoriaContrato(
+  db: any,
+  input: {
+    contratoId: number;
+    matMedBasePreco: ContratoMatMedBase;
+    brasindiceMargemDeflator: number;
+    simproMargemDeflator: number;
+    tnummMargemDeflator: number;
+    priorizarTabelaFixaSobreCatalogo: "sim" | "nao";
+    prazoEnvioDias: number | null;
+    alertaPreventivoPercentual: number;
+    permiteAcrescimoUrgencia: "sim" | "nao";
+    percentualAcrescimoUrgencia: number;
+    horaInicioNoturno: string;
+    horaFimNoturno: string;
+    horarioEspecialFds: "sim" | "nao";
+    aplicaAcrescimoEm: ContratoAplicaAcrescimo;
+    observacoesRegra?: string | null;
+    atualizadoPorId?: number | null;
+    atualizadoPorNome?: string | null;
+  }
+): Promise<RegraAuditoriaContratoConfig> {
+  const [contrato] = await db
+    .select({
+      id: contratosConvenios.id,
+      estabelecimentoId: contratosConvenios.estabelecimentoId,
+      convenioId: contratosConvenios.convenioId,
+    })
+    .from(contratosConvenios)
+    .where(eq(contratosConvenios.id, input.contratoId))
+    .limit(1);
+
+  if (!contrato) {
+    throw new Error("Contrato não encontrado para vincular regras de auditoria.");
+  }
+
+  const { atualizadoPorId, atualizadoPorNome, ...configuracao } = input;
+  regrasContrato220Schema.parse({ ...configuracao, estabelecimentoId: Number(contrato.estabelecimentoId) });
+  const horaInicio = normalizarHoraHHMM(input.horaInicioNoturno, "22:00");
+  const horaFim = normalizarHoraHHMM(input.horaFimNoturno, "07:00");
+
+  const payload = {
+    contratoId: Number(contrato.id),
+    estabelecimentoId: Number(contrato.estabelecimentoId),
+    convenioId: Number(contrato.convenioId),
+    matMedBasePreco: input.matMedBasePreco,
+    brasindiceMargemDeflator: Number(input.brasindiceMargemDeflator || 0).toFixed(2),
+    simproMargemDeflator: Number(input.simproMargemDeflator || 0).toFixed(2),
+    tnummMargemDeflator: Number(input.tnummMargemDeflator || 0).toFixed(2),
+    priorizarTabelaFixaSobreCatalogo: input.priorizarTabelaFixaSobreCatalogo,
+    prazoEnvioDias: input.prazoEnvioDias,
+    alertaPreventivoPercentual: Math.min(99, Math.max(10, Math.round(input.alertaPreventivoPercentual || 80))),
+    permiteAcrescimoUrgencia: input.permiteAcrescimoUrgencia,
+    percentualAcrescimoUrgencia: Number(input.percentualAcrescimoUrgencia ?? 30).toFixed(2),
+    horaInicioNoturno: horaInicio,
+    horaFimNoturno: horaFim,
+    horarioEspecialFds: input.horarioEspecialFds,
+    aplicaAcrescimoEm: input.aplicaAcrescimoEm,
+    origemConfiguracao: "manual" as const,
+    observacoesRegra: input.observacoesRegra ? input.observacoesRegra.trim().slice(0, 1000) : null,
+    atualizadoPorId: input.atualizadoPorId ?? null,
+    atualizadoPorNome: input.atualizadoPorNome ?? null,
+  };
+
+  try {
+    const [existente] = await db
+      .select({ id: contratoRegrasAuditoria.id })
+      .from(contratoRegrasAuditoria)
+      .where(eq(contratoRegrasAuditoria.contratoId, Number(contrato.id)))
+      .limit(1);
+
+    if (existente) {
+      const result = await db.update(contratoRegrasAuditoria).set(payload)
+        .where(eq(contratoRegrasAuditoria.id, existente.id));
+      if (!result?.[0] || Array.isArray(result[0]) || ![0, 1].includes(result[0].affectedRows)) throw new Error("Persistência contratual não confirmada");
+    } else {
+      confirmarAfetados(await db.insert(contratoRegrasAuditoria).values(payload), 1);
+    }
+
+    const [atualizada] = (await db
+      .select()
+      .from(contratoRegrasAuditoria)
+      .where(eq(contratoRegrasAuditoria.contratoId, Number(contrato.id)))
+      .limit(1)) as ContratoRegraAuditoria[];
+
+    if (!atualizada || Object.entries(payload).some(([k, v]) =>
+      String((atualizada as any)[k] ?? "") !== String(v ?? ""))) throw new Error("Readback contratual divergente");
+    return mapRowParaConfig(atualizada, await carregarTipoTabelaMatMedConvenio(db, Number(contrato.convenioId)));
+  } catch (error) {
+    if (isMissingCatalogoTissTableError(error)) {
+      throw new Error(
+        "Tabela contrato_regras_auditoria ausente. Aguarde preflight/migração0149 coordenada; nenhuma DDL executada."
+      );
+    }
+    throw error;
+  }
+
+  throw new Error("Persistência de regra não confirmada");
+}
+
+/**
+ * Clona as regras parametrizadas (ou inferidas do PDF anterior) para o contrato
+ * criado em uma nova vigência/renovação anual.
+ */
+export async function clonarRegrasParaNovaVigencia(
+  db: any,
+  params: {
+    contratoOrigemId: number;
+    contratoDestinoId: number;
+    estabelecimentoId: number;
+    convenioId: number;
+    atualizadoPorId?: number | null;
+    atualizadoPorNome?: string | null;
+  }
+): Promise<{ copiadas: boolean; regra: RegraAuditoriaContratoConfig | null }> {
+  try {
+    const origem = await obterRegrasAuditoriaContrato(db, {
+      contratoId: params.contratoOrigemId,
+      estabelecimentoId: params.estabelecimentoId,
+      convenioId: params.convenioId,
+    });
+    if (
+      !origem ||
+      (!origem.salvaNoBanco && origem.origemConfiguracao === "padrao_sistema")
+    ) {
+      return { copiadas: false, regra: null };
+    }
+    const regra = await salvarRegrasAuditoriaContrato(db, {
+      contratoId: params.contratoDestinoId,
+      matMedBasePreco: origem.matMedBasePreco,
+      brasindiceMargemDeflator: origem.brasindiceMargemDeflator,
+      simproMargemDeflator: origem.simproMargemDeflator,
+      tnummMargemDeflator: origem.tnummMargemDeflator,
+      priorizarTabelaFixaSobreCatalogo: origem.priorizarTabelaFixaSobreCatalogo,
+      prazoEnvioDias: origem.prazoEnvioDias,
+      alertaPreventivoPercentual: origem.alertaPreventivoPercentual,
+      permiteAcrescimoUrgencia: origem.permiteAcrescimoUrgencia,
+      percentualAcrescimoUrgencia: origem.percentualAcrescimoUrgencia,
+      horaInicioNoturno: origem.horaInicioNoturno,
+      horaFimNoturno: origem.horaFimNoturno,
+      horarioEspecialFds: origem.horarioEspecialFds,
+      aplicaAcrescimoEm: origem.aplicaAcrescimoEm,
+      observacoesRegra: origem.observacoesRegra ?? null,
+      atualizadoPorId: params.atualizadoPorId ?? null,
+      atualizadoPorNome: params.atualizadoPorNome ?? null,
+    });
+    return { copiadas: true, regra };
+  } catch (error) {
+    if (isMissingCatalogoTissTableError(error)) {
+      return { copiadas: false, regra: null };
+    }
+    throw error;
+  }
+}
+
+/**
+ * Busca metadados estendidos TISS 3.02.00 na tabela satélite `xml_itens_auditoria_tiss`
+ * em lote por guias/itens para enriquecer a auditoria XML x Contrato e Recursos de Glosa.
+ */
+export async function buscarMetadadosXmlAuditoriaParaDossie(
+  db: any,
+  params: {
+    estabelecimentoId: number;
+    convenioId: number;
+    numerosGuia: string[];
+  }
+): Promise<{
+  porGuiaItem: Map<string, MetadadosXmlTissItem>;
+  porArquivoSeq: Map<string, MetadadosXmlTissItem>;
+}> {
+  const porGuiaItem = new Map<string, MetadadosXmlTissItem>();
+  const porArquivoSeq = new Map<string, MetadadosXmlTissItem>();
+  if (!db || typeof db.select !== "function") {
+    return { porGuiaItem, porArquivoSeq };
+  }
+
+  const guiasLimpas = Array.from(
+    new Set(params.numerosGuia.map((g) => String(g ?? "").trim()).filter((g) => g && g !== "-"))
+  ).slice(0, 500);
+  if (guiasLimpas.length === 0) {
+    return { porGuiaItem, porArquivoSeq };
+  }
+
+  try {
+    const rows = await db
+      .select()
+      .from(xmlItensAuditoriaTiss)
+      .where(
+        and(
+          eq(xmlItensAuditoriaTiss.estabelecimentoId, params.estabelecimentoId),
+          eq(xmlItensAuditoriaTiss.convenioId, params.convenioId),
+          or(
+            inArray(xmlItensAuditoriaTiss.numeroGuiaPrestador, guiasLimpas),
+            inArray(xmlItensAuditoriaTiss.numeroGuiaOperadora, guiasLimpas)
+          )
+        )
+      )
+      .orderBy(desc(xmlItensAuditoriaTiss.id));
+
+    for (const row of rows as any[]) {
+      const meta: MetadadosXmlTissItem = {
+        arquivoId: row.arquivoId ?? null,
+        sequencialItem: row.sequencialItem ?? null,
+        numeroGuiaPrestador: row.numeroGuiaPrestador ?? null,
+        numeroGuiaOperadora: row.numeroGuiaOperadora ?? null,
+        codigoTabela: row.codigoTabela ?? null,
+        codigoItem: row.codigoItem ?? null,
+        reducaoAcrescimo:
+          row.reducaoAcrescimo !== null && row.reducaoAcrescimo !== undefined
+            ? Number(row.reducaoAcrescimo)
+            : null,
+        horaInicial: row.horaInicial ?? null,
+        horaFinal: row.horaFinal ?? null,
+        viaAcesso: row.viaAcesso ?? null,
+        tecnicaUtilizada: row.tecnicaUtilizada ?? null,
+        caraterAtendimento: row.caraterAtendimento ?? null,
+        dataInicioFaturamento: row.dataInicioFaturamento ?? null,
+        dataFinalFaturamento: row.dataFinalFaturamento ?? null,
+        dataRegistroTransacao: row.dataRegistroTransacao ?? null,
+      };
+      const cod = String(row.codigoItem ?? "").trim();
+      if (row.arquivoId && row.sequencialItem && !porArquivoSeq.has(`${row.arquivoId}:${row.sequencialItem}`)) {
+        porArquivoSeq.set(`${row.arquivoId}:${row.sequencialItem}`, meta);
+      }
+      if (row.numeroGuiaPrestador && cod) {
+        const key = `${String(row.numeroGuiaPrestador).trim()}::${cod}`;
+        if (!porGuiaItem.has(key)) porGuiaItem.set(key, meta);
+      }
+      if (row.numeroGuiaOperadora && cod) {
+        const keyOp = `${String(row.numeroGuiaOperadora).trim()}::${cod}`;
+        if (!porGuiaItem.has(keyOp)) porGuiaItem.set(keyOp, meta);
+      }
+    }
+  } catch (error) {
+    if (!isMissingCatalogoTissTableError(error)) {
+      console.warn(
+        "[contratoRegrasAuditoria] Falha não-bloqueante ao consultar xml_itens_auditoria_tiss:",
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+  }
+
+  return { porGuiaItem, porArquivoSeq };
+}

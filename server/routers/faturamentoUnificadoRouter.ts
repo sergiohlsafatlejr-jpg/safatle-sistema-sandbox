@@ -277,6 +277,7 @@ export const faturamentoUnificadoRouter = router({
       competencia: z.string().optional(),
       convenioId: z.number().optional(),
       toleranciaPercentual: z.number().optional(),
+      toleranciaReais: z.number().min(0).max(0.05).optional(),
     }))
     .mutation(async ({ input }) => {
       // Verificar se já há um job em andamento
@@ -498,6 +499,7 @@ export const faturamentoUnificadoRouter = router({
       dataProtocolo: z.string().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await xmlRecursoService.gerarXmlRecurso({
         ...input,
         userId: ctx.user?.id,
@@ -711,6 +713,7 @@ export const faturamentoUnificadoRouter = router({
       dataProtocolo: z.string().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await xmlRecursoService.gerarXmlRecurso({
         ...input,
         userId: ctx.user?.id,
@@ -739,8 +742,9 @@ export const faturamentoUnificadoRouter = router({
       convenioNome: z.string().optional(),
       convenioId: z.number().int().positive().optional(),
     }))
-    .mutation(async ({ input }) => {
-      return await faturamentoService.gerarJustificativasIA(input);
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      return await faturamentoService.gerarJustificativasIA({ ...input, userId: ctx.user.id });
     }),
 
   // ===== VINCULAÇÕES PADRÃO =====
@@ -792,8 +796,9 @@ export const faturamentoUnificadoRouter = router({
       competencia: z.string().optional(),
       convenioId: z.number().optional(),
     }))
-    .mutation(async ({ input }) => {
-      return await faturamentoService.replicarJustificativas(input);
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      return await faturamentoService.replicarJustificativas({ ...input, userId: ctx.user.id });
     }),
 
   /**
@@ -1174,6 +1179,46 @@ export const faturamentoUnificadoRouter = router({
     .mutation(async ({ input, ctx }) => {
       await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
       return await faturamentoService.gerarJustificativasIADemonstrativo(input);
+    }),
+
+  aplicarSugestaoContratualConciliacao: protectedProcedure
+    .input(z.object({
+      estabelecimentoId: idPositivoDemonstrativoSchema,
+      conciliadoIds: z.array(idPositivoDemonstrativoSchema).min(1).max(500),
+      sobrescreverJustificativa: z.boolean().optional(),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      return await faturamentoService.aplicarSugestaoContratualConciliacao({ ...input, userId: ctx.user.id });
+    }),
+
+  salvarJustificativaConciliacao: protectedProcedure
+    .input(z.object({
+      estabelecimentoId: idPositivoDemonstrativoSchema,
+      conciliadoId: idPositivoDemonstrativoSchema,
+      justificativa: z.string().max(1000),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      return await faturamentoService.salvarJustificativaConciliacao({ ...input, userId: ctx.user.id });
+    }),
+
+  enviarParaLoteRecursoUnificado: protectedProcedure
+    .input(z.object({
+      estabelecimentoId: idPositivoDemonstrativoSchema,
+      guias: z.array(z.string()).optional(),
+      conciliadoIds: z.array(idPositivoDemonstrativoSchema).optional(),
+      convenioId: z.number().int().positive().optional(),
+      competencia: z.string().optional(),
+      justificativaPadrao: z.string().max(1000).optional(),
+      protocoloEnvio: z.string().max(100).optional(),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+      return await faturamentoService.enviarGuiasConciliacaoParaLoteUnificado({
+        ...input,
+        userId: ctx.user.id,
+      });
     }),
 
   /**

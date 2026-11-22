@@ -12,11 +12,17 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
-import { FileSpreadsheet, FileCode, Search, Filter, ChevronDown, ChevronRight, AlertTriangle, CheckCircle2, Download, Sparkles, Loader2, Pencil, Copy, List, Tag, Users, Ban, Check, ThumbsDown, ArrowLeft, FileText, DollarSign, TrendingDown, BarChart3, BookOpen, Gavel } from "lucide-react";
+import { FileSpreadsheet, FileCode, Search, Filter, ChevronDown, ChevronRight, AlertTriangle, CheckCircle2, Download, Sparkles, Loader2, Pencil, Copy, List, Tag, Users, Ban, Check, ThumbsDown, ArrowLeft, FileText, DollarSign, TrendingDown, BarChart3, BookOpen, Gavel, Package } from "lucide-react";
 import { useLocation } from "wouter";
 import * as XLSX from "xlsx";
 import { ContratoDossieModal } from "@/components/ContratoDossieModal";
 import { AVISO_CONTEXTO_INDETERMINADO, DOSSIE_STALE_TIME } from "@/lib/contratoDossieIssue182";
+import {
+  BarraSeparacaoTipoGlosa,
+  CelulaTipoGlosaBadge,
+  EsteiraRecursoGlosaNav,
+} from "@/components/recurso-glosa/EsteiraRecursoGlosaNav";
+import type { NaturezaOperacionalGlosa } from "@shared/classificacaoTipoGlosa";
 
 function formatarMoeda(valor: number): string {
   return valor.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
@@ -35,8 +41,10 @@ export default function RecursoGlosaConciliacao() {
   const [guiaExpandida, setGuiaExpandida] = useState<string | null>(null);
   const [itemExpandido, setItemExpandido] = useState<string | null>(null);
   const [motivoExpandido, setMotivoExpandido] = useState<string | null>(null);
+  const [filtroNaturezaGlosa, setFiltroNaturezaGlosa] = useState<NaturezaOperacionalGlosa | "todas">("todas");
   const [dialogXml, setDialogXml] = useState(false);
   const [dialogExcel, setDialogExcel] = useState(false);
+  const [dialogLoteUnificado, setDialogLoteUnificado] = useState(false);
   const [justificativa, setJustificativa] = useState("");
   const [registroANS, setRegistroANS] = useState("");
   const [cnpjOperadora, setCnpjOperadora] = useState("");
@@ -177,7 +185,8 @@ export default function RecursoGlosaConciliacao() {
 
   const gerarXmlMutation = trpc.faturamentoUnificado.gerarXmlRecursoConciliacao.useMutation({
     onSuccess: (data: any) => {
-      toast.success(`XML TISS gerado com ${data.totalGuias} guias e ${data.totalItens} itens!`);
+      const sufixoLote = data.numeroLote ? ` · Lote ${data.numeroLote} registrado em Acompanhamento` : '';
+      toast.success(`XML TISS gerado com ${data.totalGuias} guias e ${data.totalItens} itens${sufixoLote}!`);
       setDialogXml(false);
       refetch();
       if (data.xmlUrl) {
@@ -188,6 +197,47 @@ export default function RecursoGlosaConciliacao() {
       toast.error("Erro ao gerar XML: " + error.message);
     },
   });
+
+  const salvarJustificativaMutation = trpc.faturamentoUnificado.salvarJustificativaConciliacao.useMutation({
+    onSuccess: () => {
+      refetch();
+      if (agrupamento === 'guia' && guiaExpandida) refetchDetalheGuia();
+      if (agrupamento === 'item' && itemExpandido) refetchDetalheItem();
+      if (agrupamento === 'motivo' && motivoExpandido) refetchDetalheMotivo();
+    },
+    onError: (error) => {
+      toast.error("Erro ao salvar justificativa: " + error.message);
+    },
+  });
+
+  const enviarLoteUnificadoMutation = trpc.faturamentoUnificado.enviarParaLoteRecursoUnificado.useMutation({
+    onSuccess: (res) => {
+      const numeros = res.lotesCriados.map((l: any) => l.numeroLote).join(', ');
+      toast.success(`Lote(s) ${numeros} criado(s) na Esteira Unificada! Redirecionando para Acompanhamento & Exportação XML/Excel...`);
+      setDialogLoteUnificado(false);
+      setJustificativa("");
+      setNumeroProtocolo("");
+      setGuiasSelecionadas(new Set());
+      refetch();
+      navigateTo('/acompanhamento-recursos');
+    },
+    onError: (error) => {
+      toast.error(error.message || "Erro ao fechar lote unificado");
+    },
+  });
+
+  const confirmarEdicaoJustificativa = (conciliadoId: number, valorBanco?: string | null) => {
+    setEditandoJustificativa(null);
+    if (!estabelecimentoAtual?.id) return;
+    const digitado = justificativasItens[conciliadoId];
+    if (digitado === undefined) return;
+    if (digitado.trim() === String(valorBanco ?? "").trim()) return;
+    salvarJustificativaMutation.mutate({
+      estabelecimentoId: estabelecimentoAtual.id,
+      conciliadoId,
+      justificativa: digitado,
+    });
+  };
 
   // Mutation para gerar justificativas com IA
   const gerarJustificativasIAMutation = trpc.faturamentoUnificado.gerarJustificativasIA.useMutation({
@@ -272,29 +322,78 @@ export default function RecursoGlosaConciliacao() {
     },
   });
 
+  // Mutation para aplicar fundamentação de Tabela Própria / Brasíndice / Simpro na conciliação
+  const aplicarContratoConciliacaoMutation = trpc.faturamentoUnificado.aplicarSugestaoContratualConciliacao.useMutation({
+    onSuccess: (res) => {
+      if (res.aplicados > 0) {
+        toast.success(
+          `Tabela / Brasíndice / Simpro aplicada em ${res.aplicados} item(ns) · ${formatarMoeda(res.valorTotalSugerido)} em recurso`
+        );
+      } else {
+        toast.info("Nenhum item contestável pendente de fundamentação neste recorte.");
+      }
+      refetch();
+      if (agrupamento === 'guia' && guiaExpandida) refetchDetalheGuia();
+      if (agrupamento === 'item' && itemExpandido) refetchDetalheItem();
+      if (agrupamento === 'motivo' && motivoExpandido) refetchDetalheMotivo();
+    },
+    onError: (err) => toast.error("Erro ao aplicar tabela: " + err.message),
+  });
+
+  const filtrarPorNatureza = (rows: any[] | undefined) => {
+    if (!rows) return [];
+    return filtroNaturezaGlosa === "todas"
+      ? rows
+      : rows.filter((d: any) => d.naturezaGlosa === filtroNaturezaGlosa);
+  };
+
+  const detalheGuiaExibido = useMemo(() => filtrarPorNatureza(detalheGuia), [detalheGuia, filtroNaturezaGlosa]);
+  const detalheItemExibido = useMemo(() => filtrarPorNatureza(detalheItem), [detalheItem, filtroNaturezaGlosa]);
+  const detalheMotivoExibido = useMemo(() => filtrarPorNatureza(detalheMotivo), [detalheMotivo, filtroNaturezaGlosa]);
+
+  const handleAplicarTabelaConciliacao = (rows: any[]) => {
+    const ids = rows
+      .filter(
+        (d: any) =>
+          !d.glosaAceita &&
+          !itensGlosaAceita[d.id] &&
+          d.classificacaoContrato === "glosa_indevida" &&
+          Number(d.valorRecursoSugeridoContrato || 0) > 0,
+      )
+      .map((d: any) => Number(d.id));
+    if (ids.length === 0) {
+      toast.info("Nenhum item contestável por tabela/catálogo neste recorte.");
+      return;
+    }
+    aplicarContratoConciliacaoMutation.mutate({
+      estabelecimentoId: estabelecimentoAtual?.id || 0,
+      conciliadoIds: ids,
+    });
+  };
+
   // Handler para aceitar todas as glosas de uma vez (na aba guia)
   const handleAceitarTodasGuia = () => {
-    if (!detalheGuia || detalheGuia.length === 0) return;
-    const ids = detalheGuia.filter((d: any) => !d.glosaAceita).map((d: any) => d.id);
-    if (ids.length === 0) { toast.info("Todos os itens já estão aceitos"); return; }
+    if (!detalheGuiaExibido || detalheGuiaExibido.length === 0) return;
+    const ids = detalheGuiaExibido.filter((d: any) => !d.glosaAceita).map((d: any) => d.id);
+    if (ids.length === 0) { toast.info("Todos os itens exibidos já estão aceitos"); return; }
     setAceitandoEmLote(true);
     aceitarEmLoteMutation.mutate({ conciliadoIds: ids, aceita: true });
   };
 
   // Handler para aceitar todas as glosas na aba Por Item
   const handleAceitarTodasItem = () => {
-    if (!detalheItem || detalheItem.length === 0) return;
-    const ids = detalheItem.filter((d: any) => !d.glosaAceita).map((d: any) => d.id);
-    if (ids.length === 0) { toast.info("Todos os itens já estão aceitos"); return; }
+    if (!detalheItemExibido || detalheItemExibido.length === 0) return;
+    const ids = detalheItemExibido.filter((d: any) => !d.glosaAceita).map((d: any) => d.id);
+    if (ids.length === 0) { toast.info("Todos os itens exibidos já estão aceitos"); return; }
     setAceitandoEmLote(true);
     aceitarEmLoteMutation.mutate({ conciliadoIds: ids, aceita: true });
   };
 
   // Handler para aceitar todas as glosas na aba Por Motivo
   const handleAceitarTodasMotivo = () => {
-    if (!detalheMotivo || detalheMotivo.length === 0) return;
-    const ids = detalheMotivo.filter((d: any) => !d.glosaAceita).map((d: any) => d.id);
-    if (ids.length === 0) { toast.info("Todos os itens já estão aceitos"); return; }
+    if (!detalheMotivoExibido || detalheMotivoExibido.length === 0) return;
+    const ids = detalheMotivoExibido.filter((d: any) => !d.glosaAceita).map((d: any) => d.id);
+    if (ids.length === 0) { toast.info("Todos os itens exibidos já estão aceitos"); return; }
     setAceitandoEmLote(true);
     aceitarEmLoteMutation.mutate({ conciliadoIds: ids, aceita: true });
   };
@@ -359,9 +458,10 @@ export default function RecursoGlosaConciliacao() {
     });
   };
 
-  // Handler para gerar justificativas com IA para os itens da guia expandida
-  const handleGerarJustificativasIA = () => {
-    if (!detalheGuia || detalheGuia.length === 0) {
+  // Handler para gerar justificativas com IA para os itens do recorte expandido
+  const handleGerarJustificativasIA = (listaAlvo?: any[]) => {
+    const alvo = listaAlvo ?? detalheGuiaExibido;
+    if (!alvo || alvo.length === 0) {
       toast.error("Nenhum item para gerar justificativa");
       return;
     }
@@ -371,7 +471,7 @@ export default function RecursoGlosaConciliacao() {
 
     setGerandoIA(true);
     gerarJustificativasIAMutation.mutate({
-      itens: detalheGuia.map((d: any) => ({
+      itens: alvo.map((d: any) => ({
         id: d.id,
         codigoItem: d.codigoItem || '',
         descricaoItem: d.descricaoItem || '',
@@ -500,26 +600,27 @@ export default function RecursoGlosaConciliacao() {
 
   // Contagem de justificativas preenchidas
   const totalJustificativasPreenchidas = detalheGuia
-    ? detalheGuia.filter((d: any) => justificativasItens[d.id]).length
+    ? detalheGuia.filter((d: any) => justificativasItens[d.id] || d.justificativaRecurso).length
     : 0;
 
   return (
     <DashboardLayout>
       <div className="space-y-4 p-4">
+        <EsteiraRecursoGlosaNav etapaAtiva="triagem_conciliacao" />
         {/* Header */}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <Button variant="ghost" size="icon" onClick={() => navigateTo('/analise-glosa')} title="Voltar">
+            <Button variant="ghost" size="icon" onClick={() => navigateTo('/esteira-recurso-glosa')} title="Voltar para Esteira de Recurso">
               <ArrowLeft className="h-5 w-5" />
             </Button>
             <div>
-              <h1 className="text-2xl font-bold">Recurso de Glosa - Conciliação</h1>
+              <h1 className="text-2xl font-bold">Triagem de Glosas · Conciliação Cruzada</h1>
               <p className="text-sm text-muted-foreground">
-                Gere recursos de glosa a partir dos itens identificados na conciliação cruzada
+                Cruzamento automático com Tabelas Próprias, Brasíndice/Simpro (UF/ICMS) e separação por fila operacional
               </p>
             </div>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button
               variant="outline"
               onClick={() => setDialogExcel(true)}
@@ -529,11 +630,21 @@ export default function RecursoGlosaConciliacao() {
               Gerar Excel ({guiasSelecionadas.size})
             </Button>
             <Button
+              variant="outline"
               onClick={() => setDialogXml(true)}
               disabled={guiasSelecionadas.size === 0}
+              title="Gera XML completo da guia (padrão Tasy/IPASGO) e vincula ao lote"
             >
               <FileCode className="h-4 w-4 mr-2" />
-              Gerar XML TISS ({guiasSelecionadas.size})
+              XML Guia Completa ({guiasSelecionadas.size})
+            </Button>
+            <Button
+              onClick={() => setDialogLoteUnificado(true)}
+              disabled={guiasSelecionadas.size === 0}
+              className="bg-emerald-600 hover:bg-emerald-700 text-white"
+            >
+              <Package className="h-4 w-4 mr-2" />
+              Fechar Lote na Esteira ({guiasSelecionadas.size})
             </Button>
           </div>
         </div>
@@ -739,7 +850,7 @@ export default function RecursoGlosaConciliacao() {
         </Card>
 
         {/* Abas de Agrupamento */}
-        <Tabs value={agrupamento} onValueChange={(v: any) => { setAgrupamento(v); setGuiasSelecionadas(new Set()); setGuiaExpandida(null); setItemExpandido(null); setMotivoExpandido(null); }} className="w-full">
+        <Tabs value={agrupamento} onValueChange={(v: any) => { setAgrupamento(v); setGuiasSelecionadas(new Set()); setGuiaExpandida(null); setItemExpandido(null); setMotivoExpandido(null); setFiltroNaturezaGlosa("todas"); }} className="w-full">
           <TabsList className="bg-muted/60 flex-wrap h-auto gap-1 p-1 mb-4">
             <TabsTrigger value="guia" className="gap-1.5">
               <Users className="h-3.5 w-3.5" />
@@ -828,6 +939,7 @@ export default function RecursoGlosaConciliacao() {
                           key={item.chave}
                           className={`border-b hover:bg-muted/30 cursor-pointer ${guiasSelecionadas.has(item.chave) ? 'bg-primary/5' : ''}`}
                           onClick={() => {
+                            setFiltroNaturezaGlosa("todas");
                             if (agrupamento === 'guia' && item.numeroGuia) {
                               setGuiaExpandida(guiaExpandida === item.numeroGuia ? null : item.numeroGuia);
                             } else if (agrupamento === 'item' && item.codigoItem) {
@@ -949,22 +1061,29 @@ export default function RecursoGlosaConciliacao() {
                               <div className="bg-muted/20 border-l-4 border-blue-400/50 p-3 mx-2 mb-2 rounded">
                                 <div className="flex items-center justify-between mb-3">
                                   <p className="text-xs font-medium text-muted-foreground">
-                                    Guias com item {item.codigoItem} ({detalheItem.length} ocorrências)
+                                    Guias com item {item.codigoItem} ({detalheItemExibido.length}/{detalheItem.length} ocorrências)
                                   </p>
                                   <div className="flex gap-2">
-                                    <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleGerarJustificativasIA(); }} disabled={gerandoIA} className="text-xs">
+                                    <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleGerarJustificativasIA(detalheItemExibido); }} disabled={gerandoIA || detalheItemExibido.length === 0} className="text-xs">
                                       {gerandoIA ? <><Loader2 className="h-3 w-3 mr-1 animate-spin" />Gerando...</> : <><Sparkles className="h-3 w-3 mr-1" />Gerar com IA</>}
                                     </Button>
-                                    {detalheItem.some((d: any) => justificativasItens[d.id]) && (
+                                    {detalheItem.some((d: any) => justificativasItens[d.id] || d.justificativaRecurso) && (
                                       <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleReplicarJustificativasItem(); }} disabled={replicandoJustificativas} className="text-xs text-blue-600 border-blue-200 hover:bg-blue-50">
                                         {replicandoJustificativas ? <><Loader2 className="h-3 w-3 mr-1 animate-spin" />Replicando...</> : <><Copy className="h-3 w-3 mr-1" />Replicar em Todas as Contas</>}
                                       </Button>
                                     )}
-                                    <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleAceitarTodasItem(); }} disabled={aceitandoEmLote} className="text-xs text-red-600 border-red-200 hover:bg-red-50">
-                                      {aceitandoEmLote ? <><Loader2 className="h-3 w-3 mr-1 animate-spin" />Aceitando...</> : <><Ban className="h-3 w-3 mr-1" />Aceitar Todas</>}
+                                    <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleAceitarTodasItem(); }} disabled={aceitandoEmLote || detalheItemExibido.length === 0} className="text-xs text-red-600 border-red-200 hover:bg-red-50">
+                                      {aceitandoEmLote ? <><Loader2 className="h-3 w-3 mr-1 animate-spin" />Aceitando...</> : <><Ban className="h-3 w-3 mr-1" />Aceitar Filtradas</>}
                                     </Button>
                                   </div>
                                 </div>
+                                <BarraSeparacaoTipoGlosa
+                                  itens={detalheItem}
+                                  filtroAtivo={filtroNaturezaGlosa}
+                                  onChangeFiltro={setFiltroNaturezaGlosa}
+                                  onAplicarTabelaExpressa={() => handleAplicarTabelaConciliacao(detalheItemExibido)}
+                                  aplicandoTabela={aplicarContratoConciliacaoMutation.isPending}
+                                />
                                 <table className="w-full text-xs">
                                   <thead>
                                     <tr className="border-b">
@@ -974,7 +1093,8 @@ export default function RecursoGlosaConciliacao() {
                                       <th className="p-1 text-center">Qtde</th>
                                       <th className="p-1 text-right">Faturado</th>
                                       <th className="p-1 text-right">Pago</th>
-                                      <th className="p-1 text-right">Glosa</th>
+                                      <th className="p-1 text-right">Glosa / Tabela</th>
+                                      <th className="p-1 text-left">Fila / Tipo</th>
                                       <th className="p-1 text-left">Cód. Glosa</th>
                                       <th className="p-1 text-left">Motivo</th>
                                       <th className="p-1 text-right">Vlr Recurso</th>
@@ -983,7 +1103,7 @@ export default function RecursoGlosaConciliacao() {
                                     </tr>
                                   </thead>
                                   <tbody>
-                                    {detalheItem.map((d: any) => (
+                                    {detalheItemExibido.map((d: any) => (
                                       <tr key={d.id} className={`border-b border-dashed ${d.glosaAceita || itensGlosaAceita[d.id] ? 'bg-orange-50' : ''}`}>
                                         <td className="p-1 font-mono">{d.numeroGuia}</td>
                                         <td className="p-1 max-w-[120px] truncate">{d.pacienteNome || '-'}</td>
@@ -994,14 +1114,20 @@ export default function RecursoGlosaConciliacao() {
                                         <td className="p-1 text-right text-red-600">
                                           <div>{formatarMoeda(d.valorGlosa)}</div>
                                           {d.valorContratadoTabela !== undefined && (
-                                            <div className="text-[10px]">
-                                              <span className={d.classificacaoContrato === 'glosa_indevida' ? 'text-purple-700 font-semibold' : 'text-amber-700'}>
+                                            <div className="text-[10px]" title={d.nomeTabelaNegociada || undefined}>
+                                              <span className={d.classificacaoContrato === 'glosa_indevida' ? 'text-emerald-700 font-semibold' : 'text-amber-700'}>
                                                 Tab: {formatarMoeda(d.valorContratadoTabela)}
                                                 {d.classificacaoContrato === 'glosa_indevida' ? ' (Contestável)' : d.classificacaoContrato === 'glosa_contratual_legitima' ? ' (Ajuste Tab.)' : ''}
                                               </span>
+                                              {d.nomeTabelaNegociada && (
+                                                <div className="text-[9px] text-muted-foreground truncate max-w-[130px] ml-auto">
+                                                  {d.nomeTabelaNegociada}
+                                                </div>
+                                              )}
                                             </div>
                                           )}
                                         </td>
+                                        <td className="p-1"><CelulaTipoGlosaBadge row={d} /></td>
                                         <td className="p-1">{d.codigoGlosa && <Badge variant="outline" className="text-xs">{d.codigoGlosa}</Badge>}</td>
                                         <td className="p-1 max-w-[100px] truncate text-muted-foreground">{d.motivoGlosa || '-'}</td>
                                         <td className="p-1 text-right">
@@ -1033,7 +1159,7 @@ export default function RecursoGlosaConciliacao() {
                                         </td>
                                         <td className="p-1 min-w-[200px]">
                                           {editandoJustificativa === d.id ? (
-                                            <Input className="h-6 text-xs" value={justificativasItens[d.id] || ''} onChange={(e) => setJustificativasItens(prev => ({...prev, [d.id]: e.target.value}))} maxLength={150} placeholder="Justificativa" onBlur={() => setEditandoJustificativa(null)} onKeyDown={(e) => { if (e.key === 'Enter') setEditandoJustificativa(null); }} autoFocus />
+                                            <Input className="h-6 text-xs" value={justificativasItens[d.id] ?? ''} onChange={(e) => setJustificativasItens(prev => ({...prev, [d.id]: e.target.value}))} maxLength={150} placeholder="Justificativa" onBlur={() => confirmarEdicaoJustificativa(d.id, d.justificativaRecurso)} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} autoFocus />
                                           ) : (
                                             <div className={`flex items-center gap-1 cursor-pointer rounded px-1 py-0.5 hover:bg-muted/50 ${justificativasItens[d.id] || d.justificativaRecurso ? 'text-green-700 bg-green-50' : 'text-muted-foreground italic'}`} onClick={(e) => { e.stopPropagation(); setEditandoJustificativa(d.id); if (!justificativasItens[d.id] && d.justificativaRecurso) setJustificativasItens(prev => ({...prev, [d.id]: d.justificativaRecurso})); }}>
                                               {justificativasItens[d.id] || d.justificativaRecurso ? <span className="truncate max-w-[180px] text-xs">{justificativasItens[d.id] || d.justificativaRecurso}</span> : <span className="text-xs">Clique para adicionar</span>}
@@ -1056,22 +1182,29 @@ export default function RecursoGlosaConciliacao() {
                               <div className="bg-muted/20 border-l-4 border-orange-400/50 p-3 mx-2 mb-2 rounded">
                                 <div className="flex items-center justify-between mb-3">
                                   <p className="text-xs font-medium text-muted-foreground">
-                                    Itens com motivo "{item.motivoGlosaDesc || item.codigoGlosa}" ({detalheMotivo.length} ocorrências)
+                                    Itens com motivo "{item.motivoGlosaDesc || item.codigoGlosa}" ({detalheMotivoExibido.length}/{detalheMotivo.length} ocorrências)
                                   </p>
                                   <div className="flex gap-2">
-                                    <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleGerarJustificativasIA(); }} disabled={gerandoIA} className="text-xs">
+                                    <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleGerarJustificativasIA(detalheMotivoExibido); }} disabled={gerandoIA || detalheMotivoExibido.length === 0} className="text-xs">
                                       {gerandoIA ? <><Loader2 className="h-3 w-3 mr-1 animate-spin" />Gerando...</> : <><Sparkles className="h-3 w-3 mr-1" />Gerar com IA</>}
                                     </Button>
-                                    {detalheMotivo.some((d: any) => justificativasItens[d.id]) && (
+                                    {detalheMotivo.some((d: any) => justificativasItens[d.id] || d.justificativaRecurso) && (
                                       <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleReplicarJustificativasMotivo(); }} disabled={replicandoJustificativas} className="text-xs text-orange-600 border-orange-200 hover:bg-orange-50">
                                         {replicandoJustificativas ? <><Loader2 className="h-3 w-3 mr-1 animate-spin" />Replicando...</> : <><Copy className="h-3 w-3 mr-1" />Replicar em Todas as Contas</>}
                                       </Button>
                                     )}
-                                    <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleAceitarTodasMotivo(); }} disabled={aceitandoEmLote} className="text-xs text-red-600 border-red-200 hover:bg-red-50">
-                                      {aceitandoEmLote ? <><Loader2 className="h-3 w-3 mr-1 animate-spin" />Aceitando...</> : <><Ban className="h-3 w-3 mr-1" />Aceitar Todas</>}
+                                    <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); handleAceitarTodasMotivo(); }} disabled={aceitandoEmLote || detalheMotivoExibido.length === 0} className="text-xs text-red-600 border-red-200 hover:bg-red-50">
+                                      {aceitandoEmLote ? <><Loader2 className="h-3 w-3 mr-1 animate-spin" />Aceitando...</> : <><Ban className="h-3 w-3 mr-1" />Aceitar Filtradas</>}
                                     </Button>
                                   </div>
                                 </div>
+                                <BarraSeparacaoTipoGlosa
+                                  itens={detalheMotivo}
+                                  filtroAtivo={filtroNaturezaGlosa}
+                                  onChangeFiltro={setFiltroNaturezaGlosa}
+                                  onAplicarTabelaExpressa={() => handleAplicarTabelaConciliacao(detalheMotivoExibido)}
+                                  aplicandoTabela={aplicarContratoConciliacaoMutation.isPending}
+                                />
                                 <table className="w-full text-xs">
                                   <thead>
                                     <tr className="border-b">
@@ -1082,14 +1215,15 @@ export default function RecursoGlosaConciliacao() {
                                       <th className="p-1 text-left">Data</th>
                                       <th className="p-1 text-right">Faturado</th>
                                       <th className="p-1 text-right">Pago</th>
-                                      <th className="p-1 text-right">Glosa</th>
+                                      <th className="p-1 text-right">Glosa / Tabela</th>
+                                      <th className="p-1 text-left">Fila / Tipo</th>
                                       <th className="p-1 text-right">Vlr Recurso</th>
                                       <th className="p-1 text-center">Aceita</th>
                                       <th className="p-1 text-left min-w-[200px]">Justificativa</th>
                                     </tr>
                                   </thead>
                                   <tbody>
-                                    {detalheMotivo.map((d: any) => (
+                                    {detalheMotivoExibido.map((d: any) => (
                                       <tr key={d.id} className={`border-b border-dashed ${d.glosaAceita || itensGlosaAceita[d.id] ? 'bg-orange-50' : ''}`}>
                                         <td className="p-1 font-mono">{d.numeroGuia}</td>
                                         <td className="p-1 max-w-[120px] truncate">{d.pacienteNome || '-'}</td>
@@ -1101,14 +1235,20 @@ export default function RecursoGlosaConciliacao() {
                                         <td className="p-1 text-right text-red-600">
                                           <div>{formatarMoeda(d.valorGlosa)}</div>
                                           {d.valorContratadoTabela !== undefined && (
-                                            <div className="text-[10px]">
-                                              <span className={d.classificacaoContrato === 'glosa_indevida' ? 'text-purple-700 font-semibold' : 'text-amber-700'}>
+                                            <div className="text-[10px]" title={d.nomeTabelaNegociada || undefined}>
+                                              <span className={d.classificacaoContrato === 'glosa_indevida' ? 'text-emerald-700 font-semibold' : 'text-amber-700'}>
                                                 Tab: {formatarMoeda(d.valorContratadoTabela)}
                                                 {d.classificacaoContrato === 'glosa_indevida' ? ' (Contestável)' : d.classificacaoContrato === 'glosa_contratual_legitima' ? ' (Ajuste Tab.)' : ''}
                                               </span>
+                                              {d.nomeTabelaNegociada && (
+                                                <div className="text-[9px] text-muted-foreground truncate max-w-[130px] ml-auto">
+                                                  {d.nomeTabelaNegociada}
+                                                </div>
+                                              )}
                                             </div>
                                           )}
                                         </td>
+                                        <td className="p-1"><CelulaTipoGlosaBadge row={d} /></td>
                                         <td className="p-1 text-right">
                                           <span className={`text-xs ${(itensGlosaAceita[d.id] || d.glosaAceita) ? 'text-muted-foreground line-through' : 'text-blue-700'}`}>
                                             {formatarMoeda((itensGlosaAceita[d.id] || d.glosaAceita) ? 0 : Number(valoresRecurso[d.id] ?? d.valorRecurso ?? d.valorGlosa))}
@@ -1138,7 +1278,7 @@ export default function RecursoGlosaConciliacao() {
                                         </td>
                                         <td className="p-1 min-w-[200px]">
                                           {editandoJustificativa === d.id ? (
-                                            <Input className="h-6 text-xs" value={justificativasItens[d.id] || ''} onChange={(e) => setJustificativasItens(prev => ({...prev, [d.id]: e.target.value}))} maxLength={150} placeholder="Justificativa" onBlur={() => setEditandoJustificativa(null)} onKeyDown={(e) => { if (e.key === 'Enter') setEditandoJustificativa(null); }} autoFocus />
+                                            <Input className="h-6 text-xs" value={justificativasItens[d.id] ?? ''} onChange={(e) => setJustificativasItens(prev => ({...prev, [d.id]: e.target.value}))} maxLength={150} placeholder="Justificativa" onBlur={() => confirmarEdicaoJustificativa(d.id, d.justificativaRecurso)} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} autoFocus />
                                           ) : (
                                             <div className={`flex items-center gap-1 cursor-pointer rounded px-1 py-0.5 hover:bg-muted/50 ${justificativasItens[d.id] || d.justificativaRecurso ? 'text-green-700 bg-green-50' : 'text-muted-foreground italic'}`} onClick={(e) => { e.stopPropagation(); setEditandoJustificativa(d.id); if (!justificativasItens[d.id] && d.justificativaRecurso) setJustificativasItens(prev => ({...prev, [d.id]: d.justificativaRecurso})); }}>
                                               {justificativasItens[d.id] || d.justificativaRecurso ? <span className="truncate max-w-[180px] text-xs">{justificativasItens[d.id] || d.justificativaRecurso}</span> : <span className="text-xs">Clique para adicionar</span>}
@@ -1162,7 +1302,7 @@ export default function RecursoGlosaConciliacao() {
                                 {/* Header do detalhe com botão IA */}
                                 <div className="flex items-center justify-between mb-3">
                                   <p className="text-xs font-medium text-muted-foreground">
-                                    Itens glosados da guia {item.numeroGuia} ({detalheGuia.length} itens)
+                                    Itens glosados da guia {item.numeroGuia} ({detalheGuiaExibido.length}/{detalheGuia.length} itens)
                                     {totalJustificativasPreenchidas > 0 && (
                                       <Badge variant="outline" className="ml-2 text-green-600 border-green-200 bg-green-50">
                                         {totalJustificativasPreenchidas}/{detalheGuia.length} justificativas
@@ -1175,9 +1315,9 @@ export default function RecursoGlosaConciliacao() {
                                       variant="outline"
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        handleGerarJustificativasIA();
+                                        handleGerarJustificativasIA(detalheGuiaExibido);
                                       }}
-                                      disabled={gerandoIA}
+                                      disabled={gerandoIA || detalheGuiaExibido.length === 0}
                                       className="text-xs"
                                     >
                                       {gerandoIA ? (
@@ -1223,7 +1363,7 @@ export default function RecursoGlosaConciliacao() {
                                         e.stopPropagation();
                                         handleAceitarTodasGuia();
                                       }}
-                                      disabled={aceitandoEmLote}
+                                      disabled={aceitandoEmLote || detalheGuiaExibido.length === 0}
                                       className="text-xs text-red-600 border-red-200 hover:bg-red-50"
                                     >
                                       {aceitandoEmLote ? (
@@ -1234,12 +1374,20 @@ export default function RecursoGlosaConciliacao() {
                                       ) : (
                                         <>
                                           <Ban className="h-3 w-3 mr-1" />
-                                          Aceitar Todas
+                                          Aceitar Filtradas
                                         </>
                                       )}
                                     </Button>
                                   </div>
                                 </div>
+
+                                <BarraSeparacaoTipoGlosa
+                                  itens={detalheGuia}
+                                  filtroAtivo={filtroNaturezaGlosa}
+                                  onChangeFiltro={setFiltroNaturezaGlosa}
+                                  onAplicarTabelaExpressa={() => handleAplicarTabelaConciliacao(detalheGuiaExibido)}
+                                  aplicandoTabela={aplicarContratoConciliacaoMutation.isPending}
+                                />
 
                                 <table className="w-full text-xs">
                                   <thead>
@@ -1251,7 +1399,8 @@ export default function RecursoGlosaConciliacao() {
                                       <th className="p-1 text-center">Qtde</th>
                                       <th className="p-1 text-right">Faturado</th>
                                       <th className="p-1 text-right">Pago</th>
-                                      <th className="p-1 text-right">Glosa</th>
+                                      <th className="p-1 text-right">Glosa / Tabela</th>
+                                      <th className="p-1 text-left">Fila / Tipo</th>
                                       <th className="p-1 text-left">Cód. Glosa</th>
                                       <th className="p-1 text-left">Motivo</th>
                                       <th className="p-1 text-right">Vlr Recurso</th>
@@ -1260,8 +1409,8 @@ export default function RecursoGlosaConciliacao() {
                                     </tr>
                                   </thead>
                                   <tbody>
-                                    {detalheGuia.map((d: any) => (
-                                      <tr key={d.id} className={`border-b border-dashed ${itensGlosaAceita[d.id] ? 'bg-orange-50' : ''}`}>
+                                    {detalheGuiaExibido.map((d: any) => (
+                                      <tr key={d.id} className={`border-b border-dashed ${itensGlosaAceita[d.id] || d.glosaAceita ? 'bg-orange-50' : ''}`}>
                                         <td className="p-1 font-mono">{d.codigoItem}</td>
                                         <td className="p-1 max-w-[180px] truncate">{d.descricaoItem}</td>
                                         <td className="p-1">{d.tipoItem || '-'}</td>
@@ -1272,14 +1421,20 @@ export default function RecursoGlosaConciliacao() {
                                         <td className="p-1 text-right text-red-600">
                                           <div>{formatarMoeda(d.valorGlosa)}</div>
                                           {d.valorContratadoTabela !== undefined && (
-                                            <div className="text-[10px]">
-                                              <span className={d.classificacaoContrato === 'glosa_indevida' ? 'text-purple-700 font-semibold' : 'text-amber-700'}>
+                                            <div className="text-[10px]" title={d.nomeTabelaNegociada || undefined}>
+                                              <span className={d.classificacaoContrato === 'glosa_indevida' ? 'text-emerald-700 font-semibold' : 'text-amber-700'}>
                                                 Tab: {formatarMoeda(d.valorContratadoTabela)}
                                                 {d.classificacaoContrato === 'glosa_indevida' ? ' (Contestável)' : d.classificacaoContrato === 'glosa_contratual_legitima' ? ' (Ajuste Tab.)' : ''}
                                               </span>
+                                              {d.nomeTabelaNegociada && (
+                                                <div className="text-[9px] text-muted-foreground truncate max-w-[130px] ml-auto">
+                                                  {d.nomeTabelaNegociada}
+                                                </div>
+                                              )}
                                             </div>
                                           )}
                                         </td>
+                                        <td className="p-1"><CelulaTipoGlosaBadge row={d} /></td>
                                         <td className="p-1">
                                           {d.codigoGlosa && (
                                             <Badge variant="outline" className="text-xs">{d.codigoGlosa}</Badge>
@@ -1349,23 +1504,26 @@ export default function RecursoGlosaConciliacao() {
                                                 }))}
                                                 maxLength={150}
                                                 placeholder="Justificativa (max 150 chars)"
-                                                onBlur={() => setEditandoJustificativa(null)}
+                                                onBlur={() => confirmarEdicaoJustificativa(d.id, d.justificativaRecurso)}
                                                 onKeyDown={(e) => {
-                                                  if (e.key === 'Enter') setEditandoJustificativa(null);
+                                                  if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                                                 }}
                                                 autoFocus
                                               />
                                             </div>
                                           ) : (
                                             <div
-                                              className={`flex items-center gap-1 cursor-pointer rounded px-1 py-0.5 hover:bg-muted/50 ${justificativasItens[d.id] ? 'text-green-700 bg-green-50' : 'text-muted-foreground italic'}`}
+                                              className={`flex items-center gap-1 cursor-pointer rounded px-1 py-0.5 hover:bg-muted/50 ${justificativasItens[d.id] || d.justificativaRecurso ? 'text-green-700 bg-green-50' : 'text-muted-foreground italic'}`}
                                               onClick={(e) => {
                                                 e.stopPropagation();
                                                 setEditandoJustificativa(d.id);
+                                                if (!justificativasItens[d.id] && d.justificativaRecurso) {
+                                                  setJustificativasItens(prev => ({ ...prev, [d.id]: d.justificativaRecurso }));
+                                                }
                                               }}
                                             >
-                                              {justificativasItens[d.id] ? (
-                                                <span className="truncate max-w-[180px] text-xs">{justificativasItens[d.id]}</span>
+                                              {justificativasItens[d.id] || d.justificativaRecurso ? (
+                                                <span className="truncate max-w-[180px] text-xs">{justificativasItens[d.id] || d.justificativaRecurso}</span>
                                               ) : (
                                                 <span className="text-xs">Clique para adicionar</span>
                                               )}
@@ -1389,6 +1547,59 @@ export default function RecursoGlosaConciliacao() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Dialog Fechar Lote Unificado na Esteira (Etapa 3/4) */}
+      <Dialog open={dialogLoteUnificado} onOpenChange={setDialogLoteUnificado}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Fechar Lote Unificado de Recurso</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <p className="text-sm text-muted-foreground">
+              Cria um lote oficial em <strong>Acompanhamento de Recursos (Etapa 4)</strong> com as {guiasSelecionadas.size} guia(s) selecionada(s), permitindo gerar XML TISS por protocolo, ZIP e Planilha Excel padronizada por convênio.
+            </p>
+            <div>
+              <label className="text-sm font-medium">Justificativa Padrão (opcional, apenas para itens ainda sem justificativa)</label>
+              <Textarea
+                className="mt-1"
+                placeholder="Se os itens já receberam justificativa via Tabela / Brasíndice / IA, deixe em branco para mantê-las..."
+                value={justificativa}
+                onChange={(e) => setJustificativa(e.target.value)}
+                rows={3}
+              />
+            </div>
+            <div>
+              <label className="text-sm font-medium">Protocolo de Referência (opcional)</label>
+              <Input
+                className="mt-1"
+                placeholder="Ex: protocolo do demonstrativo ou portal"
+                value={numeroProtocolo}
+                onChange={(e) => setNumeroProtocolo(e.target.value)}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDialogLoteUnificado(false)}>Cancelar</Button>
+            <Button
+              className="bg-emerald-600 hover:bg-emerald-700 text-white"
+              disabled={enviarLoteUnificadoMutation.isPending || guiasSelecionadasArray.length === 0}
+              onClick={() => {
+                enviarLoteUnificadoMutation.mutate({
+                  estabelecimentoId: estabelecimentoAtual?.id || 0,
+                  guias: guiasSelecionadasArray,
+                  convenioId: convenioFiltro !== "todos" ? parseInt(convenioFiltro) : undefined,
+                  competencia: competencia !== "todos" ? competencia : undefined,
+                  justificativaPadrao: justificativa || undefined,
+                  protocoloEnvio: numeroProtocolo || undefined,
+                });
+              }}
+            >
+              <Package className="h-4 w-4 mr-2" />
+              {enviarLoteUnificadoMutation.isPending ? "Criando lote..." : "Criar Lote Unificado"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Dialog Gerar Excel */}
       <Dialog open={dialogExcel} onOpenChange={setDialogExcel}>

@@ -78,6 +78,9 @@ import {
   itensRegraNegocio,
   regrasNegocio,
   tabelasPreco,
+  contratosConvenios,
+  contratoRegrasAuditoria,
+  estabelecimentos,
 } from "../drizzle/schema";
 
 const user = {
@@ -176,18 +179,27 @@ function criarXmlSadt(registroAns = "382876", extraGuiaAns?: string) {
 function criarMockDb(
   listaConvenios: any[],
   listaCredenciais: any[] = [],
-  precos: any[] = []
+  precos: any[] = [],
+  contextoContrato?: { estabelecimentoId: number; convenioId: number }
 ) {
   let insertCount = 0;
-  const selectMock = vi.fn(() => ({
+  const selectMock = vi.fn((fields?: { tipoTabelaMatMed?: unknown }) => ({
     from: (table: any) => {
       const rows =
         table === convenios
-          ? listaConvenios
+          ? fields?.tipoTabelaMatMed && contextoContrato
+            ? listaConvenios.filter(c => c.id === contextoContrato.convenioId)
+            : listaConvenios
           : table === credenciaisPortais
             ? listaCredenciais
             : table === tabelasPreco
               ? precos
+              : table === contratosConvenios && contextoContrato
+                ? [{ id: 99, ...contextoContrato, status: "ativo", dataInicio: "2026-01-01", dataFim: "2026-12-31" }]
+              : table === contratoRegrasAuditoria && contextoContrato
+                ? [{ contratoId: 99, ...contextoContrato, origemConfiguracao: "manual" }]
+              : table === estabelecimentos && contextoContrato
+                ? [{ id: contextoContrato.estabelecimentoId, uf: "GO" }]
               : table === regrasNegocio || table === itensRegraNegocio || table === fabricaContas
                 ? []
                 : [];
@@ -328,7 +340,7 @@ describe("Esteira Ambulatorial — Detecção automática de convênio por Regis
   it("identifica operadora pelo registroAns cadastrado em credenciais_portais quando convenios.registroAns é nulo", async () => {
     criarMockDb(
       [
-        { id: 60001, nome: "Affego", codigo: "003", registroAns: null, estabelecimentoId: null, ativo: "sim" },
+        { id: 60001, nome: "Affego", codigo: "003", registroAns: null, estabelecimentoId: null, tipoTabelaMatMed: "tabela_propria", ativo: "sim" },
         { id: 60002, nome: "Assefaz", codigo: "004", registroAns: null, estabelecimentoId: null, ativo: "sim" },
       ],
       [
@@ -339,7 +351,9 @@ describe("Esteira Ambulatorial — Detecção automática de convênio por Regis
           registroAns: "323081",
           ativo: "sim",
         },
-      ]
+      ],
+      [],
+      { estabelecimentoId: 4, convenioId: 60001 }
     );
 
     const res = await caller().importarLoteAmbulatorialXml({

@@ -1,3 +1,7 @@
+import { regrasContrato220Schema } from "../../shared/contratoRegras220";
+import { obterRegrasAuditoriaContrato, salvarRegrasAuditoriaContrato } from "../contratoRegrasAuditoriaService";
+import { exigirConvenioDoEstabelecimento } from "../recursoGlosaPermissions";
+import { confirmarAfetados, linhasConfirmadas } from "../justificativasConciliacaoCompat";
 import { TRPCError } from "@trpc/server";
 import { router, protectedProcedure } from "../_core/trpc";
 import { z } from "zod";
@@ -119,6 +123,41 @@ function publicarDocumento(documento: ContratoConvenioDocumento) {
 }
 
 export const contratosConveniosRouter = router({
+  obterRegrasPreco: protectedProcedure
+    .input(z.object({ contratoId: z.number().int().positive().safe(), estabelecimentoId: z.number().int().positive().safe() }).strict())
+    .query(async ({ input, ctx }) => {
+      const db = dbObrigatorio(await getDb());
+      const contrato = await contratoAutorizado(db, ctx.user, input.contratoId);
+      if (contrato.estabelecimentoId !== input.estabelecimentoId) throw new TRPCError({ code: "FORBIDDEN", message: "Contrato fora do estabelecimento" });
+      await exigirConvenioDoEstabelecimento(ctx.user.id, contrato.convenioId, input.estabelecimentoId, "visualizar", db);
+      return obterRegrasAuditoriaContrato(db, { contratoId: contrato.id, estabelecimentoId: contrato.estabelecimentoId, convenioId: contrato.convenioId });
+    }),
+  salvarRegrasPreco: protectedProcedure.input(regrasContrato220Schema)
+    .mutation(async ({ input, ctx }) => {
+      const db = dbObrigatorio(await getDb());
+      if (typeof db.transaction !== "function") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Transação contratual indisponível" });
+      return db.transaction(async tx => {
+        const [rows] = await tx.execute(sql`SELECT id, estabelecimentoId, convenioId FROM contratos_convenios
+          WHERE id = ${input.contratoId} AND estabelecimentoId = ${input.estabelecimentoId} FOR UPDATE`);
+        const contratos = linhasConfirmadas(rows);
+        if (contratos.length !== 1 || Number(contratos[0].id) !== input.contratoId || Number(contratos[0].estabelecimentoId) !== input.estabelecimentoId)
+          throw new TRPCError({ code: "FORBIDDEN", message: "Contrato fora do estabelecimento" });
+        const contrato = contratos[0];
+        await exigirConvenioDoEstabelecimento(ctx.user.id, Number(contrato.convenioId), input.estabelecimentoId, "gerenciar", tx);
+        const [antes] = await tx.execute(sql`SELECT * FROM contrato_regras_auditoria WHERE contrato_id = ${input.contratoId} FOR UPDATE`);
+        const anteriores = linhasConfirmadas(antes);
+        if (anteriores.length > 1) throw new Error("Regra contratual ambígua");
+        const { estabelecimentoId, ...config } = input;
+        const regra = await salvarRegrasAuditoriaContrato(tx, { ...config, atualizadoPorId: ctx.user.id, atualizadoPorNome: ctx.user.name });
+        if (regra.contratoId !== input.contratoId || regra.estabelecimentoId !== estabelecimentoId ||
+            regra.convenioId !== Number(contrato.convenioId) || !regra.salvaNoBanco || regra.origemConfiguracao !== "manual") throw new Error("Scope de regra não confirmado");
+        confirmarAfetados(await tx.execute(sql`INSERT INTO auditLog
+          (tabela, registroId, tipoAcao, usuarioId, estabelecimentoId, valoresAnteriores, valoresNovos)
+          VALUES ('contrato_regras_auditoria', ${input.contratoId}, 'update', ${ctx.user.id}, ${estabelecimentoId},
+            ${JSON.stringify(anteriores[0] ?? null)}, ${JSON.stringify(regra)})`), 1);
+        return regra;
+      });
+    }),
   listar: protectedProcedure
     .input(z.object({ estabelecimentoId: z.number().optional() }))
     .query(async ({ input }) => {

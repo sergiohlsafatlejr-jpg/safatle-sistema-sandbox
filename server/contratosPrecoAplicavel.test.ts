@@ -33,7 +33,18 @@ function bancoSintetico(options: { precos?: PrecoAplicavel[]; itens?: object[]; 
   const filtros: Array<{ tabela: string; query: ReturnType<MySqlDialect["sqlToQuery"]> }> = [];
   const selecoes: Array<Record<string, unknown> | undefined> = [];
   const dialect = new MySqlDialect();
-  const execute = vi.fn().mockResolvedValue([options.itens ?? [], []]);
+  const execute = vi.fn(async (q: any) => {
+      const query = dialect.sqlToQuery(q), s = query.sql;
+      if (s.includes("information_schema.TABLES")) return [[{ nome: "recursos_glosa_justificativas" }], []];
+      if (s.includes("LIMIT 0")) return [[], []];
+      if (s.includes("FROM contratos_convenios cc")) return [[{ id: 12, dataInicio: "2026-01-01", dataFim: "2026-12-31", status: "ativo" }], []];
+      if (s.includes("FROM tabelasPreco")) {
+        filtros.push({ tabela: "tabelasPreco", query });
+        if (options.falha === "tabelasPreco") throw new Error("SQL sintético indisponível");
+        return [options.precos ?? [], []];
+      }
+      return [options.itens ?? [], []];
+    });
   const select = vi.fn((campos?: Record<string, unknown>) => {
     selecoes.push(campos);
     let tabela = "";
@@ -76,18 +87,18 @@ describe("preço aplicável — seleção e SQL", () => {
       preco(3, { codigo: "Y", estabelecimentoId: null }),
     ], params).map(p => p.id)).toEqual([1, 3]);
   });
-  it("escolhe início mais recente e maior ID no empate, independentemente da ordem", () => {
+  it("R13 rejeita empate independentemente da ordem, não usa maior ID", () => {
     const rows = [preco(1), preco(9, { vigenciaInicio: new Date("2026-02-01T00:00:00Z") }),
       preco(10, { vigenciaInicio: new Date("2026-02-01T00:00:00Z") })];
-    expect(selecionarPrecosAplicaveis(rows, params)[0].id).toBe(10);
-    expect(selecionarPrecosAplicaveis([...rows].reverse(), params)[0].id).toBe(10);
+    expect(() => selecionarPrecosAplicaveis(rows, params)).toThrow("ambíguo");
+    expect(() => selecionarPrecosAplicaveis([...rows].reverse(), params)).toThrow("ambíguo");
   });
   it("inclui todo o dia inicial e não corta versões antes da deduplicação", async () => {
     const { db, filtros } = bancoSintetico({ precos: [
-      ...Array.from({ length: 35 }, (_, n) => preco(n + 1)),
+      ...Array.from({ length: 35 }, (_, n) => preco(n + 1, { vigenciaInicio: new Date(Date.UTC(2026, 0, 1 + n)) })),
       preco(40, { codigo: "Y", vigenciaInicio: new Date("2026-02-28T23:59:59Z") }),
     ] });
-    expect((await buscarPrecosAplicaveis(db, params)).map(p => p.codigo)).toEqual(["Y", "X"]);
+    expect((await buscarPrecosAplicaveis(db, params)).map(p => p.codigo).sort()).toEqual(["X", "Y"]);
     const filtro = filtros[0].query;
     expect(filtro.sql).toContain("DATE(`tabelasPreco`.`vigenciaInicio`) <= ?");
     expect(filtro.sql).toContain("EXISTS");

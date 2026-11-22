@@ -17,6 +17,8 @@ import {
   pagamentoRecursoManualSchema,
 } from "./recursoPagamentoManual";
 import { importarDecisoesGlosaPlanilha } from "./importDecisoesGlosaPlanilhaService";
+import { publicarTabelaPreco220 } from "./publicarTabelaPreco220";
+import { parsePlanilhaTabelaPrecoConvenio } from "./tabelasPrecoImportService";
 import { importarDecisoesPlanilhaSchema, sanitizarErroImportacao } from "./importDecisoesGlosaGuardas";
 import { COOKIE_NAME, SAFATLE_ESTABELECIMENTO_ID } from "@shared/const";
 import { getSessionCookieOptions } from "./_core/cookies";
@@ -573,6 +575,8 @@ export const appRouter = router({
           diaFechamento2: z.number().int().min(1).max(31).nullable().optional(),
           slaMinimoHospitalHoras: z.number().int().min(0).max(720).optional(),
           prazoVencimentoGuiaDias: z.number().int().min(1).max(365).optional(),
+          tipoTabelaMatMed: z.enum(["tabela_propria", "brasindice_simpro", "hibrida", "somente_brasindice", "somente_simpro"]).optional(),
+          categoriaHospitalPadrao: z.string().max(20).nullable().optional(),
           estabelecimentoId: z.number().int().positive().nullable().optional(),
         })
       )
@@ -594,6 +598,8 @@ export const appRouter = router({
           diaFechamento2: input.diaFechamento2 ?? null,
           slaMinimoHospitalHoras: input.slaMinimoHospitalHoras ?? 60,
           prazoVencimentoGuiaDias: input.prazoVencimentoGuiaDias ?? 25,
+          tipoTabelaMatMed: input.tipoTabelaMatMed || "hibrida",
+          categoriaHospitalPadrao: input.categoriaHospitalPadrao?.trim() || null,
           estabelecimentoId: input.estabelecimentoId ?? null,
         });
       }),
@@ -612,6 +618,8 @@ export const appRouter = router({
           diaFechamento2: z.number().int().min(1).max(31).nullable().optional(),
           slaMinimoHospitalHoras: z.number().int().min(0).max(720).optional(),
           prazoVencimentoGuiaDias: z.number().int().min(1).max(365).optional(),
+          tipoTabelaMatMed: z.enum(["tabela_propria", "brasindice_simpro", "hibrida", "somente_brasindice", "somente_simpro"]).optional(),
+          categoriaHospitalPadrao: z.string().max(20).nullable().optional(),
           ativo: z.enum(["sim", "nao"]).optional(),
           estabelecimentoId: z.number().int().positive().nullable().optional(),
         })
@@ -807,6 +815,7 @@ export const appRouter = router({
           nome: z.string().min(1),
           cnpj: z.string().optional(),
           cnes: z.string().optional(),
+          uf: z.string().trim().min(2).max(2).optional(),
           endereco: z.string().optional(),
         })
       )
@@ -815,6 +824,7 @@ export const appRouter = router({
           nome: input.nome,
           cnpj: input.cnpj || null,
           cnes: input.cnes || null,
+          uf: input.uf ? input.uf.trim().toUpperCase() : "GO",
           endereco: input.endereco || null,
         });
       }),
@@ -826,6 +836,7 @@ export const appRouter = router({
           nome: z.string().optional(),
           cnpj: z.string().optional(),
           cnes: z.string().optional(),
+          uf: z.string().trim().min(2).max(2).optional(),
           endereco: z.string().optional(),
           ativo: z.enum(["sim", "nao"]).optional(),
         })
@@ -3863,6 +3874,7 @@ export const appRouter = router({
           estabelecimentoId: z.number().optional(), // Estabelecimento específico ou null para global
           tipo: z.enum(["diarias", "mat_med", "taxas", "procedimentos"]),
           codigo: z.string(),
+          codigoAlternativo: z.string().max(50).nullable().optional(),
           nome: z.string(),
           valor: z.string(),
           vigenciaInicio: z.string(),
@@ -3882,6 +3894,7 @@ export const appRouter = router({
           estabelecimentoId: input.estabelecimentoId || null,
           tipo: input.tipo,
           codigo: input.codigo,
+          codigoAlternativo: input.codigoAlternativo?.trim() || null,
           nome: input.nome,
           valor: input.valor,
           vigenciaInicio,
@@ -3924,6 +3937,7 @@ export const appRouter = router({
         z.object({
           id: z.number(),
           codigo: z.string().optional(),
+          codigoAlternativo: z.string().max(50).nullable().optional(),
           nome: z.string().optional(),
           valor: z.string().optional(),
           vigenciaInicio: z.string().optional(),
@@ -3943,6 +3957,8 @@ export const appRouter = router({
 
         const updateData: any = {};
         if (data.codigo) updateData.codigo = data.codigo;
+        if (data.codigoAlternativo !== undefined)
+          updateData.codigoAlternativo = data.codigoAlternativo?.trim() || null;
         if (data.nome) updateData.nome = data.nome;
         if (data.valor) updateData.valor = data.valor;
         if (data.vigenciaInicio)
@@ -4059,6 +4075,58 @@ export const appRouter = router({
         });
       }),
 
+    // Pré-visualizar planilha de convênio (IPASGO, Vivacom, Genérico) antes de importar
+    previsualizarArquivo: protectedProcedure
+      .input(
+        z.object({
+          tipo: z.enum(["diarias", "mat_med", "taxas", "procedimentos"]),
+          nomeArquivo: z.string(),
+          formatoArquivo: z.enum(["excel", "csv", "dbf"]),
+          conteudo: z.string(),
+          categoriaHospitalIpasgo: z.enum(["A", "B", "C", "D"]).optional(),
+          modalidadeProcedimentoIpasgo: z
+            .enum(["auto_hospitalar", "internacao", "ambulatorial"])
+            .optional(),
+          separarDiariasETaxas: z.boolean().optional(),
+          vigenciaInicioPadrao: z.string().optional(),
+        })
+      )
+      .mutation(async ({ input }) => {
+        const buffer = Buffer.from(input.conteudo, "base64");
+        const parsed = await parsePlanilhaTabelaPrecoConvenio({
+          buffer,
+          formatoArquivo: input.formatoArquivo,
+          tipoSelecionado: input.tipo,
+          categoriaHospitalIpasgo: input.categoriaHospitalIpasgo,
+          modalidadeProcedimentoIpasgo: input.modalidadeProcedimentoIpasgo,
+          separarDiariasETaxas: input.separarDiariasETaxas,
+          vigenciaPadrao: input.vigenciaInicioPadrao,
+        });
+        return {
+          layoutDetectado: parsed.layoutDetectado,
+          layoutDescricao: parsed.layoutDescricao,
+          abaUtilizada: parsed.abaUtilizada,
+          linhaCabecalho: parsed.linhaCabecalho,
+          requerCategoriaIpasgo: parsed.requerCategoriaIpasgo,
+          possuiModalidadeIpasgo: parsed.possuiModalidadeIpasgo,
+          totalLinhasLidas: parsed.totalLinhasLidas,
+          totalValidos: parsed.itens.length,
+          contagemPorTipo: parsed.contagemPorTipo,
+          erros: parsed.erros.slice(0, 20),
+          amostra: parsed.itens.slice(0, 10).map(item => ({
+            tipo: item.tipo,
+            codigo: item.codigo,
+            codigoAlternativo: item.codigoAlternativo,
+            nome: item.nome,
+            valor: item.valor,
+            unidade: item.unidade,
+            porte: item.porte,
+            valorPorteAnestesico: item.valorPorteAnestesico,
+            vigenciaInicio: item.vigenciaInicio.toISOString().slice(0, 10),
+          })),
+        };
+      }),
+
     // Importar tabela de preços (Excel, CSV, DBF)
     importar: protectedProcedure
       .input(
@@ -4071,9 +4139,17 @@ export const appRouter = router({
           procedimentoFonte: z.enum(PROCEDIMENTO_FONTES).optional(),
           conteudo: z.string(), // Base64 encoded file content
           substituirExistentes: z.boolean().optional().default(false),
+          categoriaHospitalIpasgo: z.enum(["A", "B", "C", "D"]).optional(),
+          modalidadeProcedimentoIpasgo: z
+            .enum(["auto_hospitalar", "internacao", "ambulatorial"])
+            .optional(),
+          separarDiariasETaxas: z.boolean().optional(),
+          vigenciaInicioPadrao: z.string().optional(),
         })
       )
       .mutation(async ({ input, ctx }) => {
+        if (!input.estabelecimentoId) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Selecione hospital explícito; importação global requer processo coordenado" });
+        await exigirConvenioDoEstabelecimento(ctx.user.id, input.convenioId, input.estabelecimentoId, "editar");
         // Registrar importação
         const importacaoId = await db.createImportacaoTabela({
           convenioId: input.convenioId,
@@ -4092,41 +4168,37 @@ export const appRouter = router({
         }
 
         try {
-          // Decodificar conteúdo Base64 e ler o primeiro conjunto de dados.
           const buffer = Buffer.from(input.conteudo, "base64");
-          let rawItems: Array<Record<string, unknown>> = [];
           const fontePeloNome =
             input.tipo === "procedimentos"
-            ? detectarFonteProcedimentoPorNome(input.nomeArquivo)
-            : undefined;
-          let procedimentoFonte =
-            input.tipo === "procedimentos"
-            ? fontePeloNome || input.procedimentoFonte || "site"
-            : undefined;
+              ? detectarFonteProcedimentoPorNome(input.nomeArquivo)
+              : undefined;
 
-          if (input.formatoArquivo === "excel") {
+          // Verifica se é uma planilha Unimed (pelo nome, procedimentoFonte explícito ou cabeçalho Unimed com tipo_de_beneficiario)
+          let usarFluxoLegadoUnimed =
+            input.tipo === "procedimentos" &&
+            Boolean(fontePeloNome || input.procedimentoFonte);
+
+          let rawItemsUnimed: Array<Record<string, unknown>> = [];
+          let procedimentoFonteDetectada =
+            input.tipo === "procedimentos"
+              ? fontePeloNome || input.procedimentoFonte || "site"
+              : undefined;
+          let encontrouCabecalhoUnimed = false;
+
+          if (input.tipo === "procedimentos" && input.formatoArquivo === "excel") {
             const XLSX = await import("xlsx");
             const workbook = XLSX.read(buffer, { type: "buffer" });
-            const sheetNames =
-              input.tipo === "procedimentos"
-              ? workbook.SheetNames
-              : workbook.SheetNames.slice(0, 1);
-            let encontrouCabecalho = false;
-            const fontesCandidatas =
-              input.tipo === "procedimentos"
-                ? ([
-                  fontePeloNome,
-                  input.procedimentoFonte,
-                  "dados_completo",
-                  "porte_anestesico",
-                  "preco_portes",
-                  "site",
-                  ].filter(Boolean) as Array<
-                    (typeof PROCEDIMENTO_FONTES)[number]
-                  >)
-              : [];
+            const fontesCandidatas = [
+              fontePeloNome,
+              input.procedimentoFonte,
+              "dados_completo",
+              "porte_anestesico",
+              "preco_portes",
+              "site",
+            ].filter(Boolean) as Array<(typeof PROCEDIMENTO_FONTES)[number]>;
 
-            for (const sheetName of sheetNames) {
+            for (const sheetName of workbook.SheetNames) {
               const sheet = workbook.Sheets[sheetName];
               const rows = XLSX.utils.sheet_to_json(sheet, {
                 header: 1,
@@ -4140,10 +4212,11 @@ export const appRouter = router({
                 ? encontrarLinhaCabecalhoProcedimentos(rows, fonteDaAba)
                 : -1;
 
-              if (headerRow >= 0) {
-                encontrouCabecalho = true;
-                procedimentoFonte = fonteDaAba;
-                rawItems = XLSX.utils.sheet_to_json(sheet, {
+              if (headerRow >= 0 && fonteDaAba) {
+                encontrouCabecalhoUnimed = true;
+                usarFluxoLegadoUnimed = true;
+                procedimentoFonteDetectada = fonteDaAba;
+                rawItemsUnimed = XLSX.utils.sheet_to_json(sheet, {
                   range: headerRow,
                   defval: null,
                   raw: true,
@@ -4151,47 +4224,42 @@ export const appRouter = router({
                 break;
               }
             }
-
-            if (input.tipo === "procedimentos" && !encontrouCabecalho) {
-              throw new Error(
-                `Não foi encontrada uma aba com as colunas do formato ${procedimentoFonte}. Verifique se o arquivo contém codigo, descricao, porte, numero_auxiliares, valor e tipo_de_beneficiario.`
-              );
-            }
-
-            if (input.tipo !== "procedimentos" && !rawItems.length) {
-              const sheet = workbook.Sheets[workbook.SheetNames[0]];
-              rawItems = XLSX.utils.sheet_to_json(sheet) as Array<
-                Record<string, unknown>
-              >;
-            }
-          } else if (input.formatoArquivo === "csv") {
-            const { parse } = await import("csv-parse/sync");
-            rawItems = parse(buffer.toString("utf-8"), {
-              columns: true,
-              skip_empty_lines: true,
-              bom: true,
-              relax_column_count: true,
-            }) as Array<Record<string, unknown>>;
-          } else if (input.formatoArquivo === "dbf") {
-            const DBFFile = await import("dbffile");
-            const tempPath = `/tmp/import_${Date.now()}_${Math.random().toString(36).slice(2)}.dbf`;
-            const fs = await import("fs/promises");
-            try {
-              await fs.writeFile(tempPath, buffer);
-              const dbf = await DBFFile.DBFFile.open(tempPath);
-              rawItems = (await dbf.readRecords()) as Array<
-                Record<string, unknown>
-              >;
-            } finally {
-              await fs.rm(tempPath, { force: true });
-            }
           }
 
-          let tabelaItems: any[] = [];
-          let importErrors: string[] = [];
+          if (usarFluxoLegadoUnimed) {
+            if (input.formatoArquivo === "excel" && !encontrouCabecalhoUnimed) {
+              throw new Error(
+                `Não foi encontrada uma aba com as colunas do formato ${procedimentoFonteDetectada}. Verifique se o arquivo contém codigo, descricao, porte, numero_auxiliares, valor e tipo_de_beneficiario.`
+              );
+            } else if (input.formatoArquivo === "csv") {
+              const { parse } = await import("csv-parse/sync");
+              rawItemsUnimed = parse(buffer.toString("utf-8"), {
+                columns: true,
+                skip_empty_lines: true,
+                bom: true,
+                relax_column_count: true,
+              }) as Array<Record<string, unknown>>;
+            } else if (input.formatoArquivo === "dbf") {
+              const DBFFile = await import("dbffile");
+              const os = await import("node:os");
+              const path = await import("node:path");
+              const fs = await import("node:fs/promises");
+              const tempPath = path.join(
+                os.tmpdir(),
+                `import_${Date.now()}_${Math.random().toString(36).slice(2)}.dbf`
+              );
+              try {
+                await fs.writeFile(tempPath, buffer);
+                const dbf = await DBFFile.DBFFile.open(tempPath);
+                rawItemsUnimed = (await dbf.readRecords()) as Array<
+                  Record<string, unknown>
+                >;
+              } finally {
+                await fs.rm(tempPath, { force: true });
+              }
+            }
 
-          if (input.tipo === "procedimentos") {
-            const fonte = procedimentoFonte || "site";
+            const fonte = procedimentoFonteDetectada || "site";
             if (fonte === "preco_portes" || fonte === "porte_anestesico") {
               throw new Error(
                 "As planilhas Preço de Portes e Porte Anestésico são apenas tabelas de lookup. Importe os quatro arquivos pelo lote consolidado; nenhum registro auxiliar será salvo."
@@ -4200,8 +4268,6 @@ export const appRouter = router({
             let precoPortes = new Map<string, number>();
             let portesAnestesicos = new Map<string, number>();
 
-            // O formato Dados Completos usa valores simbólicos como 3C,
-            // resolvidos contra a tabela de Preço de Portes do próprio Safatle.
             if (fonte === "dados_completo") {
               const referencia = await db.getTabelasPreco({
                 convenioId: input.convenioId,
@@ -4237,7 +4303,7 @@ export const appRouter = router({
             }
 
             const normalized = normalizarProcedimentos(
-              rawItems,
+              rawItemsUnimed,
               fonte,
               precoPortes,
               portesAnestesicos
@@ -4250,7 +4316,7 @@ export const appRouter = router({
             if (fonte === "dados_completo" && portesNaoResolvidos) {
               throw new Error(
                 precoPortes.size === 0
-                ? "ATENÇÃO: importe primeiro a planilha de Preço de Portes para este convênio e estabelecimento. Ela é necessária para converter valores como 3C, 4A e 5B."
+                  ? "ATENÇÃO: importe primeiro a planilha de Preço de Portes para este convênio e estabelecimento. Ela é necessária para converter valores como 3C, 4A e 5B."
                   : "A tabela de Preço de Portes não possui todos os códigos necessários para esta planilha. Confira os códigos de porte e importe a referência correta antes de tentar novamente."
               );
             }
@@ -4262,19 +4328,18 @@ export const appRouter = router({
             if (fonte === "dados_completo" && anestesicosNaoResolvidos) {
               throw new Error(
                 portesAnestesicos.size === 0
-                ? "ATENÇÃO: importe primeiro a planilha de Porte Anestésico para este convênio e estabelecimento. Ela é necessária para converter portes como 5 em AN5 (R$ 806,41)."
+                  ? "ATENÇÃO: importe primeiro a planilha de Porte Anestésico para este convênio e estabelecimento. Ela é necessária para converter portes como 5 em AN5 (R$ 806,41)."
                   : "A tabela de Porte Anestésico não possui todos os portes numéricos necessários para esta planilha."
               );
             }
-            importErrors = normalized.errors;
             if (!normalized.items.length) {
               throw new Error(
-                importErrors[0] ||
+                normalized.errors[0] ||
                   "Nenhum registro válido foi encontrado no arquivo."
               );
             }
 
-            tabelaItems = normalized.items.map(item => ({
+            const tabelaItems = normalized.items.map(item => ({
               convenioId: input.convenioId,
               estabelecimentoId: input.estabelecimentoId || null,
               tipo: "procedimentos" as const,
@@ -4290,176 +4355,95 @@ export const appRouter = router({
               unidade: null,
               observacao: null,
             }));
-          } else {
-            const findValue = (
-              item: Record<string, unknown>,
-              keys: string[]
-            ): unknown => {
-              for (const key of keys) {
-                if (item[key] !== undefined) return item[key];
-                if (item[`${key} `] !== undefined) return item[`${key} `];
-                if (item[` ${key}`] !== undefined) return item[` ${key}`];
-              }
-              return undefined;
-            };
 
-            const parseDate = (value: unknown): Date => {
-              if (value instanceof Date && !Number.isNaN(value.getTime()))
-                return value;
-              const text = String(value ?? "").trim();
-              const brMatch = text.match(
-                /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/
+            if (input.substituirExistentes) {
+              await db.desativarTabelasPreco(
+                input.convenioId,
+                "procedimentos",
+                input.procedimentoFonte || "site",
+                input.estabelecimentoId ?? null
               );
-              if (brMatch)
-                return new Date(
-                  Number(brMatch[3]),
-                  Number(brMatch[2]) - 1,
-                  Number(brMatch[1])
-                );
-              const isoMatch = text.match(
-                /^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/
-              );
-              if (isoMatch)
-                return new Date(
-                  Number(isoMatch[1]),
-                  Number(isoMatch[2]) - 1,
-                  Number(isoMatch[3])
-                );
-              const serial = Number(text);
-              if (Number.isFinite(serial) && serial > 1 && serial < 100000) {
-                return new Date(
-                  new Date(1899, 11, 30).getTime() +
-                    serial * 24 * 60 * 60 * 1000
-                );
-              }
-              const parsed = new Date(text);
-              return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
-            };
+            }
 
-            tabelaItems = rawItems
-              .map(item => {
-                const codigo = findValue(item, [
-                  "codigo",
-                  "Codigo",
-                  "CODIGO",
-                  "cod",
-                  "Cod",
-                  "COD",
-                  "code",
-                  "Code",
-                  "CODE",
-                ]);
-                const nome = findValue(item, [
-                  "nome",
-                  "Nome",
-                  "NOME",
-                  "descricao",
-                  "Descricao",
-                  "DESCRICAO",
-                  "name",
-                  "Name",
-                  "NAME",
-                  "desc",
-                  "Desc",
-                  "DESC",
-                ]);
-                const valor = parseValor(
-                  findValue(item, [
-                    "valor",
-                    "Valor",
-                    "VALOR",
-                    "preco",
-                    "Preco",
-                    "PRECO",
-                    "price",
-                    "Price",
-                    "PRICE",
-                    "vl",
-                    "Vl",
-                    "VL",
-                  ])
-                );
-              const vigenciaInicioRaw = findValue(item, [
-                  "vigencia_inicio",
-                  "Vigencia_inicio",
-                  "VIGENCIA_INICIO",
-                  "inicio_vigencia",
-                  "Inicio_vigencia",
-                  "INICIO_VIGENCIA",
-                  "vigenciaInicio",
-                  "VigenciaInicio",
-                  "VIGENCIAINICIO",
-                  "data_inicio",
-                  "Data_inicio",
-                  "DATA_INICIO",
-                  "dataInicio",
-                  "DataInicio",
-                  "DATAINICIO",
-                  "inicio",
-                  "Inicio",
-                  "INICIO",
-              ]);
-              return {
-                convenioId: input.convenioId,
-                estabelecimentoId: input.estabelecimentoId || null,
-                tipo: input.tipo,
-                codigo: String(codigo ?? "").trim(),
-                nome: String(nome ?? "").trim(),
-                valor: valor.toFixed(2),
-                vigenciaInicio: parseDate(vigenciaInicioRaw),
-                  unidade: findValue(item, [
-                    "unidade",
-                    "Unidade",
-                    "UNIDADE",
-                    "unit",
-                    "Unit",
-                    "UNIT",
-                  ]),
-                  observacao: findValue(item, [
-                    "observacao",
-                    "Observacao",
-                    "OBSERVACAO",
-                    "obs",
-                    "Obs",
-                    "OBS",
-                  ]),
-              };
-              })
-              .filter(item => item.codigo && item.nome);
+            const resultado = await db.createTabelasPrecoEmLote(tabelaItems);
+            await db.updateImportacaoTabela(importacaoId, {
+              status: "concluido",
+              totalItens: rawItemsUnimed.length,
+              itensImportados: resultado.inseridos,
+              itensErro: resultado.erros + normalized.errors.length,
+              mensagemErro: normalized.errors.length
+                ? normalized.errors.slice(0, 20).join(" | ")
+                : null,
+            });
+
+            return {
+              success: true,
+              importacaoId,
+              totalItens: rawItemsUnimed.length,
+              itensImportados: resultado.inseridos,
+              itensErro: resultado.erros + normalized.errors.length,
+            };
           }
 
-          // Só desativar os registros anteriores depois que o arquivo foi lido
-          // e validado; assim um erro não deixa a tabela sem dados ativos.
-          if (input.substituirExistentes) {
-            await db.desativarTabelasPreco(
-              input.convenioId,
-              input.tipo,
-              input.tipo === "procedimentos"
-                ? input.procedimentoFonte || "site"
-                : undefined
-            );
-          }
+          // Fluxo multi-convênio unificado (IPASGO, Vivacom e planilhas padrão de Diárias, Taxas, Procedimentos e Mat/Med)
+          // Categoria cadastrada não substitui confirmação explícita deste upload.
+          const categoriaEfetiva = input.categoriaHospitalIpasgo;
 
-          // Inserir em lote
-          const resultado = await db.createTabelasPrecoEmLote(tabelaItems);
+          const parsed = await parsePlanilhaTabelaPrecoConvenio({
+            buffer,
+            formatoArquivo: input.formatoArquivo,
+            tipoSelecionado: input.tipo,
+            categoriaHospitalIpasgo: categoriaEfetiva,
+            modalidadeProcedimentoIpasgo: input.modalidadeProcedimentoIpasgo,
+            separarDiariasETaxas: input.separarDiariasETaxas,
+            vigenciaPadrao: input.vigenciaInicioPadrao,
+          });
 
-          // Atualizar status da importação
+          const tabelaItems = parsed.itens.map(item => ({
+            convenioId: input.convenioId,
+            estabelecimentoId: input.estabelecimentoId || null,
+            tipo: item.tipo,
+            procedimentoFonte: item.procedimentoFonte,
+            codigo: item.codigo,
+            codigoAlternativo: item.codigoAlternativo,
+            nome: item.nome,
+            valor: item.valor,
+            vigenciaInicio: item.vigenciaInicio,
+            porte: item.porte,
+            numeroAuxiliares: item.numeroAuxiliares,
+            tipoBeneficiario: item.tipoBeneficiario,
+            valorPorteAnestesico: item.valorPorteAnestesico,
+            unidade: item.unidade,
+            observacao: item.observacao,
+          }));
+
+          if (parsed.erros.length) throw new Error("Planilha com erros: publicação parcial proibida");
+          if (!input.estabelecimentoId) throw new Error("Selecione hospital explícito: publicação global exige processo próprio");
+          const dbPublicacao = await db.getDb();
+          if (!dbPublicacao) throw new Error("Database não disponível");
+          const resultado = await publicarTabelaPreco220(dbPublicacao, {
+            convenioId: input.convenioId, estabelecimentoId: input.estabelecimentoId, userId: ctx.user.id,
+            substituir: input.substituirExistentes, itens: tabelaItems,
+          });
           await db.updateImportacaoTabela(importacaoId, {
             status: "concluido",
-            totalItens: rawItems.length,
+            totalItens: parsed.totalLinhasLidas,
             itensImportados: resultado.inseridos,
-            itensErro: resultado.erros + importErrors.length,
-            mensagemErro: importErrors.length
-              ? importErrors.slice(0, 20).join(" | ")
+            itensErro: resultado.erros + parsed.erros.length,
+            mensagemErro: parsed.erros.length
+              ? parsed.erros.slice(0, 20).join(" | ")
               : null,
           });
 
           return {
             success: true,
             importacaoId,
-            totalItens: rawItems.length,
+            layoutDetectado: parsed.layoutDetectado,
+            layoutDescricao: parsed.layoutDescricao,
+            contagemPorTipo: parsed.contagemPorTipo,
+            totalItens: parsed.totalLinhasLidas,
             itensImportados: resultado.inseridos,
-            itensErro: resultado.erros + importErrors.length,
+            itensErro: resultado.erros + parsed.erros.length,
           };
         } catch (error: any) {
           // Atualizar status com erro

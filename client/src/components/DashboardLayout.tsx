@@ -174,15 +174,20 @@ const menuItems: MenuItem[] = [
     { icon: Receipt, label: "Repasse", path: "/repasse", modulo: "faturamento" },
   ]},
 
-  // Módulo 4 - Recurso de Glosa
-  { icon: Gavel, label: "Recurso de Glosa", path: "/analise-glosa", modulo: "analiseGlosa", children: [
-    { icon: Search, label: "Relatório de Glosas", path: "/analise-glosa", modulo: "analiseGlosa" },
-    { icon: FileText, label: "Recurso Glosa Conciliação", path: "/recurso-glosa-conciliacao", modulo: "recursosGlosa" },
-    { icon: FileText, label: "Recurso Glosa Demonstrativo", path: "/recurso-glosa-demonstrativo", modulo: "recursosGlosa" },
+  // Módulo 4 - Esteira Única de Recurso de Glosa (inclui Conciliação Cruzada)
+  { icon: Gavel, label: "Recurso de Glosa", path: "/esteira-recurso-glosa", children: [
+    { icon: LayoutGrid, label: "Esteira Unificada", path: "/esteira-recurso-glosa", modulo: "recursosGlosa" },
+    { icon: Link2, label: "1. Conciliação Cruzada", path: "/conciliacao-cruzada", modulo: "conciliacaoContasPagas" },
+    { icon: Scale, label: "2A. Triagem Demonstrativo", path: "/recurso-glosa-demonstrativo", modulo: "recursosGlosa" },
+    { icon: Gavel, label: "2B. Triagem Conciliação", path: "/recurso-glosa-conciliacao", modulo: "recursosGlosa" },
+    { icon: Package, label: "3. Lotes XML / Excel", path: "/envio-recursos-lote", modulo: "recursosGlosa" },
+    { icon: Send, label: "4. Acompanhamento & Envio", path: "/acompanhamento-recursos", modulo: "recursosGlosa" },
+    { icon: FileCode2, label: "5. Retornos de Recursos", path: "/retornos-recursos", modulo: "recursosGlosa" },
     { icon: Eye, label: "Recursos Analisados", path: "/recursos", modulo: "recursosGlosa" },
-    { icon: Package, label: "Criação de Lotes", path: "/envio-recursos-lote", modulo: "recursosGlosa" },
-    { icon: History, label: "Acompanhamento Recursos", path: "/acompanhamento-recursos", modulo: "recursosGlosa" },
-    { icon: FileCode2, label: "Retornos de Recursos", path: "/retornos-recursos", modulo: "recursosGlosa" },
+    { icon: ShieldCheck, label: "Aceite Automático", path: "/aceite-automatico-glosa", modulo: "recursosGlosa" },
+    { icon: Brain, label: "Vinculação Inteligente", path: "/vinculacao-inteligente", modulo: "conciliacaoContasPagas" },
+    { icon: BookOpen, label: "Vinculações / De-Para", path: "/vinculacoes-padrao", modulo: "conciliacaoContasPagas" },
+    { icon: Search, label: "Relatório de Glosas", path: "/analise-glosa", modulo: "analiseGlosa" },
   ]},
 
 // Módulo 5 - Relatórios BI (com subpastas)
@@ -228,14 +233,6 @@ const menuItems: MenuItem[] = [
     { icon: Users, label: "Atendimentos (Legado)", path: "/atendimentos", modulo: "atendimentos" },
     { icon: FileText, label: "Atendimentos a Faturar", path: "/atendimentos-faturar", modulo: "atendimentosFaturar" },
     { icon: Shield, label: "Atendimentos com Protocolo", path: "/atendimentos-com-protocolo", modulo: "atendimentos" },
-  ]},
-
-  // Módulo 6 - Conciliações
-  { icon: Scale, label: "Conciliações", path: "/conciliacao-cruzada", modulo: "conciliacaoContasPagas", children: [
-    { icon: Link2, label: "Conciliação Cruzada", path: "/conciliacao-cruzada", modulo: "conciliacaoContasPagas" },
-    { icon: Brain, label: "Vinculação Inteligente", path: "/vinculacao-inteligente", modulo: "conciliacaoContasPagas" },
-    { icon: BookOpen, label: "Vinculações Padrão", path: "/vinculacoes-padrao", modulo: "conciliacaoContasPagas" },
-
   ]},
 
   // Módulo 8 - NFS-e (disponível para TODOS os estabelecimentos)
@@ -295,11 +292,11 @@ function AccessGuard({
   const cleanLocation = location.split("?")[0];
   const findMenuItemByPath = (items: MenuItem[]): MenuItem | undefined => {
     for (const item of items) {
-      if (item.path === location || item.path.split("?")[0] === cleanLocation) return item;
       if (item.children) {
         const nestedItem = findMenuItemByPath(item.children);
         if (nestedItem) return nestedItem;
       }
+      if (item.path === location || item.path.split("?")[0] === cleanLocation) return item;
     }
     return undefined;
   };
@@ -636,8 +633,17 @@ function DashboardLayoutContent({
                   if (item.estabelecimentoIds && estabelecimentoAtual) {
                     if (!item.estabelecimentoIds.includes(estabelecimentoAtual.id)) return false;
                   }
-                  // Se não tem módulo definido, sempre mostra
-                  if (!item.modulo && !item.adminOnly) return true;
+                  // Se é um grupo sem módulo fixo, exibe se houver ao menos 1 subitem permitido
+                  if (!item.modulo && !item.adminOnly) {
+                    if (item.children && item.children.length > 0) {
+                      return item.children.some(child => {
+                        if (child.adminOnly && !isGestor) return false;
+                        if (child.modulo && !temAcessoModulo(child.modulo)) return false;
+                        return true;
+                      });
+                    }
+                    return true;
+                  }
                   // Se é adminOnly, verificar se é gestor
                   if (item.adminOnly && !isGestor) return false;
                   // Verificar permissão do módulo

@@ -28,6 +28,7 @@ export interface ConciliacaoJob {
     competencia?: string;
     convenioId?: number;
     toleranciaPercentual?: number;
+    toleranciaReais?: number;
   };
 }
 

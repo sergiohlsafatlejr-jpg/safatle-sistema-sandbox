@@ -73,6 +73,7 @@ export const estabelecimentos = mysqlTable("estabelecimentos", {
   nome: varchar("nome", { length: 255 }).notNull(),
   cnpj: varchar("cnpj", { length: 20 }),
   cnes: varchar("cnes", { length: 7 }), // Código CNES do estabelecimento
+  uf: varchar("uf", { length: 2 }).default("GO"), // UF do hospital para ICMS estadual Brasíndice
   endereco: text("endereco"),
   ativo: mysqlEnum("ativo", ["sim", "nao"]).default("sim").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
@@ -98,6 +99,8 @@ export const convenios = mysqlTable("convenios", {
   diaFechamento2: int("dia_fechamento_2"),
   slaMinimoHospitalHoras: int("sla_minimo_hospital_horas").default(60).notNull(),
   prazoVencimentoGuiaDias: int("prazo_vencimento_guia_dias").default(25).notNull(),
+  tipoTabelaMatMed: mysqlEnum("tipo_tabela_mat_med", ["tabela_propria", "brasindice_simpro", "hibrida", "somente_brasindice", "somente_simpro"]).default("hibrida").notNull(),
+  categoriaHospitalPadrao: varchar("categoria_hospital_padrao", { length: 20 }),
   ativo: mysqlEnum("ativo", ["sim", "nao"]).default("sim").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
@@ -679,6 +682,7 @@ export const tabelasPreco = mysqlTable("tabelasPreco", {
 
   // Dados do item
   codigo: varchar("codigo", { length: 50 }).notNull(),
+  codigoAlternativo: varchar("codigoAlternativo", { length: 50 }),
   nome: text("nome").notNull(),
   valor: decimal("valor", { precision: 12, scale: 2 }).notNull(),
   

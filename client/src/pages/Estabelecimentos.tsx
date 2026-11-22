@@ -6,16 +6,47 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Plus, Building2, Pencil, Search, Trash2 } from "lucide-react";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { toast } from "sonner";
 
+const UFS_BRASIL = [
+  { uf: "GO", label: "GO — Goiás (ICMS 19%)" },
+  { uf: "DF", label: "DF — Distrito Federal (ICMS 20%)" },
+  { uf: "SP", label: "SP — São Paulo (ICMS 18%)" },
+  { uf: "MG", label: "MG — Minas Gerais (ICMS 18%)" },
+  { uf: "MT", label: "MT — Mato Grosso (ICMS 17%)" },
+  { uf: "MS", label: "MS — Mato Grosso do Sul (ICMS 17%)" },
+  { uf: "TO", label: "TO — Tocantins (ICMS 20%)" },
+  { uf: "RJ", label: "RJ — Rio de Janeiro (ICMS 22%)" },
+  { uf: "BA", label: "BA — Bahia (ICMS 20,5%)" },
+  { uf: "PR", label: "PR — Paraná (ICMS 19,5%)" },
+  { uf: "SC", label: "SC — Santa Catarina (ICMS 17%)" },
+  { uf: "RS", label: "RS — Rio Grande do Sul (ICMS 17%)" },
+  { uf: "ES", label: "ES — Espírito Santo (ICMS 17%)" },
+  { uf: "PA", label: "PA — Pará (ICMS 19%)" },
+  { uf: "PE", label: "PE — Pernambuco (ICMS 20,5%)" },
+  { uf: "CE", label: "CE — Ceará (ICMS 20%)" },
+  { uf: "MA", label: "MA — Maranhão (ICMS 22%)" },
+  { uf: "PI", label: "PI — Piauí (ICMS 21%)" },
+  { uf: "RN", label: "RN — Rio Grande do Norte (ICMS 18%)" },
+  { uf: "PB", label: "PB — Paraíba (ICMS 20%)" },
+  { uf: "AL", label: "AL — Alagoas (ICMS 19%)" },
+  { uf: "SE", label: "SE — Sergipe (ICMS 19%)" },
+  { uf: "AM", label: "AM — Amazonas (ICMS 20%)" },
+  { uf: "RO", label: "RO — Rondônia (ICMS 19,5%)" },
+  { uf: "AC", label: "AC — Acre (ICMS 19%)" },
+  { uf: "AP", label: "AP — Amapá (ICMS 18%)" },
+  { uf: "RR", label: "RR — Roraima (ICMS 20%)" },
+];
+
 export default function Estabelecimentos() {
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [formData, setFormData] = useState({ nome: "", cnpj: "", cnes: "", endereco: "" });
+  const [formData, setFormData] = useState({ nome: "", cnpj: "", cnes: "", uf: "GO", endereco: "" });
   const [busca, setBusca] = useState("");
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
@@ -55,15 +86,16 @@ export default function Estabelecimentos() {
   const closeDialog = () => {
     setIsDialogOpen(false);
     setEditingId(null);
-    setFormData({ nome: "", cnpj: "", cnes: "", endereco: "" });
+    setFormData({ nome: "", cnpj: "", cnes: "", uf: "GO", endereco: "" });
   };
 
-  const openEdit = (est: { id: number; nome: string; cnpj?: string | null; cnes?: string | null; endereco?: string | null }) => {
+  const openEdit = (est: { id: number; nome: string; cnpj?: string | null; cnes?: string | null; uf?: string | null; endereco?: string | null }) => {
     setEditingId(est.id);
     setFormData({
       nome: est.nome,
       cnpj: est.cnpj || "",
       cnes: (est as any).cnes || "",
+      uf: ((est as any).uf || "GO").toUpperCase(),
       endereco: est.endereco || "",
     });
     setIsDialogOpen(true);
@@ -108,7 +140,7 @@ export default function Estabelecimentos() {
         <div className="flex items-center justify-between">
           <div>
             <h1 className="text-2xl font-bold">Estabelecimentos</h1>
-            <p className="text-muted-foreground">Gerencie os hospitais e clínicas do sistema</p>
+            <p className="text-muted-foreground">Gerencie os hospitais, clínicas e o estado (UF/ICMS) para tabelas Brasíndice</p>
           </div>
           <Button onClick={() => setIsDialogOpen(true)}>
             <Plus className="mr-2 h-4 w-4" />
@@ -146,6 +178,7 @@ export default function Estabelecimentos() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>Nome</TableHead>
+                    <TableHead>UF (ICMS)</TableHead>
                     <TableHead>CNPJ</TableHead>
                     <TableHead>Endereço</TableHead>
                     <TableHead>Status</TableHead>
@@ -156,6 +189,11 @@ export default function Estabelecimentos() {
                   {filteredEstabelecimentos.map((est) => (
                     <TableRow key={est.id}>
                       <TableCell className="font-medium">{est.nome}</TableCell>
+                      <TableCell>
+                        <Badge variant="outline" className="font-mono">
+                          {((est as any).uf || "GO").toUpperCase()}
+                        </Badge>
+                      </TableCell>
                       <TableCell>{est.cnpj || "-"}</TableCell>
                       <TableCell className="max-w-xs truncate">{est.endereco || "-"}</TableCell>
                       <TableCell>
@@ -208,24 +246,47 @@ export default function Estabelecimentos() {
                 placeholder="Hospital São Lucas"
               />
             </div>
-            <div className="space-y-2">
-              <Label htmlFor="cnpj">CNPJ</Label>
-              <Input
-                id="cnpj"
-                value={formData.cnpj}
-                onChange={(e) => setFormData({ ...formData, cnpj: e.target.value })}
-                placeholder="00.000.000/0001-00"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-2">
+                <Label htmlFor="cnpj">CNPJ</Label>
+                <Input
+                  id="cnpj"
+                  value={formData.cnpj}
+                  onChange={(e) => setFormData({ ...formData, cnpj: e.target.value })}
+                  placeholder="00.000.000/0001-00"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="cnes">CNES</Label>
+                <Input
+                  id="cnes"
+                  value={formData.cnes}
+                  onChange={(e) => setFormData({ ...formData, cnes: e.target.value })}
+                  placeholder="Ex: 2337819"
+                  maxLength={7}
+                />
+              </div>
             </div>
             <div className="space-y-2">
-              <Label htmlFor="cnes">CNES</Label>
-              <Input
-                id="cnes"
-                value={formData.cnes}
-                onChange={(e) => setFormData({ ...formData, cnes: e.target.value })}
-                placeholder="Ex: 2337819"
-                maxLength={7}
-              />
+              <Label>Estado / UF (Base ICMS Brasíndice)</Label>
+              <Select
+                value={formData.uf}
+                onValueChange={(value) => setFormData({ ...formData, uf: value })}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Selecione a UF..." />
+                </SelectTrigger>
+                <SelectContent>
+                  {UFS_BRASIL.map((item) => (
+                    <SelectItem key={item.uf} value={item.uf}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-[11px] text-muted-foreground">
+                Define qual tabela estadual do Brasíndice (alíquota ICMS) será aplicada aos contratos deste hospital.
+              </p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="endereco">Endereço</Label>

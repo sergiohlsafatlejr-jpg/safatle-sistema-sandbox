@@ -59,9 +59,25 @@ import {
   Link2,
   CalendarDays,
   Clock,
+  Database,
   Sparkles,
   Trash2,
 } from "lucide-react";
+
+type TipoTabelaMatMedConvenio =
+  | "tabela_propria"
+  | "brasindice_simpro"
+  | "hibrida"
+  | "somente_brasindice"
+  | "somente_simpro";
+
+const LABELS_TIPO_TABELA_MAT_MED: Record<TipoTabelaMatMedConvenio, string> = {
+  hibrida: "Híbrida (Própria + Brasíndice/Simpro)",
+  tabela_propria: "Tabela Própria do Convênio",
+  brasindice_simpro: "Brasíndice + Simpro (Base Global)",
+  somente_brasindice: "Somente Brasíndice (Base Global)",
+  somente_simpro: "Somente Simpro (Base Global)",
+};
 
 const MESES_NOMES = [
   "01 - Janeiro",
@@ -111,6 +127,10 @@ function ConveniosPorHospital() {
   const [diaFechamento2, setDiaFechamento2] = useState<string>("30");
   const [slaMinimoHospitalHoras, setSlaMinimoHospitalHoras] = useState<number>(60);
   const [prazoVencimentoGuiaDias, setPrazoVencimentoGuiaDias] = useState<number>(25);
+  const [tipoTabelaMatMed, setTipoTabelaMatMed] =
+    useState<TipoTabelaMatMedConvenio>("hibrida");
+  const [categoriaHospitalPadrao, setCategoriaHospitalPadrao] =
+    useState<string>("nenhuma");
 
   const [estabelecimentoIdForm, setEstabelecimentoIdForm] = useState<string>("");
   const [filtroHospital, setFiltroHospital] = useState<string>("todos");
@@ -269,6 +289,8 @@ function ConveniosPorHospital() {
     setDiaFechamento2("30");
     setSlaMinimoHospitalHoras(60);
     setPrazoVencimentoGuiaDias(25);
+    setTipoTabelaMatMed("hibrida");
+    setCategoriaHospitalPadrao("nenhuma");
     setEstabelecimentoIdForm("");
   };
 
@@ -299,6 +321,10 @@ function ConveniosPorHospital() {
     setPrazoVencimentoGuiaDias(
       conv.prazoVencimentoGuiaDias != null ? Number(conv.prazoVencimentoGuiaDias) : 25
     );
+    setTipoTabelaMatMed(
+      (conv.tipoTabelaMatMed as TipoTabelaMatMedConvenio) || "hibrida"
+    );
+    setCategoriaHospitalPadrao(conv.categoriaHospitalPadrao || "nenhuma");
     setEstabelecimentoIdForm(
       conv.estabelecimentoId &&
         Number(conv.estabelecimentoId) !== SAFATLE_ESTABELECIMENTO_ID
@@ -321,6 +347,8 @@ function ConveniosPorHospital() {
     setDiaFechamento2("30");
     setSlaMinimoHospitalHoras(60);
     setPrazoVencimentoGuiaDias(25);
+    setTipoTabelaMatMed("hibrida");
+    setCategoriaHospitalPadrao("nenhuma");
     setEstabelecimentoIdForm(
       hospitalContextoId
         ? String(hospitalContextoId)
@@ -475,6 +503,9 @@ function ConveniosPorHospital() {
       diaFechamento2: d2,
       slaMinimoHospitalHoras: Math.max(0, slaMinimoHospitalHoras || 0),
       prazoVencimentoGuiaDias: Math.max(1, prazoVencimentoGuiaDias || 25),
+      tipoTabelaMatMed,
+      categoriaHospitalPadrao:
+        categoriaHospitalPadrao === "nenhuma" ? null : categoriaHospitalPadrao,
       estabelecimentoId: editando ? editando.estabelecimentoId : estabNum,
     };
 
@@ -765,6 +796,75 @@ function ConveniosPorHospital() {
                     min={1}
                     max={365}
                   />
+                </div>
+              </div>
+
+              {/* Bloco de Tipo de Tabela de Preços e Categoria do Hospital */}
+              <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/25 p-4 space-y-3">
+                <div className="flex items-center gap-2">
+                  <Database className="h-4 w-4 text-emerald-600" />
+                  <span className="font-semibold text-sm text-emerald-950 dark:text-emerald-200">
+                    Tabela de Preços &amp; Regra de Mat/Med
+                  </span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Diárias, Taxas e Procedimentos são importados nas abas próprias do convênio. Escolha abaixo se o Mat/Med usa Tabela Própria ou a Base Global Safatle (Brasíndice por UF/ICMS + Simpro + % do contrato).
+                </p>
+
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label className="text-xs">Tipo de Tabela Mat/Med</Label>
+                    <Select
+                      value={tipoTabelaMatMed}
+                      onValueChange={(v) =>
+                        setTipoTabelaMatMed(v as TipoTabelaMatMedConvenio)
+                      }
+                    >
+                      <SelectTrigger className="bg-background">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="hibrida">
+                          Híbrida (Própria + Brasíndice/Simpro)
+                        </SelectItem>
+                        <SelectItem value="brasindice_simpro">
+                          Brasíndice + Simpro (Base Global)
+                        </SelectItem>
+                        <SelectItem value="tabela_propria">
+                          Somente Tabela Própria do Convênio
+                        </SelectItem>
+                        <SelectItem value="somente_brasindice">
+                          Somente Brasíndice (Base Global)
+                        </SelectItem>
+                        <SelectItem value="somente_simpro">
+                          Somente Simpro (Base Global)
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <Label className="text-xs">
+                      Categoria do Hospital (Ex: IPASGO)
+                    </Label>
+                    <Select
+                      value={categoriaHospitalPadrao}
+                      onValueChange={setCategoriaHospitalPadrao}
+                    >
+                      <SelectTrigger className="bg-background">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="nenhuma">
+                          Padrão / Sem categoria específica
+                        </SelectItem>
+                        <SelectItem value="A">Categoria A</SelectItem>
+                        <SelectItem value="B">Categoria B</SelectItem>
+                        <SelectItem value="C">Categoria C</SelectItem>
+                        <SelectItem value="D">Categoria D</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
               </div>
 
@@ -1271,6 +1371,20 @@ function ConvenioRow({
               <CalendarDays className="h-3 w-3 mr-1" />
               {resumoFechamento}
             </Badge>
+            <Badge
+              variant="outline"
+              className="text-[11px] shrink-0 border-emerald-300 bg-emerald-50/70 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200"
+            >
+              <Database className="h-3 w-3 mr-1" />
+              {LABELS_TIPO_TABELA_MAT_MED[
+                (convenio.tipoTabelaMatMed as TipoTabelaMatMedConvenio) || "hibrida"
+              ]}
+            </Badge>
+            {convenio.categoriaHospitalPadrao && (
+              <Badge variant="secondary" className="text-[11px] shrink-0">
+                Cat. {convenio.categoriaHospitalPadrao}
+              </Badge>
+            )}
           </div>
           <p className="text-sm text-muted-foreground mt-0.5">
             Guia: {convenio.prazoVencimentoGuiaDias || 25}d pós-alta · SLA hospital:{" "}

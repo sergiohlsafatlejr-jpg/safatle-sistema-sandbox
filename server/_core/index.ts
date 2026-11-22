@@ -10,6 +10,7 @@ import { serveStatic, setupVite } from "./vite";
 import { initializeJobScheduler } from "./jobScheduler";
 import { fileProcessorRouter } from "../fileProcessor";
 import { uploadMultipartRouter } from "../uploadMultipart";
+import { catalogoMatMedUploadRouter } from "../catalogoMatMedUpload";
 import { initializeWarleineImportWorker } from "../warleineFaturamentoWorker";
 import { easyLocalAgendamentoHandler } from "../easyLocalAgendamentoCallback";
 import { atendimentosHopDiarioCallback } from "../atendimentosHopDiarioCallback";
@@ -58,6 +59,8 @@ async function startServer() {
   app.use(fileProcessorRouter);
   // Multipart upload route for large files (>16MB)
   app.use(uploadMultipartRouter);
+  // Multipart streaming upload for Brasíndice (.txt) and Simpro (.dbf / .zip)
+  app.use(catalogoMatMedUploadRouter);
   // Lote XML coordenado: autentica antes do multipart e publica hospitalar antes de honorários.
   app.use(xmlImportacaoLoteUploadRouter);
   // Callback agendado: identidade cron validada pelo SDK; nunca usa o body para escopo.
