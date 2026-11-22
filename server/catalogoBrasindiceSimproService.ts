@@ -615,15 +615,12 @@ export async function importarCatalogoBrasindiceSimpro(
             : "ESTABELECIMENTO_CATALOGO_NAO_ENCONTRADO",
         );
       }
-    for (let i = 0; i < itensUnicos.length; i += CHUNK_SIZE) {
-      const lote = itensUnicos.slice(i, i + CHUNK_SIZE);
-
       const escopoCondicao =
         params.estabelecimentoId === null
           ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
           : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
 
-      // Locking read (FOR UPDATE) força leitura corrente pós-âncora sob Repeatable Read (evita snapshot antigo).
+      // Locking read (FOR UPDATE) única antes dos chunks força leitura corrente pós-âncora sob Repeatable Read.
       const existentesQuery = tx
         .select({
           id: catalogoBrasindiceSimpro.id,
@@ -647,6 +644,9 @@ export async function importarCatalogoBrasindiceSimpro(
         if (mapaExistentes.has(key)) throw new Error("IDENTIDADE_CATALOGO_DUPLICADA_REQUER_RECONCILIACAO");
         mapaExistentes.set(key, row.id);
       }
+
+    for (let i = 0; i < itensUnicos.length; i += CHUNK_SIZE) {
+      const lote = itensUnicos.slice(i, i + CHUNK_SIZE);
 
       const paraInserir: InsertCatalogoBrasindiceSimpro[] = [];
       for (const item of lote) {
