@@ -57,18 +57,23 @@ const pem = oldTests.match(/const pem = `([\s\S]*?)`;/)[1];
 const cert = new crypto.X509Certificate(pem), fingerprint = hash(cert.raw);
 const exactSqlFile = (await realRead(new URL("drizzle/0149_tabelas_convenios_uf_recurso_glosa.sql", root), 'utf8')).replace(/\r\n/g, '\n');
 
-function buildBaseAlteredCatalog() {
+function buildBaseExistingCatalog() {
   const tables = [], columns = [], indexes = [], foreignKeys = [];
-  for (const t of api.ALTERED_TABLES) {
+  for (const t of api.EXISTING_TABLES) {
     tables.push({ TABLE_NAME: t, TABLE_TYPE: 'BASE TABLE' });
-    const baseCols = t === 'catalogo_brasindice_simpro'
-      ? [['id', 'int', 'NO', null, 'auto_increment'], ['fonte', "enum('brasindice','simpro','tnumm')", 'NO', null, ''], ['codigo', 'varchar(64)', 'NO', null, ''], ['vigencia_inicio', 'date', 'NO', null, '']]
-      : [['id', 'int', 'NO', null, 'auto_increment'], ['legacy_col', 'varchar(64)', 'YES', null, '']];
-    baseCols.forEach(([name, type, nullable, def, extra], idx) => {
-      columns.push({ TABLE_NAME: t, ORDINAL_POSITION: idx + 1, COLUMN_NAME: name, COLUMN_TYPE: type, IS_NULLABLE: nullable, COLUMN_DEFAULT: def, EXTRA: extra });
+    const spec = api.EXPECTED_BASELINE_TABLES[t];
+    spec.columns.forEach((col, idx) => {
+      columns.push({
+        TABLE_NAME: t, ORDINAL_POSITION: idx + 1, COLUMN_NAME: col.name, COLUMN_TYPE: col.type,
+        IS_NULLABLE: col.notNull ? 'NO' : 'YES', COLUMN_DEFAULT: col.default, EXTRA: col.extra,
+      });
     });
-    indexes.push({ TABLE_NAME: t, INDEX_NAME: 'PRIMARY', SEQ_IN_INDEX: 1, COLUMN_NAME: 'id', NON_UNIQUE: 0, SUB_PART: null, INDEX_TYPE: 'BTREE' });
-    indexes.push({ TABLE_NAME: t, INDEX_NAME: `idx_${t}_legacy`, SEQ_IN_INDEX: 1, COLUMN_NAME: baseCols[1][0], NON_UNIQUE: 1, SUB_PART: null, INDEX_TYPE: 'BTREE' });
+    for (const ir of spec.indexRows) {
+      indexes.push({
+        TABLE_NAME: t, INDEX_NAME: ir.name, SEQ_IN_INDEX: ir.seq, COLUMN_NAME: ir.column,
+        NON_UNIQUE: ir.nonUnique, SUB_PART: null, INDEX_TYPE: 'BTREE',
+      });
+    }
   }
   return { tables, columns, indexes, foreignKeys };
 }
@@ -82,7 +87,8 @@ let sequence = 0;
 class Database {
   constructor(options, target) {
     this.options = options; this.target = target;
-    this.state = buildBaseAlteredCatalog();
+    this.state = buildBaseExistingCatalog();
+    options.mutateInitialState?.(this.state);
     this.createdTables = new Set();
     if (options.preexisting) {
       const firstNew = api.NEW_TABLES[0];
@@ -97,6 +103,7 @@ class Database {
     p.tables.sort((a, b) => a.TABLE_NAME.localeCompare(b.TABLE_NAME));
     p.columns.sort((a, b) => a.TABLE_NAME.localeCompare(b.TABLE_NAME) || a.ORDINAL_POSITION - b.ORDINAL_POSITION);
     p.indexes.sort((a, b) => a.TABLE_NAME.localeCompare(b.TABLE_NAME) || a.INDEX_NAME.localeCompare(b.INDEX_NAME) || a.SEQ_IN_INDEX - b.SEQ_IN_INDEX);
+    p.foreignKeys.sort((a, b) => a.TABLE_NAME.localeCompare(b.TABLE_NAME) || a.CONSTRAINT_NAME.localeCompare(b.CONSTRAINT_NAME));
     return p;
   }
   async connect() {
@@ -120,7 +127,13 @@ class Database {
         else if (sql.includes('0149 indexes')) value = physical.indexes;
         else if (sql.includes('0149 foreign keys')) value = physical.foreignKeys;
         else if (sql.includes('ledger layout')) value = db.layout;
-        else if (sql.includes('COUNT(*)')) { value = [{ row_count: db.options.count ?? 0 }]; }
+        else if (sql.includes('COUNT(*)')) {
+          const tblM = /FROM `(\w+)`/.exec(sql);
+          const tbl = tblM?.[1] ?? '';
+          const defaultCount = api.NEW_TABLES.includes(tbl) ? 0 : (tbl === 'convenios' ? 7 : tbl === 'fabrica_contas' ? 11 : 0);
+          const cnt = db.options.tableCounts ? db.options.tableCounts(tbl, db.ddlStep > 0, id) : (db.options.count ?? defaultCount);
+          value = [{ row_count: cnt }];
+        }
         else if (sql.includes('FROM `__drizzle_migrations`')) {
           if (sql.endsWith('FOR UPDATE')) {
             assert.notEqual(pending, null);
@@ -270,7 +283,7 @@ test('negativo 3: pós-COMMIT recusa reescrita de hash antigo mantendo length + 
   const { result } = await run(c);
   assert.equal(result.ok, false); assert.equal(result.phase, 'verify-commit'); assert.equal(result.journalOutcomeUncertain, true); sanitized(result);
 });
-test('negativo 4: catálogo exige preservação integral de colunas/índices antigos, sem extras ou FKs e com atributos completos', async () => {
+test('negativo 4: catálogo exige preservação integral de colunas/índices preexistentes/predecessores, sem extras ou FKs e com atributos completos', async () => {
   const firstNew = api.NEW_TABLES[0];
   const mutations = [
     cat => { const col = cat.columns.find(r => r.TABLE_NAME === firstNew); col.EXTRA = 'wrong_extra'; },
@@ -279,10 +292,18 @@ test('negativo 4: catálogo exige preservação integral de colunas/índices ant
     cat => { const idx = cat.indexes.find(r => r.TABLE_NAME === firstNew); idx.INDEX_TYPE = 'HASH'; },
     cat => { cat.foreignKeys.push({ TABLE_NAME: firstNew, REFERENCED_TABLE_NAME: 'convenios', CONSTRAINT_NAME: 'fk_unexpected' }); },
   ];
-  if (api.ALTERED_TABLES.length > 0) {
-    const alt = api.ALTERED_TABLES[0];
-    mutations.push(cat => { const idx = cat.indexes.findIndex(r => r.TABLE_NAME === alt && r.INDEX_NAME.includes('legacy')); cat.indexes.splice(idx, 1); });
-    mutations.push(cat => { const idx = cat.columns.findIndex(r => r.TABLE_NAME === alt && r.COLUMN_NAME === 'legacy_col'); cat.columns.splice(idx, 1); });
+  for (const ex of api.EXISTING_TABLES) {
+    mutations.push(cat => {
+      const idx = cat.columns.findIndex(r => r.TABLE_NAME === ex && r.COLUMN_NAME !== 'id');
+      if (idx >= 0) cat.columns.splice(idx, 1);
+    });
+    const hasSecondary = api.EXPECTED_BASELINE_TABLES[ex].indexRows.some(r => r.name !== 'PRIMARY');
+    if (hasSecondary) {
+      mutations.push(cat => {
+        const idx = cat.indexes.findIndex(r => r.TABLE_NAME === ex && r.INDEX_NAME !== 'PRIMARY');
+        if (idx >= 0) cat.indexes.splice(idx, 1);
+      });
+    }
   }
   for (const mutate of mutations) {
     const c = await fixture({ catalog: (cat, created, id) => { if (created && id !== 3) mutate(cat); } });
@@ -293,18 +314,16 @@ test('negativo 4: catálogo exige preservação integral de colunas/índices ant
   }
 });
 test('negativo 5: revogação ou expiração após 1º DDL interrompe imediatamente antes do 2º DDL e do marker', async () => {
-  if (15 > 1) {
-    const cRev = await fixture(); cRev.db.options.afterStep = (_db, step) => { if (step === 1) cRev.manifest.reservation.exclusive = false; };
-    const { result: rRev } = await run(cRev);
-    assert.equal(rRev.ok, false); assert.equal(rRev.ddlCount, 1); assert.equal(rRev.ddlVerifiedCount, 0); assert.equal(rRev.uncertain, true); noMarker(cRev.db);
+  const cRev = await fixture(); cRev.db.options.afterStep = (_db, step) => { if (step === 1) cRev.manifest.reservation.exclusive = false; };
+  const { result: rRev } = await run(cRev);
+  assert.equal(rRev.ok, false); assert.equal(rRev.ddlCount, 1); assert.equal(rRev.ddlVerifiedCount, 0); assert.equal(rRev.uncertain, true); noMarker(cRev.db);
 
-    const cExp = await fixture(); const now = Date.now(); let clock;
-    cExp.db.options.afterStep = (_db, step) => { if (step === 1) clock = mock.method(Date, 'now', () => now + 300001); };
-    try {
-      const { result: rExp } = await run(cExp);
-      assert.equal(rExp.ok, false); assert.equal(rExp.ddlCount, 1); assert.equal(rExp.ddlVerifiedCount, 0); assert.equal(rExp.uncertain, true); noMarker(cExp.db);
-    } finally { clock?.mock.restore(); }
-  }
+  const cExp = await fixture(); const now = Date.now(); let clock;
+  cExp.db.options.afterStep = (_db, step) => { if (step === 1) clock = mock.method(Date, 'now', () => now + 300001); };
+  try {
+    const { result: rExp } = await run(cExp);
+    assert.equal(rExp.ok, false); assert.equal(rExp.ddlCount, 1); assert.equal(rExp.ddlVerifiedCount, 0); assert.equal(rExp.uncertain, true); noMarker(cExp.db);
+  } finally { clock?.mock.restore(); }
 });
 test('negativo 6: troca de callbacks entre preflight e apply ou sessão reutilizada são bloqueadas', async () => {
   const c = await fixture(), p = await api.preflightRestricted0149(c.options);
@@ -326,4 +345,52 @@ test('negativo 8: git sujo ou artefato modificado bloqueia sem abrir conexões',
   const c = await fixture(); gitState = { dirty: true };
   try { assert.equal((await api.preflightRestricted0149(c.options)).ok, false); assert.equal(c.db.sessions.length, 0); }
   finally { gitState = {}; }
+});
+
+test('negativo 9: tipo incompatível convenios.id=varchar(8) ou baseline incompleta nas 4 tabelas preexistentes bloqueia antes da 1ª DDL; ordem física ALTER é aceita', async () => {
+  const cVarcharId = await fixture({
+    mutateInitialState: state => {
+      const idCol = state.columns.find(r => r.TABLE_NAME === 'convenios' && r.COLUMN_NAME === 'id');
+      idCol.COLUMN_TYPE = 'varchar(8)';
+    },
+  });
+  const pVarchar = await api.preflightRestricted0149(cVarcharId.options);
+  assert.equal(pVarchar.ok, false);
+  assert.equal(writes(cVarcharId.db).length, 0);
+  assert.equal((await api.applyRestricted0149({ ...cVarcharId.options, preflight: pVarchar })).ok, false);
+  sanitized(pVarchar);
+
+  const cNoAutoInc = await fixture({
+    mutateInitialState: state => {
+      const idCol = state.columns.find(r => r.TABLE_NAME === 'convenios' && r.COLUMN_NAME === 'id');
+      idCol.EXTRA = '';
+    },
+  });
+  assert.equal((await api.preflightRestricted0149(cNoAutoInc.options)).ok, false);
+  assert.equal(writes(cNoAutoInc.db).length, 0);
+
+  const cMinimal = await fixture({
+    mutateInitialState: state => {
+      state.columns = state.columns.filter(r => r.COLUMN_NAME === 'id').map(r => ({ ...r, ORDINAL_POSITION: 1 }));
+      state.indexes = state.indexes.filter(r => r.INDEX_NAME === 'PRIMARY');
+    },
+  });
+  assert.equal((await api.preflightRestricted0149(cMinimal.options)).ok, false);
+  assert.equal(writes(cMinimal.db).length, 0);
+
+  const cAlterOrder = await fixture({
+    mutateInitialState: state => {
+      for (const tbl of ['convenios', 'estabelecimentos', 'tabelasPreco']) {
+        const tblCols = state.columns.filter(r => r.TABLE_NAME === tbl);
+        const first = tblCols[0];
+        const rest = tblCols.slice(1).reverse();
+        const reordered = [first, ...rest].map((r, i) => ({ ...r, ORDINAL_POSITION: i + 1 }));
+        state.columns = [...state.columns.filter(r => r.TABLE_NAME !== tbl), ...reordered];
+      }
+      state.foreignKeys.push({ TABLE_NAME: 'credenciais_portais', REFERENCED_TABLE_NAME: 'convenios', CONSTRAINT_NAME: 'credenciais_portais_convenioId_convenios_id_fk' });
+    },
+  });
+  const { result: rAlter } = await run(cAlterOrder);
+  assert.equal(rAlter.ok, true);
+  assert.equal(rAlter.phase, 'complete');
 });
