@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TRPCError } from "@trpc/server";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-
+import { getTableName } from "drizzle-orm";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
+import { arquivos, convenios, fabricaContas, faturamentoTiss, xmlItensAuditoriaTiss, contasConvenioItens, contasConvenioResumo } from "../drizzle/schema";
 const scope = vi.hoisted(() => ({
   exigirAcessoFabrica: vi.fn(),
   exigirHospitalProprietario: vi.fn(),
@@ -250,19 +252,6 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
   });
 
   it("materializa a conta do paciente e itens padronizados no estabelecimento do hospital ao importar XML na Fábrica", async () => {
-    const insertedValues: any[] = [];
-    const insertMock = vi.fn(() => ({
-      values: vi.fn((vals: any) => {
-        insertedValues.push(vals);
-        return Promise.resolve([{ insertId: insertedValues.length * 100 }]);
-      }),
-    }));
-    const updateMock = vi.fn(() => ({
-      set: vi.fn(() => ({
-        where: vi.fn().mockResolvedValue(undefined),
-      })),
-    }));
-
     const contaFabrica = {
       id: 10,
       hospitalEstabelecimentoId: 3,
@@ -288,28 +277,66 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
       ativo: "sim",
     };
 
-    const selectMock = vi.fn(() => ({
-      from: (table: any) => {
-        const resultRows = table === ( contaFabrica as any ) ? [contaFabrica] : [contaFabrica, convenioHospital];
-        const query = Object.assign(Promise.resolve([convenioHospital]), {
-          where: () =>
-            Object.assign(Promise.resolve([contaFabrica]), {
-              limit: async () => [contaFabrica],
-            }),
-          limit: async () => [contaFabrica],
-        });
-        return query;
-      },
-    }));
-
-    const db = {
-      select: selectMock,
-      insert: insertMock,
-      update: updateMock,
-      delete: vi.fn(() => ({ where: vi.fn() })),
-      execute: vi.fn().mockResolvedValue([[{ codigoPrestador: "05562645000131" }]]),
-      transaction: vi.fn(async (callback: (tx: any) => Promise<unknown>): Promise<unknown> => callback(db)),
+    // A publicação satélite lê o arquivo e os financeiros reais do pending:
+    // o contrato antigo que devolvia a conta para toda tabela não é válido.
+    const dialect = new MySqlDialect();
+    const fields: Record<string, string> = {};
+    for (const table of [arquivos, convenios, fabricaContas, faturamentoTiss, xmlItensAuditoriaTiss, contasConvenioItens, contasConvenioResumo]) {
+      for (const [key, col] of Object.entries(table)) if (col && typeof col === "object" && "name" in col) fields[String(col.name)] = key;
+    }
+    function matches(row: any, condition: any) {
+      if (!condition) return true;
+      const query = dialect.sqlToQuery(condition); let offset = 0;
+      const checks = [...query.sql.matchAll(/`[^`]+`\.`([^`]+)`\s*(=|in)\s*(\?|\([^)]*\))/gi)].map(m => {
+        const size = (m[3].match(/\?/g) || []).length;
+        const values = query.params.slice(offset, offset + size); offset += size;
+        return values.includes(row[fields[m[1]] || m[1]]);
+      });
+      if (offset !== query.params.length) throw new Error(`SYNTHETIC_UNKNOWN_SQL ${query.sql}`);
+      return checks.every(Boolean);
+    }
+    let state: Record<string, any[]> = {
+      [getTableName(fabricaContas)]: [structuredClone(contaFabrica)],
+      [getTableName(convenios)]: [convenioHospital],
     };
+    let nextId = 100, failAt = "";
+    const writes: Array<{ table: string; values: any }> = [];
+    const locks: string[] = [];
+    const rollback = vi.fn(), commits = vi.fn();
+    const rows = (st: typeof state, table: any) => st[getTableName(table)] || [];
+    function connection(st: typeof state): any {
+      return {
+        select: vi.fn(() => ({ from: (table: any) => {
+          let condition: any, max = Infinity;
+          const query: any = { where: (value: any) => { condition = value; return query; }, limit: (n: number) => { max = n; return query; },
+            for: (mode: string) => { expect(mode).toBe("update"); locks.push(getTableName(table)); return query; },
+            then: (resolve: any, reject: any) => Promise.resolve(structuredClone(rows(st, table).filter(r => matches(r, condition)).slice(0, max))).then(resolve, reject) };
+          return query;
+        } })),
+        insert: vi.fn((table: any) => ({ values: async (values: any) => {
+          const name = getTableName(table); writes.push({ table: name, values });
+          if (name === failAt) throw new Error("SYNTHETIC_PUBLISH_FAILURE");
+          let insertId = 0;
+          for (const item of Array.isArray(values) ? values : [values]) (st[name] ||= []).push({ id: insertId = ++nextId, ...item });
+          return [{ insertId }];
+        } })),
+        update: vi.fn((table: any) => ({ set: (values: any) => ({ where: async (condition: any) => {
+          const found = rows(st, table).filter(r => matches(r, condition)); found.forEach(r => Object.assign(r, values));
+          return [{ affectedRows: found.length }];
+        } }) })),
+        delete: vi.fn((table: any) => ({ where: async (condition: any) => {
+          const found = rows(st, table).filter(r => matches(r, condition));
+          st[getTableName(table)] = rows(st, table).filter(r => !found.includes(r));
+          return [{ affectedRows: found.length }];
+        } })),
+        execute: vi.fn().mockResolvedValue([[{ codigoPrestador: "05562645000131" }]]),
+      };
+    }
+    const db: any = { ...connection(state), transaction: vi.fn(async (callback: (tx: any) => Promise<unknown>) => {
+      const pending = structuredClone(state);
+      try { const result = await callback(connection(pending)); state = pending; Object.assign(db, connection(state)); commits(); return result; }
+      catch (error) { rollback(); throw error; }
+    }) };
     vi.mocked(getDb).mockResolvedValue(db as any);
     vi.mocked(getConvenioById).mockResolvedValue(convenioHospital as any);
 
@@ -364,10 +391,10 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
     expect(res.numeroGuia).toBe("CONTA-REGRESSAO-SINTETICA");
 
     // Verificar que inseriu em faturamento_tiss e contas_convenio_itens com tipoItem maiúsculo padronizado, setor UTI e prestador executante
-    const arraysInseridos = insertedValues.filter(Array.isArray);
+    const arraysInseridos = writes.map(w => w.values).filter(Array.isArray);
     expect(arraysInseridos.length).toBeGreaterThanOrEqual(2);
-    const tissInserido = arraysInseridos[0][0];
-    const ccItemInserido = arraysInseridos[1][0];
+    const tissInserido = writes.find(w => w.table === getTableName(faturamentoTiss))!.values[0];
+    const ccItemInserido = writes.find(w => w.table === getTableName(contasConvenioItens))!.values[0];
 
     expect(tissInserido).toMatchObject({
       estabelecimentoId: 3,
@@ -394,5 +421,26 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
       setor: "UTI",
       codigoPrestadorExecutante: "05562645000131",
     });
+    const satellite = rows(state, xmlItensAuditoriaTiss);
+    expect(satellite).toHaveLength(1);
+    expect(satellite[0]).toMatchObject({ arquivoId: tissInserido.arquivoId, estabelecimentoId: 3, convenioId: 55, sequencialItem: tissInserido.sequencialItem, codigoItem: tissInserido.codigoItem, numeroGuiaPrestador: tissInserido.numeroGuiaPrestador });
+    expect(locks).toContain(getTableName(arquivos));
+    expect(db.transaction).toHaveBeenCalledOnce();
+    expect(commits).toHaveBeenCalledOnce();
+    expect(rollback).not.toHaveBeenCalled();
+
+    // Falha no satélite e depois de sua inserção devem desfazer a mesma
+    // transação inteira e preservar a publicação anterior, não só o log.
+    for (const table of [xmlItensAuditoriaTiss, contasConvenioItens]) {
+      failAt = getTableName(table);
+      const before = structuredClone(state), start = writes.length;
+      await expect(caller("admin").importarXmlNaConta({ fabricaContaId: 10, nomeArquivo: "synthetic-retry.xml", conteudoBase64: Buffer.from(xmlTiss).toString("base64"), etapaXml: "faturamento", avancarSetorAutomatico: true })).rejects.toThrow("SYNTHETIC_PUBLISH_FAILURE");
+      expect(state).toEqual(before);
+      expect(writes.slice(start).some(w => w.table === getTableName(faturamentoTiss))).toBe(true);
+      expect(writes.slice(start).some(w => w.table === getTableName(xmlItensAuditoriaTiss))).toBe(true);
+      expect(commits).toHaveBeenCalledOnce();
+    }
+    expect(rollback).toHaveBeenCalledTimes(2);
+    expect(db.transaction).toHaveBeenCalledTimes(3);
   });
 });

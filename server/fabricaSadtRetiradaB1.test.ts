@@ -17,7 +17,7 @@ vi.mock("./rpa/robos/RoboUnimed", () => ({ RoboUnimed: class { enviarLotesXml = 
 vi.mock("./rpa/robos/RoboIpasgo", () => ({ RoboIpasgo: class { enviarLotesXml = mocks.adapter; } }));
 vi.mock("./rpa/robos/RoboCassi", () => ({ RoboCassi: class { enviarLotesXml = mocks.adapter; } }));
 vi.mock("./rpa/robos/RoboSaudeCaixa", () => ({ RoboSaudeCaixa: class { enviarLotesXml = mocks.adapter; } }));
-import { arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, faturamentoTiss, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento } from "../drizzle/schema";
+import { arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, faturamentoTiss, xmlItensAuditoriaTiss, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento } from "../drizzle/schema";
 import { fabricaFaturamentoRouter } from "./routers/fabricaFaturamentoRouter";
 import { executarCicloEnvioXmlRpa } from "./rpa/rpaEnvioService";
 import { carregarIntegridadeSadt, gravarEvidenciaSadt, codigoTabelaSadt, hashXmlSadt, hashSadt, manifestoXmlSadt, revisaoContaSadt } from "./fabricaSadtIntegridade";
@@ -26,7 +26,7 @@ const user = { id: 88, role: "user", name: "Operador sintético", email: "synthe
 const caller = () => fabricaFaturamentoRouter.createCaller({ user, req: {}, res: {} } as any);
 const dialect = new MySqlDialect();
 const fieldMap: Record<string, string> = {};
-for (const table of [arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento]) for (const [key, col] of Object.entries(table)) if (col && typeof col === "object" && "name" in col) fieldMap[String(col.name)] = key;
+for (const table of [arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, faturamentoTiss, xmlItensAuditoriaTiss, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento]) for (const [key, col] of Object.entries(table)) if (col && typeof col === "object" && "name" in col) fieldMap[String(col.name)] = key;
 function normalized(v: any) {
   if (v == null) return null;
   if (typeof v === "string" && /^[\[{]/.test(v)) { try { return hashSadt(JSON.parse(v)); } catch {} }
@@ -82,6 +82,14 @@ function banco(contas = [conta(1), conta(2)], options: any = {}) {
     return {
       execute: vi.fn(async (query: any) => dialect.sqlToQuery(query).sql.includes("competencia = 'PERFIL'") ? [[{ observacao: JSON.stringify(options.perfil || { cargoSetor: "Limpeza sintética", setoresPermitidos: ["limpeza_prontuario"], hospitaisPermitidos: [3], verRelatoriosGerenciais: false }) }], []] : [[], []]),
       select: () => ({ from: (table: any) => { let cond: any; let max = Infinity; const q: any = { where: (c: any) => { cond = c; return q; }, leftJoin: () => q, limit: (n: number) => { max = n; return q; }, for: (_: string) => q, then: (resolve: any, reject: any) => Promise.resolve((() => { const result = structuredClone(selecionar(st, table, cond).slice(0, max)); options.afterSelect?.(table, st, result); return result; })()).then(resolve, reject) }; return q; } }),
+      // O helper de produto usa o mesmo pending da transação externa; apagar
+      // somente o recorte compilado, nunca um stub/no-op ou toda a tabela.
+      delete: (table: any) => ({ where: async (condition: any) => {
+        const found = rows(st, table).filter(r => matches(r, condition));
+        dml.push({ name: getTableName(table), kind: "delete", ids: found.map(r => r.id), sql: dialect.sqlToQuery(condition) });
+        st[getTableName(table)] = rows(st, table).filter(r => !found.includes(r));
+        return [{ affectedRows: found.length }];
+      } }),
       update: (table: any) => ({ set: (values: any) => ({ where: async (condition: any) => {
         const found = rows(st, table).filter(r => matches(r, condition)); const name = getTableName(table); dml.push({ name, kind: "update", ids: found.map(r => r.id), values });
         if (table === contasConvenioResumo && values.detalhesRisco && (options.zeroMetadata || (values.detalhesRisco.sadtRetirada?.tratamento && options.zeroTratamento))) return [{ affectedRows: 0 }];
@@ -98,6 +106,8 @@ function banco(contas = [conta(1), conta(2)], options: any = {}) {
       insert: (table: any) => ({ values: async (values: any) => { const list = Array.isArray(values) ? values : [values]; dml.push({ name: getTableName(table), kind: "insert", count: list.length });
         if (table === fabricaHistoricoFluxo && options.zeroHistory) return [{ insertId: 0, affectedRows: 0 }];
         if (table === fabricaHistoricoFluxo && list.some(v => v.fabricaContaId === options.falharHistorico)) throw new Error("SYNTHETIC_HISTORY_FAILURE");
+        if (table === xmlItensAuditoriaTiss && options.falharSatelite) throw new Error("SYNTHETIC_SATELLITE_FAILURE");
+        if (table === contasConvenioItens && options.falharDepoisSatelite) throw new Error("SYNTHETIC_AFTER_SATELLITE_FAILURE");
         let id = 0; for (const item of list) { id = ++seq; rows(st, table).push({ id, atualizadoEm: now, criadoEm: now, updatedAt: now, ...item }); } return [{ insertId: id, affectedRows: list.length }];
       } }),
     };
@@ -137,6 +147,54 @@ async function retirar(acao: "manter_limpeza_sem_lote" | "devolver_faturamento" 
 }
 function snapshotRetirada(b: ReturnType<typeof banco>) { return b.rows(contasConvenioResumo).find(s => s.id === 1002); }
 function contaRetirada(b: ReturnType<typeof banco>) { return b.rows(fabricaContas).find(c => c.id === 2); }
+
+describe("PR216 — fake B1 mantém o satélite real na transação externa", () => {
+  it("publica financeiro e satélite correlacionados por arquivo, hospital, convênio e sequência global", async () => {
+    const b = banco(undefined, { perfil: perfilCompleto });
+    const result = parsed(["SYN-N1", "SYN-N2"]);
+    result.procedimentos.push(proc("SYN-N1"), proc("SYN-N2"));
+    const res = await caller().importarXmlLimpoLoteSadt(b.inputXml(result));
+    const financial = b.rows(faturamentoTiss);
+    const satellite = b.rows(xmlItensAuditoriaTiss);
+    const identityOf = (r: any) => [r.arquivoId, r.estabelecimentoId, r.convenioId, r.sequencialItem, r.codigoItem, r.numeroGuiaPrestador];
+    expect(financial).toHaveLength(4);
+    expect(satellite.map(identityOf)).toEqual(financial.map(identityOf));
+    expect(satellite.map(r => [r.sequencialItem, r.numeroGuiaPrestador])).toEqual([[1, "SYN-N1"], [2, "SYN-N1"], [3, "SYN-N2"], [4, "SYN-N2"]]);
+    expect(satellite.every(r => r.arquivoId === res.arquivoId && r.estabelecimentoId === 3 && r.convenioId === 55)).toBe(true);
+    expect(b.db.transaction).toHaveBeenCalledOnce();
+    expect(b.commits).toHaveBeenCalledOnce();
+    expect(b.rollback).not.toHaveBeenCalled();
+  });
+
+  it.each(["falharSatelite", "falharDepoisSatelite"])("%s desfaz arquivo, financeiro, satélite, snapshots e contas inteiros", async kind => {
+    const b = banco(undefined, { perfil: perfilCompleto, [kind]: true });
+    b.mutate(xmlItensAuditoriaTiss, rows => rows.push({ id: 700, arquivoId: 777, estabelecimentoId: 3, convenioId: 55, sequencialItem: 1, codigoItem: "OLD" }));
+    const before = structuredClone(b.state());
+    await expect(caller().importarXmlLimpoLoteSadt(b.inputXml(parsed(["SYN-NEW"])))).rejects.toThrow(kind === "falharSatelite" ? "SYNTHETIC_SATELLITE_FAILURE" : "SYNTHETIC_AFTER_SATELLITE_FAILURE");
+    expect(b.state()).toEqual(before);
+    expect(b.dml.some(r => r.name === getTableName(faturamentoTiss) && r.kind === "insert")).toBe(true);
+    expect(b.dml.some(r => r.name === getTableName(xmlItensAuditoriaTiss) && r.kind === "insert")).toBe(true);
+    expect(b.db.transaction).toHaveBeenCalledOnce();
+    expect(b.rollback).toHaveBeenCalledOnce();
+    expect(b.commits).not.toHaveBeenCalled();
+  });
+
+  it("DELETE do fake materializa somente arquivo e hospital selecionados, e rollback restaura o removido", async () => {
+    const { and, eq, inArray } = await import("drizzle-orm");
+    const b = banco();
+    const old = [{ id: 701, arquivoId: 888, estabelecimentoId: 3 }, { id: 702, arquivoId: 777, estabelecimentoId: 3 }, { id: 703, arquivoId: 888, estabelecimentoId: 9 }];
+    b.mutate(xmlItensAuditoriaTiss, rows => rows.push(...old));
+    const condition = and(eq(xmlItensAuditoriaTiss.arquivoId, 888), inArray(xmlItensAuditoriaTiss.estabelecimentoId, [3]));
+    await expect(b.db.transaction(async (tx: any) => {
+      await tx.delete(xmlItensAuditoriaTiss).where(condition);
+      expect(await tx.select().from(xmlItensAuditoriaTiss)).toEqual([old[1], old[2]]);
+      throw new Error("SYNTHETIC_ROLLBACK");
+    })).rejects.toThrow("SYNTHETIC_ROLLBACK");
+    expect(b.rows(xmlItensAuditoriaTiss)).toEqual(old);
+    await b.db.transaction((tx: any) => tx.delete(xmlItensAuditoriaTiss).where(condition));
+    expect(b.rows(xmlItensAuditoriaTiss)).toEqual([old[1], old[2]]);
+  });
+});
 
 describe("B1 — retirada legítima, revisão autoritativa e próxima remessa completa", () => {
   it.each(["manter_limpeza_sem_lote", "devolver_faturamento"] as const)("%s: novo XML/lote/competência conserva ID e histórico, completa integridade e envio manual", async acao => {
