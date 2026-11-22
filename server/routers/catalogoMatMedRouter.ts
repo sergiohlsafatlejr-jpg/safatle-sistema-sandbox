@@ -204,6 +204,7 @@ export const catalogoMatMedRouter = router({
           itensManuais: input.itensManuais,
           importadoPorId: ctx.user.id,
           importadoPorNome: ctx.user.name ?? ctx.user.email ?? undefined,
+          autorizarGlobalAdmin: escopoEstab === null && ctx.user.role === "admin",
         });
       } catch (err) {
         throw new TRPCError({

@@ -96,6 +96,35 @@ describe("PR216 produto: controles de segurança", () => {
     await expect(importarCatalogoBrasindiceSimpro({ transaction } as any, { estabelecimentoId: null, fonte: "brasindice", edicao: "S", vigenciaInicio: "2026-01-01", itensManuais: [{ codigo: "S1", descricao: "SINTETICO", pf: "10" }] })).rejects.toThrow("global bloqueada");
     expect(transaction).not.toHaveBeenCalled();
   });
+  it("F07 global autorizado para admin serializa em âncora determinística com FOR UPDATE", async () => {
+    let locks = 0;
+    const persisted: any[] = [];
+    state.db = {
+      transaction: async (fn: any) => fn({
+        select: () => ({
+          from: (table: any) => {
+            if (table === estabelecimentos) {
+              const b: any = { orderBy: () => b, limit: () => b, for: async () => { ++locks; return [{ id: 1 }]; } };
+              return b;
+            }
+            return builder(persisted);
+          },
+        }),
+        insert: () => ({ values: async (rows: any[]) => { persisted.push(...rows); } }),
+      }),
+    };
+    const adminCtx = { user: { ...user, role: "admin" }, req: {}, res: {} } as any;
+    const out = await catalogoMatMedRouter.createCaller(adminCtx).importar({
+      estabelecimentoId: null,
+      fonte: "brasindice",
+      edicao: "2050",
+      vigenciaInicio: "2026-01-01",
+      itensManuais: [{ codigo: "GLB-1", descricao: "Dipirona", pf: "12.50" }],
+    });
+    expect(locks).toBe(1);
+    expect(out.inseridos).toBe(1);
+    expect(persisted[0].estabelecimentoId).toBeNull();
+  });
   it("F07 rollback do segundo chunk preserva edição e usa âncora persistente", async () => {
     let saved: any[] = [], count = 0, locks = 0;
     const tx: any = { select: () => { const b = builder([{ id: 10 }]); b.from = (table: any) => { const x = builder(table === estabelecimentos ? [{ id: 10 }] : []); x.for = () => { ++locks; return x; }; return x; }; return b; }, insert: () => ({ values: async (rows: any[]) => { if (++count === 2) throw new Error("SEGUNDO_CHUNK"); saved.push(...rows); } }) };

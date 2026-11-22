@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import Decimal from "decimal.js";
 import { parse as parseCsv } from "csv-parse/sync";
 import * as XLSX from "xlsx";
@@ -556,6 +556,7 @@ export async function importarCatalogoBrasindiceSimpro(
     itensManuais?: Record<string, unknown>[];
     importadoPorId?: number;
     importadoPorNome?: string;
+    autorizarGlobalAdmin?: boolean;
   },
 ): Promise<ResultadoImportacaoCatalogo> {
   const parsed = params.conteudoBase64
@@ -592,14 +593,28 @@ export async function importarCatalogoBrasindiceSimpro(
   let atualizados = 0;
   const CHUNK_SIZE = 200;
 
-  if (params.estabelecimentoId === null) throw new Error("Importação global bloqueada: falta âncora persistente única autorizada (F07).");
+  if (params.estabelecimentoId === null && params.autorizarGlobalAdmin !== true) {
+    throw new Error("Importação global bloqueada sem autorização explícita de administrador (F07).");
+  }
   if (!db.transaction) throw new Error("TRANSACAO_IMPORTACAO_CATALOGO_OBRIGATORIA");
   if (parsed.totalErros) throw new Error("Edição inválida: nenhuma linha será publicada.");
   try {
     await db.transaction(async tx => {
-      const [anchor] = await tx.select({ id: estabelecimentos.id }).from(estabelecimentos)
-        .where(eq(estabelecimentos.id, params.estabelecimentoId!)).limit(1).for("update");
-      if (!anchor) throw new Error("ESTABELECIMENTO_CATALOGO_NAO_ENCONTRADO");
+      const baseAnchorQuery = tx.select({ id: estabelecimentos.id }).from(estabelecimentos);
+      const scopedAnchorQuery =
+        params.estabelecimentoId === null
+          ? (typeof baseAnchorQuery.orderBy === "function"
+              ? baseAnchorQuery.orderBy(asc(estabelecimentos.id))
+              : baseAnchorQuery)
+          : baseAnchorQuery.where(eq(estabelecimentos.id, params.estabelecimentoId));
+      const [anchor] = await scopedAnchorQuery.limit(1).for("update");
+      if (!anchor) {
+        throw new Error(
+          params.estabelecimentoId === null
+            ? "ANCORA_ESTABELECIMENTO_GLOBAL_NAO_ENCONTRADA"
+            : "ESTABELECIMENTO_CATALOGO_NAO_ENCONTRADO",
+        );
+      }
     for (let i = 0; i < itensUnicos.length; i += CHUNK_SIZE) {
       const lote = itensUnicos.slice(i, i + CHUNK_SIZE);
 
