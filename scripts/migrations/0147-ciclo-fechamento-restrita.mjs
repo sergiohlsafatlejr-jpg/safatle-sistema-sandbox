@@ -1,50 +1,36 @@
-/**
- * Executor restrito da migração 0147 (Ciclo de Fechamento por Convênio na Esteira).
- *
- * Import inerte: não lê .env, DATABASE_URL, rede, certificados, Git ou arquivos no import.
- * Não executa db:migrate/db:push gerais, não possui CLI autoaplicável e para na primeira falha
- * sem retry automático, reparo ou compensação destrutiva.
- */
-import { createHash } from "node:crypto";
-import { checkServerIdentity } from "node:tls";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath, domainToASCII } from "node:url";
+import { createHash, X509Certificate } from 'node:crypto';
+import { checkServerIdentity } from 'node:tls';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath, domainToASCII } from 'node:url';
+import path from 'node:path';
 
-const execFileAsync = promisify(execFile);
-const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-export const projectRoot = path.resolve(moduleDir, "../..");
-
+// Import inerte: nenhum arquivo, Git, ambiente, conexão ou comando SQL é lido/executado.
+// Modelo operacional 0146: sem CLI, sem descoberta de alvo, sem migrador geral e sem retry.
 export const MIGRATION_TAG = "0147_ciclo_fechamento_convenios_esteira";
 export const MIGRATION_TIMESTAMP = 1795005130058;
-export const EXPECTED_SQL_SHA256 =
-  "30cdcf0740aed4c23031633863c27a812fb4fed344e57375ccc44a571537a5b8";
-export const MAX_PREFLIGHT_AGE_MS = 300_000;
-
-export const EXPECTED_ARTIFACT_HASHES = Object.freeze({
-  "drizzle/0146_painel_bi_personalizado.sql":
-    "75532edc571deec6acd128f126a4a41b75d704d8de268d358249bd6a161dfc30",
-  "drizzle/meta/0146_snapshot.json":
-    "5b1680148c9715694a1f5304f082acf285552cfea269836f43a7d10758d1645d",
-  "drizzle/0147_ciclo_fechamento_convenios_esteira.sql": EXPECTED_SQL_SHA256,
-  "drizzle/meta/0147_snapshot.json":
-    "e3531b4542b71026d55b6ddd5e4b7c37a7f4b850834879c42aaa86ee5a2d3ba9",
-  "drizzle/meta/_journal.json":
-    "a0123ccf7aed3e954b4ca76d22ccdf9d9c25f9d7184b3bc3eba357f23efcbe4c",
-  "drizzle/schema.ts":
-    "1f00cb31f5cabcf18d94b916ccdcad56e0a9c81853682c5e06325d4547db0ce6",
-  "drizzle/schema-fabrica-faturamento.ts":
-    "37d15f4872ee7d671aed36fb631dcde27fe8b32c9d871b146f2ac2a2270e7bd6",
-});
-
+export const EXPECTED_SQL_SHA256 = "30cdcf0740aed4c23031633863c27a812fb4fed344e57375ccc44a571537a5b8";
+export const MAX_PREFLIGHT_AGE_MS = 300000;
 export const REVIEWED_FILES = Object.freeze([
   "scripts/migrations/0147-ciclo-fechamento-restrita.mjs",
   "tests/scripts/0147-ciclo-fechamento-restrita.test.mjs",
-  "docs/migrations/0147-ciclo-fechamento-restrita.md",
+  "docs/migrations/0147-ciclo-fechamento-restrita.md"
 ]);
-
+export const EXPECTED_ARTIFACT_HASHES = Object.freeze({
+  "drizzle/0144_fabrica_faturamento_safatle.sql": "8539b8ac532a578d39345403c5b2074f922957438be06ca53854162a759ba0b8",
+  "drizzle/0145_rpa_fila_envio_xml_portal.sql": "cde762c7cfdb9626ec948ba22ffd069790ff8e974b3fcc469d428a9022b215c1",
+  "drizzle/0146_painel_bi_personalizado.sql": "75532edc571deec6acd128f126a4a41b75d704d8de268d358249bd6a161dfc30",
+  "drizzle/0147_ciclo_fechamento_convenios_esteira.sql": "30cdcf0740aed4c23031633863c27a812fb4fed344e57375ccc44a571537a5b8",
+  "drizzle/meta/0144_snapshot.json": "0547cc08ff6a496ab9002e7a00d1567d0e8c0a15849ddc91dd1e9205c2e6b0ef",
+  "drizzle/meta/0145_snapshot.json": "f1e28098da86bf5cf152122330f0eb7038bafa43ab0504e28f71b653350fc7cf",
+  "drizzle/meta/0146_snapshot.json": "5b1680148c9715694a1f5304f082acf285552cfea269836f43a7d10758d1645d",
+  "drizzle/meta/0147_snapshot.json": "e3531b4542b71026d55b6ddd5e4b7c37a7f4b850834879c42aaa86ee5a2d3ba9",
+  "drizzle/meta/_journal.json": "a0123ccf7aed3e954b4ca76d22ccdf9d9c25f9d7184b3bc3eba357f23efcbe4c",
+  "drizzle/schema.ts": "1f00cb31f5cabcf18d94b916ccdcad56e0a9c81853682c5e06325d4547db0ce6",
+  "drizzle/schema-fabrica-faturamento.ts": "37d15f4872ee7d671aed36fb631dcde27fe8b32c9d871b146f2ac2a2270e7bd6",
+  "scripts/migrations/0146-painel-bi-restrita.mjs": "8164667e0f4a86ab98fca2b62b65c24523883d386f06d1c9976d86df56964121"
+});
 export const EXPECTED_STATEMENT_HASHES = Object.freeze([
   "42f840e8371072e4468c6fb4aba7014dfb8662305ee6ec94d1dc20fe847a2f54",
   "c234e9bfc3ae4ad82f243bb59e0160103a70497075716fd5905106a90c693ac5",
@@ -61,184 +47,304 @@ export const EXPECTED_STATEMENT_HASHES = Object.freeze([
   "d0aa09f3daba78415d4b3ae5d775d5bfbd28cb22d2bce7193a991941f6f6883d",
   "f760a3331a46cd140e118b03c886db5a4cea3767381eac4cef1ab25518a28a8e",
   "c8355a5338b6fef6de461d429f4de6053938a0a0d9e4b237b26e7737697387af",
-  "579faefbb82d36812644946b4689fb4ff624ee5835083218b937688b464a6ab9",
+  "579faefbb82d36812644946b4689fb4ff624ee5835083218b937688b464a6ab9"
 ]);
-
-const NEW_TABLE = "convenio_calendario_fechamento";
-const ALTERED_TABLES = ["convenios", "fabrica_contas"];
-const ALL_TARGET_TABLES = [NEW_TABLE, ...ALTERED_TABLES];
-
-const EXPECTED_NEW_TABLE_COLUMNS = [
-  ["id", "int", false, null],
-  ["convenio_id", "int", false, null],
-  ["estabelecimento_id", "int", true, null],
-  ["competencia", "varchar(7)", false, null],
-  ["janela", "int", false, "1"],
-  ["data_inicio_periodo", "date", true, null],
-  ["data_fechamento", "date", false, null],
-  ["observacao", "varchar(255)", true, null],
-  ["atualizado_por_id", "int", true, null],
-  ["created_at", "timestamp", false, "current_timestamp"],
-  ["updated_at", "timestamp", false, "current_timestamp"],
-];
-
-const EXPECTED_ADDED_COLUMNS = {
-  convenios: {
-    modo_fechamento: {
-      type: "enum('mes_civil','regra_fixa','calendario_mensal')",
-      nullable: false,
-      defaultValue: "mes_civil",
-    },
-    periodicidade_fechamento: {
-      type: "enum('mensal','quinzenal')",
-      nullable: false,
-      defaultValue: "mensal",
-    },
-    dia_fechamento_1: { type: "int", nullable: true, defaultValue: null },
-    dia_fechamento_2: { type: "int", nullable: true, defaultValue: null },
-    sla_minimo_hospital_horas: { type: "int", nullable: false, defaultValue: "60" },
-    prazo_vencimento_guia_dias: { type: "int", nullable: false, defaultValue: "25" },
-  },
-  fabrica_contas: {
-    competencia_origem: { type: "varchar(7)", nullable: true, defaultValue: null },
-    data_corte_origem: { type: "date", nullable: true, defaultValue: null },
-    competencia_faturamento: { type: "varchar(7)", nullable: true, defaultValue: null },
-    janela_fechamento: { type: "int", nullable: true, defaultValue: "1" },
-    data_corte_convenio: { type: "date", nullable: true, defaultValue: null },
-    motivo_represamento_janela: {
-      type: "enum('nenhum','atraso_hospital_pos_corte','atraso_hospital_sla_curto','atraso_esteira_safatle')",
-      nullable: false,
-      defaultValue: "nenhum",
-    },
-  },
-};
-
-const EXPECTED_INDEXES = [
-  { table: NEW_TABLE, name: "PRIMARY", columns: ["id"], unique: true },
-  {
-    table: NEW_TABLE,
-    name: "uq_conv_cal_fechamento",
-    columns: ["convenio_id", "competencia", "janela"],
-    unique: true,
-  },
-  {
-    table: NEW_TABLE,
-    name: "idx_conv_cal_comp",
-    columns: ["convenio_id", "competencia"],
-    unique: false,
-  },
-  {
-    table: NEW_TABLE,
-    name: "idx_conv_cal_estab",
-    columns: ["estabelecimento_id"],
-    unique: false,
-  },
-  {
-    table: "fabrica_contas",
-    name: "idx_fab_contas_comp_fat",
-    columns: ["competencia_faturamento", "data_corte_convenio"],
-    unique: false,
-  },
-];
-
-const MARKER_0146 = Object.freeze({
-  hash: EXPECTED_ARTIFACT_HASHES["drizzle/0146_painel_bi_personalizado.sql"],
-  created_at: 1794400248375,
+export const EXPECTED_PHYSICAL_CONTRACT = Object.freeze({
+  "statements": 16,
+  "newTables": 1,
+  "newTableColumns": 11,
+  "alteredTables": 2,
+  "addedColumns": 12,
+  "primaryKeys": 1,
+  "uniqueIndexes": 1,
+  "secondaryIndexes": 3,
+  "emptyNewTables": true
 });
-const MARKER_0147 = Object.freeze({
-  hash: EXPECTED_SQL_SHA256,
-  created_at: MIGRATION_TIMESTAMP,
+export const NEW_TABLES = Object.freeze(["convenio_calendario_fechamento"]);
+export const ALTERED_TABLES = Object.freeze(["convenios","fabrica_contas"]);
+export const ALL_TARGET_TABLES = Object.freeze([...NEW_TABLES, ...ALTERED_TABLES]);
+export const EXPECTED_NEW_TABLES = Object.freeze({
+  "convenio_calendario_fechamento": {
+    "columns": [
+      {
+        "name": "id",
+        "type": "int",
+        "notNull": true,
+        "default": null,
+        "extra": "auto_increment"
+      },
+      {
+        "name": "convenio_id",
+        "type": "int",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "estabelecimento_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "competencia",
+        "type": "varchar(7)",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "janela",
+        "type": "int",
+        "notNull": true,
+        "default": 1,
+        "extra": ""
+      },
+      {
+        "name": "data_inicio_periodo",
+        "type": "date",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "data_fechamento",
+        "type": "date",
+        "notNull": true,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "observacao",
+        "type": "varchar(255)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "atualizado_por_id",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "created_at",
+        "type": "timestamp",
+        "notNull": true,
+        "default": "(now())",
+        "extra": ""
+      },
+      {
+        "name": "updated_at",
+        "type": "timestamp",
+        "notNull": true,
+        "default": "(now())",
+        "extra": "on update current_timestamp"
+      }
+    ],
+    "indexRows": [
+      {
+        "name": "idx_conv_cal_comp",
+        "column": "convenio_id",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_conv_cal_comp",
+        "column": "competencia",
+        "seq": 2,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_conv_cal_estab",
+        "column": "estabelecimento_id",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "PRIMARY",
+        "column": "id",
+        "seq": 1,
+        "nonUnique": 0,
+        "kind": "pk"
+      },
+      {
+        "name": "uq_conv_cal_fechamento",
+        "column": "convenio_id",
+        "seq": 1,
+        "nonUnique": 0,
+        "kind": "unique"
+      },
+      {
+        "name": "uq_conv_cal_fechamento",
+        "column": "competencia",
+        "seq": 2,
+        "nonUnique": 0,
+        "kind": "unique"
+      },
+      {
+        "name": "uq_conv_cal_fechamento",
+        "column": "janela",
+        "seq": 3,
+        "nonUnique": 0,
+        "kind": "unique"
+      }
+    ]
+  }
+});
+export const EXPECTED_ALTERED_TABLES = Object.freeze({
+  "convenios": {
+    "addedColumns": [
+      {
+        "name": "modo_fechamento",
+        "type": "enum('mes_civil','regra_fixa','calendario_mensal')",
+        "notNull": true,
+        "default": "'mes_civil'",
+        "extra": ""
+      },
+      {
+        "name": "periodicidade_fechamento",
+        "type": "enum('mensal','quinzenal')",
+        "notNull": true,
+        "default": "'mensal'",
+        "extra": ""
+      },
+      {
+        "name": "dia_fechamento_1",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "dia_fechamento_2",
+        "type": "int",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "sla_minimo_hospital_horas",
+        "type": "int",
+        "notNull": true,
+        "default": 60,
+        "extra": ""
+      },
+      {
+        "name": "prazo_vencimento_guia_dias",
+        "type": "int",
+        "notNull": true,
+        "default": 25,
+        "extra": ""
+      }
+    ],
+    "addedIndexRows": []
+  },
+  "fabrica_contas": {
+    "addedColumns": [
+      {
+        "name": "competencia_origem",
+        "type": "varchar(7)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "data_corte_origem",
+        "type": "date",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "competencia_faturamento",
+        "type": "varchar(7)",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "janela_fechamento",
+        "type": "int",
+        "notNull": false,
+        "default": 1,
+        "extra": ""
+      },
+      {
+        "name": "data_corte_convenio",
+        "type": "date",
+        "notNull": false,
+        "default": null,
+        "extra": ""
+      },
+      {
+        "name": "motivo_represamento_janela",
+        "type": "enum('nenhum','atraso_hospital_pos_corte','atraso_hospital_sla_curto','atraso_esteira_safatle')",
+        "notNull": true,
+        "default": "'nenhum'",
+        "extra": ""
+      }
+    ],
+    "addedIndexRows": [
+      {
+        "name": "idx_fab_contas_comp_fat",
+        "column": "competencia_faturamento",
+        "seq": 1,
+        "nonUnique": 1,
+        "kind": "secondary"
+      },
+      {
+        "name": "idx_fab_contas_comp_fat",
+        "column": "data_corte_convenio",
+        "seq": 2,
+        "nonUnique": 1,
+        "kind": "secondary"
+      }
+    ]
+  }
 });
 
+const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const gitExec = promisify(execFile);
+const legacyDigest = 'ddba1fe00d43958df2e585b43887c52b495736cce7a508279518b9dcd9bbb452';
+const marker0144 = Object.freeze({ hash: '8539b8ac532a578d39345403c5b2074f922957438be06ca53854162a759ba0b8', created_at: 1793303472606 });
+const priorTailMarkers = Object.freeze([{"hash":"cde762c7cfdb9626ec948ba22ffd069790ff8e974b3fcc469d428a9022b215c1","created_at":1793720945369},{"hash":"75532edc571deec6acd128f126a4a41b75d704d8de268d358249bd6a161dfc30","created_at":1794400248375}]);
+const marker = Object.freeze({ hash: EXPECTED_SQL_SHA256, created_at: MIGRATION_TIMESTAMP });
+const journalChain = Object.freeze([[144,"0144_fabrica_faturamento_safatle",1793303472606],[145,"0145_rpa_fila_envio_xml_portal",1793720945369],[146,"0146_painel_bi_personalizado",1794400248375],[147,"0147_ciclo_fechamento_convenios_esteira",1795005130058]]);
+const methods = ['query', 'execute', 'getIdentity', 'close', 'beginTransaction', 'commit', 'rollback'];
 const preflights = new WeakMap();
 const activeTargets = new Set();
 const attemptedTargets = new Set();
+const rootAttestations = new Map();
 
-const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const clone = (v) => structuredClone(v);
-const stable = (v) =>
-  typeof v === "bigint"
-    ? String(v)
-    : Array.isArray(v)
-      ? v.map(stable)
-      : v && typeof v === "object"
-        ? Object.fromEntries(
-            Object.keys(v)
-              .sort()
-              .map((k) => [k, stable(v[k])])
-          )
-        : v;
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const copy = value => structuredClone(value);
+const normalizeLf = buf => Buffer.from(buf.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
+const stable = value => typeof value === 'bigint' ? String(value) : Array.isArray(value) ? value.map(stable)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])])) : value;
 const same = (a, b) => JSON.stringify(stable(a)) === JSON.stringify(stable(b));
-const norm = (v) => String(v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
-const normalizeLf = (buf) => Buffer.from(buf.toString("utf8").replace(/\r\n/g, "\n"), "utf8");
-const validRef = (v) => typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._:/#-]{2,159}$/.test(v);
-
-function need(cond, code) {
-  if (!cond) throw new Error(code);
+const norm = value => String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const ref = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/#-]{2,159}$/.test(value);
+function need(value, code) { if (!value) throw new Error(code); }
+function rows(result) {
+  const value = result?.rows ?? result;
+  need(Array.isArray(value) && value.every(row => row && typeof row === 'object' && !Array.isArray(row)), 'metadata_invalid');
+  return copy(value);
 }
-
-function normalizeType(value) {
-  return norm(value).replace(/\b(int|bigint|smallint|tinyint|mediumint)\(\d+\)/g, "$1");
-}
-
-function normalizeDefault(value) {
-  if (value === null || value === undefined) return null;
-  const text = String(value).trim();
-  if (/^'.*'$/.test(text)) return text.slice(1, -1).replace(/''/g, "'");
-  if (/^\(?current_timestamp(?:\(\))?\)?$/i.test(text) || /^\(now\(\)\)$/i.test(text)) {
-    return "current_timestamp";
-  }
-  return text;
-}
-
 function parseStatements(sql) {
-  return sql
-    .split(/\s*-->\s*statement-breakpoint\s*/g)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  return sql.split(/\s*-->\s*statement-breakpoint\s*/g).map(s => s.trim()).filter(Boolean);
 }
-
-function hostOf(value) {
-  need(typeof value === "string" && value.length <= 253 && !/[\s/:@]/.test(value), "target_invalid");
-  const host = domainToASCII(value.toLowerCase().replace(/\.$/, ""));
-  need(
-    host && host.split(".").every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)),
-    "target_invalid"
-  );
-  return host;
-}
-
-function targetOf(value) {
-  need(value && typeof value === "object", "target_invalid");
-  const host = hostOf(value.host);
-  need(
-    validRef(value.reference) &&
-      typeof value.databaseName === "string" &&
-      /^[A-Za-z0-9_]{1,64}$/.test(value.databaseName) &&
-      value.serverProduct === "tidb" &&
-      typeof value.serverVersion === "string" &&
-      value.serverVersion.length > 0 &&
-      typeof value.certificateFingerprint === "string" &&
-      /^[a-f0-9]{64}$/.test(value.certificateFingerprint),
-    "target_invalid"
-  );
-  return {
-    reference: value.reference,
-    host,
-    databaseName: value.databaseName,
-    serverProduct: "tidb",
-    serverVersion: value.serverVersion,
-    certificateFingerprint: value.certificateFingerprint,
-  };
-}
-
-function buildReport(ok, phase, reason, state = {}) {
+function report(ok, phase, reason, state = {}) {
   const ddlUncertain = (state.ddlCount ?? 0) !== (state.ddlVerifiedCount ?? 0);
   const ledgerUncertain = Boolean(state.markerAttempted && !state.postCommitVerified);
   return Object.freeze({
-    ok,
-    phase,
-    reason,
+    ok, phase, reason,
     ddlCount: state.ddlCount ?? 0,
     ddlVerifiedCount: state.ddlVerifiedCount ?? 0,
     ddlOutcomeUncertain: ddlUncertain,
@@ -246,578 +352,406 @@ function buildReport(ok, phase, reason, state = {}) {
     uncertain: ddlUncertain || ledgerUncertain,
     noRetry: true,
     retryAllowed: false,
-    newTables: 1,
-    alteredTables: 2,
-    addedColumns: 12,
-    addedIndexes: 3,
-    totalStatements: EXPECTED_STATEMENT_HASHES.length,
+    ...EXPECTED_PHYSICAL_CONTRACT,
   });
 }
-
+function hostOf(value) {
+  need(typeof value === 'string' && value.length <= 253 && !/[\s/:@]/.test(value), 'target_invalid');
+  const host = domainToASCII(value.toLowerCase().replace(/\.$/, ''));
+  need(host && host.split('.').every(part => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)), 'target_invalid');
+  return host;
+}
+function targetOf(value) {
+  need(value && ref(value.reference) && value.serverProduct === 'tidb'
+    && typeof value.databaseName === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(value.databaseName)
+    && typeof value.serverVersion === 'string' && /tidb/i.test(value.serverVersion)
+    && digest(value.certificateFingerprint) && typeof value.certificatePem === 'string', 'target_invalid');
+  const host = hostOf(value.host), cert = new X509Certificate(value.certificatePem), now = Date.now();
+  need(sha(cert.raw) === value.certificateFingerprint && cert.checkHost(host)
+    && Date.parse(cert.validFrom) <= now && now <= Date.parse(cert.validTo), 'certificate_invalid');
+  return { reference: value.reference, host, databaseName: value.databaseName, serverProduct: value.serverProduct,
+    serverVersion: value.serverVersion, certificateFingerprint: value.certificateFingerprint };
+}
 async function attest({ root = projectRoot } = {}) {
-  const git = (args) =>
-    execFileAsync("git", args, { cwd: root, encoding: "buffer", maxBuffer: 16 * 1024 * 1024 });
-  const revision = String((await git(["rev-parse", "HEAD"])).stdout).trim().toLowerCase();
-  need(/^[a-f0-9]{40}$/.test(revision), "revision_invalid");
-  await git(["diff", "--quiet", "HEAD", "--", ...Object.keys(EXPECTED_ARTIFACT_HASHES), ...REVIEWED_FILES]);
-
-  const fileSha256 = {};
-  const buffers = {};
+  const resolvedRoot = path.resolve(root);
+  const command = args => gitExec('git', args, { cwd: resolvedRoot, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
+  const revision = String((await command(['rev-parse', 'HEAD'])).stdout).trim().toLowerCase();
+  need(/^[a-f0-9]{40}$/.test(revision), 'revision_invalid');
+  need(String((await command(['status', '--porcelain=v1', '--untracked-files=all'])).stdout).trim() === '', 'git_not_clean');
+  const fileSha256 = {}, buffers = {};
   for (const relative of [...Object.keys(EXPECTED_ARTIFACT_HASHES), ...REVIEWED_FILES]) {
-    const localBytes = normalizeLf(await readFile(path.join(root, relative)));
-    const committedBytes = normalizeLf(Buffer.from((await git(["show", `${revision}:${relative}`])).stdout));
-    need(localBytes.equals(committedBytes), "artifact_not_in_revision");
-    const digest = sha256(committedBytes);
-    if (EXPECTED_ARTIFACT_HASHES[relative]) {
-      need(digest === EXPECTED_ARTIFACT_HASHES[relative], "immutable_artifact_changed");
-    }
-    fileSha256[relative] = digest;
-    buffers[relative] = committedBytes;
+    const bytes = normalizeLf(await readFile(path.join(resolvedRoot, relative)));
+    const committed = normalizeLf(Buffer.from((await command(['show', `${revision}:${relative}`])).stdout));
+    need(bytes.equals(committed), 'artifact_not_in_revision');
+    fileSha256[relative] = sha(bytes); buffers[relative] = bytes;
+    need(!EXPECTED_ARTIFACT_HASHES[relative] || fileSha256[relative] === EXPECTED_ARTIFACT_HASHES[relative], 'immutable_artifact_changed');
   }
-
-  const journal = JSON.parse(buffers["drizzle/meta/_journal.json"].toString("utf8"));
-  const entry146 = (journal.entries ?? []).filter((e) => e.idx === 146 || e.tag === "0146_painel_bi_personalizado");
-  const entry147 = (journal.entries ?? []).filter((e) => e.idx === 147 || e.tag === MIGRATION_TAG);
-  need(
-    entry146.length === 1 &&
-      entry146[0].when === MARKER_0146.created_at &&
-      entry147.length === 1 &&
-      entry147[0].idx === 147 &&
-      entry147[0].tag === MIGRATION_TAG &&
-      entry147[0].when === MIGRATION_TIMESTAMP,
-    "journal_identity_invalid"
-  );
-
-  const snap146 = JSON.parse(buffers["drizzle/meta/0146_snapshot.json"].toString("utf8"));
-  const snap147 = JSON.parse(buffers["drizzle/meta/0147_snapshot.json"].toString("utf8"));
-  need(snap147.prevId === snap146.id && snap147.tables?.[NEW_TABLE], "snapshot_chain_invalid");
-
-  const statements = parseStatements(
-    buffers[`drizzle/${MIGRATION_TAG}.sql`].toString("utf8")
-  );
-  need(
-    statements.length === EXPECTED_STATEMENT_HASHES.length &&
-      statements.every((stmt, idx) => sha256(stmt) === EXPECTED_STATEMENT_HASHES[idx]),
-    "statement_hashes_invalid"
-  );
-
-  return {
-    publicValue: { gitRevision: revision, exactSql: EXPECTED_SQL_SHA256, fileSha256 },
-    statements,
-  };
+  need(String((await command(['rev-parse', 'HEAD'])).stdout).trim().toLowerCase() === revision
+    && String((await command(['status', '--porcelain=v1', '--untracked-files=all'])).stdout).trim() === '', 'git_changed');
+  const journal = JSON.parse(buffers['drizzle/meta/_journal.json'].toString('utf8'));
+  for (const [idx, tag, when] of journalChain) {
+    const entries = (journal.entries ?? []).filter(e => e.idx === idx || e.tag === tag);
+    need(entries.length === 1 && entries[0].idx === idx && entries[0].tag === tag && entries[0].when === when
+      && fileSha256[`drizzle/${tag}.sql`] === EXPECTED_ARTIFACT_HASHES[`drizzle/${tag}.sql`], 'integrated_marker_invalid');
+  }
+  const snapPrev = JSON.parse(buffers["drizzle/meta/0146_snapshot.json"].toString('utf8'));
+  const snapCurr = JSON.parse(buffers["drizzle/meta/0147_snapshot.json"].toString('utf8'));
+  need(snapCurr.prevId === snapPrev.id && NEW_TABLES.every(t => Boolean(snapCurr.tables?.[t])), 'snapshot_chain_invalid');
+  const statements = parseStatements(buffers[`drizzle/${MIGRATION_TAG}.sql`].toString('utf8'));
+  need(statements.length === EXPECTED_STATEMENT_HASHES.length
+    && statements.every((stmt, idx) => sha(stmt) === EXPECTED_STATEMENT_HASHES[idx] && /;\s*$/.test(stmt) && (stmt.match(/;/g) ?? []).length === 1),
+    'statement_hashes_invalid');
+  const publicValue = { gitRevision: revision, exactSql: EXPECTED_SQL_SHA256, fileSha256 };
+  if (!rootAttestations.has(resolvedRoot)) rootAttestations.set(resolvedRoot, copy(publicValue));
+  need(same(rootAttestations.get(resolvedRoot), publicValue), 'process_artifacts_changed');
+  return { publicValue, statements };
 }
-
 export async function loadRestricted0147Attestation(opts = {}) {
-  try {
-    return { ok: true, ...(await attest(opts)).publicValue };
-  } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : "local_attestation_failed" };
+  try { return { ok: true, ...(await attest(opts)).publicValue }; }
+  catch { return { ok: false, reason: 'local_attestation_failed' }; }
+}
+async function approval(options, attestation, target) {
+  need(typeof options.readIssueApprovalManifest === 'function', 'approval_reader_required');
+  const m = await options.readIssueApprovalManifest(Object.freeze({ issue: 34, migrationTag: MIGRATION_TAG,
+    approvalRevision: attestation.gitRevision }));
+  need(m && typeof m === 'object' && m.approvedBy === 'Sergio' && m.issue === 34
+    && same(m.scope, [MIGRATION_TAG]) && m.approvalRevision === attestation.gitRevision
+    && m.reviewRevision === attestation.gitRevision && ref(m.reviewReference)
+    && m.gitRevision === attestation.gitRevision && m.exactSql === attestation.exactSql
+    && same(m.fileSha256, attestation.fileSha256) && same(m.canonicalTarget, target), 'approval_scope_invalid');
+  need(same(m.physicalContract, EXPECTED_PHYSICAL_CONTRACT), 'physical_scope_invalid');
+  const a = m.authorization, r = m.reservation, b = m.backupExceptionOrProof, w = m.window, now = Date.now();
+  need(a && ref(a.reference) && ref(a.operator) && a.operation === 'applyRestricted0147' && a.only0147 === true
+    && r && ref(r.reference) && r.issue === 34 && r.status === 'MIGRAÇÃO RESERVADA' && r.exclusive === true
+    && r.migrationTag === MIGRATION_TAG && r.revision === attestation.gitRevision && r.operator === a.operator, 'reservation_or_authorization_invalid');
+  need(b && b.migrationTag === MIGRATION_TAG && b.approvedBy === 'Sergio' && b.confirmed === true
+    && ref(b.confirmationReference) && ref(b.riskReference)
+    && ((b.kind === 'proof' && b.durable === true && b.restorationVerified === true
+      && ref(b.proofReference) && ref(b.restorationReference) && ref(b.recoveryOwner) && ref(b.retentionReference))
+      || (b.kind === 'exception' && b.exceptionAuthorized === true && same(b.waivedRequirements, ['backup', 'recovery', 'homologation']))), 'backup_or_specific_exception_required');
+  need(w && Number.isSafeInteger(w.issuedAt) && Number.isSafeInteger(w.expiresAt) && w.issuedAt <= now
+    && now < w.expiresAt && w.expiresAt > w.issuedAt && w.expiresAt - w.issuedAt <= MAX_PREFLIGHT_AGE_MS, 'window_invalid');
+  return copy(m);
+}
+const placeholders = ALL_TARGET_TABLES.map(() => '?').join(', ');
+const catalogQueries = Object.freeze({
+  tables: `/* 0147 tables */ SELECT \`TABLE_NAME\`, \`TABLE_TYPE\` FROM \`information_schema\`.\`tables\` WHERE \`table_schema\` = DATABASE() AND \`table_name\` IN (${placeholders}) ORDER BY \`TABLE_NAME\``,
+  columns: `/* 0147 columns */ SELECT \`TABLE_NAME\`, \`ORDINAL_POSITION\`, \`COLUMN_NAME\`, \`COLUMN_TYPE\`, \`IS_NULLABLE\`, \`COLUMN_DEFAULT\`, \`EXTRA\` FROM \`information_schema\`.\`columns\` WHERE \`table_schema\` = DATABASE() AND \`table_name\` IN (${placeholders}) ORDER BY \`TABLE_NAME\`, \`ORDINAL_POSITION\``,
+  indexes: `/* 0147 indexes */ SELECT \`TABLE_NAME\`, \`INDEX_NAME\`, \`SEQ_IN_INDEX\`, \`COLUMN_NAME\`, \`NON_UNIQUE\`, \`SUB_PART\`, \`INDEX_TYPE\` FROM \`information_schema\`.\`statistics\` WHERE \`table_schema\` = DATABASE() AND \`table_name\` IN (${placeholders}) ORDER BY \`TABLE_NAME\`, \`INDEX_NAME\`, \`SEQ_IN_INDEX\``,
+  foreignKeys: `/* 0147 foreign keys */ SELECT \`TABLE_NAME\`, \`REFERENCED_TABLE_NAME\`, \`CONSTRAINT_NAME\` FROM \`information_schema\`.\`referential_constraints\` WHERE \`constraint_schema\` = DATABASE() AND (\`table_name\` IN (${placeholders}) OR \`referenced_table_name\` IN (${placeholders})) ORDER BY \`TABLE_NAME\`, \`CONSTRAINT_NAME\``,
+});
+const layoutSql = '/* 0147 ledger layout */ SELECT `COLUMN_NAME`, `ORDINAL_POSITION`, `COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT`, `EXTRA` FROM `information_schema`.`columns` WHERE `table_schema` = DATABASE() AND `table_name` = \'__drizzle_migrations\' ORDER BY `ORDINAL_POSITION`';
+const ledgerSql = '/* 0147 ledger */ SELECT `id`, `hash`, `created_at` FROM `__drizzle_migrations` ORDER BY `id`';
+const insertSql = 'INSERT INTO `__drizzle_migrations` (`hash`, `created_at`) VALUES (?, ?)';
+const typeOf = value => norm(value).replace(/\b(int|bigint|smallint|tinyint|mediumint)\(\d+\)/g, '$1');
+function defaultOf(value) {
+  if (value === null) return null;
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const text = String(value).trim();
+  if (/^'.*'$/.test(text)) return text.slice(1, -1).replace(/''/g, "'");
+  if (/^\(?current_timestamp(?:\(\))?\)?$/i.test(text) || /^\(now\(\)\)$/i.test(text)) return 'current_timestamp';
+  return text;
+}
+function extraOf(value) {
+  return norm(value).replace(/\bdefault_generated\b/g, '').replace(/current_timestamp\(\)/g, 'current_timestamp').replace(/\s+/g, ' ').trim();
+}
+function layoutValid(layout) {
+  const specs = [['id', 'bigint unsigned', 'no', 'auto_increment'], ['hash', 'text', 'no', ''], ['created_at', 'bigint', 'yes', '']];
+  need(layout.length === 3 && specs.every(([name, type, nullable, extra], i) => {
+    const r = layout[i]; return r.COLUMN_NAME === name && Number(r.ORDINAL_POSITION) === i + 1
+      && typeOf(r.COLUMN_TYPE) === type && norm(r.IS_NULLABLE) === nullable && r.COLUMN_DEFAULT === null && norm(r.EXTRA) === extra;
+  }), 'ledger_layout_invalid');
+}
+function decimal(value) {
+  return ['number', 'string', 'bigint'].includes(typeof value) && /^\d+$/.test(String(value))
+    && (typeof value !== 'number' || Number.isSafeInteger(value));
+}
+function ledgerRowsValid(ledger) {
+  need(ledger.every(r => same(Object.keys(r).sort(), ['created_at', 'hash', 'id']) && decimal(r.id) && BigInt(r.id) > 0n
+    && typeof r.hash === 'string' && r.hash.length > 0 && decimal(r.created_at)
+    && Number.isSafeInteger(Number(r.created_at)) && Number(r.created_at) > 0)
+    && new Set(ledger.map(r => String(BigInt(r.id)))).size === ledger.length, 'ledger_rows_invalid');
+}
+function exactMarker(ledger, wanted) {
+  const related = ledger.filter(r => r.hash === wanted.hash || String(r.created_at) === String(wanted.created_at));
+  need(related.length === 1 && related[0].hash === wanted.hash
+    && String(related[0].created_at) === String(wanted.created_at), 'marker_invalid');
+  return related[0];
+}
+export function assert0147LedgerBaseline(ledger) {
+  need(Array.isArray(ledger) && ledger.length === 107, 'baseline_count_invalid');
+  ledgerRowsValid(ledger);
+  need(!ledger.some(r => r.hash === marker.hash || String(r.created_at) === String(marker.created_at)), 'target_marker_already_present');
+  let remaining = [...ledger];
+  let upperId = null;
+  for (let i = priorTailMarkers.length - 1; i >= 0; i--) {
+    const m = exactMarker(remaining, priorTailMarkers[i]);
+    if (upperId !== null) need(BigInt(m.id) < upperId, 'historical_baseline_invalid');
+    upperId = BigInt(m.id);
+    remaining = remaining.filter(r => r !== m);
+  }
+  exactMarker(remaining, marker0144);
+  need(remaining.length === 105
+    && remaining.every(r => Number(r.created_at) <= marker0144.created_at && BigInt(r.id) < upperId)
+    && remaining.filter(r => !digest(r.hash)).length === 3, 'historical_baseline_invalid');
+  const ordered = [...remaining].sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+  need(sha(JSON.stringify(stable(ordered))) === legacyDigest, 'fixed_baseline_digest_invalid');
+}
+export function assert0147CommittedLedger(baseline, observed) {
+  assert0147LedgerBaseline(baseline); ledgerRowsValid(observed);
+  const added = exactMarker(observed, marker);
+  need(observed.length === 108 && same(observed.filter(r => r !== added), baseline)
+    && baseline.every(r => BigInt(r.id) < BigInt(added.id)), 'committed_history_changed');
+}
+function validateColumnRow(r, tbl, pos, spec) {
+  return r && r.TABLE_NAME === tbl && r.COLUMN_NAME === spec.name && Number(r.ORDINAL_POSITION) === pos
+    && typeOf(r.COLUMN_TYPE) === typeOf(spec.type) && norm(r.IS_NULLABLE) === (spec.notNull ? 'no' : 'yes')
+    && defaultOf(r.COLUMN_DEFAULT) === defaultOf(spec.default)
+    && typeof r.EXTRA === 'string' && extraOf(r.EXTRA) === spec.extra;
+}
+function validateIndexRow(r, tbl, spec) {
+  return r && r.TABLE_NAME === tbl && r.INDEX_NAME === spec.name && r.COLUMN_NAME === spec.column
+    && [spec.nonUnique, String(spec.nonUnique)].includes(r.NON_UNIQUE)
+    && Number(r.SEQ_IN_INDEX) === spec.seq && r.SUB_PART === null && norm(r.INDEX_TYPE) === 'btree';
+}
+function assertBaselinePhysical(catalog) {
+  const tblMap = new Map(catalog.tables.map(r => [r.TABLE_NAME, norm(r.TABLE_TYPE)]));
+  need(catalog.tables.length === ALTERED_TABLES.length
+    && NEW_TABLES.every(t => !tblMap.has(t))
+    && ALTERED_TABLES.every(t => tblMap.get(t) === 'base table'), 'baseline_tables_invalid');
+  for (const t of NEW_TABLES) {
+    need(!catalog.columns.some(r => r.TABLE_NAME === t)
+      && !catalog.indexes.some(r => r.TABLE_NAME === t)
+      && !catalog.foreignKeys.some(r => r.TABLE_NAME === t || r.REFERENCED_TABLE_NAME === t), 'target_already_exists');
+  }
+  for (const t of ALTERED_TABLES) {
+    const cols = catalog.columns.filter(r => r.TABLE_NAME === t);
+    const idxs = catalog.indexes.filter(r => r.TABLE_NAME === t);
+    need(cols.length >= 1 && cols.every((r, i) => Number(r.ORDINAL_POSITION) === i + 1
+      && typeof r.COLUMN_NAME === 'string' && r.COLUMN_NAME.length > 0
+      && typeof r.COLUMN_TYPE === 'string' && r.COLUMN_TYPE.length > 0
+      && ['yes', 'no'].includes(norm(r.IS_NULLABLE)) && typeof r.EXTRA === 'string'), 'baseline_columns_invalid');
+    need(idxs.some(r => r.INDEX_NAME === 'PRIMARY' && [0, '0'].includes(r.NON_UNIQUE) && r.SUB_PART === null && norm(r.INDEX_TYPE) === 'btree')
+      && idxs.every(r => typeof r.INDEX_NAME === 'string' && r.INDEX_NAME.length > 0
+        && Number.isSafeInteger(Number(r.SEQ_IN_INDEX)) && Number(r.SEQ_IN_INDEX) >= 1
+        && typeof r.COLUMN_NAME === 'string' && r.COLUMN_NAME.length > 0
+        && [0, 1, '0', '1'].includes(r.NON_UNIQUE) && norm(r.INDEX_TYPE) === 'btree'), 'baseline_indexes_invalid');
+    const spec = EXPECTED_ALTERED_TABLES[t];
+    need(spec.addedColumns.every(c => !cols.some(r => r.COLUMN_NAME === c.name))
+      && spec.addedIndexRows.every(ir => !idxs.some(r => r.INDEX_NAME === ir.name)), 'target_already_exists');
   }
 }
-
-async function verifyApprovalManifest(options, attestation, target) {
-  need(typeof options.readIssueApprovalManifest === "function", "approval_reader_required");
-  const m = await options.readIssueApprovalManifest(
-    Object.freeze({
-      issue: 34,
-      migrationTag: MIGRATION_TAG,
-      approvalRevision: attestation.gitRevision,
-    })
-  );
-  need(
-    m &&
-      typeof m === "object" &&
-      m.approvedBy === "Sergio" &&
-      m.issue === 34 &&
-      same(m.scope, [MIGRATION_TAG]) &&
-      m.approvalRevision === attestation.gitRevision &&
-      m.gitRevision === attestation.gitRevision &&
-      m.exactSql === attestation.exactSql &&
-      same(m.canonicalTarget, target),
-    "approval_scope_invalid"
-  );
-  const a = m.authorization;
-  const r = m.reservation;
-  const b = m.backupExceptionOrProof;
-  const w = m.window;
-  const now = Date.now();
-  need(
-    a &&
-      validRef(a.reference) &&
-      validRef(a.operator) &&
-      a.operation === "applyRestricted0147" &&
-      a.only0147 === true &&
-      r &&
-      validRef(r.reference) &&
-      r.issue === 34 &&
-      r.status === "MIGRAÇÃO RESERVADA" &&
-      r.exclusive === true &&
-      r.migrationTag === MIGRATION_TAG &&
-      r.revision === attestation.gitRevision &&
-      r.operator === a.operator,
-    "reservation_or_authorization_invalid"
-  );
-  need(
-    b &&
-      b.migrationTag === MIGRATION_TAG &&
-      b.approvedBy === "Sergio" &&
-      b.confirmed === true &&
-      validRef(b.confirmationReference) &&
-      (b.kind === "proof" || (b.kind === "exception" && b.exceptionAuthorized === true)),
-    "backup_or_exception_invalid"
-  );
-  need(
-    w &&
-      Number.isSafeInteger(w.issuedAt) &&
-      Number.isSafeInteger(w.expiresAt) &&
-      w.issuedAt <= now &&
-      now < w.expiresAt &&
-      w.expiresAt - w.issuedAt <= MAX_PREFLIGHT_AGE_MS,
-    "window_invalid"
-  );
-  return clone(m);
-}
-
-function rowsOf(res) {
-  const val = res?.rows ?? res;
-  need(Array.isArray(val), "metadata_invalid");
-  return clone(val);
-}
-
-async function readCatalog(conn) {
-  const tables = rowsOf(
-    await conn.query(
-      "/* 0147 tables */ SELECT `TABLE_NAME`, `TABLE_TYPE` FROM `information_schema`.`tables` WHERE `table_schema` = DATABASE() AND `table_name` IN (?, ?, ?) ORDER BY `TABLE_NAME`",
-      ALL_TARGET_TABLES
-    )
-  ).map((r) => ({ table: String(r.TABLE_NAME), type: norm(r.TABLE_TYPE) }));
-
-  const columns = rowsOf(
-    await conn.query(
-      "/* 0147 columns */ SELECT `TABLE_NAME`, `ORDINAL_POSITION`, `COLUMN_NAME`, `COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT` FROM `information_schema`.`columns` WHERE `table_schema` = DATABASE() AND `table_name` IN (?, ?, ?) ORDER BY `TABLE_NAME`, `ORDINAL_POSITION`",
-      ALL_TARGET_TABLES
-    )
-  ).map((r) => ({
-    table: String(r.TABLE_NAME),
-    position: Number(r.ORDINAL_POSITION),
-    name: String(r.COLUMN_NAME),
-    type: normalizeType(r.COLUMN_TYPE),
-    nullable: norm(r.IS_NULLABLE) === "yes",
-    defaultValue: normalizeDefault(r.COLUMN_DEFAULT),
-  }));
-
-  const rawIndexes = rowsOf(
-    await conn.query(
-      "/* 0147 indexes */ SELECT `TABLE_NAME`, `INDEX_NAME`, `SEQ_IN_INDEX`, `COLUMN_NAME`, `NON_UNIQUE` FROM `information_schema`.`statistics` WHERE `table_schema` = DATABASE() AND `table_name` IN (?, ?, ?) ORDER BY `TABLE_NAME`, `INDEX_NAME`, `SEQ_IN_INDEX`",
-      ALL_TARGET_TABLES
-    )
-  );
-  const idxMap = new Map();
-  for (const r of rawIndexes) {
-    const key = `${r.TABLE_NAME}\0${r.INDEX_NAME}`;
-    const entry = idxMap.get(key) ?? {
-      table: String(r.TABLE_NAME),
-      name: String(r.INDEX_NAME),
-      unique: Number(r.NON_UNIQUE) === 0,
-      columns: [],
-    };
-    entry.columns.push(String(r.COLUMN_NAME));
-    idxMap.set(key, entry);
+function assertPostDdlPhysical(baselineCatalog, observedCatalog) {
+  const tblMap = new Map(observedCatalog.tables.map(r => [r.TABLE_NAME, norm(r.TABLE_TYPE)]));
+  need(observedCatalog.tables.length === ALL_TARGET_TABLES.length
+    && ALL_TARGET_TABLES.every(t => tblMap.get(t) === 'base table'), 'table_or_fk_invalid');
+  need(same(observedCatalog.foreignKeys, baselineCatalog.foreignKeys)
+    && NEW_TABLES.every(t => !observedCatalog.foreignKeys.some(r => r.TABLE_NAME === t || r.REFERENCED_TABLE_NAME === t)), 'table_or_fk_invalid');
+  for (const t of NEW_TABLES) {
+    const spec = EXPECTED_NEW_TABLES[t];
+    const cols = observedCatalog.columns.filter(r => r.TABLE_NAME === t);
+    const idxs = observedCatalog.indexes.filter(r => r.TABLE_NAME === t);
+    need(cols.length === spec.columns.length && spec.columns.every((c, i) => validateColumnRow(cols[i], t, i + 1, c)), 'column_contract_invalid');
+    need(idxs.length === spec.indexRows.length && spec.indexRows.every((ir, i) => validateIndexRow(idxs[i], t, ir)), 'index_contract_invalid');
   }
-  const indexes = [...idxMap.values()];
-
-  const layout = rowsOf(
-    await conn.query(
-      "/* 0147 ledger layout */ SELECT `COLUMN_NAME`, `COLUMN_TYPE`, `IS_NULLABLE` FROM `information_schema`.`columns` WHERE `table_schema` = DATABASE() AND `table_name` = '__drizzle_migrations' ORDER BY `ORDINAL_POSITION`",
-      []
-    )
-  );
-  const ledger = rowsOf(
-    await conn.query(
-      "/* 0147 ledger */ SELECT `id`, `hash`, `created_at` FROM `__drizzle_migrations` ORDER BY `id`",
-      []
-    )
-  );
-
-  return { tables, columns, indexes, layout, ledger };
-}
-
-function assertBaselineState(state) {
-  const names = state.layout.map((r) => String(r.COLUMN_NAME));
-  need(same(names, ["id", "hash", "created_at"]), "ledger_layout_invalid");
-  const has146 = state.ledger.filter(
-    (r) => r.hash === MARKER_0146.hash && String(r.created_at) === String(MARKER_0146.created_at)
-  );
-  const has147 = state.ledger.filter(
-    (r) => r.hash === MARKER_0147.hash || String(r.created_at) === String(MARKER_0147.created_at)
-  );
-  need(has146.length === 1 && has147.length === 0, "ledger_baseline_invalid");
-
-  const tableSet = new Map(state.tables.map((t) => [t.table, t.type]));
-  need(
-    !tableSet.has(NEW_TABLE) &&
-      tableSet.get("convenios") === "base table" &&
-      tableSet.get("fabrica_contas") === "base table",
-    "physical_tables_baseline_invalid"
-  );
-
-  const colKeys = new Set(state.columns.map((c) => `${c.table}\0${c.name}`));
-  for (const [tbl, cols] of Object.entries(EXPECTED_ADDED_COLUMNS)) {
-    for (const col of Object.keys(cols)) {
-      need(!colKeys.has(`${tbl}\0${col}`), "target_column_already_exists");
-    }
-  }
-  for (const idx of EXPECTED_INDEXES) {
-    need(
-      !state.indexes.some((i) => i.table === idx.table && i.name === idx.name),
-      "target_index_already_exists"
-    );
+  for (const t of ALTERED_TABLES) {
+    const spec = EXPECTED_ALTERED_TABLES[t];
+    const beforeCols = baselineCatalog.columns.filter(r => r.TABLE_NAME === t);
+    const afterCols = observedCatalog.columns.filter(r => r.TABLE_NAME === t);
+    need(afterCols.length === beforeCols.length + spec.addedColumns.length
+      && beforeCols.every((prev, i) => same(afterCols[i], prev))
+      && spec.addedColumns.every((c, j) => validateColumnRow(afterCols[beforeCols.length + j], t, beforeCols.length + j + 1, c)), 'column_contract_invalid');
+    const beforeIdxs = baselineCatalog.indexes.filter(r => r.TABLE_NAME === t);
+    const afterIdxs = observedCatalog.indexes.filter(r => r.TABLE_NAME === t);
+    const expectedCombinedIdxs = [...beforeIdxs, ...spec.addedIndexRows.map(ir => ({
+      TABLE_NAME: t, INDEX_NAME: ir.name, SEQ_IN_INDEX: ir.seq, COLUMN_NAME: ir.column,
+      NON_UNIQUE: ir.nonUnique, SUB_PART: null, INDEX_TYPE: 'BTREE',
+    }))].sort((a, b) => a.INDEX_NAME.localeCompare(b.INDEX_NAME) || Number(a.SEQ_IN_INDEX) - Number(b.SEQ_IN_INDEX));
+    need(afterIdxs.length === expectedCombinedIdxs.length && afterIdxs.every((r, idx) => {
+      const exp = expectedCombinedIdxs[idx];
+      const isAdded = spec.addedIndexRows.some(ir => ir.name === exp.INDEX_NAME && ir.seq === Number(exp.SEQ_IN_INDEX));
+      if (isAdded) {
+        const ir = spec.addedIndexRows.find(x => x.name === exp.INDEX_NAME && x.seq === Number(exp.SEQ_IN_INDEX));
+        return validateIndexRow(r, t, ir);
+      }
+      return same(r, exp);
+    }), 'index_contract_invalid');
   }
 }
-
-function assertPostDdlState(before, after, newTableRowCount) {
-  const tableSet = new Map(after.tables.map((t) => [t.table, t.type]));
-  need(
-    tableSet.get(NEW_TABLE) === "base table" &&
-      tableSet.get("convenios") === "base table" &&
-      tableSet.get("fabrica_contas") === "base table" &&
-      Number(newTableRowCount) === 0,
-    "post_ddl_table_invalid"
-  );
-
-  const newTableCols = after.columns.filter((c) => c.table === NEW_TABLE);
-  need(
-    newTableCols.length === EXPECTED_NEW_TABLE_COLUMNS.length &&
-      EXPECTED_NEW_TABLE_COLUMNS.every(([name, type, nullable, def], idx) => {
-        const c = newTableCols[idx];
-        return (
-          c.name === name &&
-          c.type === type &&
-          c.nullable === nullable &&
-          c.defaultValue === def
-        );
-      }),
-    "new_table_columns_invalid"
-  );
-
-  const afterColMap = new Map(after.columns.map((c) => [`${c.table}\0${c.name}`, c]));
-  for (const prev of before.columns) {
-    const cur = afterColMap.get(`${prev.table}\0${prev.name}`);
-    need(
-      cur &&
-        cur.type === prev.type &&
-        cur.nullable === prev.nullable &&
-        cur.defaultValue === prev.defaultValue,
-      "existing_column_mutated"
-    );
+function connections(factory, target) {
+  const objects = new WeakSet(), tlsObjects = new WeakSet(), sessions = new Set(), ids = new WeakMap(), openSet = new Set();
+  async function close(c) { if (!openSet.delete(c)) return; try { await c.close(); } catch {} }
+  async function identity(c, initial = false) {
+    const v = await c.getIdentity(), tls = v?.tls;
+    need(v?.tlsVerified === true && v.serverProduct === 'tidb' && v.databaseName === target.databaseName
+      && v.serverVersion === target.serverVersion && hostOf(v.host) === target.host && v.certificateFingerprint === target.certificateFingerprint
+      && tls && typeof tls === 'object' && tls.verified === true && hostOf(tls.host) === target.host
+      && tls.certificateFingerprint === target.certificateFingerprint && ['number', 'string'].includes(typeof v.connectionId)
+      && String(v.connectionId).length > 0, 'tls_target_or_session_invalid');
+    if (initial) {
+      need(!sessions.has(String(v.connectionId)) && !tlsObjects.has(tls), 'connection_not_independent');
+      sessions.add(String(v.connectionId)); tlsObjects.add(tls); ids.set(c, { session: String(v.connectionId), tls });
+    } else need(ids.get(c)?.session === String(v.connectionId) && ids.get(c)?.tls === tls, 'session_changed');
   }
-
-  for (const [tbl, cols] of Object.entries(EXPECTED_ADDED_COLUMNS)) {
-    for (const [name, spec] of Object.entries(cols)) {
-      const cur = afterColMap.get(`${tbl}\0${name}`);
-      need(
-        cur &&
-          cur.type === spec.type &&
-          cur.nullable === spec.nullable &&
-          cur.defaultValue === spec.defaultValue,
-        "added_column_contract_invalid"
-      );
-    }
-  }
-
-  for (const expectedIdx of EXPECTED_INDEXES) {
-    const found = after.indexes.find(
-      (i) => i.table === expectedIdx.table && i.name === expectedIdx.name
-    );
-    need(
-      found &&
-        found.unique === expectedIdx.unique &&
-        same(found.columns, expectedIdx.columns),
-      "added_index_contract_invalid"
-    );
-  }
-}
-
-async function verifyConnectionIdentity(conn, target, seenSessions) {
-  need(
-    conn &&
-      ["query", "execute", "getIdentity", "close", "beginTransaction", "commit", "rollback"].every(
-        (fn) => typeof conn[fn] === "function"
-      ),
-    "adapter_contract_invalid"
-  );
-  const id = await conn.getIdentity();
-  need(
-    id?.tlsVerified === true &&
-      id.serverProduct === "tidb" &&
-      id.databaseName === target.databaseName &&
-      id.serverVersion === target.serverVersion &&
-      hostOf(id.host) === target.host &&
-      id.certificateFingerprint === target.certificateFingerprint &&
-      String(id.connectionId ?? "").length > 0,
-    "tls_identity_invalid"
-  );
-  if (seenSessions) {
-    const sid = String(id.connectionId);
-    need(!seenSessions.has(sid), "connection_not_independent");
-    seenSessions.add(sid);
-  }
-}
-
-async function closeSafe(conn) {
-  try {
-    await conn?.close?.();
-  } catch {}
-}
-
-export async function preflightRestricted0147(options = {}) {
-  let connA;
-  let connB;
-  try {
-    need(typeof options.createConnection === "function", "connection_factory_required");
-    const target = targetOf(options.canonicalTarget);
-    const attested = await attest({ root: options.root ?? projectRoot });
-    const manifest = await verifyApprovalManifest(options, attested.publicValue, target);
-    const issuedAt = Date.now();
-    const sessions = new Set();
-
-    connA = await options.createConnection();
-    await verifyConnectionIdentity(connA, target, sessions);
-    connB = await options.createConnection();
-    await verifyConnectionIdentity(connB, target, sessions);
-
-    const stateA = await readCatalog(connA);
-    const stateB = await readCatalog(connB);
-    need(same(stateA, stateB), "independent_reads_diverged");
-    assertBaselineState(stateA);
-
-    const token = Object.freeze({ ...buildReport(true, "preflight", "ready"), issuedAt });
-    preflights.set(token, {
-      options: { ...options, canonicalTarget: clone(options.canonicalTarget) },
-      target,
-      attested,
-      manifest,
-      issuedAt,
-      baseline: stateA,
-      sessions,
-    });
-    return token;
-  } catch (err) {
-    return buildReport(
-      false,
-      "preflight",
-      err instanceof Error ? err.message : "preflight_controls_failed"
-    );
-  } finally {
-    await closeSafe(connA);
-    await closeSafe(connB);
-  }
-}
-
-export async function applyRestricted0147(options = {}) {
-  const ctx = options.preflight && preflights.get(options.preflight);
-  if (!ctx) return buildReport(false, "apply", "issued_single_use_preflight_required");
-  preflights.delete(options.preflight);
-
-  const targetKey = `${ctx.target.host}/${ctx.target.databaseName}`;
-  if (activeTargets.has(targetKey) || attemptedTargets.has(targetKey)) {
-    return buildReport(false, "apply", "exclusive_execution_required");
-  }
-  activeTargets.add(targetKey);
-
-  const state = {
-    ddlCount: 0,
-    ddlVerifiedCount: 0,
-    markerAttempted: false,
-    postCommitVerified: false,
-    transaction: false,
-    commitAttempted: false,
-    phase: "controls",
+  return { identity, close,
+    async open() {
+      const c = await factory();
+      need(c && typeof c === 'object' && !objects.has(c), 'connection_not_independent');
+      objects.add(c); openSet.add(c);
+      try { need(methods.every(m => typeof c[m] === 'function'), 'adapter_contract_invalid'); await identity(c, true); return c; }
+      catch (e) { await close(c); throw e; }
+    },
+    async cleanup() { for (const c of [...openSet]) await close(c); },
   };
-
-  let writer;
-  let verifier;
-  let postCommitConn;
+}
+async function inspect(c, registry, created, baselineCatalog = null) {
+  await registry.identity(c);
+  const catalog = {};
+  for (const [key, sql] of Object.entries(catalogQueries)) {
+    const params = key === 'foreignKeys' ? [...ALL_TARGET_TABLES, ...ALL_TARGET_TABLES] : [...ALL_TARGET_TABLES];
+    catalog[key] = rows(await c.query(sql, params));
+  }
+  const layout = rows(await c.query(layoutSql, [])), ledger = rows(await c.query(ledgerSql, []));
+  layoutValid(layout);
+  if (created) {
+    assertPostDdlPhysical(baselineCatalog, catalog);
+    for (const t of NEW_TABLES) {
+      const count = rows(await c.query(`SELECT COUNT(*) AS \`row_count\` FROM \`${t}\``, []));
+      need(count.length === 1 && decimal(count[0].row_count) && BigInt(count[0].row_count) === 0n, 'table_not_empty');
+    }
+  } else {
+    assertBaselinePhysical(catalog);
+  }
+  await registry.identity(c);
+  return { catalog, layout, ledger };
+}
+export async function preflightRestricted0147(options = {}) {
+  let registry;
   try {
-    need(
-      Date.now() >= ctx.issuedAt && Date.now() - ctx.issuedAt < MAX_PREFLIGHT_AGE_MS,
-      "preflight_expired"
-    );
-    need(same(targetOf(options.canonicalTarget), ctx.target), "target_changed");
-    const currentAttested = await attest({ root: options.root ?? projectRoot });
-    need(same(currentAttested.publicValue, ctx.attested.publicValue), "artifacts_changed");
-    need(
-      same(await verifyApprovalManifest(options, ctx.attested.publicValue, ctx.target), ctx.manifest),
-      "approval_changed"
-    );
-
-    writer = await options.createConnection();
-    await verifyConnectionIdentity(writer, ctx.target, ctx.sessions);
-    const beforeOnWriter = await readCatalog(writer);
-    need(same(beforeOnWriter, ctx.baseline), "baseline_changed");
-
+    need(typeof options.createConnection === 'function', 'connection_factory_required');
+    const root = options.root ?? projectRoot;
+    const target = targetOf(options.canonicalTarget), attested = await attest({ root });
+    const manifest = await approval(options, attested.publicValue, target), issuedAt = Date.now();
+    registry = connections(options.createConnection, target);
+    const a = await registry.open(), b = await registry.open();
+    const baseline = await inspect(a, registry, false), other = await inspect(b, registry, false);
+    assert0147LedgerBaseline(baseline.ledger); assert0147LedgerBaseline(other.ledger);
+    need(same(baseline, other), 'independent_baselines_changed');
+    await registry.cleanup();
+    need(Date.now() >= issuedAt && Date.now() - issuedAt < MAX_PREFLIGHT_AGE_MS, 'preflight_expired');
+    need(same(manifest, await approval(options, attested.publicValue, target)), 'approval_changed');
+    need(same(attested.publicValue, (await attest({ root })).publicValue), 'attestation_changed');
+    const token = Object.freeze({ ...report(true, 'preflight', 'ready'), issuedAt });
+    preflights.set(token, { options: { ...options, canonicalTarget: copy(options.canonicalTarget) }, root, target, attested, manifest,
+      issuedAt, registry, baseline });
+    return token;
+  } catch { return report(false, 'preflight', 'preflight_controls_failed'); }
+  finally { await registry?.cleanup(); }
+}
+export async function applyRestricted0147(options = {}) {
+  const state = options.preflight && preflights.get(options.preflight);
+  if (!state) return report(false, 'apply', 'issued_single_use_preflight_required');
+  preflights.delete(options.preflight);
+  const targetKey = `${state.target.host}/${state.target.databaseName}`;
+  if (activeTargets.has(targetKey) || attemptedTargets.has(targetKey)) return report(false, 'apply', 'exclusive_execution_required');
+  activeTargets.add(targetKey);
+  let writer;
+  const registry = state.registry;
+  Object.assign(state, { ddlCount: 0, ddlVerifiedCount: 0, markerAttempted: false, postCommitVerified: false,
+    transaction: false, commitAttempted: false, phase: 'controls' });
+  const control = async () => {
+    need(options.createConnection === state.options.createConnection
+      && options.readIssueApprovalManifest === state.options.readIssueApprovalManifest
+      && (options.root ?? projectRoot) === state.root
+      && same(options.canonicalTarget, state.options.canonicalTarget), 'preflight_context_changed');
+    need(Date.now() >= state.issuedAt && Date.now() - state.issuedAt < MAX_PREFLIGHT_AGE_MS, 'preflight_expired');
+    need(same(targetOf(options.canonicalTarget), state.target), 'target_changed');
+    need(same((await attest({ root: state.root })).publicValue, state.attested.publicValue), 'artifacts_changed');
+    need(same(await approval(options, state.attested.publicValue, state.target), state.manifest), 'approval_changed');
+  };
+  const check = async (c, created, committed = false) => {
+    const observed = await inspect(c, registry, created, state.baseline.catalog);
+    need(same(observed.layout, state.baseline.layout), 'ledger_layout_changed');
+    if (committed) assert0147CommittedLedger(state.baseline.ledger, observed.ledger);
+    else need(same(observed.ledger, state.baseline.ledger), 'ledger_history_changed');
+    if (!created) need(same(observed, state.baseline), 'baseline_changed');
+  };
+  const independent = async (committed = false) => {
+    const c = await registry.open(); try { await check(c, true, committed); } finally { await registry.close(c); }
+  };
+  try {
+    await control(); writer = await registry.open(); await check(writer, false);
     attemptedTargets.add(targetKey);
-    state.phase = "ddl";
-    for (const stmt of ctx.attested.statements) {
+    state.phase = 'ddl';
+    for (const stmt of state.attested.statements) {
+      await control(); await registry.identity(writer);
       state.ddlCount += 1;
       await writer.execute(stmt, []);
-      state.ddlVerifiedCount += 1;
     }
-
-    state.phase = "verify-ddl";
-    verifier = await options.createConnection();
-    await verifyConnectionIdentity(verifier, ctx.target, ctx.sessions);
-    const afterDdl = await readCatalog(verifier);
-    const countRows = rowsOf(
-      await verifier.query(`SELECT COUNT(*) AS row_count FROM \`${NEW_TABLE}\``, [])
-    );
-    assertPostDdlState(ctx.baseline, afterDdl, countRows[0]?.row_count ?? -1);
-    need(same(afterDdl.ledger, ctx.baseline.ledger), "ledger_changed_during_ddl");
-
-    state.phase = "marker";
-    state.transaction = true;
+    state.phase = 'verify-ddl';
+    await independent(); await check(writer, true);
+    state.ddlVerifiedCount = state.attested.statements.length;
+    await control();
+    state.phase = 'marker'; state.transaction = true;
     await writer.beginTransaction();
-    const lockedLedger = rowsOf(
-      await writer.query(
-        "SELECT `id`, `hash`, `created_at` FROM `__drizzle_migrations` ORDER BY `id` FOR UPDATE",
-        []
-      )
-    );
-    need(same(lockedLedger, ctx.baseline.ledger), "locked_ledger_changed");
-
+    await registry.identity(writer);
+    need(same(rows(await writer.query(`${ledgerSql} FOR UPDATE`, [])), state.baseline.ledger), 'locked_ledger_changed');
+    await independent(); await check(writer, true);
+    await control(); await registry.identity(writer);
+    need(same(rows(await writer.query(`${ledgerSql} FOR UPDATE`, [])), state.baseline.ledger), 'locked_ledger_changed');
     state.markerAttempted = true;
-    const inserted = await writer.execute(
-      "INSERT INTO `__drizzle_migrations` (`hash`, `created_at`) VALUES (?, ?)",
-      [EXPECTED_SQL_SHA256, MIGRATION_TIMESTAMP]
-    );
-    need(inserted?.affectedRows === 1, "marker_insert_invalid");
-
-    state.phase = "commit";
-    state.commitAttempted = true;
-    await writer.commit();
-    state.transaction = false;
-
-    state.phase = "verify-commit";
-    postCommitConn = await options.createConnection();
-    await verifyConnectionIdentity(postCommitConn, ctx.target, ctx.sessions);
-    const committedState = await readCatalog(postCommitConn);
-    const committedCount = rowsOf(
-      await postCommitConn.query(`SELECT COUNT(*) AS row_count FROM \`${NEW_TABLE}\``, [])
-    );
-    assertPostDdlState(ctx.baseline, committedState, committedCount[0]?.row_count ?? -1);
-    const markerRows = committedState.ledger.filter(
-      (r) => r.hash === MARKER_0147.hash && String(r.created_at) === String(MARKER_0147.created_at)
-    );
-    need(
-      markerRows.length === 1 &&
-        committedState.ledger.length === ctx.baseline.ledger.length + 1,
-      "committed_ledger_invalid"
-    );
-    state.postCommitVerified = true;
-
-    return buildReport(true, "complete", "applied_and_independently_verified", state);
-  } catch (err) {
-    if (writer && state.transaction && !state.commitAttempted) {
-      try {
-        await writer.rollback();
-      } catch {}
-    }
-    return buildReport(
-      false,
-      state.phase,
-      err instanceof Error ? err.message : "stopped_no_retry",
-      state
-    );
-  } finally {
-    await closeSafe(postCommitConn);
-    await closeSafe(verifier);
-    await closeSafe(writer);
-    activeTargets.delete(targetKey);
-  }
+    const inserted = await writer.execute(insertSql, [EXPECTED_SQL_SHA256, MIGRATION_TIMESTAMP]);
+    need(inserted?.affectedRows === 1, 'marker_insert_invalid');
+    assert0147CommittedLedger(state.baseline.ledger, rows(await writer.query(`${ledgerSql} FOR UPDATE`, [])));
+    await control(); await registry.identity(writer);
+    assert0147CommittedLedger(state.baseline.ledger, rows(await writer.query(`${ledgerSql} FOR UPDATE`, [])));
+    state.phase = 'commit'; state.commitAttempted = true;
+    await writer.commit(); state.transaction = false;
+    state.phase = 'verify-commit'; await independent(true); state.postCommitVerified = true;
+    return report(true, 'complete', 'applied_and_independently_verified', state);
+  } catch {
+    if (writer && state.transaction && !state.commitAttempted) { try { await writer.rollback(); } catch {} }
+    return report(false, state.phase, 'stopped_no_retry', state);
+  } finally { await registry.cleanup(); activeTargets.delete(targetKey); }
 }
-
 export function createInjectedMysql2TlsFactory({ mysql, connectionOptions } = {}) {
-  need(
-    mysql &&
-      typeof mysql.createConnection === "function" &&
-      connectionOptions &&
-      typeof connectionOptions === "object" &&
-      typeof connectionOptions.database === "string" &&
-      /^[A-Za-z0-9_]{1,64}$/.test(connectionOptions.database) &&
-      connectionOptions.ssl?.ca &&
-      connectionOptions.ssl.rejectUnauthorized === true &&
-      connectionOptions.ssl.verifyIdentity === true &&
-      connectionOptions.ssl.servername === connectionOptions.host &&
-      connectionOptions.multipleStatements !== true,
-    "injected_mysql2_tls_configuration_invalid"
-  );
+  need(mysql && typeof mysql.createConnection === 'function' && connectionOptions && typeof connectionOptions === 'object'
+    && typeof connectionOptions.database === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(connectionOptions.database)
+    && connectionOptions.ssl?.ca && connectionOptions.ssl.rejectUnauthorized === true
+    && connectionOptions.ssl.verifyIdentity === true && connectionOptions.ssl.servername === connectionOptions.host
+    && !connectionOptions.stream && connectionOptions.debug !== true && connectionOptions.multipleStatements !== true, 'injected_mysql2_tls_configuration_invalid');
   const host = hostOf(connectionOptions.host);
-  const options = {
-    ...clone(connectionOptions),
-    host,
-    multipleStatements: false,
-    supportBigNumbers: true,
-    bigNumberStrings: false,
-    ssl: { ...clone(connectionOptions.ssl), rejectUnauthorized: true, verifyIdentity: true },
-  };
-  return {
-    async createConnection() {
-      const raw = await mysql.createConnection(clone(options));
+  const options = { ...copy(connectionOptions), host, multipleStatements: false,
+    supportBigNumbers: true, bigNumberStrings: false,
+    ssl: { ...copy(connectionOptions.ssl), rejectUnauthorized: true, verifyIdentity: true } };
+  return { async createConnection() {
+    let raw;
+    try {
+      raw = await mysql.createConnection(copy(options));
       const socket = raw?.connection?.stream;
       const peer = () => {
-        need(
-          socket?.encrypted === true && socket?.authorized === true && !socket.authorizationError,
-          "tls_handshake_invalid"
-        );
+        need(raw.connection.stream === socket && socket?.encrypted === true && socket?.authorized === true
+          && !socket.authorizationError, 'tls_handshake_invalid');
         const cert = socket.getPeerCertificate(true);
-        need(cert?.raw && !checkServerIdentity(host, cert), "tls_hostname_invalid");
-        return sha256(cert.raw);
+        need(cert?.raw && !checkServerIdentity(host, cert), 'tls_hostname_invalid');
+        return sha(cert.raw);
       };
-      const fingerprint = peer();
+      const fingerprint = peer(), tls = Object.freeze({ verified: true, host, certificateFingerprint: fingerprint });
       return {
         async getIdentity() {
-          need(peer() === fingerprint, "tls_peer_changed");
-          const [values] = await raw.query(
-            "/* 0147 identity */ SELECT DATABASE() AS `database_name`, VERSION() AS `server_version`, CONNECTION_ID() AS `connection_id`"
-          );
-          const r = values?.[0];
-          need(r, "identity_invalid");
-          return {
-            tlsVerified: true,
-            host,
-            certificateFingerprint: fingerprint,
-            databaseName: r.database_name,
-            serverVersion: r.server_version,
-            serverProduct: /tidb/i.test(r.server_version) ? "tidb" : "other",
-            connectionId: r.connection_id,
-          };
+          need(peer() === fingerprint, 'tls_peer_changed');
+          const [values] = await raw.query('/* 0147 adapter identity */ SELECT DATABASE() AS `database_name`, VERSION() AS `server_version`, CONNECTION_ID() AS `connection_id`');
+          need(values?.length === 1, 'identity_invalid'); const r = values[0];
+          return { tlsVerified: true, tls, host, certificateFingerprint: fingerprint, databaseName: r.database_name,
+            serverVersion: r.server_version, serverProduct: /tidb/i.test(r.server_version) ? 'tidb' : 'other', connectionId: r.connection_id };
         },
-        async query(sql, params = []) {
-          peer();
-          const [values] = await raw.query(sql, params);
-          return { rows: values };
-        },
-        async execute(sql, params = []) {
-          peer();
-          const [value] = await raw.query(sql, params);
-          return { affectedRows: value?.affectedRows };
-        },
-        async beginTransaction() {
-          peer();
-          await raw.query("BEGIN PESSIMISTIC");
-        },
-        async commit() {
-          peer();
-          await raw.commit();
-        },
-        async rollback() {
-          peer();
-          await raw.rollback();
-        },
-        async close() {
-          await raw.end();
-        },
+        async query(sql, params = []) { peer(); const [values] = await raw.query(sql, params); return { rows: values }; },
+        async execute(sql, params = []) { peer(); const [value] = await raw.query(sql, params); return { affectedRows: value?.affectedRows }; },
+        async beginTransaction() { peer(); await raw.query('BEGIN PESSIMISTIC'); },
+        async commit() { peer(); await raw.commit(); },
+        async rollback() { peer(); await raw.rollback(); },
+        async close() { await raw.end(); },
       };
-    },
-  };
+    } catch { try { await raw?.end?.(); } catch {} throw new Error('injected_mysql2_connection_failed'); }
+  } };
 }
