@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 const state = vi.hoisted(() => ({ db: null as any, permitted: true, getDbCalls: 0 }));
 vi.mock("./db", () => ({ getDb: async () => { state.getDbCalls++; return state.db; }, getRawPool: () => null }));
@@ -214,7 +215,7 @@ describe("PR220 precisão e contexto de preços", () => {
     expect(selecionarReferenciaMatMedAplicavel([catalogo()] as any, { estabelecimentoId: 7, codigoItem: "SYN-1", dataExecucao: "2026-01-02" })).toBeNull();
   });
   it("R02 nome externo não determina destino DBF e não escapa TMPDIR", async () => {
-    const dest = path.join(process.env.TMPDIR!, "escape-sintetico.dbf"); await fs.rm(dest, { force: true });
+    const dest = path.join(process.env.TMPDIR || os.tmpdir(), "escape-sintetico.dbf"); await fs.rm(dest, { force: true });
     await expect(importarCatalogoBrasindiceSimpro({} as any, { estabelecimentoId: null, fonte: "simpro", uf: "BR", edicao: "SYN", vigenciaInicio: "2026-01-01", nomeArquivo: "../escape-sintetico.dbf", conteudoBuffer: Buffer.from("synthetic-not-dbf") })).rejects.toThrow();
     await expect(fs.stat(dest)).rejects.toThrow();
   });
@@ -239,8 +240,8 @@ describe("PR220 precisão e contexto de preços", () => {
     });
     const origExec = a.execute;
     a.execute = vi.fn(async (q: any) => {
-      const s = compile(q).sql;
-      if (s.includes("FROM contrato_regras_auditoria")) return [[]];
+      const c = compile(q);
+      if (c.sql.includes("FROM contrato_regras_auditoria")) { a.queries.push(c); return [[]]; }
       return origExec(q);
     });
     const out = await aplicarSugestaoContratualConciliacao({ estabelecimentoId: 7, conciliadoIds: [99], userId: 42 });
@@ -252,9 +253,9 @@ describe("PR220 precisão e contexto de preços", () => {
     const a = adapter({ items: [item({ tipoItem: "medicamento" })] });
     const origExec = a.execute;
     a.execute = vi.fn(async (q: any) => {
-      const s = compile(q).sql;
-      if (s.includes("FROM contrato_regras_auditoria")) return [[{ id: 55 }]];
-      if (s.includes("FROM catalogo_brasindice_simpro")) return [[{ id: 1 }]];
+      const c = compile(q);
+      if (c.sql.includes("FROM contrato_regras_auditoria")) { a.queries.push(c); return [[{ id: 55 }]]; }
+      if (c.sql.includes("FROM catalogo_brasindice_simpro")) { a.queries.push(c); return [[{ id: 1 }]]; }
       return origExec(q);
     });
     a.select = vi.fn((fields: any) => {

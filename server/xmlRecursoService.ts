@@ -156,18 +156,6 @@ async function buscarDadosGuiasCompletas(
   estabelecimentoId: number,
   guias: string[]
 ): Promise<GuiaCompleta[]> {
-  if (!Number.isSafeInteger(params.estabelecimentoId) || params.estabelecimentoId <= 0) {
-    throw new Error("Identidade de estabelecimento inválida para geração de XML");
-  }
-  if (!Array.isArray(params.guias) || params.guias.length === 0 || params.guias.some((g) => typeof g !== "string" || !g.trim())) {
-    throw new Error("Selecione ao menos uma guia válida para geração de XML");
-  }
-  if (params.convenioId !== undefined && (!Number.isSafeInteger(params.convenioId) || params.convenioId <= 0)) {
-    throw new Error("Identidade de convênio inválida para geração de XML");
-  }
-  if (params.userId !== undefined && (!Number.isSafeInteger(params.userId) || params.userId <= 0)) {
-    throw new Error("Identidade de usuário inválida para geração de XML");
-  }
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
 
@@ -557,6 +545,18 @@ export async function gerarXmlRecurso(params: {
   loteRecursoId: number | null;
   numeroLote: string | null;
 }> {
+  if (!Number.isSafeInteger(params.estabelecimentoId) || params.estabelecimentoId <= 0) {
+    throw new Error("Identidade de estabelecimento inválida para geração de XML");
+  }
+  if (!Array.isArray(params.guias) || params.guias.length === 0 || params.guias.some((g) => typeof g !== "string" || !g.trim())) {
+    throw new Error("Selecione ao menos uma guia válida para geração de XML");
+  }
+  if (params.convenioId !== undefined && (!Number.isSafeInteger(params.convenioId) || params.convenioId <= 0)) {
+    throw new Error("Identidade de convênio inválida para geração de XML");
+  }
+  if (params.userId !== undefined && (!Number.isSafeInteger(params.userId) || params.userId <= 0)) {
+    throw new Error("Identidade de usuário inválida para geração de XML");
+  }
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
 
