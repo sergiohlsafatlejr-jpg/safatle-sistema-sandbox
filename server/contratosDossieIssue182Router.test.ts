@@ -70,6 +70,9 @@ function harness(realService = false) {
       };
     },
   };
+  // Imports das novas rotas220 não pertencem às 7 rotas sob teste.
+  // Nunca são no-op: qualquer uso inesperado deve falhar fechado.
+  const foraDoEscopo220 = () => { throw new Error("Rota220 fora do escopo do harness Issue182"); };
   const r = loadSource("server/routers/contratosConveniosRouter.ts", {
     "../_core/trpc": { router: (x: any) => x, protectedProcedure: builder },
     "../db": {
@@ -87,6 +90,10 @@ function harness(realService = false) {
     },
     "../../drizzle/schema": loadSource("drizzle/schema.ts"),
     "../contratosConveniosPdfService": {},
+    "../../shared/contratoRegras220": loadSource("shared/contratoRegras220.ts"),
+    "../contratoRegrasAuditoriaService": { obterRegrasAuditoriaContrato: foraDoEscopo220, salvarRegrasAuditoriaContrato: foraDoEscopo220 },
+    "../recursoGlosaPermissions": { exigirConvenioDoEstabelecimento: foraDoEscopo220 },
+    "../justificativasConciliacaoCompat": { confirmarAfetados: foraDoEscopo220, linhasConfirmadas: foraDoEscopo220 },
     "../contratosConveniosDossieService": realService ? service(db) : stubs,
     "../contratosDossieIssue182Integridade": integrity,
     "../contratosOcrIssue188": ocr188,

@@ -1088,6 +1088,12 @@ function mergeCatalogoItemsInMemory(itens: CatalogoItemNormalizado[]): {
   };
 }
 
+// A implementação nunca retorna; a assinatura de guarda mantém o narrowing
+// do trecho legado, que segue bloqueado antes de qualquer leitura/escrita.
+const bloquearPublicacaoCatalogo: () => void = (): never => {
+  throw new Error("Publicação de catálogo bloqueada: exclusividade/identidade física e snapshot de edição ainda não homologados");
+};
+
 async function persistirLoteCatalogoMerge(
   db: BancoCatalogoTiss,
   lote: CatalogoItemNormalizado[],
@@ -1102,7 +1108,7 @@ async function persistirLoteCatalogoMerge(
   // Não existe unique físico/snapshot de publicação que assegure identidade
   // entre os importadores herdados e o novo fluxo. Sem nova SQL autorizada,
   // rejeitar antes de ler/inserir é a única garantia honesta contra duplicação.
-  throw new Error("Publicação de catálogo bloqueada: exclusividade/identidade física e snapshot de edição ainda não homologados");
+  bloquearPublicacaoCatalogo();
   if (!lote.length) return { inseridos: 0, atualizados: 0 };
 
   const edicoesLote = Array.from(new Set(lote.map((item) => item.edicao)));

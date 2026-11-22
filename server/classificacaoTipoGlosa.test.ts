@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { getTableName } from "drizzle-orm";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
 import {
   classificarTipoOperacionalGlosa,
   resumirPorNaturezaGlosa,
@@ -104,7 +105,7 @@ describe("Integração de Tabelas (Própria + Brasíndice/Simpro UF) no Recurso 
           convenioId: 20,
           convenioNome: "IPASGO",
           numeroContrato: "CTR-2026",
-          status: "vigente",
+          status: "ativo",
           dataInicio: new Date("2025-01-01T00:00:00Z"),
           dataFim: new Date("2026-12-31T00:00:00Z"),
         },
@@ -219,7 +220,18 @@ describe("Integração de Tabelas (Própria + Brasíndice/Simpro UF) no Recurso 
       return chain;
     });
 
-    const execute = vi.fn(async () => [[], []]);
+    const dialect = new MySqlDialect();
+    const execute = vi.fn(async (query) => {
+      const { sql, params } = dialect.sqlToQuery(query);
+      if (sql.includes("FROM contratos_convenios")) {
+        return [tabelasPorNome.contratos_convenios, []];
+      }
+      if (sql.includes("FROM tabelasPreco")) {
+        return [tabelasPorNome.tabelasPreco.filter(row =>
+          row.codigo === params[2] || row.codigoAlternativo === params[2]), []];
+      }
+      throw new Error("SQL sintético não previsto na fixture de preços");
+    });
     return { execute, select } as unknown as BancoContratosPreco;
   }
 

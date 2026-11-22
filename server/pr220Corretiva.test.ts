@@ -2,13 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import fs from "node:fs/promises";
 import path from "node:path";
-const state = vi.hoisted(() => ({ db: null as any, permitted: true }));
-vi.mock("./db", () => ({ getDb: async () => state.db, getRawPool: () => null }));
+const state = vi.hoisted(() => ({ db: null as any, permitted: true, getDbCalls: 0 }));
+vi.mock("./db", () => ({ getDb: async () => { state.getDbCalls++; return state.db; }, getRawPool: () => null }));
 vi.mock("./recursoGlosaPermissions", () => ({
   exigirAcessoEstabelecimento: async () => { if (!state.permitted) throw new Error("FORBIDDEN"); },
   exigirConvenioDoEstabelecimento: async () => { if (!state.permitted) throw new Error("FORBIDDEN"); },
 }));
-import { dentroToleranciaConciliacao, executarConciliacaoAutomatica, salvarJustificativaConciliacao, aplicarSugestaoContratualConciliacao, gerarJustificativasIA, replicarJustificativas } from "./faturamentoUnificadoService";
+import { dentroToleranciaConciliacao, executarConciliacaoAutomatica, salvarJustificativaConciliacao, aplicarSugestaoContratualConciliacao, gerarJustificativasIA, replicarJustificativas, enviarGuiasConciliacaoParaLoteUnificado } from "./faturamentoUnificadoService";
 import { buscarReferenciasMatMedPorItens, selecionarReferenciaMatMedAplicavel, normalizarUfCatalogo, importarCatalogoBrasindiceSimpro } from "./catalogoBrasindiceSimproService";
 import { selecionarPrecosAplicaveis } from "./contratosPrecoAplicavel";
 import { obterRegraAuditoriaPorConvenioHospital, construirRegraPadrao, avaliarItemXmlContraRegraContratual } from "./contratoRegrasAuditoriaService";
@@ -85,7 +85,7 @@ function adapter(options: any = {}) {
   state.db = a; return a;
 }
 const mutations = (a: any) => a.queries.filter((q: any) => /^\s*(INSERT|UPDATE|DELETE)/.test(q.sql));
-beforeEach(() => { state.permitted = true; state.db = null; });
+beforeEach(() => { state.permitted = true; state.db = null; state.getDbCalls = 0; });
 describe("PR220 corretiva — pertencimento, transação, estado e auditoria", () => {
   it("R01 grava oficial e legado somente após lock do item autorizado, com autor real", async () => {
     const a = adapter(); const result = await salvarJustificativaConciliacao({ estabelecimentoId: 7, conciliadoId: 99, userId: 42, justificativa: "Sintética" });
@@ -221,11 +221,14 @@ describe("PR220 precisão e contexto de preços", () => {
   it("R08 XML bloqueia antes de qualquer DB/storage/flags", async () => {
     const a = adapter(); await expect(gerarXmlRecurso({ estabelecimentoId: 7, guias: ["SYN"], convenioId: 8, userId: 42 })).rejects.toThrow("reserva oficial"); expect(a.execute).not.toHaveBeenCalled();
   });
-  it.each(["IA", "replicacao"])("R11 escritor legado %s bloqueia antes de DB/IA", async modo => {
+  it.each(["IA", "replicacao", "envio"])("R11 escritor legado %s bloqueia antes de DB/IA", async modo => {
     const a = adapter();
+    a.select = vi.fn(() => { throw new Error("Leitura inesperada após gate legado"); });
     const chamada = modo === "IA" ? gerarJustificativasIA({ estabelecimentoId: 7, itens: [{ id: 99, codigoItem: "SYN-1" }] }) :
-      replicarJustificativas({ estabelecimentoId: 7, guiaOrigem: "SYN", justificativasPorItem: { "SYN-1": "Sintética" } });
+      modo === "replicacao" ? replicarJustificativas({ estabelecimentoId: 7, guiaOrigem: "SYN", justificativasPorItem: { "SYN-1": "Sintética" }, justificativasPorMotivo: {} }) :
+      enviarGuiasConciliacaoParaLoteUnificado({ estabelecimentoId: 7, userId: 42, guias: ["SYN"], conciliadoIds: [99] });
     await expect(chamada).rejects.toThrow("Fluxo legado"); expect(a.execute).not.toHaveBeenCalled();
+    expect(state.getDbCalls).toBe(0); expect(a.select).not.toHaveBeenCalled();
   });
   it("R07 MatMed não aplica sem snapshot sob lock nem confirma sucesso", async () => {
     const a = adapter({ items: [item({ tipoItem: "medicamento" })] });

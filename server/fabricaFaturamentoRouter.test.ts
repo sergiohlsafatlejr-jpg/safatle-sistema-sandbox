@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TRPCError } from "@trpc/server";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { contasConvenioItens, faturamentoTiss } from "../drizzle/schema";
 
 const scope = vi.hoisted(() => ({
   exigirAcessoFabrica: vi.fn(),
@@ -249,9 +250,11 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
 
   it("materializa a conta do paciente e itens padronizados no estabelecimento do hospital ao importar XML na Fábrica", async () => {
     const insertedValues: any[] = [];
-    const insertMock = vi.fn(() => ({
+    const insertedByTable = new Map<unknown, any>();
+    const insertMock = vi.fn((table) => ({
       values: vi.fn((vals: any) => {
         insertedValues.push(vals);
+        insertedByTable.set(table, vals);
         return Promise.resolve([{ insertId: insertedValues.length * 100 }]);
       }),
     }));
@@ -364,8 +367,8 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
     // Verificar que inseriu em faturamento_tiss e contas_convenio_itens com tipoItem maiúsculo padronizado, setor UTI e prestador executante
     const arraysInseridos = insertedValues.filter(Array.isArray);
     expect(arraysInseridos.length).toBeGreaterThanOrEqual(2);
-    const tissInserido = arraysInseridos[0][0];
-    const ccItemInserido = arraysInseridos[1][0];
+    const tissInserido = insertedByTable.get(faturamentoTiss)[0];
+    const ccItemInserido = insertedByTable.get(contasConvenioItens)[0];
 
     expect(tissInserido).toMatchObject({
       estabelecimentoId: 3,

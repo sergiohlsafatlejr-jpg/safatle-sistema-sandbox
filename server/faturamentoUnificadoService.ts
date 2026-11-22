@@ -40,6 +40,12 @@ import {
 } from "../shared/recursoGlosaDemonstrativoFiltros";
 import { montarFiltroDecisaoAnaliseDemonstrativoSql, type DecisaoAnaliseDemonstrativo } from "../shared/recursoGlosaDemonstrativoDecisao";
 
+// Corpo never, sem flag/bypass: falha antes de getDb/import dinâmico/IA.
+// A assinatura de guarda permite analisar o narrowing do escritor legado.
+const bloquearEscritorLegadoConciliacao: () => void = (): never => {
+  throw new Error("Fluxo legado de justificativas da conciliação bloqueado: usar edição/sugestão transacional0149; migração deste escritor ainda pendente");
+};
+
 /**
  * Retorna as variantes únicas de guia na ordem de preferência da conciliação.
  * A operadora é priorizada, mas a guia do prestador e a conta permanecem como
@@ -4635,7 +4641,7 @@ export async function gerarJustificativasIA(params: {
   convenioNome?: string;
   convenioId?: number;
 }) {
-  throw new Error("Fluxo legado de justificativas da conciliação bloqueado: usar edição/sugestão transacional0149; migração deste escritor ainda pendente");
+  bloquearEscritorLegadoConciliacao();
   const db = await getDb();
   if (!db) throw new Error("Contexto de negócio indisponível; geração de IA bloqueada.");
 
@@ -4942,7 +4948,7 @@ export async function replicarJustificativas(params: {
 }) {
   const { estabelecimentoId, justificativasPorMotivo, justificativasPorItem, guiaOrigem, competencia, convenioId } = params;
   
-  throw new Error("Fluxo legado de justificativas da conciliação bloqueado: usar edição/sugestão transacional0149; migração deste escritor ainda pendente");
+  bloquearEscritorLegadoConciliacao();
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
 
@@ -5359,7 +5365,7 @@ export async function enviarGuiasConciliacaoParaLoteUnificado(params: {
   justificativaPadrao?: string;
   protocoloEnvio?: string;
 }) {
-  throw new Error("Fluxo legado de justificativas da conciliação bloqueado: usar edição/sugestão transacional0149; migração deste escritor ainda pendente");
+  bloquearEscritorLegadoConciliacao();
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
   const compatJustificativas = await garantirTabelaJustificativasConciliacao(db, params.estabelecimentoId);

@@ -17,7 +17,6 @@ import {
 } from "./recursoPagamentoManual";
 import { importarDecisoesGlosaPlanilha } from "./importDecisoesGlosaPlanilhaService";
 import { publicarTabelaPreco220 } from "./publicarTabelaPreco220";
-import { exigirConvenioDoEstabelecimento } from "./recursoGlosaPermissions";
 import { parsePlanilhaTabelaPrecoConvenio } from "./tabelasPrecoImportService";
 import { importarDecisoesPlanilhaSchema, sanitizarErroImportacao } from "./importDecisoesGlosaGuardas";
 import { COOKIE_NAME, SAFATLE_ESTABELECIMENTO_ID } from "@shared/const";

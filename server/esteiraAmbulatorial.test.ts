@@ -44,6 +44,9 @@ import {
   regrasNegocio,
   itensRegraNegocio,
   fabricaContas,
+  contratosConvenios,
+  contratoRegrasAuditoria,
+  estabelecimentos,
 } from "../drizzle/schema";
 
 const user = {
@@ -91,6 +94,7 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
       codigo: "382876",
       registroAns: "382876",
       estabelecimentoId: 3,
+      tipoTabelaMatMed: "tabela_propria",
       ativo: "sim",
     };
 
@@ -122,6 +126,12 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
         const rows =
           table === tabelasPreco
             ? tabelaPrecosRows
+            : table === contratosConvenios
+              ? [{ id: 99, estabelecimentoId: 3, convenioId: 55, status: "ativo", dataInicio: "2026-01-01", dataFim: "2026-12-31" }]
+            : table === contratoRegrasAuditoria
+              ? [{ contratoId: 99, estabelecimentoId: 3, convenioId: 55, origemConfiguracao: "manual" }]
+            : table === estabelecimentos
+              ? [{ id: 3, uf: "GO" }]
             : table === regrasNegocio || table === itensRegraNegocio || table === fabricaContas
               ? []
               : [convenioUnimed];
@@ -278,6 +288,7 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
       codigo: "382876",
       registroAns: "382876",
       estabelecimentoId: 3,
+      tipoTabelaMatMed: "tabela_propria",
       ativo: "sim",
     };
 
@@ -299,6 +310,12 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
         const rows =
           table === tabelasPreco
             ? tabelaPrecosRows
+            : table === contratosConvenios
+              ? [{ id: 99, estabelecimentoId: 3, convenioId: 55, status: "ativo", dataInicio: "2026-01-01", dataFim: "2026-12-31" }]
+            : table === contratoRegrasAuditoria
+              ? [{ contratoId: 99, estabelecimentoId: 3, convenioId: 55, origemConfiguracao: "manual" }]
+            : table === estabelecimentos
+              ? [{ id: 3, uf: "GO" }]
             : table === regrasNegocio || table === itensRegraNegocio || table === fabricaContas
               ? []
               : [convenioUnimed];
