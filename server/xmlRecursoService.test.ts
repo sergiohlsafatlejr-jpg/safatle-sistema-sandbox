@@ -3,6 +3,7 @@
  * O XML inclui TODOS os itens da guia (pagos e glosados), com reserva oficial prévia obrigatória
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { MySqlDialect } from 'drizzle-orm/mysql-core';
 
 const { mockExecute, mockSelectWhere, mockCriarLoteRecurso, mockDbObj } = vi.hoisted(() => {
   const mockExecute = vi.fn();
@@ -42,9 +43,57 @@ vi.mock('../drizzle/schema', () => ({
 import { storagePut } from './storage';
 import { gerarXmlRecurso, guiasGlosadasDisponiveis, listarXmlsGerados, downloadXmlRecurso } from './xmlRecursoService';
 
+// Os positivos antigos não podem continuar simulando apenas ACK. Adapter local
+// materializa registro/flags/lote/audit e atende aos readbacks reais do serviço.
+function materializarFinalizacao(itens: { id: number; numeroGuia: string; glosado: boolean }[]) {
+  const dialect = new MySqlDialect();
+  const rows = itens.map(r => ({ id: r.id, numeroGuia: r.numeroGuia, estabelecimentoId: 6, convenioId: 1,
+    vinculadoAoId: null, glosaAceita: 0, statusConciliacao: r.glosado ? 'glosado' : 'conciliado',
+    statusRecursoItem: r.glosado ? 'iniciado' : 'nao_iniciado', xmlRecursoLoteId: r.glosado ? 77 : null,
+    xmlRecursoGerado: 0, xmlRecursoData: null as string | null }));
+  const lote: any = { id: 77, estabelecimentoId: 6, convenioId: 1, userId: 42, numeroLote: 'L20261122001',
+    status: 'pendente_envio', quantidadeItens: itens.filter(r => r.glosado).length,
+    xmlUrl: null, xmlKey: null, xmlGeradoEm: null, dataEnvio: null };
+  const registros: any[] = [], audits: any[] = [];
+  const execute = async (query: any) => {
+    const { sql: text, params: values } = dialect.sqlToQuery(query);
+    if (/^\s*SELECT/i.test(text)) {
+      if (/FROM lotesRecurso/.test(text)) return [[{ ...lote }]];
+      if (/FROM conciliados_automatico/.test(text)) return [rows.map(r => ({ ...r }))];
+      if (/FROM xml_recursos_gerados/.test(text)) return [registros.map(r => ({ ...r }))];
+      if (/FROM auditLog/.test(text)) return [audits.map(r => ({ ...r }))];
+      if (/FROM demonstrativo|FROM recursosGlosa|FROM recursos_glosa_itens/.test(text)) return [[]];
+    }
+    if (/INSERT INTO xml_recursos_gerados/.test(text)) {
+      const keys = ['estabelecimentoId', 'convenioId', 'convenioNome', 'guiasIncluidas', 'totalGuias', 'totalItens',
+        'valorTotalGlosado', 'xmlUrl', 'xmlKey', 'nomeArquivo', 'tipo', 'userId'];
+      const r: any = { id: 1 }; keys.forEach((k, i) => { r[k] = values[i]; }); registros.push(r);
+      return [{ affectedRows: 1, insertId: 1 }];
+    }
+    if (/UPDATE conciliados_automatico/.test(text)) {
+      rows.forEach(r => { r.xmlRecursoGerado = 1; r.xmlRecursoData = '2026-11-23'; });
+      return [{ affectedRows: rows.length }];
+    }
+    if (/UPDATE lotesRecurso/.test(text)) {
+      Object.assign(lote, { xmlUrl: values[0], xmlKey: values[1], xmlGeradoEm: '2026-11-23' });
+      return [{ affectedRows: 1 }];
+    }
+    if (/INSERT INTO auditLog/.test(text)) {
+      audits.push({ tabela: 'xml_recursos_gerados', registroId: values[0], tipoAcao: 'create', usuarioId: values[1],
+        estabelecimentoId: values[2], valoresAnteriores: null, valoresNovos: values[3] });
+      return [{ affectedRows: 1 }];
+    }
+    throw new Error('SQL inesperada no adapter XML positivo');
+  };
+  mockDbObj.transaction = async (fn: any) => fn({ execute });
+  mockExecute.mockImplementation(execute);
+}
+
 describe('xmlRecursoService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockExecute.mockReset();
+    mockDbObj.transaction = async (fn: any) => fn(mockDbObj);
     mockSelectWhere.mockResolvedValue([]);
     mockCriarLoteRecurso.mockResolvedValue({ loteId: 77, numeroLote: 'L20261122001' });
   });
@@ -165,11 +214,12 @@ describe('xmlRecursoService', () => {
         ]])
         .mockResolvedValueOnce([[
           { lotePrestador: 'LOTE001' },
-        ]])
-        .mockResolvedValueOnce([{ affectedRows: 1, insertId: 1 }])
-        .mockResolvedValueOnce([{ affectedRows: 3 }])
-        .mockResolvedValueOnce([{ affectedRows: 1 }])
-        .mockResolvedValueOnce([{ affectedRows: 1 }]);
+        ]]);
+      materializarFinalizacao([
+        { id: 1, numeroGuia: '18414424', glosado: false },
+        { id: 2, numeroGuia: '18414424', glosado: true },
+        { id: 3, numeroGuia: '18414424', glosado: false },
+      ]);
 
       const result = await gerarXmlRecurso({
         estabelecimentoId: 6,
@@ -230,11 +280,12 @@ describe('xmlRecursoService', () => {
         .mockResolvedValueOnce([[ { nome: 'HEMOLABOR', cnpj: '01234567000189' } ]])
         .mockResolvedValueOnce([[ { nome: 'IPASGO', codigo: '346659' } ]])
         .mockResolvedValueOnce([[ { codigoPrestador: 'P001' } ]])
-        .mockResolvedValueOnce([[ { lotePrestador: 'LOTE1' } ]])
-        .mockResolvedValueOnce([{ affectedRows: 1, insertId: 2 }])
-        .mockResolvedValueOnce([{ affectedRows: 3 }])
-        .mockResolvedValueOnce([{ affectedRows: 1 }])
-        .mockResolvedValueOnce([{ affectedRows: 1 }]);
+        .mockResolvedValueOnce([[ { lotePrestador: 'LOTE1' } ]]);
+      materializarFinalizacao([
+        { id: 1, numeroGuia: '18414424', glosado: false },
+        { id: 2, numeroGuia: '18414424', glosado: true },
+        { id: 3, numeroGuia: '18560945', glosado: true },
+      ]);
 
       const result = await gerarXmlRecurso({
         estabelecimentoId: 6,
