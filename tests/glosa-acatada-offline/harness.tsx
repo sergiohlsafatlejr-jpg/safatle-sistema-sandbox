@@ -50,6 +50,7 @@ export const LancamentoGlosaManualDialog = () => null;
 export const ContratoDossieModal = () => null;
 export const ImportarDecisoesGlosaDialog = () => null;
 const utils = new Proxy({}, { get: () => new Proxy({}, { get: () => ({ invalidate: async () => {} }) }) });
+const queryCache = new Map<string, any>();
 function procedure(name: string) { return {
   useQuery: (input: any = {}, opts: any = {}) => {
     model.queries.push([name, input, opts]);
@@ -62,6 +63,15 @@ function procedure(name: string) { return {
     if (name === "list") data = [];
     const state = name === "itensGlosadosDemonstrativo" ? model.listState : name.startsWith("itensGlosadosDetalhe") ? model.detailState : "ready";
     if (state === "absent" || opts.enabled === false) data = undefined;
+    // Referências estáveis por chave; flags de erro/placeholder/loading não são relaxadas.
+    const cacheKey = JSON.stringify([name, input, model.scenario]);
+    if (data !== undefined && state !== "placeholder") {
+      if (state === "fetching") data = queryCache.get(cacheKey);
+      else {
+        if (!queryCache.has(cacheKey)) queryCache.set(cacheKey, data);
+        data = queryCache.get(cacheKey);
+      }
+    }
     const financeiro = name === "itensGlosadosDemonstrativo" || name.startsWith("itensGlosadosDetalhe");
     const query = useQuery({
       queryKey: [name, input], enabled: financeiro && model.realQueries && opts.enabled !== false, retry: false, staleTime: Infinity,

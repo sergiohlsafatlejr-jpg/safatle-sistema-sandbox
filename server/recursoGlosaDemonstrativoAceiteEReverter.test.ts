@@ -551,7 +551,10 @@ describe("Recurso Glosa Demonstrativo - Reverter Aceite, Cabeçalho Vlr Aceita e
       });
 
       expect(transpiled.diagnostics ?? []).toEqual([]);
-      expect(source).toContain("Voltar p/ recurso");
+      const linhaPath = path.resolve(process.cwd(), "client/src/components/recurso-glosa/DemonstrativoDetalheLinha.tsx");
+      const linhaSource = fs.readFileSync(linhaPath, "utf8");
+      expect(source).toContain("DemonstrativoDetalheLinha");
+      expect(source + linhaSource).toContain("Voltar p/ recurso");
       expect(source).toContain("Aceite Automático");
       expect(source).toContain("Colocar em Glosa Aceita Automática");
       expect(source).toContain("Voltar ao modo operacional");

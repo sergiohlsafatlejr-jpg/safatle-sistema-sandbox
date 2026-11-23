@@ -62,11 +62,26 @@ function bancoSintetico(options: { precos?: PrecoAplicavel[]; itens?: object[]; 
         }], []];
       }
       if (s.includes("SELECT conciliadoId FROM recursos_glosa_itens")) return [[], []];
-      if (s.includes("FROM contratos_convenios cc")) return [[{ id: 12, dataInicio: "2026-01-01", dataFim: "2026-12-31", status: "ativo" }], []];
-      if (s.includes("FROM tabelasPreco")) {
-        filtros.push({ tabela: "tabelasPreco", query });
-        if (options.falha === "tabelasPreco") throw new Error("SQL sintético indisponível");
-        return [options.precos ?? [], []];
+      if (s.includes("FROM contratos_convenios cc") || s.includes("FROM tabelasPreco")) {
+        const contratos = s.includes("FROM contratos_convenios cc");
+        if (!contratos && options.falha === "tabelasPreco") throw new Error("SQL sintético indisponível");
+        let offset = 0;
+        const rows = s.split(/\) UNION ALL \(/).flatMap(ramo => {
+          const etiquetado = ramo.includes("AS contextoLeituraContratual");
+          const etiqueta = etiquetado ? query.params[offset++] : undefined;
+          const args = query.params.slice(offset, offset + 5); offset += 5;
+          if (!contratos) filtros.push({ tabela: "tabelasPreco", query: { ...query, sql: ramo, params: args } });
+          const selecionados = contratos
+            ? [{ id: 12, dataInicio: "2026-01-01", dataFim: "2026-12-31", status: "ativo" }]
+              .filter(c => c.dataInicio <= String(args[3]) && c.dataFim >= String(args[4]))
+            : (options.precos ?? []).filter(p => Number(p.convenioId) === Number(args[0]) &&
+              (p.estabelecimentoId === null || Number(p.estabelecimentoId) === Number(args[1])) &&
+              (p.codigo === args[2] || p.codigoAlternativo === args[3]) &&
+              (normalizarDataExecucao(p.vigenciaInicio) ?? "9999-12-31") <= String(args[4]));
+          return selecionados.map(row => etiquetado ? { ...row, contextoLeituraContratual: etiqueta } : row);
+        });
+        expect(offset).toBe(query.params.length);
+        return [rows, []];
       }
       return [options.itens ?? [], []];
     });

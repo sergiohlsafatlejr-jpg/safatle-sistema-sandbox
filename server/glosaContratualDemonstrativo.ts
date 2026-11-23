@@ -232,9 +232,183 @@ function converterRefCatalogoParaPrecoAplicavel(
   };
 }
 
+/** Limite de contextos por statement; execução serial, sem ampliar uso do pool. */
+const TAMANHO_LOTE_LEITURA_CONTRATUAL = 100;
+
+/** Cada ramo mantém os predicados SQL originais (inclusive collation e data/hora).
+ * A etiqueta evita reconstruir em JS a atribuição de linhas de um UNION ALL.
+ * Nunca é usado nas leituras transacionais com FOR UPDATE.
+ */
+async function consultarContextosEmLote<T extends object>(
+  db: Pick<BancoContratosPreco, "execute">,
+  consultas: Map<string, (etiqueta: ReturnType<typeof sql>) => ReturnType<typeof sql>>,
+): Promise<Map<string, T[]>> {
+  const resultado = new Map<string, T[]>();
+  const entradas = [...consultas.entries()];
+  for (let inicio = 0; inicio < entradas.length; inicio += TAMANHO_LOTE_LEITURA_CONTRATUAL) {
+    const lote = entradas.slice(inicio, inicio + TAMANHO_LOTE_LEITURA_CONTRATUAL);
+    // Um único contexto conserva também o shape histórico do driver.
+    if (lote.length === 1) {
+      const [chave, montar] = lote[0];
+      const [rows] = await db.execute(montar(sql``));
+      resultado.set(chave, linhasDoDriver<T>(rows));
+      continue;
+    }
+    for (const [chave] of lote) resultado.set(chave, []);
+    const query = sql.join(lote.map(([, montar], indice) =>
+      sql`(${montar(sql`${indice} AS contextoLeituraContratual,`)})`), sql` UNION ALL `);
+    const [rows] = await db.execute(query);
+    for (const row of linhasDoDriver<T & { contextoLeituraContratual: unknown }>(rows)) {
+      const indice = row.contextoLeituraContratual;
+      if (typeof indice !== "number" || !Number.isSafeInteger(indice) || indice < 0 || indice >= lote.length) {
+        throw new Error("Contexto de leitura contratual não confirmado");
+      }
+      resultado.get(lote[indice][0])!.push(row);
+    }
+  }
+  return resultado;
+}
+
+/** Caches locais à chamada: não contêm decisões nem resultados financeiros por item.
+ * Hospital/convênio/data compõem contratos e regras; preço inclui também código.
+ * Referências são isoladas pela regra inteira, data e tabela/tipo de origem. UF,
+ * ICMS, edição, escopo e ambiguidades continuam selecionados pelo resolver real.
+ */
+async function compararItensEmLote<T extends ItemGlosaDemonstrativo>(
+  db: Pick<BancoContratosPreco, "execute">, estabelecimentoId: number, itens: readonly T[],
+): Promise<Array<T & CamposGlosaContratual>> {
+  const contextos = itens.map(item => {
+    if (!contextoValido(item)) return null;
+    const convenioId = Number(item.convenioId);
+    const data = normalizarDataExecucao(item.dataExecucao)!;
+    const codigo = String(item.codigo).trim();
+    const codigoTabela = String(item.codigoTabela ?? "") || null;
+    const tipoItem = String(item.tipo ?? "") || null;
+    const reconhecidoMatMed = inferirFontePorCodigoTabelaTiss(codigoTabela ?? "", tipoItem ?? "") !== undefined ||
+      /mat_med|medicamento|material|opme/i.test(tipoItem ?? "");
+    return { item, convenioId, data, codigo, codigoTabela, tipoItem, reconhecidoMatMed,
+      chaveContrato: JSON.stringify([estabelecimentoId, convenioId, data]),
+      chavePreco: JSON.stringify([estabelecimentoId, convenioId, codigo, data]) };
+  });
+  const regras = new Map<string, RegraAuditoriaContratoConfig | null>();
+  const obterRegra = async (c: NonNullable<typeof contextos[number]>) => {
+    if (!regras.has(c.chaveContrato)) regras.set(c.chaveContrato, await obterRegraAuditoriaPorConvenioHospital(db, {
+      estabelecimentoId, convenioId: c.convenioId, dataReferencia: c.data,
+    }));
+    return regras.get(c.chaveContrato)!;
+  };
+  const consultasContratos = new Map<string, (etiqueta: ReturnType<typeof sql>) => ReturnType<typeof sql>>();
+  for (const c of contextos) {
+    if (!c) continue;
+    if (c.reconhecidoMatMed) await obterRegra(c);
+    consultasContratos.set(c.chaveContrato, etiqueta => sql`
+      SELECT ${etiqueta} cc.id, cc.dataInicio, cc.dataFim, cc.status
+      FROM contratos_convenios cc INNER JOIN convenios cv ON cv.id = cc.convenioId
+      WHERE cc.estabelecimentoId = ${estabelecimentoId} AND cc.convenioId = ${c.convenioId}
+        AND (cv.estabelecimentoId = ${estabelecimentoId} OR cv.estabelecimentoId IS NULL)
+        AND cc.status IN ('ativo', 'vencendo', 'renovado', 'vencido')
+        AND cc.dataInicio IS NOT NULL AND cc.dataInicio <= ${c.data}
+        AND (cc.dataFim >= ${c.data} OR (cc.dataFim IS NULL AND cc.status IN ('ativo', 'vencendo')))
+      ORDER BY cc.id
+    `);
+  }
+  const contratos = await consultarContextosEmLote<Record<string, unknown>>(db, consultasContratos);
+  const validos = new Map<string, Record<string, unknown>[]>();
+  const consultasPrecos = new Map<string, (etiqueta: ReturnType<typeof sql>) => ReturnType<typeof sql>>();
+  for (const c of contextos) {
+    if (!c) continue;
+    if (!validos.has(c.chaveContrato)) validos.set(c.chaveContrato, contratos.get(c.chaveContrato)!.filter(contrato => {
+      const inicio = normalizarDataExecucao(contrato.dataInicio), fim = normalizarDataExecucao(contrato.dataFim);
+      return Number.isSafeInteger(Number(contrato.id)) && Number(contrato.id) > 0 && inicio && inicio <= c.data &&
+        (fim ? fim >= c.data : contrato.dataFim == null && ["ativo", "vencendo"].includes(String(contrato.status)));
+    }));
+    if (validos.get(c.chaveContrato)!.length !== 1) continue;
+    consultasPrecos.set(c.chavePreco, etiqueta => sql`
+      SELECT ${etiqueta} id, convenioId, estabelecimentoId, codigo, codigoAlternativo, nome, valor, tipo,
+        procedimentoFonte, porte, vigenciaInicio, ativo FROM tabelasPreco
+      WHERE convenioId = ${c.convenioId} AND (estabelecimentoId = ${estabelecimentoId} OR estabelecimentoId IS NULL)
+        AND (codigo = ${c.codigo} OR codigoAlternativo = ${c.codigo}) AND DATE(vigenciaInicio) <= ${c.data}
+      ORDER BY id
+    `);
+  }
+  const precos = await consultarContextosEmLote<PrecoAplicavel>(db, consultasPrecos);
+  type PedidoReferencia = { codigoItem: string; dataExecucao: string; codigoTabela: string | null; tipoItem: string | null };
+  const gruposReferencias = new Map<string, { regra: RegraAuditoriaContratoConfig; pedidos: Map<string, PedidoReferencia> }>();
+  const preparados = new Map<NonNullable<typeof contextos[number]>, {
+    linhas: PrecoAplicavel[]; matmed: boolean; regra: RegraAuditoriaContratoConfig | null; chaveReferencia?: string;
+  }>();
+  for (const c of contextos) {
+    if (!c || validos.get(c.chaveContrato)!.length !== 1) continue;
+    const linhas = precos.get(c.chavePreco)!;
+    const matmed = c.reconhecidoMatMed || linhas.some(p => p.tipo === "mat_med");
+    let regra = c.reconhecidoMatMed ? regras.get(c.chaveContrato)! : null;
+    if (matmed && !regra && typeof (db as any).select === "function") regra = await obterRegra(c);
+    const preparado: { linhas: PrecoAplicavel[]; matmed: boolean; regra: RegraAuditoriaContratoConfig | null; chaveReferencia?: string } = { linhas, matmed, regra };
+    preparados.set(c, preparado);
+    if (!matmed || !regra || !regra.salvaNoBanco || regra.origemConfiguracao !== "manual" ||
+        regra.contratoId !== Number(validos.get(c.chaveContrato)![0].id)) continue;
+    if (!regra.tipoTabelaMatMed) throw new Error("Modo MatMed indisponível");
+    if (regra.tipoTabelaMatMed === "tabela_propria") continue;
+    // Separar tabela/tipo impede fallback sem fonte de um pedido contaminar outro.
+    // Isolar também o código conserva o universo SQL da leitura individual:
+    // o resolver indexa aliases com trim, mas a igualdade do banco não é trim.
+    // Uma linha trazida por outro código nunca pode criar preço/empate aqui.
+    // Datas seguem em cada pedido/cache do resolver, não são substituídas por uma
+    // data única do lote. Só regras integralmente iguais compartilham a consulta.
+    // O resolver legado usa "::" na chave/fallback; códigos com esse delimitador
+    // ficam em grupo próprio para não criar aliases novos entre pedidos.
+    const chave = JSON.stringify([estabelecimentoId, c.convenioId, regra, c.codigo, c.codigoTabela, c.tipoItem,
+      c.codigo.includes("::") ? [c.codigo, c.data] : null]);
+    preparado.chaveReferencia = chave;
+    if (!gruposReferencias.has(chave)) gruposReferencias.set(chave, { regra, pedidos: new Map() });
+    gruposReferencias.get(chave)!.pedidos.set(JSON.stringify([c.codigo, c.data]), { codigoItem: c.codigo, dataExecucao: c.data,
+      codigoTabela: c.codigoTabela, tipoItem: c.tipoItem });
+  }
+  const referencias = new Map<string, Map<string, ReferenciaPrecoResolvida>>();
+  for (const [chave, grupo] of gruposReferencias) {
+    const pedidos = [...grupo.pedidos.values()];
+    const mapa = new Map<string, ReferenciaPrecoResolvida>();
+    for (let inicio = 0; inicio < pedidos.length; inicio += TAMANHO_LOTE_LEITURA_CONTRATUAL) {
+      const resolvidas = await resolverReferenciasMatMedParaItens(db, { estabelecimentoId, regra: grupo.regra,
+        itens: pedidos.slice(inicio, inicio + TAMANHO_LOTE_LEITURA_CONTRATUAL) });
+      for (const [chaveRef, ref] of resolvidas) mapa.set(chaveRef, ref);
+    }
+    referencias.set(chave, mapa);
+  }
+  const selecionados = new Map<string, PrecoAplicavel | undefined>();
+  const selecionarPreco = (c: NonNullable<typeof contextos[number]>, linhas: PrecoAplicavel[]) => {
+    if (!selecionados.has(c.chavePreco)) selecionados.set(c.chavePreco,
+      selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, c.convenioId, c.codigo, c.data));
+    return selecionados.get(c.chavePreco);
+  };
+  return contextos.map((c, indice) => {
+    const item = itens[indice];
+    if (!c || validos.get(c.chaveContrato)!.length !== 1) return { ...item, ...campos("indeterminado", "indeterminado") };
+    const { linhas, matmed, regra, chaveReferencia } = preparados.get(c)!;
+    let preco: PrecoReferenciaGlosa | undefined;
+    if (matmed) {
+      if (!regra || !regra.salvaNoBanco || regra.origemConfiguracao !== "manual" ||
+          regra.contratoId !== Number(validos.get(c.chaveContrato)![0].id)) return { ...item, ...campos("indeterminado", "indeterminado") };
+      const modo = regra.tipoTabelaMatMed;
+      const somenteCatalogo = ["brasindice_simpro", "somente_brasindice", "somente_simpro"].includes(modo!);
+      if (!somenteCatalogo) preco = selecionarPreco(c, linhas);
+      if (modo !== "tabela_propria") {
+        const ref = buscarReferenciaMatMedNoMapa(referencias.get(chaveReferencia!)!, { codigoItem: c.codigo,
+          dataExecucao: c.data, codigoTabela: c.codigoTabela, tipoItem: c.tipoItem });
+        if (ref && (somenteCatalogo || !preco || regra.priorizarTabelaFixaSobreCatalogo === "nao"))
+          preco = converterRefCatalogoParaPrecoAplicavel(ref, c.convenioId, estabelecimentoId, c.codigo, c.data);
+        if (somenteCatalogo && !ref) return { ...item, ...campos("indisponivel", "auditoria_indisponivel") };
+      }
+    } else preco = selecionarPreco(c, linhas);
+    return { ...item, ...(preco ? classificarGlosaContratual(item, preco) :
+      linhas.length ? campos("indeterminado", "indeterminado") : campos("disponivel", "sem_preco_tabela")) };
+  });
+}
+
 async function compararItens<T extends ItemGlosaDemonstrativo>(
   db: Pick<BancoContratosPreco, "execute">, estabelecimentoId: number, itens: readonly T[], bloquear = false,
 ): Promise<Array<T & CamposGlosaContratual>> {
+  if (!bloquear) return compararItensEmLote(db, estabelecimentoId, itens);
   const result: Array<T & CamposGlosaContratual> = [];
   const regras = new Map<string, RegraAuditoriaContratoConfig | null>();
   const obterRegra = async (convenioId: number, data: string) => {

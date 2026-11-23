@@ -223,12 +223,31 @@ describe("Integração de Tabelas (Própria + Brasíndice/Simpro UF) no Recurso 
     const dialect = new MySqlDialect();
     const execute = vi.fn(async (query) => {
       const { sql, params } = dialect.sqlToQuery(query);
-      if (sql.includes("FROM contratos_convenios")) {
-        return [tabelasPorNome.contratos_convenios, []];
-      }
-      if (sql.includes("FROM tabelasPreco")) {
-        return [tabelasPorNome.tabelasPreco.filter(row =>
-          row.codigo === params[2] || row.codigoAlternativo === params[2]), []];
+      const contratos = sql.includes("FROM contratos_convenios");
+      if (contratos || sql.includes("FROM tabelasPreco")) {
+        let offset = 0;
+        const rows = sql.split(/\) UNION ALL \(/).flatMap(ramo => {
+          const etiquetado = ramo.includes("AS contextoLeituraContratual");
+          const etiqueta = etiquetado ? params[offset++] : undefined;
+          const args = params.slice(offset, offset + 5); offset += 5;
+          const selecionados = contratos
+            ? tabelasPorNome.contratos_convenios.filter(row =>
+              row.estabelecimentoId === args[0] && row.convenioId === args[1] &&
+              tabelasPorNome.convenios.some(cv => cv.id === row.convenioId &&
+                (cv.estabelecimentoId == null || cv.estabelecimentoId === args[2])) &&
+              ["ativo", "vencendo", "renovado", "vencido"].includes(row.status) &&
+              row.dataInicio != null && row.dataInicio <= new Date(String(args[3])) &&
+              (row.dataFim >= new Date(String(args[4])) ||
+                (row.dataFim == null && ["ativo", "vencendo"].includes(row.status))))
+            : tabelasPorNome.tabelasPreco.filter(row =>
+              row.convenioId === args[0] &&
+              (row.estabelecimentoId == null || row.estabelecimentoId === args[1]) &&
+              (row.codigo === args[2] || row.codigoAlternativo === args[3]) &&
+              row.vigenciaInicio.toISOString().slice(0, 10) <= String(args[4]));
+          return selecionados.map(row => etiquetado ? { ...row, contextoLeituraContratual: etiqueta } : row);
+        });
+        if (offset !== params.length) throw new Error("Binds SQL sintéticos não consumidos integralmente");
+        return [rows, []];
       }
       throw new Error("SQL sintético não previsto na fixture de preços");
     });
