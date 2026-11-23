@@ -100,17 +100,20 @@ export default function EsteiraAmbulatorialPanel({
         ? String(hospitaisValidos[0].id)
         : ""
   );
+  const [impTipoAtendimento, setImpTipoAtendimento] = useState<"ambulatorio_sadt" | "pronto_socorro">("ambulatorio_sadt");
   const [impConvenioId, setImpConvenioId] = useState<string>("auto");
   const [impNumeroLoteManual, setImpNumeroLoteManual] = useState<string>("");
   const [impEntradaPuraSemComparativos, setImpEntradaPuraSemComparativos] = useState<boolean>(false);
-  const [impEnviarDireto, setImpEnviarDireto] = useState<boolean>(true);
+  const [impEnviarDireto, setImpEnviarDireto] = useState<boolean>(false);
   const [impExigirSenhaSadt, setImpExigirSenhaSadt] = useState<boolean>(false);
   const [impMetodoEnvio, setImpMetodoEnvio] = useState<
     "rpa_portal" | "webservice_tiss" | "manual"
-  >("rpa_portal");
+  >("manual");
   const [impProtocoloManual, setImpProtocoloManual] = useState<string>("");
   const [arquivoXmlLote, setArquivoXmlLote] = useState<File | null>(null);
   const [ultimoResultadoImportacao, setUltimoResultadoImportacao] = useState<any | null>(null);
+
+  const [filtroTipoAtendimento, setFiltroTipoAtendimento] = useState<"todos" | "ambulatorio_sadt" | "pronto_socorro">("todos");
 
   // Filtros da Esteira Ambulatorial
   const [loteSelecionado, setLoteSelecionado] = useState<string>("todos");
@@ -120,6 +123,7 @@ export default function EsteiraAmbulatorialPanel({
     numeroLote: string;
     competencia: string;
     arquivoXmlFinalId: number;
+    tipoAtendimento: "ambulatorio_sadt" | "pronto_socorro";
   } | null>(null);
   const [filtroConformidade, setFiltroConformidade] = useState<
     "todas" | "pendentes" | "divergentes" | "conformes" | "revisadas" | "enviadas"
@@ -127,7 +131,7 @@ export default function EsteiraAmbulatorialPanel({
   const [buscaGuia, setBuscaGuia] = useState<string>("");
   const [guiasSelecionadas, setGuiasSelecionadas] = useState<number[]>([]);
 
-  const chaveAvisoContratual = JSON.stringify([hospitalFiltroGlobal, convenioFiltroGlobal,
+  const chaveAvisoContratual = JSON.stringify([hospitalFiltroGlobal, convenioFiltroGlobal, filtroTipoAtendimento,
     identidadeLoteSelecionado, loteSelecionado, filtroConformidade, buscaGuia]);
   const [avisoContratual, setAvisoContratual] = useState<{ chave: string; ativo: boolean } | null>(null);
   const leituraAvisoContratual = avisoContratual?.chave === chaveAvisoContratual && avisoContratual.ativo;
@@ -137,7 +141,7 @@ export default function EsteiraAmbulatorialPanel({
     setLoteSelecionado("todos");
     setIdentidadeLoteSelecionado(null);
     setGuiasSelecionadas([]);
-  }, [hospitalFiltroGlobal, convenioFiltroGlobal]);
+  }, [hospitalFiltroGlobal, convenioFiltroGlobal, filtroTipoAtendimento]);
 
   // Modal de Justificativa / Liberação de Divergência
   const [modalJustificativaOpen, setModalJustificativaOpen] = useState<boolean>(false);
@@ -149,7 +153,7 @@ export default function EsteiraAmbulatorialPanel({
     updatedAt: string;
   }>>([]);
   const [textoJustificativa, setTextoJustificativa] = useState<string>("");
-  const [enviarAposJustificar, setEnviarAposJustificar] = useState<boolean>(true);
+  const [enviarAposJustificar, setEnviarAposJustificar] = useState<boolean>(false);
   const [protocoloLiberacao, setProtocoloLiberacao] = useState<string>("");
 
   const hospitalQueryId =
@@ -165,6 +169,7 @@ export default function EsteiraAmbulatorialPanel({
   } = trpc.fabricaFaturamento.resumoLotesAmbulatoriais.useQuery({
     hospitalEstabelecimentoId: hospitalQueryId,
     convenioId: convenioQueryId,
+    tipoAtendimento: filtroTipoAtendimento,
   });
 
   // Query 2: Listagem de Guias Ambulatoriais (cada guia = 1 conta em fabrica_contas)
@@ -175,7 +180,9 @@ export default function EsteiraAmbulatorialPanel({
     isFetching: consultandoGuias,
     isError: erroGuias,
   } = trpc.fabricaFaturamento.listarContas.useQuery({
-    tipoAtendimento: "ambulatorio_sadt",
+    escopoAtendimento: "ambulatorial_ps",
+    tipoAtendimento: identidadeLoteSelecionado?.tipoAtendimento
+      ?? (filtroTipoAtendimento === "todos" ? undefined : filtroTipoAtendimento),
     hospitalEstabelecimentoId: identidadeLoteSelecionado?.hospitalEstabelecimentoId ?? hospitalQueryId,
     convenioId: identidadeLoteSelecionado?.convenioId ?? convenioQueryId,
     numeroLote: loteSelecionado !== "todos" ? loteSelecionado : undefined,
@@ -279,6 +286,10 @@ export default function EsteiraAmbulatorialPanel({
       toast.error("Nº do lote deve ter no máximo 20 caracteres. Corrija antes de importar o XML.");
       return;
     }
+    if (!impEntradaPuraSemComparativos && impEnviarDireto && !impProtocoloManual.trim()) {
+      toast.error("Confirme o envio externo informando o protocolo. Esta tela não transmite XML ao convênio.");
+      return;
+    }
     const base64 = await fileToBase64(arquivoXmlLote);
     const convSelecionado =
       impConvenioId && impConvenioId !== "auto"
@@ -292,6 +303,7 @@ export default function EsteiraAmbulatorialPanel({
       nomeArquivo: arquivoXmlLote.name,
       conteudoBase64: base64,
       numeroLoteManual: impNumeroLoteManual.trim() || null,
+      tipoAtendimento: impTipoAtendimento,
       entradaPuraSemComparativos: impEntradaPuraSemComparativos,
       enviarDiretoSeConforme: impEntradaPuraSemComparativos ? false : impEnviarDireto,
       exigirSenhaSadt: impEntradaPuraSemComparativos ? false : impExigirSenhaSadt,
@@ -324,13 +336,17 @@ export default function EsteiraAmbulatorialPanel({
     setSnapshotsAlvoJustificativa(snapshots.filter((snapshot): snapshot is NonNullable<typeof snapshot> => snapshot !== null));
     setContasAlvoJustificativa(idsUnicos);
     setTextoJustificativa("");
-    setEnviarAposJustificar(true);
+    setEnviarAposJustificar(false);
     setModalJustificativaOpen(true);
   };
 
   const handleConfirmarJustificativa = () => {
     if (!textoJustificativa.trim() || textoJustificativa.trim().length < 3) {
       toast.error("Informe a justificativa técnica/contratual para aceitar a divergência.");
+      return;
+    }
+    if (enviarAposJustificar && !protocoloLiberacao.trim()) {
+      toast.error("Informe o protocolo do envio externo para registrar o envio assistido.");
       return;
     }
     justificarMutation.mutate({
@@ -373,7 +389,7 @@ export default function EsteiraAmbulatorialPanel({
             <div className="flex items-center justify-between flex-wrap gap-2">
               <CardTitle className="text-lg flex items-center gap-2">
                 <Layers className="h-5 w-5 text-indigo-600" />
-                Setor Faturamento Ambulatorial — Importação de Lote XML (SADT / Consultas)
+                Setor Faturamento Ambulatorial & PS — Importação de Lote XML
               </CardTitle>
               <Badge className="bg-indigo-100 text-indigo-800 border-indigo-300">
                 Auto-Recepção em Lote • Sem digitação na Recepção
@@ -385,11 +401,26 @@ export default function EsteiraAmbulatorialPanel({
           </CardHeader>
           <CardContent>
             <form onSubmit={handleImportarLoteXml} className="space-y-4">
-              <div className="grid sm:grid-cols-3 gap-4">
+              <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                <div className="space-y-1.5">
+                  <Label>Tipo do Lote *</Label>
+                  <Select value={impTipoAtendimento} onValueChange={(value) => {
+                    if (value === "ambulatorio_sadt" || value === "pronto_socorro") {
+                      setImpTipoAtendimento(value);
+                      setUltimoResultadoImportacao(null);
+                    }
+                  }}>
+                    <SelectTrigger className="w-full" aria-label="Tipo do Lote"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="ambulatorio_sadt">Ambulatório / SADT</SelectItem>
+                      <SelectItem value="pronto_socorro">Pronto Socorro / Urgência</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
                 <div className="space-y-1.5">
                   <Label>Hospital (Estabelecimento) *</Label>
                   <Select value={impHospitalId} onValueChange={setImpHospitalId}>
-                    <SelectTrigger>
+                    <SelectTrigger className="w-full">
                       <SelectValue placeholder="Selecione o hospital..." />
                     </SelectTrigger>
                     <SelectContent>
@@ -405,7 +436,7 @@ export default function EsteiraAmbulatorialPanel({
                 <div className="space-y-1.5">
                   <Label>Convênio</Label>
                   <Select value={impConvenioId} onValueChange={setImpConvenioId}>
-                    <SelectTrigger>
+                    <SelectTrigger className="w-full">
                       <SelectValue placeholder="Detectar pelo Registro ANS..." />
                     </SelectTrigger>
                     <SelectContent>
@@ -445,20 +476,20 @@ export default function EsteiraAmbulatorialPanel({
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label>Canal de Envio ao Convênio (quando 100% OK)</Label>
+                  <Label>Registro de envio assistido (sem transmissão automática)</Label>
                   <Select
                     value={impMetodoEnvio}
                     onValueChange={(v: any) => setImpMetodoEnvio(v)}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="rpa_portal">
-                        Robô RPA Portal do Convênio
+                      <SelectItem value="rpa_portal" disabled>
+                        RPA Portal — indisponível
                       </SelectItem>
-                      <SelectItem value="webservice_tiss">
-                        Webservice TISS ANS
+                      <SelectItem value="webservice_tiss" disabled>
+                        Webservice TISS — indisponível
                       </SelectItem>
                       <SelectItem value="manual">
                         Protocolo Manual no Portal
@@ -493,7 +524,7 @@ export default function EsteiraAmbulatorialPanel({
                       className="h-4 w-4 rounded border-gray-300"
                     />
                     <span>
-                      <strong>Fast-Track:</strong> Se 100% das guias passarem nas regras do convênio, avançar direto para <strong>Enviado ao Convênio</strong>
+                      <strong>Envio assistido:</strong> Registrar em <strong>Enviado ao Convênio</strong> apenas após envio externo confirmado. Não transmite XML.
                     </span>
                   </label>
 
@@ -510,6 +541,12 @@ export default function EsteiraAmbulatorialPanel({
                 </div>
               </div>
 
+              <div className="space-y-1.5">
+                <Label>Protocolo do envio externo (obrigatório para registrar envio assistido)</Label>
+                <Input value={impProtocoloManual} onChange={e => setImpProtocoloManual(e.target.value)}
+                  placeholder="Protocolo confirmado no portal do convênio" maxLength={120} />
+                <p className="text-xs text-muted-foreground">XML limpo de PS pode ser recusado por fluxos legados restritos a SADT. Nenhum envio automático ou novo agendamento é executado por esta tela.</p>
+              </div>
               <div className="flex justify-end gap-3">
                 <Button
                   type="submit"
@@ -635,7 +672,13 @@ export default function EsteiraAmbulatorialPanel({
                 Clique em um lote para filtrar suas guias ou liberar o lote inteiro para Envio ao Convênio.
               </CardDescription>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex rounded-md border p-0.5 bg-muted/40" aria-label="Filtro de tipo de atendimento">
+                {([['todos', 'Todos'], ['ambulatorio_sadt', 'SADT / Exames'], ['pronto_socorro', 'Pronto Socorro (PS)']] as const).map(([tipo, label]) => (
+                  <Button key={tipo} type="button" size="sm" variant={filtroTipoAtendimento === tipo ? "default" : "ghost"}
+                    aria-pressed={filtroTipoAtendimento === tipo} onClick={() => setFiltroTipoAtendimento(tipo)}>{label}</Button>
+                ))}
+              </div>
               {loteSelecionado !== "todos" && (
                 <Button
                   variant="outline"
@@ -679,8 +722,10 @@ export default function EsteiraAmbulatorialPanel({
                   numeroLote: lote.numeroLote,
                   competencia: lote.competencia,
                   arquivoXmlFinalId: lote.arquivoXmlFinalId,
+                  tipoAtendimento: lote.tipoAtendimento,
                 };
-                const identidadeSegura = Boolean(lote.convenioId && lote.competencia && lote.arquivoXmlFinalId);
+                const identidadeSegura = Boolean(lote.convenioId && lote.competencia && lote.arquivoXmlFinalId
+                  && ["ambulatorio_sadt", "pronto_socorro"].includes(lote.tipoAtendimento));
                 const chave = JSON.stringify(identidade);
                 const selecionado = chave === JSON.stringify(identidadeLoteSelecionado);
                 const temErro = lote.guiasDivergentes > 0 || lote.guiasInelegiveis > 0;
@@ -715,6 +760,9 @@ export default function EsteiraAmbulatorialPanel({
                       <div>
                         <div className="font-bold text-sm flex items-center gap-1.5">
                           <span>Lote #{lote.numeroLote}</span>
+                          <Badge variant="outline" className="text-[10px]">
+                            {lote.tipoAtendimento === "pronto_socorro" ? "PS" : "SADT"}
+                          </Badge>
                         </div>
                         <div className="text-xs text-muted-foreground truncate max-w-[190px]">
                           {lote.convenioNome} • {lote.hospitalNome}
@@ -774,14 +822,19 @@ export default function EsteiraAmbulatorialPanel({
                           disabled={liberarLoteMutation.isPending || !identidadeSegura}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (!impProtocoloManual.trim()) {
+                              toast.error("Informe o protocolo do envio externo para registrar o envio assistido.");
+                              return;
+                            }
                             liberarLoteMutation.mutate({
                               ...identidade,
                               metodoEnvioConvenio: impMetodoEnvio,
+                              protocoloEnvio: impProtocoloManual.trim(),
                             });
                           }}
                         >
                           <Send className="h-3 w-3" />
-                          Enviar Lote ao Convênio
+                          Registrar envio assistido do lote
                         </Button>
                       </div>
                     )}
@@ -1010,6 +1063,9 @@ export default function EsteiraAmbulatorialPanel({
                           </div>
                           <div className="font-mono text-xs font-semibold">
                             Guia: {g.numeroGuia || g.numeroContaHospital || "-"}
+                            <Badge variant="outline" className={g.tipoAtendimento === "pronto_socorro" ? "ml-2 text-amber-800 bg-amber-50" : "ml-2 text-indigo-800 bg-indigo-50"}>
+                              {g.tipoAtendimento === "pronto_socorro" ? "PS" : "SADT"}
+                            </Badge>
                           </div>
                           {g.senhaAutorizacao && (
                             <div className="text-[11px] text-muted-foreground">
@@ -1193,13 +1249,13 @@ export default function EsteiraAmbulatorialPanel({
                   onChange={(e) => setEnviarAposJustificar(e.target.checked)}
                   className="h-4 w-4 rounded border-gray-300"
                 />
-                Avançar imediatamente a(s) guia(s) e o lote desbloqueado para Enviado ao Convênio
+                Registrar envio assistido da(s) guia(s) após confirmação externa (não transmite XML)
               </label>
 
               {enviarAposJustificar && (
                 <div className="space-y-1.5">
                   <Label className="text-xs">
-                    Protocolo de Envio (opcional — gerado automático se vazio)
+                    Protocolo do envio externo (obrigatório para registrar envio assistido)
                   </Label>
                   <Input
                     value={protocoloLiberacao}

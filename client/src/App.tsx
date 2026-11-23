@@ -124,6 +124,7 @@ const LoginSenha = lazy(() => import("./pages/LoginSenha"));
 const EsqueciSenha = lazy(() => import("./pages/EsqueciSenha"));
 const RedefinirSenha = lazy(() => import("./pages/RedefinirSenha"));
 const FabricaFaturamento = lazy(() => import("./pages/FabricaFaturamento"));
+const EsteiraAmbulatorial = lazy(() => import("./pages/EsteiraAmbulatorial"));
 
 function PageLoader() {
   return (
@@ -280,6 +281,7 @@ function Router() {
         <Route path={"/faturamento/nova-guia"} component={FaturamentoGuiaEditor} />
         <Route path={"/faturamento/guia/:id"} component={FaturamentoGuiaEditor} />
         <Route path={"/fabrica-faturamento"} component={FabricaFaturamento} />
+        <Route path={"/esteira-ambulatorial"} component={EsteiraAmbulatorial} />
         <Route path={"/404"} component={NotFound} />
         <Route component={NotFound} />
       </Switch>

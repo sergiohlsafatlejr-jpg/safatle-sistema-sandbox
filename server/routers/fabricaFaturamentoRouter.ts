@@ -1,5 +1,6 @@
 import { router, protectedProcedure } from "../_core/trpc";
 import { z } from "zod";
+import { ESCOPOS_ATENDIMENTO_FABRICA, TIPOS_AMBULATORIAL_PS, ehTipoAmbulatorialPS, tiposNoEscopoAtendimento, mesmoTipoReimportacaoAmbulatorialPS, type TipoAmbulatorialPS } from "../../shared/fabricaEscopoAtendimento";
 import { TRPCError } from "@trpc/server";
 import { randomBytes } from "node:crypto";
 import { normalizarDataExecucao } from "../contratosPrecoAplicavel";
@@ -457,6 +458,7 @@ type IdentidadeLoteAmbulatorial = {
   numeroLote: string;
   competencia: string;
   arquivoXmlFinalId: number;
+  tipoAtendimento: TipoAmbulatorialPS;
 };
 const competenciaAmbulatorialSchema = z.string().regex(/^\d{4}\/(0[1-9]|1[0-2])$/);
 
@@ -500,11 +502,12 @@ function identidadeLoteAmbulatorial(conta: any, snapshot: any): IdentidadeLoteAm
     numeroLote: conta.numeroLote,
     competencia: snapshot.competencia,
     arquivoXmlFinalId: Number(conta.arquivoXmlFinalId),
+    tipoAtendimento: conta.tipoAtendimento,
   };
 }
 
 function exigirIdentidadeAmbulatorial(conta: any, snapshot: any, identidade: IdentidadeLoteAmbulatorial) {
-  if (conta.tipoAtendimento !== "ambulatorio_sadt"
+  if (!ehTipoAmbulatorialPS(conta.tipoAtendimento)
     || JSON.stringify(identidadeLoteAmbulatorial(conta, snapshot)) !== JSON.stringify(identidade)) {
     throw new TRPCError({ code: "BAD_REQUEST", message: "Guia não pertence à identidade ambulatorial selecionada." });
   }
@@ -515,7 +518,7 @@ function exigirEstadoAmbulatorial(conta: any, operacao: "reimportar" | "revisar"
   const antesEnvio = setoresAntesEnvio.includes(conta.setorAtual);
   const divergencias = Number(conta.totalDivergenciasRegras);
   const auditoriaConforme = ["conforme", "revisado"].includes(conta.statusAuditoriaRegras) && divergencias === 0;
-  const elegivel = conta.tipoAtendimento === "ambulatorio_sadt" && (
+  const elegivel = ehTipoAmbulatorialPS(conta.tipoAtendimento) && (
     operacao === "reimportar"
       ? antesEnvio && ["fila", "em_andamento", "devolvido_erro", "concluido"].includes(conta.statusSetor)
       : operacao === "revisar"
@@ -541,11 +544,14 @@ async function autorizarContasAmbulatoriais(db: any, usuario: UsuarioHospital, c
 }
 
 async function atualizarContaAmbulatorialCondicional(db: any, conta: any, valores: any) {
+  if (!ehTipoAmbulatorialPS(conta.tipoAtendimento) || (valores.tipoAtendimento !== undefined && valores.tipoAtendimento !== conta.tipoAtendimento)) {
+    throw new TRPCError({ code: "CONFLICT", message: "O tipo da guia não pode ser convertido por esta operação." });
+  }
   const resultado = await db.update(fabricaContas).set(valores).where(and(
     eq(fabricaContas.id, conta.id),
     eq(fabricaContas.hospitalEstabelecimentoId, conta.hospitalEstabelecimentoId),
     eq(fabricaContas.convenioId, conta.convenioId),
-    eq(fabricaContas.tipoAtendimento, "ambulatorio_sadt"),
+    eq(fabricaContas.tipoAtendimento, conta.tipoAtendimento),
     eq(fabricaContas.numeroGuia, conta.numeroGuia),
     eq(fabricaContas.numeroLote, conta.numeroLote),
     eq(fabricaContas.contaConvenioResumoId, conta.contaConvenioResumoId),
@@ -571,10 +577,13 @@ async function carregarLoteAmbulatorialBloqueado(db: any, identidade: Identidade
   ));
   const snapshots = await snapshotsAmbulatoriaisBloqueados(db, contas);
   const daCompetencia = contas.filter(c => snapshots.get(Number(c.contaConvenioResumoId))?.competencia === identidade.competencia);
-  for (const conta of daCompetencia) {
+  // Tipo hospitalar incoerente no arquivo continua bloqueando o lote.
+  // O outro tipo Ambulatorial/PS legítimo não é convertido nem liberado junto.
+  const doTipo = daCompetencia.filter(c => !ehTipoAmbulatorialPS(c.tipoAtendimento) || c.tipoAtendimento === identidade.tipoAtendimento);
+  for (const conta of doTipo) {
     exigirIdentidadeAmbulatorial(conta, snapshots.get(Number(conta.contaConvenioResumoId)), identidade);
   }
-  return daCompetencia;
+  return doTipo;
 }
 function usuarioFabrica(ctx: { user: UsuarioHospital | null }): UsuarioHospital {
   if (!ctx.user) {
@@ -804,6 +813,24 @@ function filtroEscopoLeituraSql(
 ) {
   if (!escopo.hospitais.length || !escopo.setores.length) return sql`FALSE`;
   return sql`${filtroHospitaisSql(colunaHospital, escopo.hospitais)} AND ${sql.raw(colunaSetor)} IN (${sql.join(escopo.setores.map((setor) => sql`${setor}`), sql`, `)})`;
+}
+
+function filtroAtendimentoSql(
+  colunaTipo: string,
+  input?: { escopoAtendimento?: (typeof ESCOPOS_ATENDIMENTO_FABRICA)[number]; tiposAtendimento?: (typeof fabricaTipoAtendimentoEnum)[number][] },
+) {
+  const tipos = tiposNoEscopoAtendimento(fabricaTipoAtendimentoEnum, input?.escopoAtendimento, input?.tiposAtendimento);
+  return tipos.length ? sql`${sql.raw(colunaTipo)} IN (${sql.join(tipos.map(tipo => sql`${tipo}`), sql`, `)})` : sql`FALSE`;
+}
+
+function restringirAtendimentoSql(
+  autoridade: ReturnType<typeof filtroEscopoLeituraSql>,
+  colunaTipo: string,
+  input?: Parameters<typeof filtroAtendimentoSql>[1],
+) {
+  // "todos" sem seleção preserva exatamente a população/SQL legados, inclusive estados antigos.
+  if ((input?.escopoAtendimento ?? "todos") === "todos" && input?.tiposAtendimento === undefined) return autoridade;
+  return sql`${autoridade} AND ${filtroAtendimentoSql(colunaTipo, input)}`;
 }
 
 async function exigirColaboradorNoEscopo(
@@ -1437,6 +1464,8 @@ export const fabricaFaturamentoRouter = router({
     .input(
       z
         .object({
+          escopoAtendimento: z.enum(ESCOPOS_ATENDIMENTO_FABRICA).default("todos"),
+          tiposAtendimento: z.array(z.enum(fabricaTipoAtendimentoEnum)).optional(),
           hospitalEstabelecimentoId: z.number().optional(),
           convenioId: z.number().optional(),
           dataInicio: z.string().optional(),
@@ -1451,6 +1480,7 @@ export const fabricaFaturamentoRouter = router({
       const db = await obterDbFabrica();
       const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitalIds);
       let whereSql = filtroEscopoLeituraSql("hospital_estabelecimento_id", "setor_atual", escopo);
+      whereSql = restringirAtendimentoSql(whereSql, "tipo_atendimento", input);
 
       if (input?.convenioId) {
         whereSql = sql`${whereSql} AND convenio_id = ${input.convenioId}`;
@@ -1559,6 +1589,8 @@ export const fabricaFaturamentoRouter = router({
         .object({
           setorAtual: z.enum(fabricaSetorEnum).optional(),
           statusSetor: z.enum(fabricaStatusSetorEnum).optional(),
+          escopoAtendimento: z.enum(ESCOPOS_ATENDIMENTO_FABRICA).default("todos"),
+          tiposAtendimento: z.array(z.enum(fabricaTipoAtendimentoEnum)).optional(),
           hospitalEstabelecimentoId: z.number().optional(),
           convenioId: z.number().optional(),
           faturistaId: z.number().optional(),
@@ -1591,6 +1623,7 @@ export const fabricaFaturamentoRouter = router({
       const pageSize = Math.min(500, Math.max(1, input?.pageSize ?? 30));
       const offset = (page - 1) * pageSize;
       let whereSql = filtroEscopoLeituraSql("fc.hospital_estabelecimento_id", "fc.setor_atual", escopo);
+      whereSql = restringirAtendimentoSql(whereSql, "fc.tipo_atendimento", input);
 
       if (input?.statusSetor) {
         whereSql = sql`${whereSql} AND fc.status_setor = ${input.statusSetor}`;
@@ -2717,6 +2750,8 @@ export const fabricaFaturamentoRouter = router({
         competencia: z.string().optional(), // YYYY-MM
         dataInicio: z.string().optional(),
         dataFim: z.string().optional(),
+        escopoAtendimento: z.enum(ESCOPOS_ATENDIMENTO_FABRICA).default("todos"),
+        tiposAtendimento: z.array(z.enum(fabricaTipoAtendimentoEnum)).optional(),
         hospitalEstabelecimentoId: z.number().optional(),
       })
     )
@@ -2734,8 +2769,17 @@ export const fabricaFaturamentoRouter = router({
       const { comp, dataIni: defaultIni, dataFim: defaultFim } = intervaloMesCompetencia(input.competencia);
       const dataIni = input.dataInicio || defaultIni;
       const dataFim = input.dataFim || defaultFim;
-      const filtroHosp = filtroHospitaisSql("hospital_estabelecimento_id", hospitalIds);
-      const filtroHospFc = filtroHospitaisSql("fc.hospital_estabelecimento_id", hospitalIds);
+      const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitalIds);
+      const filtroHospFc = restringirAtendimentoSql(filtroEscopoLeituraSql("fc.hospital_estabelecimento_id", "fc.setor_atual", escopo), "fc.tipo_atendimento", input);
+      // Histórico/erros não possuem tipo: vincular à mesma conta e ao mesmo proprietário.
+      const filtroContaRelacionada = (tabela: "fabrica_historico_fluxo" | "fabrica_erros_conta") => sql`EXISTS (
+        SELECT 1 FROM fabrica_contas escopo_fc
+        WHERE escopo_fc.id = ${sql.raw(tabela + ".fabrica_conta_id")}
+          AND escopo_fc.hospital_estabelecimento_id = ${sql.raw(tabela + ".hospital_estabelecimento_id")}
+          AND ${restringirAtendimentoSql(filtroEscopoLeituraSql("escopo_fc.hospital_estabelecimento_id", "escopo_fc.setor_atual", escopo), "escopo_fc.tipo_atendimento", input)}
+      )`;
+      const filtroHistorico = filtroContaRelacionada("fabrica_historico_fluxo");
+      const filtroErros = filtroContaRelacionada("fabrica_erros_conta");
       const filtroHospMeta = filtroHospitaisSql("m.hospital_estabelecimento_id", hospitalIds);
       const metasScope = await podeGerenciarMetaGlobal(usuario)
         ? sql`(${filtroHospMeta} OR m.hospital_estabelecimento_id IS NULL)`
@@ -2756,7 +2800,7 @@ export const fabricaFaturamentoRouter = router({
         FROM fabrica_historico_fluxo
         WHERE DATE(created_at) >= ${dataIni}
           AND DATE(created_at) <= ${dataFim}
-          AND ${filtroHosp}
+          AND ${filtroHistorico}
         GROUP BY usuario_id, usuario_nome
         ORDER BY contasFaturadas DESC, totalContasMovimentadas DESC
       `);
@@ -2798,7 +2842,7 @@ export const fabricaFaturamentoRouter = router({
           FROM fabrica_erros_conta
           WHERE DATE(created_at) >= ${dataIni}
             AND DATE(created_at) <= ${dataFim}
-            AND ${filtroHosp}
+            AND ${filtroErros}
           GROUP BY faturista_id, faturista_nome
           ORDER BY totalErros DESC
         `),
@@ -2811,7 +2855,7 @@ export const fabricaFaturamentoRouter = router({
           FROM fabrica_erros_conta
           WHERE DATE(created_at) >= ${dataIni}
             AND DATE(created_at) <= ${dataFim}
-            AND ${filtroHosp}
+            AND ${filtroErros}
           GROUP BY tipo_erro, setor_origem_erro
           ORDER BY quantidade DESC
         `),
@@ -2823,7 +2867,7 @@ export const fabricaFaturamentoRouter = router({
             fc.numero_atendimento as numeroAtendimento,
             e.nome as hospitalNome
           FROM fabrica_erros_conta fe
-          INNER JOIN fabrica_contas fc ON fc.id = fe.fabrica_conta_id
+          INNER JOIN fabrica_contas fc ON fc.id = fe.fabrica_conta_id AND fc.hospital_estabelecimento_id = fe.hospital_estabelecimento_id
           LEFT JOIN estabelecimentos e ON e.id = fe.hospital_estabelecimento_id
           WHERE DATE(fe.created_at) >= ${dataIni}
             AND DATE(fe.created_at) <= ${dataFim}
@@ -2862,7 +2906,7 @@ export const fabricaFaturamentoRouter = router({
             AND duracao_segundos > 0
             AND DATE(created_at) >= ${dataIni}
             AND DATE(created_at) <= ${dataFim}
-            AND ${filtroHosp}
+            AND ${filtroHistorico}
           GROUP BY setor_origem
         `),
       ]);
@@ -3582,6 +3626,7 @@ export const fabricaFaturamentoRouter = router({
         nomeArquivo: z.string().min(1, "Informe o nome do arquivo XML"),
         conteudoBase64: z.string().min(1, "Selecione o arquivo XML do lote ambulatorial"),
         numeroLoteManual: z.string().trim().max(20, "Nº do lote deve ter no máximo 20 caracteres.").optional().nullable(),
+        tipoAtendimento: z.enum(TIPOS_AMBULATORIAL_PS).default("ambulatorio_sadt"),
         entradaPuraSemComparativos: z.boolean().default(false),
         enviarDiretoSeConforme: z.boolean().default(true),
         exigirSenhaSadt: z.boolean().default(false),
@@ -3732,6 +3777,9 @@ export const fabricaFaturamentoRouter = router({
           if (Number(row.hospitalEstabelecimentoId) !== hospitalEstabId || Number(row.convenioId) !== convenioIdFinal
             || row.numeroLote !== numeroLoteFinal || existentesMap.has(String(row.numeroGuia))) {
             throw new TRPCError({ code: "CONFLICT", message: "Há mais de uma conta para a identidade ambulatorial selecionada." });
+          }
+          if (!mesmoTipoReimportacaoAmbulatorialPS(row.tipoAtendimento, input.tipoAtendimento)) {
+            throw new TRPCError({ code: "CONFLICT", message: "O tipo selecionado difere da guia existente. Reimporte com o mesmo tipo; PS e SADT não são conversões." });
           }
           exigirEstadoAmbulatorial(row, "reimportar");
           // XML puro não substitui auditoria/decisão anterior por um resultado não avaliado.
@@ -3893,7 +3941,7 @@ export const fabricaFaturamentoRouter = router({
               dataExecucao: dataExecucaoItemAmbulatorial(p.dataExecucao),
               profissionalExecutante: p.nomeMedico || null,
               codigoPrestadorExecutante: codPrestador,
-              setor: "AMBULATÓRIO",
+              setor: input.tipoAtendimento === "pronto_socorro" ? "PRONTO SOCORRO" : "AMBULATÓRIO",
               arquivoId,
               statusAnalise: "pendente" as const,
             };
@@ -4014,7 +4062,7 @@ export const fabricaFaturamentoRouter = router({
                 numeroLote: numeroLoteFinal,
                 competencia: g.competenciaStr,
                 pacienteNome: g.nomePaciente,
-                setor: "AMBULATÓRIO",
+                setor: input.tipoAtendimento === "pronto_socorro" ? "PRONTO SOCORRO" : "AMBULATÓRIO",
               },
               db
             );
@@ -4129,7 +4177,7 @@ export const fabricaFaturamentoRouter = router({
               numeroLote: numeroLoteFinal,
               senhaAutorizacao: g.senhaAutorizacao,
               nomePaciente: g.nomePaciente,
-              tipoAtendimento: "ambulatorio_sadt",
+              tipoAtendimento: input.tipoAtendimento,
               dataEntrada: g.dataAtendimentoStr,
               dataAlta: g.dataAtendimentoStr,
               dataRecebimentoSafatle: nowStr,
@@ -4265,6 +4313,7 @@ export const fabricaFaturamentoRouter = router({
         .object({
           hospitalEstabelecimentoId: z.number().optional(),
           convenioId: z.number().optional(),
+          tipoAtendimento: z.enum(["todos", ...TIPOS_AMBULATORIAL_PS]).default("todos"),
         })
         .optional()
     )
@@ -4278,7 +4327,7 @@ export const fabricaFaturamentoRouter = router({
       const db = await obterDbFabrica();
       const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitalIds);
       let whereSql = sql`${filtroEscopoLeituraSql("fc.hospital_estabelecimento_id", "fc.setor_atual", escopo)}
-        AND fc.tipo_atendimento = 'ambulatorio_sadt'`;
+        AND ${filtroAtendimentoSql("fc.tipo_atendimento", { escopoAtendimento: "ambulatorial_ps", tiposAtendimento: input?.tipoAtendimento && input.tipoAtendimento !== "todos" ? [input.tipoAtendimento] : undefined })}`;
       if (input?.convenioId) {
         whereSql = sql`${whereSql} AND fc.convenio_id = ${input.convenioId}`;
       }
@@ -4291,6 +4340,7 @@ export const fabricaFaturamentoRouter = router({
           fc.convenio_id as convenioId,
           COALESCE(fc.convenio_nome, c.nome, 'Não informado') as convenioNome,
           snap.competencia as competencia,
+          fc.tipo_atendimento as tipoAtendimento,
           fc.arquivo_xml_final_id as arquivoXmlFinalId,
           MAX(fc.faturista_nome) as faturistaNome,
           COUNT(*) as totalGuias,
@@ -4323,6 +4373,7 @@ export const fabricaFaturamentoRouter = router({
           fc.convenio_id,
           COALESCE(fc.convenio_nome, c.nome, 'Não informado'),
           snap.competencia,
+          fc.tipo_atendimento,
           fc.arquivo_xml_final_id
         ORDER BY MAX(fc.id) DESC
         LIMIT 100
@@ -4349,6 +4400,7 @@ export const fabricaFaturamentoRouter = router({
           convenioId: r.convenioId ? Number(r.convenioId) : null,
           convenioNome: String(r.convenioNome || "Não informado"),
           competencia: r.competencia || null,
+          tipoAtendimento: r.tipoAtendimento as TipoAmbulatorialPS,
           arquivoXmlFinalId: r.arquivoXmlFinalId ? Number(r.arquivoXmlFinalId) : null,
           faturistaNome: r.faturistaNome || null,
           totalGuias,
@@ -4574,6 +4626,7 @@ export const fabricaFaturamentoRouter = router({
         convenioId: z.number().int().positive(),
         numeroLote: z.string().min(1),
         competencia: competenciaAmbulatorialSchema,
+        tipoAtendimento: z.enum(TIPOS_AMBULATORIAL_PS).default("ambulatorio_sadt"),
         arquivoXmlFinalId: z.number().int().positive(),
         metodoEnvioConvenio: z
           .enum(["manual", "rpa_portal", "webservice_tiss"])
@@ -4592,6 +4645,7 @@ export const fabricaFaturamentoRouter = router({
           numeroLote: input.numeroLote.trim(),
           competencia: input.competencia,
           arquivoXmlFinalId: input.arquivoXmlFinalId,
+          tipoAtendimento: input.tipoAtendimento,
         });
 
         if (!contasLote.length) {
@@ -4651,15 +4705,22 @@ export const fabricaFaturamentoRouter = router({
     }),
 
   meuDesempenhoSetor: fabricaProcedure
-    .input(z.object({ competencia: z.string().optional() }).optional())
+    .input(z.object({ competencia: z.string().optional(), hospitalEstabelecimentoId: z.number().int().positive().optional(), escopoAtendimento: z.enum(ESCOPOS_ATENDIMENTO_FABRICA).default("todos"), tiposAtendimento: z.array(z.enum(fabricaTipoAtendimentoEnum)).optional() }).optional())
     .query(async ({ input, ctx }) => {
       const usuario = usuarioFabrica(ctx);
-      const hospitalIds = await resolverEscopoFabrica(usuario, null, "visualizar");
+      const hospitalIds = await resolverEscopoFabrica(usuario, input?.hospitalEstabelecimentoId, "visualizar");
       const db = await obterDbFabrica();
       const { comp, dataIni, dataFim } = intervaloMesCompetencia(input?.competencia);
       // dataIni calculado por intervaloMesCompetencia
       // dataFim calculado por intervaloMesCompetencia
-      const filtroHosp = filtroHospitaisSql("hospital_estabelecimento_id", hospitalIds);
+      const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitalIds);
+      const filtroFila = restringirAtendimentoSql(filtroEscopoLeituraSql("hospital_estabelecimento_id", "setor_atual", escopo), "tipo_atendimento", input);
+      const filtroRelacionado = (tabela: "fabrica_historico_fluxo" | "fabrica_erros_conta") => sql`EXISTS (
+        SELECT 1 FROM fabrica_contas escopo_fc
+        WHERE escopo_fc.id = ${sql.raw(tabela + ".fabrica_conta_id")}
+          AND escopo_fc.hospital_estabelecimento_id = ${sql.raw(tabela + ".hospital_estabelecimento_id")}
+          AND ${restringirAtendimentoSql(filtroEscopoLeituraSql("escopo_fc.hospital_estabelecimento_id", "escopo_fc.setor_atual", escopo), "escopo_fc.tipo_atendimento", input)}
+      )`;
 
       const [prodRes, metasRes, errosRes, filaMinhaRes] = await Promise.all([
         db.execute(sql`
@@ -4675,12 +4736,13 @@ export const fabricaFaturamentoRouter = router({
           WHERE usuario_id = ${usuario.id}
             AND DATE(created_at) >= ${dataIni}
             AND DATE(created_at) <= ${dataFim}
-            AND ${filtroHosp}
+            AND ${filtroRelacionado("fabrica_historico_fluxo")}
         `),
         db.execute(sql`
           SELECT * FROM fabrica_metas
           WHERE competencia = ${comp}
             AND (usuario_id = ${usuario.id} OR usuario_id IS NULL)
+            AND (${filtroHospitaisSql("hospital_estabelecimento_id", escopo.hospitais)} OR hospital_estabelecimento_id IS NULL)
           ORDER BY CASE WHEN usuario_id = ${usuario.id} THEN 0 ELSE 1 END ASC, id DESC
           LIMIT 5
         `),
@@ -4692,7 +4754,7 @@ export const fabricaFaturamentoRouter = router({
           WHERE faturista_id = ${usuario.id}
             AND DATE(created_at) >= ${dataIni}
             AND DATE(created_at) <= ${dataFim}
-            AND ${filtroHosp}
+            AND ${filtroRelacionado("fabrica_erros_conta")}
         `),
         db.execute(sql`
           SELECT
@@ -4701,7 +4763,7 @@ export const fabricaFaturamentoRouter = router({
           FROM fabrica_contas
           WHERE responsavel_atual_id = ${usuario.id}
             AND setor_atual NOT IN ('enviado_convenio', 'finalizado')
-            AND ${filtroHosp}
+            AND ${filtroFila}
         `),
       ]);
 
@@ -5087,6 +5149,17 @@ export const fabricaFaturamentoRouter = router({
           exigirNumeroAmbulatorial(numeroGuia, "Nº da guia");
         }
 
+        // O fluxo legado de XML limpo é SADT-only. PS homônima em qualquer
+        // estado não pode reaparecer como conta SADT nova (nem ser convertida).
+        const refsXml = [...new Set([...mapaGuias.keys(), ...todosProcs.map(p => String(p.numeroGuiaOperadora || "").trim()).filter(Boolean)])];
+        const psHomonimas = await selecionarContasAmbulatoriaisBloqueadas(db, and(
+          eq(fabricaContas.hospitalEstabelecimentoId, hospitalEstabId),
+          eq(fabricaContas.convenioId, convenioIdFinal),
+          eq(fabricaContas.tipoAtendimento, "pronto_socorro"),
+          or(inArray(fabricaContas.numeroGuia, refsXml), inArray(fabricaContas.numeroContaHospital, refsXml), inArray(fabricaContas.numeroAtendimento, refsXml))
+        ));
+        if (psHomonimas.length) conflitoSadt("XML limpo legado é exclusivo de SADT. Guia PS homônima deve permanecer no fluxo PS, sem conversão ou duplicação SADT.");
+
         // Bloqueia todas as contas pré-envio do hospital para casamento determinístico sem race condition
         const setoresPreEnvio = [
           "recepcao",
@@ -5135,11 +5208,19 @@ export const fabricaFaturamentoRouter = router({
         const idsReivindicados = new Set<number>();
         const matchPorGuiaXml = new Map<string, any>();
         const loteOrigemLimpo = input.numeroLoteOrigem?.trim() || null;
+        const psReivindicadas = contasHospitalPreEnvio.filter((c: any) => c.tipoAtendimento === "pronto_socorro" && (
+          input.contaIdsEsperadasLimpeza.includes(Number(c.id)) || adicionais.some(a => a.id === Number(c.id))
+          || (input.arquivoXmlFinalIdOrigem && Number(c.arquivoXmlFinalId) === input.arquivoXmlFinalIdOrigem)
+        ));
+        if (psReivindicadas.length) conflitoSadt("XML limpo legado é exclusivo de SADT. Guias PS não podem ser conciliadas nem convertidas neste endpoint.");
         const elegiveisConvenio = contasHospitalPreEnvio.filter((c: any) => c.tipoAtendimento === "ambulatorio_sadt" && Number(c.convenioId) === convenioIdFinal);
         const refs = (c: any, num: string, oper: string) => [c.numeroGuia, c.numeroContaHospital, c.numeroAtendimento].filter(Boolean).some(v => String(v).trim() === num || (oper && String(v).trim() === oper));
         for (const [numeroGuia, procsGuia] of mapaGuias.entries()) {
           const oper = String(procsGuia[0].numeroGuiaOperadora || "").trim();
           const todasHom = contasHospitalPreEnvio.filter((c: any) => refs(c, numeroGuia, oper));
+          if (todasHom.some((c: any) => c.tipoAtendimento === "pronto_socorro" && Number(c.convenioId) === convenioIdFinal)) {
+            conflitoSadt("Guia PS homônima: XML limpo legado é exclusivo de SADT e não converte PS.");
+          }
           const candidatas = elegiveisConvenio.filter((c: any) => !idsReivindicados.has(c.id) && refs(c, numeroGuia, oper) && (origem?.contas.some((o: any) => o.id === c.id) || adicionais.some(a => a.id === c.id)));
           if (candidatas.length > 1 || (todasHom.length && candidatas.length !== 1)) conflitoSadt("Guia homônima ou identidade/setor/arquivo sem IDs e revisão autorizados explícitos. Nenhuma conta foi convertida ou escolhida pelo maior ID.");
           if (candidatas.length === 1) {

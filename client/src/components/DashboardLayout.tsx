@@ -92,6 +92,8 @@ import {
   Factory,
   Sparkles,
   Target,
+  Layers,
+  Hospital,
 } from "lucide-react";
 import { CSSProperties, useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
@@ -126,7 +128,7 @@ const menuItems: MenuItem[] = [
   { icon: Home, label: "Início", path: "/" },
 
   // Fábrica de Faturamento Safatle (Esteira 6 Setores)
-  { icon: Factory, label: "Esteira de Faturamento", path: "/fabrica-faturamento", modulo: "faturamento", children: [
+  { icon: Hospital, label: "Esteira Hospitalar (Internação)", path: "/fabrica-faturamento", modulo: "faturamento", children: [
     { icon: Inbox, label: "1. Recepção de Contas", path: "/fabrica-faturamento?aba=recepcao&setor=recepcao", modulo: "faturamento", setorFabrica: "recepcao" },
     { icon: FileText, label: "2. Setor de Faturamento", path: "/fabrica-faturamento?aba=esteira&setor=faturamento", modulo: "faturamento", setorFabrica: "faturamento" },
     { icon: ClipboardCheck, label: "3. Auditoria Interna", path: "/fabrica-faturamento?aba=esteira&setor=auditoria_interna", modulo: "faturamento", setorFabrica: "auditoria_interna" },
@@ -136,6 +138,9 @@ const menuItems: MenuItem[] = [
     { icon: List, label: "Contas Feitas (Conta Convênio)", path: "/conta-convenio", modulo: "contaConvenio" },
     { icon: BarChart3, label: "Relatórios & Metas Safatle", path: "/fabrica-faturamento?aba=relatorios", modulo: "faturamento", relatoriosFabrica: true },
   ]},
+
+  // Esteira separada para guias SADT e Pronto Socorro.
+  { icon: Layers, label: "Esteira Ambulatorial & PS", path: "/esteira-ambulatorial", modulo: "faturamento" },
 
   // Módulo 7 - Gerenciamento
   { icon: Gauge, label: "Gerenciamento", path: "/dashboard", modulo: "dashboard", children: [

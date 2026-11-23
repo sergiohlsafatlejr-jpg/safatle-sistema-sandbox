@@ -1,6 +1,5 @@
 import { useState, useMemo, useRef, useEffect } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
-import EsteiraAmbulatorialPanel from "@/components/EsteiraAmbulatorialPanel";
 import { useAuth } from "@/_core/hooks/useAuth";
 
 import { FabricaBuscaBancoState } from "@/lib/fabricaBuscaBancoState";
@@ -398,7 +397,7 @@ export default function FabricaFaturamento() {
   ), [acessoFabrica]);
   // Derivação síncrona: não consultar/renderizar a seleção crua da URL nem corrigir estado em loop.
   const setorSelecionado = resolverSelecaoSetorFabrica(acessoFabrica, setorSolicitado);
-  const abaPrincipal = resolverAbaFabrica(acessoFabrica, abaSolicitada);
+  const abaPrincipal = resolverAbaFabrica(acessoFabrica, abaSolicitada === "ambulatorial" ? "esteira" : abaSolicitada);
   const podeListarContas = podeConsultarSetores && setorSelecionado !== null;
 
   useEffect(() => {
@@ -430,6 +429,7 @@ export default function FabricaFaturamento() {
   // Meu desempenho pessoal no mês
   const { data: meuDesempenho, refetch: refetchMeuDesempenho } =
     trpc.fabricaFaturamento.meuDesempenhoSetor.useQuery({
+      escopoAtendimento: "hospitalar",
       competencia: competenciaRelatorio,
     }, { enabled: podeConsultarSetores });
 
@@ -437,6 +437,7 @@ export default function FabricaFaturamento() {
     data: resumoSetores,
     refetch: refetchResumo,
   } = trpc.fabricaFaturamento.resumoSetores.useQuery({
+    escopoAtendimento: "hospitalar",
     hospitalEstabelecimentoId:
       hospitalFiltro !== "todos" ? Number(hospitalFiltro) : undefined,
     convenioId: convenioFiltro !== "todos" ? Number(convenioFiltro) : undefined,
@@ -446,6 +447,7 @@ export default function FabricaFaturamento() {
 
   const permissaoConsultaContas = { enabled: podeListarContas };
   const listagemConsulta = trpc.fabricaFaturamento.listarContas.useQuery({
+    escopoAtendimento: "hospitalar",
     setorAtual: setorSelecionado && setorSelecionado !== "todos" ? setorSelecionado : undefined,
     statusSetor: statusFiltro !== "todos" ? (statusFiltro as any) : undefined,
     hospitalEstabelecimentoId:
@@ -492,6 +494,7 @@ export default function FabricaFaturamento() {
   const permissaoConsultaRelatorios = { enabled: podeVerRelatorios };
   const relatoriosConsulta = trpc.fabricaFaturamento.relatoriosGerenciais.useQuery(
     {
+      escopoAtendimento: "hospitalar",
       competencia: competenciaRelatorio,
       hospitalEstabelecimentoId:
         hospitalRelatorioFiltro !== "todos" ? Number(hospitalRelatorioFiltro) : undefined,
@@ -503,6 +506,7 @@ export default function FabricaFaturamento() {
   const refetchRelatorios = relatoriosConsulta.refetch;
 
   const resumoTvConsulta = trpc.fabricaFaturamento.resumoSetores.useQuery({
+    escopoAtendimento: "hospitalar",
     hospitalEstabelecimentoId: escopoTv?.hospitalEstabelecimentoId,
     dataInicio: escopoTv?.dataInicio,
     dataFim: escopoTv?.dataFim,
@@ -512,6 +516,7 @@ export default function FabricaFaturamento() {
   const listagemTvConsulta =
     trpc.fabricaFaturamento.listarContas.useQuery(
       {
+        escopoAtendimento: "hospitalar",
         hospitalEstabelecimentoId: escopoTv?.hospitalEstabelecimentoId,
         dataInicio: escopoTv?.dataInicio,
         dataFim: escopoTv?.dataFim,
@@ -1181,10 +1186,10 @@ export default function FabricaFaturamento() {
           hospitalEstabelecimentoId={hospitalRelatorioFiltro !== "todos" ? Number(hospitalRelatorioFiltro) : undefined}
           competencia={competenciaRelatorio}
           hospitalNomeFiltro={
-            hospitalRelatorioFiltro !== "todos"
+            "TV local Hospitalar • " + (hospitalRelatorioFiltro !== "todos"
               ? hospitais.find((h: any) => String(h.id) === hospitalRelatorioFiltro)?.nome ||
                 "Hospital Filtrado"
-              : "Todos os Hospitais"
+              : "Todos os Hospitais") + " • Link público: consolidado legado (inclui SADT/PS)"
           }
           setoresVisiveis={setoresVisiveis}
           resumoSetores={resumoTvAtual.data}
@@ -1206,8 +1211,11 @@ export default function FabricaFaturamento() {
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h1 className="text-2xl font-bold tracking-tight">
-                  Esteira de Faturamento Safatle
+                  Esteira de Faturamento Hospitalar
                 </h1>
+                <Badge variant="outline" className="border-blue-300 text-blue-700 bg-blue-50">
+                  Internação • Hospital Dia • Cirúrgico
+                </Badge>
                 <Badge className="bg-primary/15 text-primary border-primary/30">
                   {meuPerfil?.isGestorFabrica
                     ? "Visão Gestor • 6 Setores"
@@ -1241,12 +1249,12 @@ export default function FabricaFaturamento() {
             </Button>
             {podeConsultarSetores && (
               <Button
-                variant={abaPrincipal === "ambulatorial" ? "default" : "outline"}
-                onClick={() => setAbaPrincipal("ambulatorial")}
+                variant="outline"
+                onClick={() => setLocation("/esteira-ambulatorial")}
                 className="gap-2 border-indigo-300"
               >
                 <FileText className="h-4 w-4" />
-                Esteira Ambulatorial (Lotes XML)
+                Esteira Ambulatorial & PS ↗
               </Button>
             )}
             {podeConsultarSetores && (
@@ -1574,16 +1582,6 @@ export default function FabricaFaturamento() {
                             <span>
                               O hospital já possui itens nesta conta. Se você optar por importá-los, será gravada uma versão para revisão; ausência de comparação completa mantém a auditoria pendente.
                             </span>
-                            <label className="flex items-center gap-1.5 font-medium cursor-pointer shrink-0">
-                              <input
-                                type="checkbox"
-                                checked={recSincronizarItensDoBanco && previewBancoAtualValido}
-                                disabled={!previewBancoAtualValido}
-                                onChange={(e) => setRecSincronizarItensDoBanco(e.target.checked && previewBancoAtualValido)}
-                                className="h-3.5 w-3.5 rounded"
-                              />
-                              Já importar os {previewBuscaBanco.itensInfo.totalItens} itens na abertura
-                            </label>
                           </div>
                         ) : (
                           <p className="text-[11px] opacity-90">
@@ -1604,6 +1602,16 @@ export default function FabricaFaturamento() {
                       </div>
                     )}
                   </div>
+                  <label className="flex items-start gap-2 text-sm">
+                    <input type="checkbox"
+                      checked={recSincronizarItensDoBanco && previewBancoAtualValido}
+                      disabled={!previewBancoAtualValido}
+                      onChange={(e) => setRecSincronizarItensDoBanco(e.target.checked && previewBancoAtualValido)}
+                      className="mt-1 h-4 w-4 rounded" />
+                    <span>Importar itens do banco ao cadastrar (opcional).
+                      {!previewBancoAtualValido && <span className="block text-xs text-muted-foreground">Disponível somente após Buscar Conta retornar itens para os dados atuais. Cadastro manual não consulta nem importa itens.</span>}
+                    </span>
+                  </label>
                   <div className="grid sm:grid-cols-2 gap-4">
                     <div className="space-y-2">
                       <Label>Hospital (Estabelecimento) *</Label>
@@ -1998,16 +2006,6 @@ export default function FabricaFaturamento() {
         {/* ====
             ABA 2: ESTEIRA OPERACIONAL DOS 6 SETORES
            ==== */}
-        {abaPrincipal === "ambulatorial" && podeConsultarSetores && (
-          <EsteiraAmbulatorialPanel
-            hospitais={hospitais}
-            convenios={listaConvenios}
-            hospitalFiltroGlobal={hospitalFiltro}
-            convenioFiltroGlobal={convenioFiltro}
-            onRecarregarEsteiraGeral={recarregarTudo}
-          />
-        )}
-
         {abaPrincipal === "esteira" && !podeConsultarSetores && (
           <Card role="status">
             <CardHeader>
