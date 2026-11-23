@@ -13,10 +13,7 @@ import {
   Building2,
   RefreshCw,
   ArrowRight,
-  ShieldCheck,
-  Zap,
   Activity,
-  FileText,
 } from "lucide-react";
 
 export default function EsteiraAmbulatorial() {
@@ -69,12 +66,11 @@ export default function EsteiraAmbulatorial() {
                     Alto Volume • SADT + PS + Consultas
                   </Badge>
                   <Badge variant="outline" className="text-emerald-700 border-emerald-300 bg-emerald-50">
-                    <Zap className="h-3 w-3 mr-1" />
-                    Fast-Track Automático
+                    Validação por Lote • Envio Assistido
                   </Badge>
                 </div>
                 <p className="text-sm text-muted-foreground mt-0.5">
-                  Processamento de lotes XML em massa, validação de regras de convênio (TISS + Tabela + Gabaritos) e envio ágil sem travar a internação.
+                  Processamento de lotes XML em massa, validação de regras de convênio (TISS + Tabela + Gabaritos) e registro assistido de envio externo, sem transmissão automática e sem travar a internação.
                 </p>
               </div>
             </div>
@@ -152,7 +148,7 @@ export default function EsteiraAmbulatorial() {
 
               <div className="sm:col-span-2 flex items-center justify-end text-xs text-muted-foreground pt-4">
                 <span>
-                  💡 As guias de <strong>Pronto Socorro</strong> e <strong>SADT</strong> são processadas em bloco para não poluir as métricas e prazos de fechamento das contas cirúrgicas e de UTI.
+                  As guias de <strong>Pronto Socorro</strong> e <strong>SADT</strong> são processadas em bloco para não poluir as métricas e prazos de fechamento das contas cirúrgicas e de UTI.
                 </span>
               </div>
             </div>
