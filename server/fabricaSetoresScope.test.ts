@@ -57,7 +57,44 @@ function caller(role = "user") {
 function perfil(setoresPermitidos: string[] = ["faturamento"], hospitaisPermitidos: number[] = [20]) {
   return JSON.stringify({ cargoSetor: "Perfil sintético", setoresPermitidos, hospitaisPermitidos, verRelatoriosGerenciais: true });
 }
+/** Tokens externos: aspas e parênteses de EXISTS não pertencem ao escopo da população. */
+function tokensExternos(sql: string): Array<{ word: string; start: number; end: number }> {
+  const tokens: Array<{ word: string; start: number; end: number }> = [];
+  let depth = 0, quote = "";
+  for (let i = 0; i < sql.length; i++) {
+    const char = sql[i];
+    if (quote) {
+      if (char === "\\") { i++; continue; }
+      if (char === quote) {
+        if (sql[i + 1] === quote) { i++; continue; }
+        quote = "";
+      }
+      continue;
+    }
+    if (["'", '"', "`"].includes(char)) { quote = char; continue; }
+    if (char === "(") { depth++; continue; }
+    if (char === ")") { if (--depth < 0) throw new Error("SYNTHETIC_UNBALANCED_SQL"); continue; }
+    if (depth === 0 && /[a-z_]/i.test(char)) {
+      const start = i;
+      while (i + 1 < sql.length && /[a-z0-9_]/i.test(sql[i + 1])) i++;
+      tokens.push({ word: sql.slice(start, i + 1).toUpperCase(), start, end: i + 1 });
+    }
+  }
+  if (depth || quote) throw new Error("SYNTHETIC_UNBALANCED_SQL");
+  return tokens;
+}
+function clausulaExterna(query: Query, word: string): Query {
+  const tokens = tokensExternos(query.sql);
+  const start = tokens.find(token => token.word === word);
+  if (!start) throw new Error(`Cláusula externa ausente: ${word}`);
+  const end = tokens.find(token => token.start > start.start && ["FROM", "WHERE", "ORDER", "GROUP", "LIMIT", "OFFSET"].includes(token.word))?.start ?? query.sql.length;
+  const offset = (query.sql.slice(0, start.end).match(/\?/g) || []).length;
+  const sql = query.sql.slice(start.end, end).trim();
+  const count = (sql.match(/\?/g) || []).length;
+  return { sql, params: query.params.slice(offset, offset + count) };
+}
 function valoresIn(query: Query, coluna: string): unknown[] {
+  query = clausulaExterna(query, "WHERE");
   const match = new RegExp(`\\b${coluna.replaceAll(".", "\\.")} IN \\(([^)]*)\\)`).exec(query.sql);
   if (!match) throw new Error(`Predicado IN ausente: ${coluna}`);
   const offset = (query.sql.slice(0, match.index).match(/\?/g) || []).length;
@@ -65,7 +102,7 @@ function valoresIn(query: Query, coluna: string): unknown[] {
   return query.params.slice(offset, offset + count);
 }
 function predicado(query: Query): string {
-  return query.sql.split(/\bWHERE\b/)[1].split(/\b(?:ORDER BY|GROUP BY|LIMIT)\b/)[0].trim();
+  return clausulaExterna(query, "WHERE").sql;
 }
 function mockDb(observacao: string | null, otherProfiles: any[] = []) {
   const queries: Query[] = [];
@@ -75,22 +112,24 @@ function mockDb(observacao: string | null, otherProfiles: any[] = []) {
     const query = dialect.sqlToQuery(statement);
     const q: Query = { sql: query.sql.replace(/\s+/g, " ").trim(), params: query.params };
     queries.push(q);
-    if (q.sql.includes("FROM fabrica_metas")) return [q.sql.includes("LIMIT 1") ? row : [...row, ...otherProfiles], []];
-    if (q.sql.includes("FROM estabelecimentos")) return [[{ id: 20, nome: "Hospital 20" }, { id: 31, nome: "Hospital 31" }], []];
-    if (q.sql.includes("FROM convenios")) return [[], []];
-    if (q.sql.includes("FROM users")) return [[user], []];
+    const from = clausulaExterna(q, "FROM").sql;
+    const table = from.split(" ")[0];
+    if (table === "fabrica_metas") return [q.sql.includes("LIMIT 1") ? row : [...row, ...otherProfiles], []];
+    if (table === "estabelecimentos") return [[{ id: 20, nome: "Hospital 20" }, { id: 31, nome: "Hospital 31" }], []];
+    if (table === "convenios") return [[], []];
+    if (table === "users") return [[user], []];
     if (q.sql.includes("responsavel_atual_id as usuarioId")) return [[], []];
-    if (!q.sql.includes("FROM fabrica_contas")) throw new Error(`SQL inesperado no mock: ${q.sql}`);
+    if (table !== "fabrica_contas") throw new Error(`SQL inesperado no mock: ${q.sql}`);
     // Interpretação estritamente in-memory dos dois predicados esperados, sem executar SQL.
-    const hospitalCol = q.sql.includes("FROM fabrica_contas fc") ? "fc.hospital_estabelecimento_id" : "hospital_estabelecimento_id";
+    const hospitalCol = /^fabrica_contas fc\b/.test(from) ? "fc.hospital_estabelecimento_id" : "hospital_estabelecimento_id";
     const setorCol = hospitalCol.startsWith("fc.") ? "fc.setor_atual" : "setor_atual";
-    const rows = /\bWHERE FALSE\b/.test(q.sql) ? [] : contasSinteticas.filter((conta) =>
+    const rows = predicado(q) === "FALSE" ? [] : contasSinteticas.filter((conta) =>
       valoresIn(q, hospitalCol).includes(conta.hospital_estabelecimento_id) && valoresIn(q, setorCol).includes(conta.setor_atual),
     );
     if (q.sql.includes("GROUP BY setor_atual")) {
       return [[...new Set(rows.map((r) => r.setor_atual))].map((setor) => ({
         setor, totalContas: rows.filter((r) => r.setor_atual === setor).length,
-        devolvidasErro: 0, emAndamento: 0, emFila: 0, valorTotal: 0, mediaHorasNoSetor: 0,
+        devolvidasErro: 0, emAndamento: 0, emFila: 0, ipasgoAcima800: 0, valorTotal: 0, mediaHorasNoSetor: 0,
       })), []];
     }
     // PR209 totaliza/pagina a mesma população avaliada, sem COUNT/LIMIT paralelo.
@@ -136,6 +175,18 @@ describe("Issue155: perfil salvo isolado no DTO e leituras da Fábrica", () => {
     scope.autorizarLoteHospitalar.mockResolvedValue(undefined);
     // Todos os casos partem de um gerente real da Central; salvo não pode ganhar bypass.
     vi.mocked(verificarPermissaoEstabelecimento).mockResolvedValue(true);
+  });
+
+  it("fixture distingue subconsultas ANS e preserva WHERE externo e offset dos parâmetros", () => {
+    const query: Query = {
+      sql: "SELECT COUNT(*), SUM(CASE WHEN EXISTS (SELECT 1 FROM convenios ai WHERE ai.id = ? AND ai.nome = 'WHERE FROM (COUNT)') THEN 1 ELSE 0 END) FROM fabrica_contas WHERE hospital_estabelecimento_id IN (?) AND setor_atual IN (?) GROUP BY setor_atual",
+      params: [55, 20, "faturamento"],
+    };
+    expect(clausulaExterna(query, "FROM").sql).toBe("fabrica_contas");
+    expect(predicado(query)).toBe("hospital_estabelecimento_id IN (?) AND setor_atual IN (?)");
+    expect(valoresIn(query, "hospital_estabelecimento_id")).toEqual([20]);
+    expect(valoresIn(query, "setor_atual")).toEqual(["faturamento"]);
+    expect(() => valoresIn({ ...query, sql: query.sql.replace("hospital_estabelecimento_id IN (?)", "TRUE") }, "hospital_estabelecimento_id")).toThrow("Predicado IN ausente");
   });
 
   it("gerente Central com perfil só Faturamento recebe DTO efetivo e cadastro Recepção é FORBIDDEN antes do insert", async () => {

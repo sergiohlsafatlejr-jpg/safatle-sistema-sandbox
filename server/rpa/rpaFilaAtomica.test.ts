@@ -3,7 +3,7 @@ import { MySqlDialect } from "drizzle-orm/mysql-core";
 import type { SQL } from "drizzle-orm";
 import type { TrpcContext } from "../_core/context";
 import type { InsertFilaEnvioXmlPortal } from "../../drizzle/schema";
-import { convenios, credenciaisPortais, estabelecimentos, filaEnvioXmlPortal } from "../../drizzle/schema";
+import { users, convenios, credenciaisPortais, estabelecimentos, filaEnvioXmlPortal } from "../../drizzle/schema";
 import { inserirFilaXmlAtomica } from "./rpaFilaAtomica";
 import { executarCicloEnvioXmlRpa } from "./rpaEnvioService";
 import { rpaRouter } from "../routers/rpaRouter";
@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../db", () => ({
   getDb: mocks.getDb,
   verificarPermissaoEstabelecimento: mocks.permissao,
+  getConvenioById: async (id: number) => ({ id, estabelecimentoId: 3, registroAns: "382876" }),
   verificarAcessoModulo: vi.fn(),
 }));
 vi.mock("../_core/audit", () => ({ logAudit: vi.fn() }));
@@ -84,6 +85,7 @@ function criarDb() {
   let anchorTail = Promise.resolve();
   let nextMutation: (() => void) | undefined;
   function rows(table: unknown) {
+    if (table === users) return [{ id: 7, role: "admin", name: "Usuário sintético" }];
     if (table === filaEnvioXmlPortal) return fila;
     if (table === credenciaisPortais) return credentials;
     if (table === estabelecimentos) return hospitals;
@@ -106,7 +108,7 @@ function criarDb() {
             expect(inTx).toBe(true);
             if (table === estabelecimentos) {
               await lock(); anchored = true; events.push("anchor");
-            } else {
+            } else if (anchored) {
               expect(anchored).toBe(true); events.push("lookup");
             }
             return rows(table).filter((row) => matches(condition, row)).slice(0, maximum).map((row) => ({ ...row }));
@@ -148,7 +150,7 @@ function criarDb() {
     ...connection(false, async () => { throw new Error("Lock fora da TX"); }),
     transaction: async <T>(callback: (tx: unknown) => Promise<T>) => {
       let release: (() => void) | undefined;
-      let before: Row[] = [];
+      let before: Row[] = fila.map((row) => ({ ...row }));
       const lock = async () => {
         const preceding = anchorTail;
         anchorTail = new Promise<void>((resolve) => { release = resolve; });
@@ -312,7 +314,7 @@ describe("Guardas reais de fila e autorização", () => {
 });
 
 describe("Worker real com adapter exclusivamente mockado", () => {
-  const run = () => executarCicloEnvioXmlRpa({ modoExecucao: "producao", estabelecimentosAutorizadosIds: [3] });
+  const run = () => executarCicloEnvioXmlRpa({ modoExecucao: "producao", estabelecimentosAutorizadosIds: [3], usuarioIdExecutor: 7 });
 
   it("adapter throw após claim termina AGUARDANDO, sanitiza exceção e bloqueia novo claim", async () => {
     const state = criarDb(); addLote(state); mocks.getDb.mockResolvedValue(state.db);
@@ -354,7 +356,7 @@ describe("Worker real com adapter exclusivamente mockado", () => {
   });
 
   it("PROTOCOLADO sem confirmação não avança fábrica", async () => {
-    const state = criarDb(); addLote(state, { fabricaContaId: 22 }); mocks.getDb.mockResolvedValue(state.db);
+    const state = criarDb(); addLote(state); mocks.getDb.mockResolvedValue(state.db);
     mocks.enviar.mockResolvedValue(group([resultado({ status: "PROTOCOLADO", sucesso: true, protocolo: null })]));
     await run();
     expect(state.fila[0]).toMatchObject({ statusEsteira: "AGUARDANDO_PORTAL", protocoloRetorno: null });

@@ -36,14 +36,14 @@ vi.mock("./fabricaXmlSeguro", () => ({
 vi.mock("./faturamentoUnificadoService", () => ({ popularDeXmlTissArquivoRestrito: mocks.popular }));
 
 import { fabricaFaturamentoRouter } from "./routers/fabricaFaturamentoRouter";
-import { arquivos, faturamentoTiss, xmlItensAuditoriaTiss, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, convenios, convenioCalendarioFechamento, credenciaisPortais, estabelecimentos, convenioEstabelecimentoPrestador } from "../drizzle/schema";
+import { arquivos, faturamentoTiss, xmlItensAuditoriaTiss, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, convenios, convenioCalendarioFechamento, credenciaisPortais, estabelecimentos, convenioEstabelecimentoPrestador } from "../drizzle/schema";
 
 import { fabricaTipoAtendimentoEnum } from "../drizzle/schema";
 import { tiposNoEscopoAtendimento, mesmoTipoReimportacaoAmbulatorialPS } from "../shared/fabricaEscopoAtendimento";
 
 const usuario = { id: 71, role: "user", name: "Faturista sintético", email: "factory161@example.test" };
 const caller = (role = "user") => fabricaFaturamentoRouter.createCaller({ user: { ...usuario, role }, req: {}, res: {} } as any);
-const identidade = { hospitalEstabelecimentoId: 3, convenioId: 55, numeroLote: "MESMO|LOTE", competencia: "2026/10", arquivoXmlFinalId: 100 };
+const identidade = { confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual" as const, protocoloEnvio: "EXT-SYN-778899", hospitalEstabelecimentoId: 3, convenioId: 55, numeroLote: "MESMO|LOTE", competencia: "2026/10", arquivoXmlFinalId: 100 };
 const perfil = { cargoSetor: "Faturista", setoresPermitidos: ["faturamento"], hospitaisPermitidos: [3], verRelatoriosGerenciais: false };
 
 function conta(id: number, extras: any = {}) {
@@ -235,9 +235,9 @@ function leitura(options: any = {}) {
       const q: any = { where: (p: any) => { pred = dialect.sqlToQuery(p); return q; }, limit: () => q,
         then: (ok: any, no: any) => {
           const name = getTableName(table); contexts.push({ name, pred });
-          if (table !== convenios && table !== convenioCalendarioFechamento) throw new Error("UNEXPECTED_READ_SELECT");
-          const data = table === convenios ? [{ id: 55, estabelecimentoId: 3, modoFechamento: "regra_fixa", periodicidadeFechamento: "mensal", diaFechamento1: 20 }]
-            : options.mismatch ? [{ convenioId: 55, estabelecimentoId: 4, competencia: "2026-11", janela: 1, dataFechamento: "2026-11-15" }] : [];
+          if (![convenios, convenioCalendarioFechamento, contasConvenioResumo, contasConvenioItens, credenciaisPortais, fabricaHistoricoFluxo].includes(table)) throw new Error("UNEXPECTED_READ_SELECT");
+          const data = table === convenios ? [{ id: 55, registroAns: "123456", estabelecimentoId: 3, modoFechamento: "regra_fixa", periodicidadeFechamento: "mensal", diaFechamento1: 20 }]
+            : table === convenioCalendarioFechamento && options.mismatch ? [{ convenioId: 55, estabelecimentoId: 4, competencia: "2026-11", janela: 1, dataFechamento: "2026-11-15" }] : [];
           return (options.failContext ? Promise.reject(new Error("SYN_CONTEXT_FAIL")) : Promise.resolve(data)).then(ok, no);
         } }; return q;
     } })),
@@ -297,7 +297,8 @@ describe("PR226 escopo por AND no caller real, preservando ciclo0147 e autoriza�
       if (endpoint === "listarContas") expect(out.contas.map((c: any) => c.id)).toEqual([1, 9, 11]);
     }
     expect(f.queries.some(q => /FROM fabrica_contas/.test(q.sql))).toBe(true);
-    expect(f.queries.every(q => !/tipo_atendimento\s+IN\s*\(/i.test(q.sql))).toBe(true);
+    // A condição de tipo no CASE do KPI não pode restringir a população no WHERE.
+    expect(f.queries.every(q => !/tipo_atendimento\s+IN\s*\(/i.test(q.sql.slice(q.sql.lastIndexOf("WHERE "))))).toBe(true);
     const filtered = await caller("admin").listarContas({ escopoAtendimento: "todos", tiposAtendimento: ["internacao"] });
     expect(filtered.contas.map(c => c.id)).toEqual([1]);
     expect((await caller("admin").listarContas({ tiposAtendimento: [] })).total).toBe(0);
@@ -374,7 +375,7 @@ describe("PR226 PS — transação, arquivo global 1:1 TISS, identidade/revisão
   it("PS revisa com snapshot esperado e autor real, sem converter nem liberar SADT irmã", async () => {
     const ps = divergente(1, { tipoAtendimento: "pronto_socorro" }); const sadt = conta(2);
     const db = banco([ps, sadt]);
-    const out = await caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([ps]), justificativa: "Justificativa sintética", enviarAoConvenioAgora: false });
+    const out = await caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([ps]), confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Justificativa sintética", enviarAoConvenioAgora: false });
     expect(out.totalRevisadas).toBe(1); expect(db.estado().contas[0]).toMatchObject({ tipoAtendimento: "pronto_socorro", statusAuditoriaRegras: "revisado", auditorInternoId: 71 }); expect(db.estado().contas[1]).toEqual(sadt);
   });
   it("PS liberação escopada não mistura SADT e recusa pendente/stale/setor sem escrita", async () => {
@@ -391,10 +392,10 @@ describe("PR226 PS — transação, arquivo global 1:1 TISS, identidade/revisão
   it("snapshot esperado PS alterado aborta e falha de histórico/commit desfaz estado", async () => {
     const ps = divergente(1, { tipoAtendimento: "pronto_socorro" });
     const db = banco([ps]);
-    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: [{ ...expectedSnapshots([ps])[0], arquivoXmlFinalId: 999 }], justificativa: "SYN", enviarAoConvenioAgora: false })).rejects.toMatchObject({ code: "CONFLICT" }); expect(db.escritas).toEqual([]);
+    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: [{ ...expectedSnapshots([ps])[0], arquivoXmlFinalId: 999 }], confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "SYN", enviarAoConvenioAgora: false })).rejects.toMatchObject({ code: "CONFLICT" }); expect(db.escritas).toEqual([]);
     for (const option of ["erroHistorico", "failCommit"] as const) {
       const f = banco([ps], { [option]: true }); const before = structuredClone(f.estado());
-      await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([ps]), justificativa: "SYN", enviarAoConvenioAgora: false })).rejects.toThrow(); expect(f.estado()).toEqual(before); expect(f.outer.transaction).toHaveBeenCalledOnce();
+      await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([ps]), confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "SYN", enviarAoConvenioAgora: false })).rejects.toThrow(); expect(f.estado()).toEqual(before); expect(f.outer.transaction).toHaveBeenCalledOnce();
     }
   });
   it.each(["limpeza_prontuario", "enviado_convenio"])("XML limpo legado recusa PS homônima em %s explicitamente e sem conversão", async setorAtual => {
@@ -406,7 +407,7 @@ describe("PR226 PS — transação, arquivo global 1:1 TISS, identidade/revisão
     expect(db.escritas).toEqual([]); expect(mocks.criarXml).not.toHaveBeenCalled(); expect(db.estado().contas[0]).toEqual(ps);
   });
   it("RPCs de revisão SADT existem e envio não transmite nem gera protocolo artificial", async () => {
-    const input = { ...identidade, contaIds: [1], revisaoEsperada: "a".repeat(64) };
+    const input = { ...identidade, protocoloEnvio: undefined, contaIds: [1], revisaoEsperada: "a".repeat(64) };
     expect(typeof caller().revisaoLoteSadt).toBe("function"); expect(typeof caller().revisoesGuiasAdicionaisSadt).toBe("function");
     for (const method of ["rpa_portal", "webservice_tiss"] as const) await expect(caller().enviarLoteSadtConvenio({ ...input, metodoEnvioConvenio: method })).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
     for (const extra of [{ confirmarEnvioManual: false, protocoloEnvio: "SYN-EXT" }, { confirmarEnvioManual: true, protocoloEnvio: "PROT-SADT-FAKE" }, { confirmarEnvioManual: true }]) await expect(caller().enviarLoteSadtConvenio({ ...input, ...extra })).rejects.toMatchObject({ code: "BAD_REQUEST" });

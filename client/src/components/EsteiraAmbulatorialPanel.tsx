@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo, useEffect } from "react";
+import { useState, useRef, useMemo, useEffect, useSyncExternalStore } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -29,6 +29,10 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc";
+import { useQueryClient } from "@tanstack/react-query";
+import { getQueryKey } from "@trpc/react-query";
+import { criarEpochsAmbulatoriais, invalidarOrigemAmbulatorial, assinaturaSnapshot } from "@/lib/esteiraAmbulatorialCorretiva";
+import { AVISO_ENVIO_PANEL, dadosEnvioManualPanel, identidadeLotePanelValida, type IdentidadeLotePanel, type SnapshotGuiaPanel } from "@/lib/esteiraAmbulatorialPanelCorretiva";
 import { montarLinkItensAmbulatoriais } from "@/lib/ambulatorialItensNavegacao";
 import { toast } from "sonner";
 import { useLocation } from "wouter";
@@ -87,6 +91,38 @@ export default function EsteiraAmbulatorialPanel({
 }: EsteiraAmbulatorialPanelProps) {
   const [, setLocation] = useLocation();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const qc = useQueryClient();
+  const [epochs] = useState(() => criarEpochsAmbulatoriais(qc));
+  useSyncExternalStore(epochs.subscribe, epochs.snapshot, epochs.snapshot);
+  useEffect(() => () => epochs.dispose(), [epochs]);
+  const montadoRef = useRef(true);
+  useEffect(() => { montadoRef.current = true; return () => { montadoRef.current = false; }; }, []);
+  const contador = useRef(0n);
+  const token = () => (++contador.current).toString();
+  const geracaoRef = useRef("0");
+  const [geracao, setGeracao] = useState("0");
+  const invalidarContexto = () => { geracaoRef.current = token(); setGeracao(geracaoRef.current); };
+  const contextoProps = JSON.stringify([hospitalFiltroGlobal, convenioFiltroGlobal, hospitais, convenios]);
+  const contextoPropsRef = useRef(contextoProps);
+  if (contextoPropsRef.current !== contextoProps) {
+    contextoPropsRef.current = contextoProps;
+    geracaoRef.current = token();
+  }
+  const contextoAtualRef = useRef("");
+  type Origem = { token: string; contexto: string; geracao: string; sessao: string; leitura: string; familia: "guias" | "lotes" | "importacao"; hospitais: number[]; };
+  const origemJustificativaRef = useRef<Origem | null>(null);
+  const origemEnvioRef = useRef<Origem | null>(null);
+  const operacaoRef = useRef<Origem | null>(null);
+  const [operacao, setOperacao] = useState<Origem | null>(null);
+  const [origemJustificativa, setOrigemJustificativa] = useState<Origem | null>(null);
+  const [origemEnvio, setOrigemEnvio] = useState<Origem | null>(null);
+  const [loteAlvoEnvio, setLoteAlvoEnvio] = useState<IdentidadeLotePanel | null>(null);
+  const [confirmacaoLote, setConfirmacaoLote] = useState(false);
+  const [protocoloLote, setProtocoloLote] = useState("");
+  const [confirmacaoImportacao, setConfirmacaoImportacao] = useState(false);
+  const [confirmacaoJustificativa, setConfirmacaoJustificativa] = useState(false);
+  const formularioRef = useRef("0");
+  const mudarFormulario = (limparResultado = true) => { formularioRef.current = token(); setConfirmacaoImportacao(false); setImpProtocoloManual(""); if (limparResultado) setUltimoResultadoImportacao(null); };
 
   // Estado do Importador de Lote XML Ambulatorial
   const hospitaisValidos = useMemo(
@@ -106,9 +142,7 @@ export default function EsteiraAmbulatorialPanel({
   const [impEntradaPuraSemComparativos, setImpEntradaPuraSemComparativos] = useState<boolean>(false);
   const [impEnviarDireto, setImpEnviarDireto] = useState<boolean>(false);
   const [impExigirSenhaSadt, setImpExigirSenhaSadt] = useState<boolean>(false);
-  const [impMetodoEnvio, setImpMetodoEnvio] = useState<
-    "rpa_portal" | "webservice_tiss" | "manual"
-  >("manual");
+
   const [impProtocoloManual, setImpProtocoloManual] = useState<string>("");
   const [arquivoXmlLote, setArquivoXmlLote] = useState<File | null>(null);
   const [ultimoResultadoImportacao, setUltimoResultadoImportacao] = useState<any | null>(null);
@@ -129,7 +163,8 @@ export default function EsteiraAmbulatorialPanel({
     "todas" | "pendentes" | "divergentes" | "conformes" | "revisadas" | "enviadas"
   >("todas");
   const [buscaGuia, setBuscaGuia] = useState<string>("");
-  const [guiasSelecionadas, setGuiasSelecionadas] = useState<number[]>([]);
+  const [selecao, setSelecao] = useState<{ origem: string; ids: number[] }>({ origem: "", ids: [] });
+  const setGuiasSelecionadas = (ids: number[]) => setSelecao({ origem: origemSelecaoAtual(), ids });
 
   const chaveAvisoContratual = JSON.stringify([hospitalFiltroGlobal, convenioFiltroGlobal, filtroTipoAtendimento,
     identidadeLoteSelecionado, loteSelecionado, filtroConformidade, buscaGuia]);
@@ -146,12 +181,8 @@ export default function EsteiraAmbulatorialPanel({
   // Modal de Justificativa / Liberação de Divergência
   const [modalJustificativaOpen, setModalJustificativaOpen] = useState<boolean>(false);
   const [contasAlvoJustificativa, setContasAlvoJustificativa] = useState<number[]>([]);
-  const [snapshotsAlvoJustificativa, setSnapshotsAlvoJustificativa] = useState<Array<{
-    contaId: number;
-    arquivoXmlFinalId: number;
-    contaConvenioResumoId: number;
-    updatedAt: string;
-  }>>([]);
+  const [snapshotsAlvoJustificativa, setSnapshotsAlvoJustificativa] = useState<SnapshotGuiaPanel[]>([]);
+  const [guiasAlvoJustificativa, setGuiasAlvoJustificativa] = useState<NonNullable<typeof guiasData>["contas"]>([]);
   const [textoJustificativa, setTextoJustificativa] = useState<string>("");
   const [enviarAposJustificar, setEnviarAposJustificar] = useState<boolean>(false);
   const [protocoloLiberacao, setProtocoloLiberacao] = useState<string>("");
@@ -162,25 +193,17 @@ export default function EsteiraAmbulatorialPanel({
     convenioFiltroGlobal !== "todos" ? Number(convenioFiltroGlobal) : undefined;
 
   // Query 1: Resumo dos Lotes Ambulatoriais
-  const {
-    data: resumoLotesData,
-    isLoading: loadingLotes,
-    refetch: refetchLotes,
-  } = trpc.fabricaFaturamento.resumoLotesAmbulatoriais.useQuery({
+  const lotesInput = {
     hospitalEstabelecimentoId: hospitalQueryId,
     convenioId: convenioQueryId,
     tipoAtendimento: filtroTipoAtendimento,
-  });
+  };
+  const lotesQuery = trpc.fabricaFaturamento.resumoLotesAmbulatoriais.useQuery(lotesInput, { retry: false });
+  const { data: resumoLotesData, isLoading: loadingLotes } = lotesQuery;
 
   // Query 2: Listagem de Guias Ambulatoriais (cada guia = 1 conta em fabrica_contas)
-  const {
-    data: guiasData,
-    isLoading: loadingGuias,
-    refetch: refetchGuias,
-    isFetching: consultandoGuias,
-    isError: erroGuias,
-  } = trpc.fabricaFaturamento.listarContas.useQuery({
-    escopoAtendimento: "ambulatorial_ps",
+  const guiasInput = {
+    escopoAtendimento: "ambulatorial_ps" as const,
     tipoAtendimento: identidadeLoteSelecionado?.tipoAtendimento
       ?? (filtroTipoAtendimento === "todos" ? undefined : filtroTipoAtendimento),
     hospitalEstabelecimentoId: identidadeLoteSelecionado?.hospitalEstabelecimentoId ?? hospitalQueryId,
@@ -188,79 +211,79 @@ export default function EsteiraAmbulatorialPanel({
     numeroLote: loteSelecionado !== "todos" ? loteSelecionado : undefined,
     competenciaAmbulatorial: identidadeLoteSelecionado?.competencia,
     arquivoXmlFinalId: identidadeLoteSelecionado?.arquivoXmlFinalId,
-    setorAtual: filtroConformidade === "enviadas" ? "enviado_convenio" : undefined,
+    setorAtual: filtroConformidade === "enviadas" ? "enviado_convenio" as const : undefined,
     statusAuditoriaRegras:
       filtroConformidade === "pendentes"
-        ? "pendente"
+        ? "pendente" as const
         : filtroConformidade === "divergentes"
-          ? "divergente"
+          ? "divergente" as const
           : filtroConformidade === "conformes"
-            ? "conforme"
+            ? "conforme" as const
             : filtroConformidade === "revisadas"
-              ? "revisado"
+              ? "revisado" as const
               : undefined,
     apenasComDivergencia: filtroConformidade === "divergentes" ? true : undefined,
     search: buscaGuia.trim() || undefined,
     incluirComparativoContratual: leituraAvisoContratual ? true : undefined,
     page: 1,
     pageSize: 300,
-  });
+  };
+  const guiasQuery = trpc.fabricaFaturamento.listarContas.useQuery(guiasInput, { retry: false });
+  const { data: guiasData, isLoading: loadingGuias, isFetching: consultandoGuias, isError: erroGuias } = guiasQuery;
+  const guiasKey = getQueryKey(trpc.fabricaFaturamento.listarContas, guiasInput, "query");
+  const lotesKey = getQueryKey(trpc.fabricaFaturamento.resumoLotesAmbulatoriais, lotesInput, "query");
+  const consulta = (familia: "guias" | "lotes") => qc.getQueryCache().find({ queryKey: familia === "guias" ? guiasKey : lotesKey, exact: true });
+  const leitura = (familia: "guias" | "lotes") => epochs.leitura(consulta(familia)?.queryHash ?? "");
+  const fresca = (familia: "guias" | "lotes") => {
+    const q = consulta(familia), result = familia === "guias" ? guiasQuery : lotesQuery;
+    return q?.state.status === "success" && q.state.fetchStatus === "idle" && !q.state.isInvalidated
+      && !result.isFetching && !result.isError && !result.isPlaceholderData && epochs.frescaNaSessao(q.queryHash);
+  };
+  const contextoAtual = JSON.stringify([contextoProps, geracao, hospitalFiltroGlobal, convenioFiltroGlobal, filtroTipoAtendimento,
+    identidadeLoteSelecionado, loteSelecionado, filtroConformidade, buscaGuia, leituraAvisoContratual]);
+  contextoAtualRef.current = contextoAtual;
+  const origemSelecaoAtual = () => `${contextoAtual}/${geracaoRef.current}/${epochs.sessao()}/${leitura("guias")}`;
+  const guiasSelecionadas = fresca("guias") && selecao.origem === origemSelecaoAtual() ? selecao.ids.filter(id => guiasData?.contas.some(g => g.id === id)) : [];
+  const capturar = (familia: Origem["familia"], hospitaisOrigem: number[]): Origem | null => {
+    if (geracaoRef.current !== geracao || (familia !== "importacao" && !fresca(familia))) return null;
+    return { token: token(), contexto: contextoAtual, geracao: geracaoRef.current, sessao: epochs.sessao(),
+      leitura: familia === "importacao" ? formularioRef.current : leitura(familia), familia, hospitais: hospitaisOrigem };
+  };
+  const mesmaOrigem = (o: Origem) => montadoRef.current && o.contexto === contextoAtualRef.current && o.geracao === geracaoRef.current && o.sessao === epochs.sessao()
+    && (o.familia !== "importacao" || o.leitura === formularioRef.current);
+  const origemValida = (o: Origem | null) => !!o && mesmaOrigem(o)
+    && (o.familia === "importacao" ? o.leitura === formularioRef.current : fresca(o.familia) && o.leitura === leitura(o.familia));
+  useEffect(() => {
+    setGeracao(geracaoRef.current);
+    mudarFormulario(); setUltimoResultadoImportacao(null);
+    setImpHospitalId(hospitalFiltroGlobal !== "todos" ? hospitalFiltroGlobal : String(hospitaisValidos[0]?.id ?? ""));
+    setImpConvenioId("auto"); setArquivoXmlLote(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }, [contextoProps]);
 
+  const operacaoNesteContexto = !!operacao && mesmaOrigem(operacao);
   const recarregarTudoAmbulatorial = () => {
-    refetchLotes();
-    refetchGuias();
-    setGuiasSelecionadas([]);
+    invalidarContexto(); setGuiasSelecionadas([]);
+    void invalidarOrigemAmbulatorial(qc, hospitalQueryId ? [hospitalQueryId] : undefined);
     onRecarregarEsteiraGeral?.();
   };
-
-  // Mutation 1: Importar Lote XML Ambulatorial
-  const importarLoteMutation =
-    trpc.fabricaFaturamento.importarLoteAmbulatorialXml.useMutation({
-      onSuccess: (res) => {
-        setUltimoResultadoImportacao(res);
-        setArquivoXmlLote(null);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-        setLoteSelecionado("todos");
-        setIdentidadeLoteSelecionado(null);
-        if (res.guiasDivergentes > 0) {
-          setFiltroConformidade("divergentes");
-          toast.warning(res.mensagem);
-        } else if (res.entradaPuraSemComparativos || (res.guiasPendentes ?? 0) > 0) {
-          setFiltroConformidade("pendentes");
-          toast.success(res.mensagem);
-        } else {
-          setFiltroConformidade("todas");
-          toast.success(res.mensagem);
-        }
-        recarregarTudoAmbulatorial();
-      },
-      onError: (err) => toast.error(err.message),
-    });
-
-  // Mutation 2: Justificar Divergências e Liberar
-  const justificarMutation =
-    trpc.fabricaFaturamento.justificarELiberarGuiasAmbulatoriais.useMutation({
-      onSuccess: (res) => {
-        toast.success(res.mensagem);
-        setModalJustificativaOpen(false);
-        setTextoJustificativa("");
-        setContasAlvoJustificativa([]);
-        setSnapshotsAlvoJustificativa([]);
-        setFiltroConformidade("todas");
-        recarregarTudoAmbulatorial();
-      },
-      onError: (err) => toast.error(err.message),
-    });
-
-  // Mutation 3: Liberar Lote Inteiro para Envio ao Convênio
-  const liberarLoteMutation =
-    trpc.fabricaFaturamento.liberarLoteAmbulatorialEnvio.useMutation({
-      onSuccess: (res) => {
-        toast.success(res.mensagem);
-        recarregarTudoAmbulatorial();
-      },
-      onError: (err) => toast.error(err.message),
-    });
+  const importarLoteMutation = trpc.fabricaFaturamento.importarLoteAmbulatorialXml.useMutation({ retry: false });
+  const justificarMutation = trpc.fabricaFaturamento.justificarELiberarGuiasAmbulatoriais.useMutation({ retry: false });
+  const liberarLoteMutation = trpc.fabricaFaturamento.liberarLoteAmbulatorialEnvio.useMutation({ retry: false });
+  const executar = async (o: Origem | null, acao: () => Promise<{ mensagem: string }>, sucesso: () => void) => {
+    if (!o || operacaoRef.current || !origemValida(o)) { toast.error("Atualize a leitura e revise o contexto da operação."); return; }
+    operacaoRef.current = o; setOperacao(o);
+    try {
+      const res = await acao();
+      const outraOrigem = [origemJustificativaRef.current, origemEnvioRef.current].some(m => m && m.token !== o.token);
+      if (mesmaOrigem(o) && !outraOrigem) { sucesso(); toast.success(res.mensagem); onRecarregarEsteiraGeral?.(); }
+    } catch (err) {
+      if (mesmaOrigem(o)) toast.error(err instanceof Error ? err.message : "Não foi possível registrar a operação.");
+    } finally {
+      try { await invalidarOrigemAmbulatorial(qc, o.hospitais); }
+      finally { if (operacaoRef.current?.token === o.token) { operacaoRef.current = null; setOperacao(null); } }
+    }
+  };
 
   const fileToBase64 = async (file: File): Promise<string> => {
     const buffer = await file.arrayBuffer();
@@ -286,76 +309,99 @@ export default function EsteiraAmbulatorialPanel({
       toast.error("Nº do lote deve ter no máximo 20 caracteres. Corrija antes de importar o XML.");
       return;
     }
-    if (!impEntradaPuraSemComparativos && impEnviarDireto && !impProtocoloManual.trim()) {
-      toast.error("Confirme o envio externo informando o protocolo. Esta tela não transmite XML ao convênio.");
-      return;
-    }
-    const base64 = await fileToBase64(arquivoXmlLote);
-    const convSelecionado =
-      impConvenioId && impConvenioId !== "auto"
-        ? convenios.find((c) => String(c.id) === impConvenioId)
-        : null;
-
-    importarLoteMutation.mutate({
-      hospitalEstabelecimentoId: Number(impHospitalId),
-      convenioId: convSelecionado ? Number(convSelecionado.id) : null,
-      convenioNome: convSelecionado ? convSelecionado.nome : null,
-      nomeArquivo: arquivoXmlLote.name,
-      conteudoBase64: base64,
-      numeroLoteManual: impNumeroLoteManual.trim() || null,
-      tipoAtendimento: impTipoAtendimento,
-      entradaPuraSemComparativos: impEntradaPuraSemComparativos,
-      enviarDiretoSeConforme: impEntradaPuraSemComparativos ? false : impEnviarDireto,
-      exigirSenhaSadt: impEntradaPuraSemComparativos ? false : impExigirSenhaSadt,
-      metodoEnvioConvenio: impMetodoEnvio,
-      protocoloEnvio: impProtocoloManual.trim() || null,
+    const enviar = !impEntradaPuraSemComparativos && impEnviarDireto;
+    const envio = dadosEnvioManualPanel(enviar, confirmacaoImportacao, impProtocoloManual);
+    if (!envio) { toast.error("Confirme explicitamente o envio externo já realizado e informe seu protocolo real."); return; }
+    if (!hospitaisValidos.some(h => h.id === Number(impHospitalId))) { toast.error("Hospital não autorizado neste contexto."); return; }
+    const convSelecionado = impConvenioId !== "auto" ? conveniosDoHospitalImportacao.find(c => String(c.id) === impConvenioId) : null;
+    if (impConvenioId !== "auto" && !convSelecionado) { toast.error("Convênio não pertence ao hospital selecionado."); return; }
+    const origem = capturar("importacao", [Number(impHospitalId)]);
+    const arquivo = arquivoXmlLote;
+    const formulario = formularioRef.current;
+    const input = {
+      hospitalEstabelecimentoId: Number(impHospitalId), convenioId: convSelecionado?.id ?? null,
+      convenioNome: convSelecionado?.nome ?? null, nomeArquivo: arquivo.name,
+      numeroLoteManual: impNumeroLoteManual.trim() || null, tipoAtendimento: impTipoAtendimento,
+      entradaPuraSemComparativos: impEntradaPuraSemComparativos, enviarDiretoSeConforme: enviar,
+      exigirSenhaSadt: impEntradaPuraSemComparativos ? false : impExigirSenhaSadt, ...envio,
+    };
+    await executar(origem, async () => {
+      const base64 = await fileToBase64(arquivo);
+      if (!origemValida(origem) || formulario !== formularioRef.current) throw new Error("Contexto do XML mudou durante a leitura. Revise antes de importar.");
+      const res = await importarLoteMutation.mutateAsync({ ...input, conteudoBase64: base64 });
+      if (origem && mesmaOrigem(origem) && formulario === formularioRef.current) setUltimoResultadoImportacao(res);
+      return res;
+    }, () => {
+      if (formulario !== formularioRef.current) return;
+      setArquivoXmlLote(null); if (fileInputRef.current) fileInputRef.current.value = "";
+      mudarFormulario(false); setImpEnviarDireto(false);
     });
   };
 
+  const guiaRevisavel = (g: NonNullable<typeof guiasData>["contas"][number]) =>
+    g.statusAuditoriaRegras === "divergente" && Number(g.totalDivergenciasRegras) > 0
+    && ["devolvido_erro", "em_andamento"].includes(g.statusSetor)
+    && ["recepcao", "faturamento", "auditoria_interna", "auditoria_externa", "limpeza_prontuario"].includes(g.setorAtual)
+    && hospitaisValidos.some(h => h.id === g.hospitalEstabelecimentoId)
+    && convenios.some(c => c.id === g.convenioId && (!c.estabelecimentoId || c.estabelecimentoId === g.hospitalEstabelecimentoId))
+    && (hospitalQueryId === undefined || g.hospitalEstabelecimentoId === hospitalQueryId)
+    && (convenioQueryId === undefined || g.convenioId === convenioQueryId)
+    && Number(g.arquivoXmlFinalId) > 0 && Number(g.contaConvenioResumoId) > 0
+    && typeof g.exigeAuditoriaExterna === "boolean"
+    && !!g.updatedAt && Number.isFinite(Date.parse(g.updatedAt)) && /^[a-f0-9]{64}$/.test(g.expectedVersion ?? "");
   const handleAbrirJustificativa = (ids: number[]) => {
-    if (!ids.length) {
-      toast.error("Selecione pelo menos uma guia com divergência.");
-      return;
-    }
     const idsUnicos = [...new Set(ids)];
-    const snapshots = idsUnicos.map(contaId => {
-      const guia = guiasData?.contas.find((g: { id: number }) => g.id === contaId);
-      if (!guia?.arquivoXmlFinalId || !guia.contaConvenioResumoId || !guia.updatedAt) return null;
-      return {
-        contaId,
-        arquivoXmlFinalId: Number(guia.arquivoXmlFinalId),
-        contaConvenioResumoId: Number(guia.contaConvenioResumoId),
-        updatedAt: guia.updatedAt,
-      };
-    });
-    if (snapshots.some(snapshot => snapshot === null)) {
-      toast.error("Snapshot indisponível. Atualize a esteira e selecione as guias novamente.");
-      return;
-    }
-    // Copiar apenas valores da versão exibida; refetch enquanto o modal está aberto não os altera.
-    setSnapshotsAlvoJustificativa(snapshots.filter((snapshot): snapshot is NonNullable<typeof snapshot> => snapshot !== null));
-    setContasAlvoJustificativa(idsUnicos);
-    setTextoJustificativa("");
-    setEnviarAposJustificar(false);
-    setModalJustificativaOpen(true);
+    const alvos = idsUnicos.map(id => guiasData?.contas.find(g => g.id === id));
+    if (!idsUnicos.length || alvos.some(g => !g || !guiaRevisavel(g))) { toast.error("Snapshot/estado indisponível. Atualize e selecione novamente."); return; }
+    const guias = alvos.filter((g): g is NonNullable<typeof g> => !!g);
+    const origem = capturar("guias", [...new Set(guias.map(g => g.hospitalEstabelecimentoId))]);
+    if (!origem) { toast.error("Aguarde uma leitura atual das guias."); return; }
+    origemJustificativaRef.current = origem; setOrigemJustificativa(origem);
+    setGuiasAlvoJustificativa(guias.map(g => ({ ...g })));
+    // DTO humano original: nunca substituir os snapshots por uma releitura no submit.
+    setSnapshotsAlvoJustificativa(guias.map(g => ({ contaId: g.id, arquivoXmlFinalId: Number(g.arquivoXmlFinalId),
+      contaConvenioResumoId: Number(g.contaConvenioResumoId), updatedAt: g.updatedAt! })));
+    setContasAlvoJustificativa(idsUnicos); setTextoJustificativa(""); setEnviarAposJustificar(false);
+    setProtocoloLiberacao(""); setConfirmacaoJustificativa(false); setModalJustificativaOpen(true);
   };
-
+  const justificativaAtual = () => origemValida(origemJustificativa) && guiasAlvoJustificativa.length > 0
+    && guiasAlvoJustificativa.every(g => {
+      const atual = guiasData?.contas.find(a => a.id === g.id);
+      return atual && guiaRevisavel(atual) && assinaturaSnapshot(g) === assinaturaSnapshot(atual);
+    });
+  const fecharJustificativa = () => { origemJustificativaRef.current = null; setOrigemJustificativa(null); setModalJustificativaOpen(false); };
   const handleConfirmarJustificativa = () => {
-    if (!textoJustificativa.trim() || textoJustificativa.trim().length < 3) {
-      toast.error("Informe a justificativa técnica/contratual para aceitar a divergência.");
-      return;
+    if (!justificativaAtual()) { toast.error("Leitura ou versão mudou. Reabra e revise as guias."); return; }
+    if (textoJustificativa.trim().length < 3) { toast.error("Informe a justificativa técnica/contratual."); return; }
+    const envio = dadosEnvioManualPanel(enviarAposJustificar, confirmacaoJustificativa, protocoloLiberacao);
+    if (!envio) { toast.error("Confirme o envio externo já realizado e seu protocolo real."); return; }
+    if (enviarAposJustificar && guiasAlvoJustificativa.some(g => g.exigeAuditoriaExterna)) {
+      toast.error("A revisão exige nova aprovação externa antes do envio. Justifique sem envio."); return;
     }
-    if (enviarAposJustificar && !protocoloLiberacao.trim()) {
-      toast.error("Informe o protocolo do envio externo para registrar o envio assistido.");
-      return;
+    const origem = origemJustificativa;
+    void executar(origem, () => justificarMutation.mutateAsync({ contaIds: [...contasAlvoJustificativa],
+      expectedSnapshots: snapshotsAlvoJustificativa.map(s => ({ ...s })), justificativa: textoJustificativa.trim(),
+      enviarAoConvenioAgora: enviarAposJustificar, ...envio }), () => {
+      if (origemJustificativaRef.current?.token === origem?.token) fecharJustificativa();
+    });
+  };
+  const handleAbrirEnvioLote = (identidade: IdentidadeLotePanel) => {
+    if (!identidadeLotePanelValida(identidade) || !hospitaisValidos.some(h => h.id === identidade.hospitalEstabelecimentoId)
+      || !convenios.some(c => c.id === identidade.convenioId && (!c.estabelecimentoId || c.estabelecimentoId === identidade.hospitalEstabelecimentoId))) {
+      toast.error("Identidade hospital/convênio/XML indisponível."); return;
     }
-    justificarMutation.mutate({
-      contaIds: contasAlvoJustificativa,
-      expectedSnapshots: snapshotsAlvoJustificativa,
-      justificativa: textoJustificativa.trim(),
-      enviarAoConvenioAgora: enviarAposJustificar,
-      metodoEnvioConvenio: impMetodoEnvio,
-      protocoloEnvio: protocoloLiberacao.trim() || null,
+    const origem = capturar("lotes", [identidade.hospitalEstabelecimentoId]);
+    if (!origem) { toast.error("Atualize os lotes antes de registrar envio."); return; }
+    origemEnvioRef.current = origem; setOrigemEnvio(origem); setLoteAlvoEnvio({ ...identidade });
+    setProtocoloLote(""); setConfirmacaoLote(false);
+  };
+  const fecharEnvioLote = () => { origemEnvioRef.current = null; setOrigemEnvio(null); setLoteAlvoEnvio(null); };
+  const handleConfirmarEnvioLote = () => {
+    const envio = dadosEnvioManualPanel(true, confirmacaoLote, protocoloLote);
+    if (!loteAlvoEnvio || !origemValida(origemEnvio) || !envio) { toast.error("Revise o lote atual e confirme envio externo/protocolo real."); return; }
+    const origem = origemEnvio;
+    void executar(origem, () => liberarLoteMutation.mutateAsync({ ...loteAlvoEnvio, ...envio }), () => {
+      if (origemEnvioRef.current?.token === origem?.token) fecharEnvioLote();
     });
   };
 
@@ -370,13 +416,7 @@ export default function EsteiraAmbulatorialPanel({
     );
   }, [convenios, impHospitalId]);
 
-  const guiasDivergentesVisiveis = useMemo(
-    () => guias.filter((g: any) => g.statusAuditoriaRegras === "divergente"
-      && Number(g.totalDivergenciasRegras) > 0
-      && ["devolvido_erro", "em_andamento"].includes(g.statusSetor)
-      && ["recepcao", "faturamento", "auditoria_interna", "auditoria_externa", "limpeza_prontuario"].includes(g.setorAtual)),
-    [guias]
-  );
+  const guiasDivergentesVisiveis = guias.filter(guiaRevisavel);
 
   return (
     <div className="space-y-6">
@@ -406,7 +446,7 @@ export default function EsteiraAmbulatorialPanel({
                   <Label>Tipo do Lote *</Label>
                   <Select value={impTipoAtendimento} onValueChange={(value) => {
                     if (value === "ambulatorio_sadt" || value === "pronto_socorro") {
-                      setImpTipoAtendimento(value);
+                      mudarFormulario(); setImpTipoAtendimento(value);
                       setUltimoResultadoImportacao(null);
                     }
                   }}>
@@ -419,7 +459,7 @@ export default function EsteiraAmbulatorialPanel({
                 </div>
                 <div className="space-y-1.5">
                   <Label>Hospital (Estabelecimento) *</Label>
-                  <Select value={impHospitalId} onValueChange={setImpHospitalId}>
+                  <Select value={impHospitalId} onValueChange={value => { mudarFormulario(); setImpHospitalId(value); setImpConvenioId("auto"); setArquivoXmlLote(null); if (fileInputRef.current) fileInputRef.current.value = ""; }}>
                     <SelectTrigger className="w-full">
                       <SelectValue placeholder="Selecione o hospital..." />
                     </SelectTrigger>
@@ -435,7 +475,7 @@ export default function EsteiraAmbulatorialPanel({
 
                 <div className="space-y-1.5">
                   <Label>Convênio</Label>
-                  <Select value={impConvenioId} onValueChange={setImpConvenioId}>
+                  <Select value={impConvenioId} onValueChange={value => { mudarFormulario(); setImpConvenioId(value); }}>
                     <SelectTrigger className="w-full">
                       <SelectValue placeholder="Detectar pelo Registro ANS..." />
                     </SelectTrigger>
@@ -456,7 +496,7 @@ export default function EsteiraAmbulatorialPanel({
                   <Label>Nº do Lote (Opcional, máximo 20 caracteres)</Label>
                   <Input
                     value={impNumeroLoteManual}
-                    onChange={(e) => setImpNumeroLoteManual(e.target.value)}
+                    onChange={(e) => { mudarFormulario(); setImpNumeroLoteManual(e.target.value); }}
                     maxLength={20}
                     placeholder="Extraído automático do XML..."
                   />
@@ -470,7 +510,7 @@ export default function EsteiraAmbulatorialPanel({
                     ref={fileInputRef}
                     type="file"
                     accept=".xml,text/xml,application/xml"
-                    onChange={(e) => setArquivoXmlLote(e.target.files?.[0] || null)}
+                    onChange={(e) => { mudarFormulario(); setArquivoXmlLote(e.target.files?.[0] || null); }}
                     className="cursor-pointer"
                   />
                 </div>
@@ -478,8 +518,8 @@ export default function EsteiraAmbulatorialPanel({
                 <div className="space-y-1.5">
                   <Label>Registro de envio assistido (sem transmissão automática)</Label>
                   <Select
-                    value={impMetodoEnvio}
-                    onValueChange={(v: any) => setImpMetodoEnvio(v)}
+                    value="manual"
+                    onValueChange={() => {}}
                   >
                     <SelectTrigger className="w-full">
                       <SelectValue />
@@ -504,8 +544,8 @@ export default function EsteiraAmbulatorialPanel({
                   <input
                     type="checkbox"
                     checked={impEntradaPuraSemComparativos}
-                    disabled={importarLoteMutation.isPending}
-                    onChange={(e) => setImpEntradaPuraSemComparativos(e.target.checked)}
+                    disabled={!!operacao}
+                    onChange={(e) => { mudarFormulario(false); setImpEnviarDireto(false); setImpEntradaPuraSemComparativos(e.target.checked); }}
                     className="h-4 w-4 mt-0.5 rounded border-gray-300"
                   />
                   <span>
@@ -520,7 +560,7 @@ export default function EsteiraAmbulatorialPanel({
                       type="checkbox"
                       checked={!impEntradaPuraSemComparativos && impEnviarDireto}
                       disabled={impEntradaPuraSemComparativos}
-                      onChange={(e) => setImpEnviarDireto(e.target.checked)}
+                      onChange={(e) => { mudarFormulario(); setImpEnviarDireto(e.target.checked); }}
                       className="h-4 w-4 rounded border-gray-300"
                     />
                     <span>
@@ -533,7 +573,7 @@ export default function EsteiraAmbulatorialPanel({
                       type="checkbox"
                       checked={!impEntradaPuraSemComparativos && impExigirSenhaSadt}
                       disabled={impEntradaPuraSemComparativos}
-                      onChange={(e) => setImpExigirSenhaSadt(e.target.checked)}
+                      onChange={(e) => { mudarFormulario(); setImpExigirSenhaSadt(e.target.checked); }}
                       className="h-3.5 w-3.5 rounded border-gray-300"
                     />
                     Exigir senha de autorização em todas as guias SADT
@@ -541,16 +581,22 @@ export default function EsteiraAmbulatorialPanel({
                 </div>
               </div>
 
+              <p role="note" className="text-sm text-amber-800">{AVISO_ENVIO_PANEL}</p>
+              {!impEntradaPuraSemComparativos && impEnviarDireto && <label className="flex gap-2 text-sm">
+                <input type="checkbox" aria-label="Envio externo já realizado — importação" checked={confirmacaoImportacao}
+                  onChange={e => setConfirmacaoImportacao(e.target.checked)} />
+                Confirmo que já realizei o envio externo deste XML e informarei o protocolo real.
+              </label>}
               <div className="space-y-1.5">
                 <Label>Protocolo do envio externo (obrigatório para registrar envio assistido)</Label>
-                <Input value={impProtocoloManual} onChange={e => setImpProtocoloManual(e.target.value)}
+                <Input aria-label="Protocolo externo — importação" value={impProtocoloManual} onChange={e => setImpProtocoloManual(e.target.value)}
                   placeholder="Protocolo confirmado no portal do convênio" maxLength={120} />
                 <p className="text-xs text-muted-foreground">XML limpo de PS pode ser recusado por fluxos legados restritos a SADT. Nenhum envio automático ou novo agendamento é executado por esta tela.</p>
               </div>
               <div className="flex justify-end gap-3">
                 <Button
                   type="submit"
-                  disabled={importarLoteMutation.isPending}
+                  disabled={!!operacao}
                   className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-6"
                 >
                   <Upload className="h-4 w-4" />
@@ -676,7 +722,7 @@ export default function EsteiraAmbulatorialPanel({
               <div className="flex rounded-md border p-0.5 bg-muted/40" aria-label="Filtro de tipo de atendimento">
                 {([['todos', 'Todos'], ['ambulatorio_sadt', 'SADT / Exames'], ['pronto_socorro', 'Pronto Socorro (PS)']] as const).map(([tipo, label]) => (
                   <Button key={tipo} type="button" size="sm" variant={filtroTipoAtendimento === tipo ? "default" : "ghost"}
-                    aria-pressed={filtroTipoAtendimento === tipo} onClick={() => setFiltroTipoAtendimento(tipo)}>{label}</Button>
+                    aria-pressed={filtroTipoAtendimento === tipo} onClick={() => { invalidarContexto(); setFiltroTipoAtendimento(tipo); }}>{label}</Button>
                 ))}
               </div>
               {loteSelecionado !== "todos" && (
@@ -684,7 +730,7 @@ export default function EsteiraAmbulatorialPanel({
                   variant="outline"
                   size="sm"
                   onClick={() => {
-                    setLoteSelecionado("todos");
+                    invalidarContexto(); setLoteSelecionado("todos");
                     setIdentidadeLoteSelecionado(null);
                     setGuiasSelecionadas([]);
                   }}
@@ -705,6 +751,7 @@ export default function EsteiraAmbulatorialPanel({
           </div>
         </CardHeader>
         <CardContent>
+          {!fresca("lotes") && <p role="status" className="mb-3 text-sm">{lotesQuery.isError ? "Falha ao atualizar lotes; ações bloqueadas." : "Atualizando lotes; ações bloqueadas até leitura atual."}</p>}
           {loadingLotes ? (
             <div className="text-sm text-muted-foreground py-4 text-center">
               Carregando lotes ambulatoriais...
@@ -724,8 +771,7 @@ export default function EsteiraAmbulatorialPanel({
                   arquivoXmlFinalId: lote.arquivoXmlFinalId,
                   tipoAtendimento: lote.tipoAtendimento,
                 };
-                const identidadeSegura = Boolean(lote.convenioId && lote.competencia && lote.arquivoXmlFinalId
-                  && ["ambulatorio_sadt", "pronto_socorro"].includes(lote.tipoAtendimento));
+                const identidadeSegura = identidadeLotePanelValida(identidade);
                 const chave = JSON.stringify(identidade);
                 const selecionado = chave === JSON.stringify(identidadeLoteSelecionado);
                 const temErro = lote.guiasDivergentes > 0 || lote.guiasInelegiveis > 0;
@@ -735,11 +781,11 @@ export default function EsteiraAmbulatorialPanel({
                   <div
                     key={chave}
                     onClick={() => {
-                      if (!identidadeSegura) {
+                      if (!fresca("lotes") || !identidadeSegura) {
                         toast.error("Lote sem identidade XML segura. Revise a vinculação antes de operar.");
                         return;
                       }
-                      setLoteSelecionado(
+                      invalidarContexto(); setLoteSelecionado(
                         selecionado ? "todos" : String(lote.numeroLote)
                       );
                       setIdentidadeLoteSelecionado(selecionado ? null : identidade);
@@ -819,18 +865,10 @@ export default function EsteiraAmbulatorialPanel({
                         <Button
                           size="sm"
                           className="w-full h-7 text-xs gap-1 bg-emerald-600 hover:bg-emerald-700 text-white"
-                          disabled={liberarLoteMutation.isPending || !identidadeSegura}
+                          disabled={operacaoNesteContexto || !fresca("lotes") || !identidadeSegura}
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (!impProtocoloManual.trim()) {
-                              toast.error("Informe o protocolo do envio externo para registrar o envio assistido.");
-                              return;
-                            }
-                            liberarLoteMutation.mutate({
-                              ...identidade,
-                              metodoEnvioConvenio: impMetodoEnvio,
-                              protocoloEnvio: impProtocoloManual.trim(),
-                            });
+                            handleAbrirEnvioLote(identidade);
                           }}
                         >
                           <Send className="h-3 w-3" />
@@ -870,7 +908,7 @@ export default function EsteiraAmbulatorialPanel({
               <Button
                 size="sm"
                 variant={filtroConformidade === "todas" ? "default" : "outline"}
-                onClick={() => setFiltroConformidade("todas")}
+                onClick={() => { invalidarContexto(); setFiltroConformidade("todas"); }}
                 className="h-8 text-xs"
               >
                 Todas ({guiasData?.total || 0})
@@ -878,7 +916,7 @@ export default function EsteiraAmbulatorialPanel({
               <Button
                 size="sm"
                 variant={filtroConformidade === "pendentes" ? "default" : "outline"}
-                onClick={() => setFiltroConformidade("pendentes")}
+                onClick={() => { invalidarContexto(); setFiltroConformidade("pendentes"); }}
                 className="h-8 text-xs"
               >
                 Pendentes
@@ -888,7 +926,7 @@ export default function EsteiraAmbulatorialPanel({
                 variant={
                   filtroConformidade === "divergentes" ? "destructive" : "outline"
                 }
-                onClick={() => setFiltroConformidade("divergentes")}
+                onClick={() => { invalidarContexto(); setFiltroConformidade("divergentes"); }}
                 className="h-8 text-xs gap-1"
               >
                 <AlertTriangle className="h-3.5 w-3.5" />
@@ -897,7 +935,7 @@ export default function EsteiraAmbulatorialPanel({
               <Button
                 size="sm"
                 variant={filtroConformidade === "conformes" ? "default" : "outline"}
-                onClick={() => setFiltroConformidade("conformes")}
+                onClick={() => { invalidarContexto(); setFiltroConformidade("conformes"); }}
                 className="h-8 text-xs"
               >
                 100% Conformes
@@ -905,7 +943,7 @@ export default function EsteiraAmbulatorialPanel({
               <Button
                 size="sm"
                 variant={filtroConformidade === "revisadas" ? "default" : "outline"}
-                onClick={() => setFiltroConformidade("revisadas")}
+                onClick={() => { invalidarContexto(); setFiltroConformidade("revisadas"); }}
                 className="h-8 text-xs"
               >
                 Revisadas / Justificadas
@@ -913,7 +951,7 @@ export default function EsteiraAmbulatorialPanel({
               <Button
                 size="sm"
                 variant={filtroConformidade === "enviadas" ? "default" : "outline"}
-                onClick={() => setFiltroConformidade("enviadas")}
+                onClick={() => { invalidarContexto(); setFiltroConformidade("enviadas"); }}
                 className="h-8 text-xs"
               >
                 Enviadas ao Convênio ({resumoLotesData?.totalGuiasEnviadasGeral || 0})
@@ -927,7 +965,7 @@ export default function EsteiraAmbulatorialPanel({
               <Search className="h-4 w-4 absolute left-3 top-2.5 text-muted-foreground" />
               <Input
                 value={buscaGuia}
-                onChange={(e) => setBuscaGuia(e.target.value)}
+                onChange={(e) => { invalidarContexto(); setBuscaGuia(e.target.value); }}
                 placeholder="Buscar por paciente, nº da guia, lote ou convênio..."
                 className="pl-9 h-9"
               />
@@ -939,6 +977,7 @@ export default function EsteiraAmbulatorialPanel({
                   size="sm"
                   variant="outline"
                   className="h-9 text-xs gap-1.5 border-amber-400 text-amber-800 hover:bg-amber-50"
+                  disabled={!fresca("guias") || operacaoNesteContexto}
                   onClick={() =>
                     handleAbrirJustificativa(
                       guiasDivergentesVisiveis.map((g: any) => g.id)
@@ -954,6 +993,7 @@ export default function EsteiraAmbulatorialPanel({
                 <Button
                   size="sm"
                   className="h-9 text-xs gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white"
+                  disabled={!fresca("guias") || operacaoNesteContexto}
                   onClick={() => handleAbrirJustificativa(guiasSelecionadas)}
                 >
                   <Sparkles className="h-4 w-4" />
@@ -969,7 +1009,7 @@ export default function EsteiraAmbulatorialPanel({
             Modo de leitura da listagem
             <select className="rounded border bg-background p-2 text-foreground"
               value={leituraAvisoContratual ? "aviso_contratual" : "xml_puro"}
-              onChange={event => setAvisoContratual({ chave: chaveAvisoContratual, ativo: event.target.value === "aviso_contratual" })}>
+              onChange={event => { invalidarContexto(); setAvisoContratual({ chave: chaveAvisoContratual, ativo: event.target.value === "aviso_contratual" }); }}>
               <option value="xml_puro">XML puro (sem comparativo)</option>
               <option value="aviso_contratual">XML x Contrato (apenas aviso)</option>
             </select>
@@ -980,6 +1020,7 @@ export default function EsteiraAmbulatorialPanel({
           {leituraAvisoContratual && erroGuias && <p role="status" className="mb-3 text-xs">
             Comparativo indisponível. Nenhuma ausência de divergência pode ser inferida.
           </p>}
+          {!fresca("guias") && <p role="status" className="mb-3 text-sm">{erroGuias ? "Falha ao atualizar guias; ações bloqueadas." : "Atualizando guias; seleção e ações bloqueadas."}</p>}
           {loadingGuias ? (
             <div className="py-8 text-center text-sm text-muted-foreground">
               Carregando guias ambulatoriais...
@@ -1000,7 +1041,9 @@ export default function EsteiraAmbulatorialPanel({
                           guiasDivergentesVisiveis.length > 0 &&
                           guiasDivergentesVisiveis.every((g: any) => guiasSelecionadas.includes(g.id))
                         }
+                        aria-label="Selecionar todas as divergentes" disabled={!fresca("guias") || operacaoNesteContexto}
                         onChange={(e) => {
+                          if (!fresca("guias")) return;
                           if (e.target.checked) {
                             setGuiasSelecionadas(guiasDivergentesVisiveis.map((g: any) => g.id));
                           } else {
@@ -1043,14 +1086,13 @@ export default function EsteiraAmbulatorialPanel({
                           <input
                             type="checkbox"
                             checked={checked}
-                            disabled={!guiasDivergentesVisiveis.some((guia: any) => guia.id === g.id)}
+                            aria-label={`Selecionar guia ${g.id}`}
+                            disabled={!fresca("guias") || operacaoNesteContexto || !guiasDivergentesVisiveis.some((guia: any) => guia.id === g.id)}
                             onChange={(e) => {
                               if (e.target.checked) {
-                                setGuiasSelecionadas((prev) => [...prev, g.id]);
+                                setGuiasSelecionadas([...new Set([...guiasSelecionadas, g.id])]);
                               } else {
-                                setGuiasSelecionadas((prev) =>
-                                  prev.filter((id) => id !== g.id)
-                                );
+                                setGuiasSelecionadas(guiasSelecionadas.filter(id => id !== g.id));
                               }
                             }}
                             className="h-4 w-4 rounded border-gray-300"
@@ -1092,9 +1134,7 @@ export default function EsteiraAmbulatorialPanel({
                         <TableCell className="text-right">
                           <div className="font-bold text-sm">
                             {formatCurrency(
-                              g.valorFaturadoFinal > 0
-                                ? g.valorFaturadoFinal
-                                : g.valorFaturadoInicial
+                              g.valorRegraAuditoria ?? g.valorFaturadoFinal ?? g.valorFaturadoInicial
                             )}
                           </div>
                           <div className="text-[11px] text-muted-foreground">
@@ -1183,10 +1223,10 @@ export default function EsteiraAmbulatorialPanel({
                               size="sm"
                               variant="ghost"
                               className="h-7 px-2 text-xs gap-1"
-                              disabled={!linkItens}
+                              disabled={!fresca("guias") || !linkItens}
                               title={linkItens ? "Abrir itens deste XML" : "Identidade da guia indisponível. Atualize a listagem."}
                               onClick={() => {
-                                if (linkItens) setLocation(linkItens);
+                                if (fresca("guias") && linkItens) setLocation(linkItens);
                               }}
                             >
                               <Eye className="h-3.5 w-3.5" />
@@ -1198,6 +1238,7 @@ export default function EsteiraAmbulatorialPanel({
                                 size="sm"
                                 variant="outline"
                                 className="h-7 px-2.5 text-xs border-amber-400 text-amber-800 hover:bg-amber-50"
+                                disabled={!fresca("guias") || operacaoNesteContexto}
                                 onClick={() => handleAbrirJustificativa([g.id])}
                               >
                                 Justificar / Liberar
@@ -1218,7 +1259,7 @@ export default function EsteiraAmbulatorialPanel({
       {/* ============================================================
           MODAL: JUSTIFICAR DIVERGÊNCIA AMBULATORIAL E LIBERAR ENVIO
          ============================================================ */}
-      <Dialog open={modalJustificativaOpen} onOpenChange={setModalJustificativaOpen}>
+      <Dialog open={modalJustificativaOpen} onOpenChange={open => { if (!open) fecharJustificativa(); }}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -1230,6 +1271,9 @@ export default function EsteiraAmbulatorialPanel({
             </DialogDescription>
           </DialogHeader>
 
+          <p role="note" className="text-sm text-amber-800">{AVISO_ENVIO_PANEL}</p>
+          {!justificativaAtual() && <p role="status">Leitura/contexto/versão mudou. Reabra o modal para revisar; o texto não foi apagado.</p>}
+          <div className="text-xs break-all">{guiasAlvoJustificativa.map(g => <p key={g.id}>Guia #{g.id} · Hospital #{g.hospitalEstabelecimentoId} · Convênio #{g.convenioId} · Lote {g.numeroLote} · XML #{g.arquivoXmlFinalId} · Resumo #{g.contaConvenioResumoId} · Versão {g.expectedVersion}</p>)}</div>
           <div className="space-y-4 py-2">
             <div className="space-y-2">
               <Label>Justificativa Técnica / Contratual *</Label>
@@ -1246,21 +1290,26 @@ export default function EsteiraAmbulatorialPanel({
                 <input
                   type="checkbox"
                   checked={enviarAposJustificar}
-                  onChange={(e) => setEnviarAposJustificar(e.target.checked)}
+                  onChange={(e) => { setConfirmacaoJustificativa(false); setProtocoloLiberacao(""); setEnviarAposJustificar(e.target.checked); }}
                   className="h-4 w-4 rounded border-gray-300"
                 />
                 Registrar envio assistido da(s) guia(s) após confirmação externa (não transmite XML)
               </label>
 
+              {enviarAposJustificar && <label className="flex gap-2 text-sm"><input type="checkbox"
+                aria-label="Envio externo já realizado — justificativa" checked={confirmacaoJustificativa}
+                onChange={e => setConfirmacaoJustificativa(e.target.checked)} />Confirmo o envio externo já realizado destas guias.</label>}
+              {guiasAlvoJustificativa.some(g => g.exigeAuditoriaExterna) && <p className="text-xs text-amber-800">Revisão invalida aprovação anterior: justifique sem envio e obtenha nova aprovação externa antes de enviar.</p>}
               {enviarAposJustificar && (
                 <div className="space-y-1.5">
                   <Label className="text-xs">
                     Protocolo do envio externo (obrigatório para registrar envio assistido)
                   </Label>
                   <Input
+                    aria-label="Protocolo externo — justificativa" maxLength={120}
                     value={protocoloLiberacao}
                     onChange={(e) => setProtocoloLiberacao(e.target.value)}
-                    placeholder="Ex: PROT-UNIMED-99482"
+                    placeholder="Protocolo real recebido no envio externo"
                     className="h-8 text-xs"
                   />
                 </div>
@@ -1271,22 +1320,37 @@ export default function EsteiraAmbulatorialPanel({
           <DialogFooter>
             <Button
               variant="outline"
-              onClick={() => setModalJustificativaOpen(false)}
+              onClick={fecharJustificativa}
             >
               Cancelar
             </Button>
             <Button
               onClick={handleConfirmarJustificativa}
-              disabled={justificarMutation.isPending}
+              disabled={!!operacao || !justificativaAtual() || textoJustificativa.trim().length < 3 || !dadosEnvioManualPanel(enviarAposJustificar, confirmacaoJustificativa, protocoloLiberacao) || (enviarAposJustificar && guiasAlvoJustificativa.some(g => g.exigeAuditoriaExterna))}
               className="bg-indigo-600 hover:bg-indigo-700 text-white gap-1.5"
             >
               <Send className="h-4 w-4" />
               {justificarMutation.isPending
                 ? "Processando..."
                 : enviarAposJustificar
-                  ? "Confirmar e Enviar ao Convênio"
+                  ? "Confirmar Revisão e Registrar Envio Manual"
                   : "Confirmar Revisão"}
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={!!loteAlvoEnvio} onOpenChange={open => { if (!open) fecharEnvioLote(); }}>
+        <DialogContent className="max-w-lg"><DialogHeader><DialogTitle>Registrar envio manual do lote</DialogTitle>
+          <DialogDescription>Confira a identidade do XML e declare somente o envio já realizado externamente.</DialogDescription></DialogHeader>
+          <p role="note" className="text-sm text-amber-800">{AVISO_ENVIO_PANEL}</p>
+          <p className="text-xs">Hospital #{loteAlvoEnvio?.hospitalEstabelecimentoId} · Convênio #{loteAlvoEnvio?.convenioId} · Lote {loteAlvoEnvio?.numeroLote} · {loteAlvoEnvio?.tipoAtendimento} · Competência {loteAlvoEnvio?.competencia} · XML #{loteAlvoEnvio?.arquivoXmlFinalId}</p>
+          {!origemValida(origemEnvio) && <p role="status">Leitura ou contexto mudou. Reabra e revise este lote antes de confirmar.</p>}
+          <p className="text-sm">Método: manual — envio realizado fora desta tela.</p>
+          <label className="flex gap-2 text-sm"><input type="checkbox" aria-label="Envio externo já realizado — lote" checked={confirmacaoLote}
+            onChange={e => setConfirmacaoLote(e.target.checked)} />Confirmo que já realizei o envio externo deste lote.</label>
+          <Input aria-label="Protocolo externo — lote" value={protocoloLote} onChange={e => setProtocoloLote(e.target.value)} maxLength={120} placeholder="Protocolo real recebido no envio externo" />
+          <DialogFooter><Button variant="outline" onClick={fecharEnvioLote}>Cancelar</Button>
+            <Button onClick={handleConfirmarEnvioLote} disabled={!!operacao || !origemValida(origemEnvio) || !dadosEnvioManualPanel(true, confirmacaoLote, protocoloLote)}>Confirmar Registro Manual do Lote</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

@@ -2,9 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TRPCError } from "@trpc/server";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { getTableName } from "drizzle-orm";
-import { MySqlDialect } from "drizzle-orm/mysql-core";
-import { arquivos, convenios, fabricaContas, faturamentoTiss, xmlItensAuditoriaTiss, contasConvenioItens, contasConvenioResumo } from "../drizzle/schema";
+import { getTableColumns, getTableName, type SQL } from "drizzle-orm";
+import { MySqlDialect, type MySqlTable } from "drizzle-orm/mysql-core";
+import { arquivos, convenios, credenciaisPortais, fabricaContas, fabricaMetas, users, faturamentoTiss, xmlItensAuditoriaTiss, contasConvenioItens, contasConvenioResumo } from "../drizzle/schema";
 const scope = vi.hoisted(() => ({
   exigirAcessoFabrica: vi.fn(),
   exigirHospitalProprietario: vi.fn(),
@@ -46,22 +46,35 @@ function caller(role = user.role) {
   return fabricaFaturamentoRouter.createCaller({ user: { ...user, role }, req: {}, res: {} } as any);
 }
 
-function selectRows(rows: unknown[]) {
-  const query = Object.assign(Promise.resolve(rows), {
-    limit: async () => rows,
-  });
-  return () => ({
-    from: () => ({
-      where: () => query,
-    }),
-  });
+function selectRows(rows: unknown[], expectedTable: MySqlTable) {
+  return () => ({ from: (table: MySqlTable) => {
+    if (table !== expectedTable) throw new Error(`SYNTHETIC_UNEXPECTED_TABLE ${getTableName(table)}`);
+    let max = Infinity, condition: SQL | undefined;
+    const fields = Object.fromEntries(Object.entries(getTableColumns(table)).map(([key, col]) => [col.name, key]));
+    const matching = (row: any) => {
+      if (!condition) return true;
+      const query = new MySqlDialect().sqlToQuery(condition);
+      const match = /^`([^`]+)`\.`([^`]+)` (?:=|in) (\?|\([?, ]+\))$/i.exec(query.sql);
+      if (!match || match[1] !== getTableName(table) || !fields[match[2]] || (match[3].match(/\?/g) || []).length !== query.params.length) {
+        throw new Error(`SYNTHETIC_UNKNOWN_SQL ${query.sql}`);
+      }
+      return query.params.includes(row[fields[match[2]]]);
+    };
+    const query: any = {
+      where: (value: SQL) => { condition = value; return query; },
+      limit: (n: number) => { max = n; return query; },
+      for: (mode: string) => { expect(mode).toBe("update"); return query; },
+      then: (resolve: any, reject: any) => Promise.resolve(rows.filter(matching).slice(0, max)).then(resolve, reject),
+    };
+    return query;
+  } });
 }
 
-function dbForAccounts(accounts: unknown[]) {
+function dbForAccounts(accounts: unknown[], expectedTable: MySqlTable = fabricaContas) {
   const update = vi.fn(() => ({ set: () => ({ where: vi.fn() }) }));
   const insert = vi.fn(() => ({ values: vi.fn() }));
   const db = {
-    select: selectRows(accounts),
+    select: selectRows(accounts, expectedTable),
     update,
     insert,
     delete: vi.fn(() => ({ where: vi.fn() })),
@@ -145,7 +158,7 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
   });
 
   it("gerenciamento da meta hospitalar não dispensa permissão de exclusão", async () => {
-    const db = dbForAccounts([{ id: 9, hospitalEstabelecimentoId: 20 }]);
+    const db = dbForAccounts([{ id: 9, hospitalEstabelecimentoId: 20 }], fabricaMetas);
     vi.mocked(getDb).mockResolvedValue(db as any);
     scope.exigirHospitalProprietario.mockImplementation(async (_u, _h, acao) => {
       if (acao === "excluir") throw new TRPCError({ code: "FORBIDDEN", message: "Sem exclusão." });
@@ -233,7 +246,7 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
   });
 
   it("alteração de perfil preserva histórico e registra autor/data sem apagar configuração anterior", async () => {
-    const db = dbForAccounts([{ id: 88, name: "Colaborador Sintético" }]);
+    const db = dbForAccounts([{ id: 88, name: "Colaborador Sintético" }], users);
     vi.mocked(getDb).mockResolvedValue(db as any);
     await caller().salvarPerfilColaborador({ colaboradorId: 88, cargoSetor: "Faturista", setoresPermitidos: ["faturamento"], hospitaisPermitidos: [20], verRelatoriosGerenciais: false });
     expect(db.delete).not.toHaveBeenCalled();
@@ -281,7 +294,7 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
     // o contrato antigo que devolvia a conta para toda tabela não é válido.
     const dialect = new MySqlDialect();
     const fields: Record<string, string> = {};
-    for (const table of [arquivos, convenios, fabricaContas, faturamentoTiss, xmlItensAuditoriaTiss, contasConvenioItens, contasConvenioResumo]) {
+    for (const table of [arquivos, convenios, credenciaisPortais, fabricaContas, faturamentoTiss, xmlItensAuditoriaTiss, contasConvenioItens, contasConvenioResumo]) {
       for (const [key, col] of Object.entries(table)) if (col && typeof col === "object" && "name" in col) fields[String(col.name)] = key;
     }
     function matches(row: any, condition: any) {
@@ -298,6 +311,7 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
     let state: Record<string, any[]> = {
       [getTableName(fabricaContas)]: [structuredClone(contaFabrica)],
       [getTableName(convenios)]: [convenioHospital],
+      [getTableName(credenciaisPortais)]: [{ convenioId: 55, estabelecimentoId: 3, ativo: "sim", registroAns: "382876" }],
     };
     let nextId = 100, failAt = "";
     const writes: Array<{ table: string; values: any }> = [];
