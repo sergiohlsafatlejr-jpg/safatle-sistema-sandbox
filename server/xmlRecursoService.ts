@@ -13,7 +13,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { storagePut } from "./storage";
 import { confirmarAfetados, linhasConfirmadas } from "./justificativasConciliacaoCompat";
 import { lerEstadoXml, confirmarReservaXml, confirmarRegistroXml, confirmarAuditXml,
-  erroControladoXml, type PinXmlRecurso } from "./xmlRecursoIntegridade";
+  capturarFinalizacaoXml, materialItemXml, erroControladoXml, type PinXmlRecurso } from "./xmlRecursoIntegridade";
 import * as crypto from "crypto";
 
 interface GuiaCompleta {
@@ -45,6 +45,8 @@ interface ItemGuia {
   statusConciliacao: string;
   codigoGlosa: string | null;
   motivoGlosa: string | null;
+  material: Record<string, unknown>;
+  tabelaFonte: string;
 }
 
 interface DadosPrestador {
@@ -148,6 +150,7 @@ async function buscarDadosGuiasCompletas(
       ca.valorFaturado,
       ca.valorPago,
       ca.valorGlosa,
+      ca.valorRecurso,
       ca.quantidade,
       ca.competencia,
       ca.convenio,
@@ -300,6 +303,8 @@ async function buscarDadosGuiasCompletas(
       statusConciliacao: statusConc,
       codigoGlosa: extrairCodigoGlosaNumerico(item.codigoGlosa ? String(item.codigoGlosa) : null),
       motivoGlosa: item.motivoGlosa ? String(item.motivoGlosa) : null,
+      material: materialItemXml(item),
+      tabelaFonte: codigoTabelaOriginal || '',
     });
 
     guiaObj.valorInformadoGuia += valorFaturado;
@@ -679,7 +684,8 @@ export async function gerarXmlRecurso(params: {
   const pin: PinXmlRecurso = {
     estabelecimentoId: params.estabelecimentoId, convenioId: convenioIdResolvido, userId: params.userId!,
     loteId: loteRecursoId, numeroLote: numeroLoteUnificado, guias: guiasUnicas,
-    itens: guiasData.flatMap(g => g.itens.map(i => ({ id: i.id, numeroGuia: g.numeroGuia }))),
+    itens: guiasData.flatMap(g => g.itens.map(i => ({ id: i.id, numeroGuia: g.numeroGuia,
+      material: i.material, tabelaFonte: i.tabelaFonte }))),
     glosados: idsItensGlosados,
   };
   let uploadTentado = false;
@@ -704,14 +710,16 @@ export async function gerarXmlRecurso(params: {
       valorTotalGlosado: valorTotalGlosado.toFixed(4), xmlUrl, xmlKey, nomeArquivo, tipo, userId: pin.userId,
     };
     const audit = { loteRecursoId, numeroLote: numeroLoteUnificado, guias: guiasUnicas, nomeArquivo };
+    let finalizadoEm: string | Date;
     const confirmarFinal = async (fonte: any, regId: number, lock: boolean) => {
       await confirmarRegistroXml(fonte, regId, payload, lock);
-      confirmarReservaXml(await lerEstadoXml(fonte, pin, lock), pin, 'gerado', { url: xmlUrl, key: xmlKey });
+      confirmarReservaXml(await lerEstadoXml(fonte, pin, lock), pin, 'gerado', { url: xmlUrl, key: xmlKey, finalizadoEm });
       await confirmarAuditXml(fonte, pin, 'xml_recursos_gerados', regId, 'create', audit, lock);
     };
     const registroId = await (db as any).transaction(async (tx: any) => {
       antesFinal = await lerEstadoXml(tx, pin, true);
       confirmarReservaXml(antesFinal, pin, 'pendente');
+      finalizadoEm = await capturarFinalizacaoXml(tx);
       const insertResult = await tx.execute(sql`
         INSERT INTO xml_recursos_gerados
         (estabelecimentoId, convenioId, convenioNome, guiasIncluidas, totalGuias, totalItens,
@@ -735,7 +743,7 @@ export async function gerarXmlRecurso(params: {
         const updItens = await tx.execute(sql`
           UPDATE conciliados_automatico
           SET xmlRecursoGerado = 1,
-              xmlRecursoData = NOW()
+              xmlRecursoData = ${finalizadoEm}
           WHERE estabelecimentoId = ${pin.estabelecimentoId}
             AND convenioId = ${pin.convenioId}
             AND id IN (${batchSql})
@@ -747,7 +755,7 @@ export async function gerarXmlRecurso(params: {
 
       const updLote = await tx.execute(sql`
         UPDATE lotesRecurso
-        SET xmlUrl = ${xmlUrl}, xmlKey = ${xmlKey}, xmlGeradoEm = NOW(), updatedAt = NOW()
+        SET xmlUrl = ${xmlUrl}, xmlKey = ${xmlKey}, xmlGeradoEm = ${finalizadoEm}, updatedAt = NOW()
         WHERE id = ${pin.loteId}
           AND estabelecimentoId = ${pin.estabelecimentoId}
           AND convenioId = ${pin.convenioId} AND userId = ${pin.userId} AND numeroLote = ${pin.numeroLote}

@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MySqlDialect } from 'drizzle-orm/mysql-core';
+import Decimal from 'decimal.js';
 
 const { mockExecute, mockSelectWhere, mockCriarLoteRecurso, mockDbObj } = vi.hoisted(() => {
   const mockExecute = vi.fn();
@@ -56,10 +57,20 @@ function materializarFinalizacao(itens: { id: number; numeroGuia: string; glosad
     xmlUrl: null, xmlKey: null, xmlGeradoEm: null, dataEnvio: null };
   const registros: any[] = [], audits: any[] = [];
   const execute = async (query: any) => {
+    const [originais] = await mockExecute.mock.results[0].value;
+    const [tabelas] = await mockExecute.mock.results[2].value;
+    rows.forEach(r => Object.assign(r, originais.find((o: any) => o.id === r.id), {
+      xmlRecursoLoteId: r.xmlRecursoLoteId, xmlRecursoGerado: r.xmlRecursoGerado, xmlRecursoData: r.xmlRecursoData,
+    }));
+    const reservados = originais.filter((o: any) => itens.some(r => r.id === o.id && r.glosado));
+    lote.valorTotalGlosado = reservados.reduce((s: Decimal, r: any) => s.plus(r.valorGlosa ?? 0), new Decimal(0)).toFixed(2);
+    lote.valorTotalRecursado = reservados.reduce((s: Decimal, r: any) => s.plus(r.valorRecurso ?? r.valorGlosa ?? 0), new Decimal(0)).toFixed(2);
     const { sql: text, params: values } = dialect.sqlToQuery(query);
     if (/^\s*SELECT/i.test(text)) {
+      if (/SELECT NOW\(\) AS finalizadoEm/.test(text)) return [[{ finalizadoEm: new Date('2026-11-23T12:00:00Z') }]];
       if (/FROM lotesRecurso/.test(text)) return [[{ ...lote }]];
       if (/FROM conciliados_automatico/.test(text)) return [rows.map(r => ({ ...r }))];
+      if (/FROM faturamento_tiss/.test(text)) return [tabelas];
       if (/FROM xml_recursos_gerados/.test(text)) return [registros.map(r => ({ ...r }))];
       if (/FROM auditLog/.test(text)) return [audits.map(r => ({ ...r }))];
       if (/FROM demonstrativo|FROM recursosGlosa|FROM recursos_glosa_itens/.test(text)) return [[]];
@@ -71,11 +82,11 @@ function materializarFinalizacao(itens: { id: number; numeroGuia: string; glosad
       return [{ affectedRows: 1, insertId: 1 }];
     }
     if (/UPDATE conciliados_automatico/.test(text)) {
-      rows.forEach(r => { r.xmlRecursoGerado = 1; r.xmlRecursoData = '2026-11-23'; });
+      rows.forEach(r => { r.xmlRecursoGerado = 1; r.xmlRecursoData = values[0] as any; });
       return [{ affectedRows: rows.length }];
     }
     if (/UPDATE lotesRecurso/.test(text)) {
-      Object.assign(lote, { xmlUrl: values[0], xmlKey: values[1], xmlGeradoEm: '2026-11-23' });
+      Object.assign(lote, { xmlUrl: values[0], xmlKey: values[1], xmlGeradoEm: values[2] });
       return [{ affectedRows: 1 }];
     }
     if (/INSERT INTO auditLog/.test(text)) {

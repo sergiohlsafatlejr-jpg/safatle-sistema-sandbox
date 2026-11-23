@@ -1,5 +1,10 @@
 import { sql } from 'drizzle-orm';
 import { linhasConfirmadas } from './justificativasConciliacaoCompat';
+import Decimal from 'decimal.js';
+
+const DecimalXml = Decimal.clone({ precision: 40 });
+const camposMoeda = ['valorFaturado', 'valorPago', 'valorGlosa', 'quantidade', 'valorRecurso'];
+const camposTexto = ['codigoItem', 'descricaoItem', 'tipoItem', 'statusConciliacao', 'codigoGlosa', 'motivoGlosa', 'pacienteNome'];
 
 export interface PinXmlRecurso {
   estabelecimentoId: number;
@@ -7,14 +12,68 @@ export interface PinXmlRecurso {
   userId: number;
   loteId: number;
   numeroLote: string;
-  itens: { id: number; numeroGuia: string }[];
+  itens: { id: number; numeroGuia: string; material: Record<string, unknown>; tabelaFonte: string }[];
   glosados: number[];
   guias: string[];
 }
 const erro = () => new Error('Estado material XML não confirmado; não repetir a operação');
 const vazia = (v: unknown) => v === null || v === undefined;
-const dataMaterial = (v: unknown) => (v instanceof Date || typeof v === 'string') &&
-  !vazia(v) && Number.isFinite(new Date(v as string | Date).getTime());
+function decimalExato(v: unknown): Decimal {
+  if ((typeof v !== 'string' && typeof v !== 'number') || !/^[+-]?\d+(?:\.\d+)?$/.test(String(v))) throw erro();
+  const d = new DecimalXml(String(v));
+  if (!d.isFinite()) throw erro();
+  return d;
+}
+const igualDecimal = (a: unknown, b: unknown) => decimalExato(a).eq(decimalExato(b));
+function instanteXml(v: unknown): number {
+  if (!(v instanceof Date)) {
+    // A finalização envia NOW() sem FSP. Driver pode devolver .000000,
+    // mas nenhuma fração diferente de zero pode ser truncada por Date.
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.0{1,6})?(?:Z|[+-]\d{2}:\d{2})?$/.test(v)) throw erro();
+  }
+  const instante = new Date(v as string | Date).getTime();
+  if (!Number.isFinite(instante) || instante % 1000 !== 0) throw erro();
+  return instante;
+}
+/** NOW() sem FSP fornece segundos do banco; o mesmo valor/driver é enviado
+ * explicitamente a todas as escritas. Não consultar o relógio do host. */
+export async function capturarFinalizacaoXml(db: any): Promise<string | Date> {
+  const [result] = await db.execute(sql`SELECT NOW() AS finalizadoEm`);
+  const rows = linhasConfirmadas(result);
+  if (rows.length !== 1 || instanteXml(rows[0].finalizadoEm) % 1000 !== 0) throw erro();
+  return rows[0].finalizadoEm;
+}
+/** Fontes dos itens efetivamente renderizados, antes de coerções da geração.
+ * Normalização Decimal/data aceita representações equivalentes do driver. */
+export function materialItemXml(row: Record<string, any>): Record<string, unknown> {
+  const material: Record<string, unknown> = {};
+  for (const key of camposMoeda) material[key] = vazia(row[key]) ? null :
+    (key === 'valorRecurso' ? decimalReserva(row[key]) : decimalExato(row[key])).toString();
+  for (const key of camposTexto) material[key] = vazia(row[key]) ? null : String(row[key]);
+  material.dataExecucao = vazia(row.dataExecucao) ? null : new Date(row.dataExecucao).toISOString();
+  return material;
+}
+function glosadoXml(material: Record<string, any>): boolean {
+  return ['glosado', 'glosa_total', 'glosa_parcial'].includes(material.statusConciliacao) ||
+    (!vazia(material.valorGlosa) && decimalExato(material.valorGlosa).gt(0));
+}
+/** Mesmo contrato local de db.ts: DecimalRecurso(precision40), null/missing/
+ * vazio/inválido -> zero, valorRecurso ?? valorGlosa e HALF_UP após a soma. */
+function decimalReserva(v: unknown): Decimal {
+  const texto = String(v ?? '').trim();
+  if (!/^[+-]?\d+(?:\.\d+)?$/.test(texto)) return new DecimalXml(0);
+  const decimal = new DecimalXml(texto);
+  return decimal.isFinite() ? decimal : new DecimalXml(0);
+}
+function totaisReserva(pin: PinXmlRecurso) {
+  let glosa = new DecimalXml(0), recurso = new DecimalXml(0);
+  for (const item of pin.itens.filter(i => pin.glosados.includes(i.id))) {
+    glosa = glosa.plus(decimalReserva(item.material.valorGlosa));
+    recurso = recurso.plus(decimalReserva(item.material.valorRecurso ?? item.material.valorGlosa));
+  }
+  return { glosa: glosa.toDecimalPlaces(2, DecimalXml.ROUND_HALF_UP).toFixed(2),
+    recurso: recurso.toDecimalPlaces(2, DecimalXml.ROUND_HALF_UP).toFixed(2) };
+}
 const jsonXml = (v: unknown): unknown => {
   if (typeof v === 'string') { try { return JSON.parse(v); } catch { throw erro(); } }
   return v;
@@ -43,6 +102,8 @@ export async function lerEstadoXml(db: any, pin: PinXmlRecurso, lock: boolean) {
   const ids = sql.join(pin.itens.map(i => sql`${i.id}`), sql`, `);
   const guias = sql.join(pin.guias.map(g => sql`${g}`), sql`, `);
   const [itens] = await db.execute(sql`SELECT id, estabelecimentoId, convenioId, numeroGuia,
+    codigoItem, descricaoItem, tipoItem, dataExecucao, valorFaturado, valorPago, valorGlosa, quantidade,
+    valorRecurso, codigoGlosa, motivoGlosa, pacienteNome,
     vinculadoAoId, glosaAceita, statusConciliacao, statusRecursoItem, xmlRecursoLoteId, xmlRecursoGerado, xmlRecursoData
     FROM conciliados_automatico
     WHERE id IN (${ids}) OR xmlRecursoLoteId = ${pin.loteId}
@@ -56,6 +117,17 @@ export async function lerEstadoXml(db: any, pin: PinXmlRecurso, lock: boolean) {
     if (!esperado || Number(row.estabelecimentoId) !== pin.estabelecimentoId || Number(row.convenioId) !== pin.convenioId ||
         row.numeroGuia !== esperado.numeroGuia || !vazia(row.vinculadoAoId) || Number(row.glosaAceita ?? 0) !== 0 ||
         row.statusConciliacao === 'terceiro') throw erro();
+    const material = materialItemXml(row);
+    if (!igualJson(material, esperado.material) || glosadoXml(material) !== pin.glosados.includes(Number(row.id))) throw erro();
+  }
+  const [tiss] = await db.execute(sql`SELECT numero_guia_prestador as numeroGuia,
+    codigo_item as codigoItem, codigo_tabela as codigoTabela FROM faturamento_tiss
+    WHERE (estabelecimentoId = ${pin.estabelecimentoId} OR estabelecimento_id = ${pin.estabelecimentoId})
+      AND numero_guia_prestador IN (${guias}) AND convenioId = ${pin.convenioId}${bloqueio}`);
+  const tabelas = new Map<string, string>();
+  for (const row of linhasConfirmadas(tiss)) tabelas.set(`${row.numeroGuia}|${row.codigoItem}`, String(row.codigoTabela || ''));
+  for (const item of pin.itens) {
+    if ((tabelas.get(`${item.numeroGuia}|${item.material.codigoItem}`) || '') !== item.tabelaFonte) throw erro();
   }
   // Reserva oficial foi exclusivamente conciliacaoIds: referências de outras
   // fontes invalidam a liberação/finalização, inclusive vínculos fora do escopo.
@@ -69,20 +141,23 @@ export async function lerEstadoXml(db: any, pin: PinXmlRecurso, lock: boolean) {
 }
 
 export function confirmarReservaXml(estado: Awaited<ReturnType<typeof lerEstadoXml>>, pin: PinXmlRecurso,
-  modo: 'pendente' | 'gerado' | 'liberado', storage?: { url: string; key: string }) {
+  modo: 'pendente' | 'gerado' | 'liberado', storage?: { url: string; key: string; finalizadoEm: string | Date }) {
   const { lote, itens } = estado;
   if (lote.status !== (modo === 'liberado' ? 'rascunho' : 'pendente_envio') || !vazia(lote.dataEnvio) ||
       Number(lote.quantidadeItens) !== (modo === 'liberado' ? 0 : pin.glosados.length)) throw erro();
   if (modo === 'gerado') {
-    if (!storage || lote.xmlUrl !== storage.url || lote.xmlKey !== storage.key || !dataMaterial(lote.xmlGeradoEm)) throw erro();
+    if (!storage || lote.xmlUrl !== storage.url || lote.xmlKey !== storage.key ||
+        instanteXml(lote.xmlGeradoEm) !== instanteXml(storage.finalizadoEm)) throw erro();
   } else if (!vazia(lote.xmlUrl) || !vazia(lote.xmlKey) || !vazia(lote.xmlGeradoEm)) throw erro();
-  if (modo === 'liberado' && (Number(lote.valorTotalGlosado) !== 0 || Number(lote.valorTotalRecursado) !== 0)) throw erro();
+  const totais = modo === 'liberado' ? { glosa: '0.00', recurso: '0.00' } : totaisReserva(pin);
+  if (!igualDecimal(lote.valorTotalGlosado, totais.glosa) || !igualDecimal(lote.valorTotalRecursado, totais.recurso)) throw erro();
   for (const row of itens) {
     const glosado = pin.glosados.includes(Number(row.id));
     if (glosado && row.statusRecursoItem !== 'iniciado') throw erro();
     const reservaEsperada = glosado && modo !== 'liberado';
     if (reservaEsperada ? Number(row.xmlRecursoLoteId) !== pin.loteId : !vazia(row.xmlRecursoLoteId)) throw erro();
-    if (modo === 'gerado' && (Number(row.xmlRecursoGerado) !== 1 || !dataMaterial(row.xmlRecursoData))) throw erro();
+    if (modo === 'gerado' && (Number(row.xmlRecursoGerado) !== 1 ||
+        instanteXml(row.xmlRecursoData) !== instanteXml(storage!.finalizadoEm))) throw erro();
   }
 }
 
@@ -108,9 +183,11 @@ export async function confirmarRegistroXml(db: any, registroId: number, payload:
   if (rows.length !== 1 || Number(rows[0].id) !== registroId) throw erro();
   const row = rows[0];
   for (const [key, value] of Object.entries(payload)) {
-    const numerico = typeof value === 'number' || key === 'valorTotalGlosado';
+    if (!Object.prototype.hasOwnProperty.call(row, key) || vazia(row[key])) throw erro();
+    const numerico = typeof value === 'number';
     const diverge = key === 'guiasIncluidas' ? !igualJson(row[key], value) :
-      numerico ? Number(row[key]) !== Number(value) : row[key] !== value;
+      key === 'valorTotalGlosado' ? !igualDecimal(row[key], value) :
+        numerico ? Number(row[key]) !== Number(value) : row[key] !== value;
     if (diverge) throw erro();
   }
 }

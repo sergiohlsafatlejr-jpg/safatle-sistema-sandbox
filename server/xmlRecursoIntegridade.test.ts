@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MySqlDialect } from 'drizzle-orm/mysql-core';
 import { readFileSync } from 'node:fs';
+import Decimal from 'decimal.js';
 
 const mocks = vi.hoisted(() => ({ getDb: vi.fn(), reserve: vi.fn(), storage: vi.fn() }));
 vi.mock('./db', () => ({ getDb: mocks.getDb, criarLoteRecurso: mocks.reserve }));
@@ -44,20 +45,36 @@ function createHarness() {
       if (fault.postMutation === 'flags') state.items[1].xmlRecursoGerado = 0;
       if (fault.postMutation === 'lote') state.lote.xmlKey = 'DIVERGENTE';
       if (fault.postMutation === 'audit') state.audits[0].valoresNovos = '{}';
+      if (fault.postMutation === 'totais') state.lote.valorTotalRecursado = '999.00';
+      if (fault.postMutation === 'data') state.items[1].xmlRecursoData = '2026-11-20 12:00:00';
     }
     if (upper.startsWith('SELECT')) {
+      if (/^SELECT NOW\(\) AS finalizadoEm/i.test(text)) return [[{ finalizadoEm:
+        fault.dataDriver === 'Date' ? new Date('2026-11-23T12:00:00Z') : '2026-11-23 12:00:00' }]];
       if (/FROM xml_recursos_gerados/i.test(text)) {
         stats.readbacks++;
         if (/COUNT\(/i.test(text)) return [[{ total: state.records.length }]];
         return [clone(state.records)];
       }
       if (/FROM auditLog/i.test(text)) { stats.readbacks++; return [clone(state.audits)]; }
-      if (/FROM lotesRecurso/i.test(text)) { stats.readbacks++; return [[...(state.lote ? [clone(state.lote)] : [])]]; }
+      if (/FROM lotesRecurso/i.test(text)) {
+        stats.readbacks++; const lote = clone(state.lote);
+        if (lote?.xmlGeradoEm && fault.readbackDriver === 'Date') lote.xmlGeradoEm = new Date(lote.xmlGeradoEm);
+        if (lote?.xmlGeradoEm && fault.readbackDriver === 'string') lote.xmlGeradoEm = new Date(lote.xmlGeradoEm).toISOString();
+        return [[...(lote ? [lote] : [])]];
+      }
       if (/FROM recursos_glosa_itens/i.test(text)) return [clone(state.oficiais)];
       if (/FROM demonstrativo/i.test(text)) return [clone(state.demos)];
       if (/FROM recursosGlosa/i.test(text)) return [clone(state.recursos)];
       if (/FROM conciliados_automatico/i.test(text)) {
-        if (inTx || /xmlRecursoGerado,|xmlRecursoData,/i.test(text)) { stats.readbacks++; return [clone(state.items)]; }
+        if (inTx || /xmlRecursoGerado,|xmlRecursoData,/i.test(text)) {
+          stats.readbacks++; const rows = clone(state.items);
+          rows.forEach((r: any) => {
+            if (r.xmlRecursoData && fault.readbackDriver === 'Date') r.xmlRecursoData = new Date(r.xmlRecursoData);
+            if (r.xmlRecursoData && fault.readbackDriver === 'string') r.xmlRecursoData = new Date(r.xmlRecursoData).toISOString();
+          });
+          return [rows];
+        }
         return [clone(state.items.filter((r: any) => r.estabelecimentoId === params.estabelecimentoId &&
           r.convenioId === params.convenioId && params.guias.includes(r.numeroGuia) && r.vinculadoAoId === null))];
       }
@@ -75,6 +92,8 @@ function createHarness() {
         const record: any = { id: 11, createdAt: '2026-11-23' };
         keys.forEach((key, i) => { record[key] = values[i]; });
         if (fault.payload) record[fault.payload] = record[fault.payload] === 6 ? 7 : 'DIVERGENTE';
+        if (Object.prototype.hasOwnProperty.call(fault, 'registroTotal')) record.valorTotalGlosado = fault.registroTotal;
+        if (fault.registroMissing) delete record.valorTotalGlosado;
         state.records.push(record);
       }
       return [{ affectedRows: fault.affected === 'registro' ? 0 : 1, insertId: 11 }];
@@ -93,7 +112,10 @@ function createHarness() {
       }
       const ids = values.filter((v: any) => [1, 2].includes(v));
       if (fault.ack !== 'flags' && fault.ack !== 'todos') state.items.filter((r: any) => ids.includes(r.id)).forEach((r: any) => {
-        r.xmlRecursoGerado = 1; r.xmlRecursoData = '2026-11-23T12:00:00Z';
+        r.xmlRecursoGerado = 1; r.xmlRecursoData = /xmlRecursoData = \?/i.test(text) ? values[0] : '2026-11-23T12:00:00Z';
+        if (fault.dataDriver === 'Date' && typeof r.xmlRecursoData === 'string') r.xmlRecursoData = new Date(r.xmlRecursoData);
+        if (fault.dataDriver === 'string' && r.xmlRecursoData instanceof Date) r.xmlRecursoData = r.xmlRecursoData.toISOString();
+        if (fault.flagDate) r.xmlRecursoData = fault.flagDate;
         if (fault.flagPayload) r[fault.flagPayload] = null;
       });
       return [{ affectedRows: fault.affected === 'flags' ? 0 : ids.length }];
@@ -106,7 +128,9 @@ function createHarness() {
       if (compensating) {
         if (fault.compAck !== 'lote') Object.assign(state.lote, { status: 'rascunho', quantidadeItens: 0,
           valorTotalGlosado: '0', valorTotalRecursado: '0', xmlUrl: null, xmlKey: null, xmlGeradoEm: null });
-      } else if (fault.ack !== 'lote' && fault.ack !== 'todos') Object.assign(state.lote, { xmlUrl: values[0], xmlKey: values[1], xmlGeradoEm: '2026-11-23' });
+      } else if (fault.ack !== 'lote' && fault.ack !== 'todos') Object.assign(state.lote, { xmlUrl: values[0], xmlKey: values[1],
+        xmlGeradoEm: /xmlGeradoEm = \?/i.test(text) ? values[2] : '2026-11-23' });
+      if (!compensating && fault.loteDate) state.lote.xmlGeradoEm = fault.loteDate;
       if (!compensating && fault.lotePayload) state.lote[fault.lotePayload] = 'DIVERGENTE';
       return [{ affectedRows: !compensating && fault.affected === 'lote' ? 0 : 1 }];
     }
@@ -153,8 +177,16 @@ function createHarness() {
   mocks.getDb.mockResolvedValue(db);
   mocks.reserve.mockImplementation(async (p: any) => {
     expect(p).toMatchObject({ userId: 42, convenioId: 8, estabelecimentoId: 6, recursosIds: [], conciliacaoIds: [2] });
+    // Mesmo cálculo fonte do criador REAL: Decimal40, fallback nullish e
+    // arredondamento HALF_UP após a soma em duas casas, não XML/Number.
+    const D = Decimal.clone({ precision: 40 });
+    const decimal = (v: any) => /^[+-]?\d+(?:\.\d+)?$/.test(String(v ?? '').trim()) ? new D(String(v).trim()) : new D(0);
+    const reservados = state.items.filter((r: any) => p.conciliacaoIds.includes(r.id));
+    const total = (recurso: boolean) => reservados.reduce((sum: any, r: any) =>
+      sum.plus(decimal(recurso ? r.valorRecurso ?? r.valorGlosa : r.valorGlosa)), new D(0))
+      .toDecimalPlaces(2, D.ROUND_HALF_UP).toFixed(2);
     state.lote = { id: 77, numeroLote: 'SYN77', userId: 42, convenioId: 8, estabelecimentoId: 6,
-      status: 'pendente_envio', quantidadeItens: 1, valorTotalGlosado: '50', valorTotalRecursado: '50',
+      status: 'pendente_envio', quantidadeItens: reservados.length, valorTotalGlosado: total(false), valorTotalRecursado: total(true),
       xmlUrl: null, xmlKey: null, xmlGeradoEm: null, dataEnvio: null };
     state.items[1].xmlRecursoLoteId = 77;
     return { loteId: 77, numeroLote: 'SYN77' };
@@ -167,6 +199,7 @@ beforeEach(() => { vi.resetAllMocks(); h = createHarness(); });
 const run = () => gerarXmlRecurso(clone(params));
 async function failsControlled() {
   const result = await run().then(() => null, e => e);
+  if (result === null) console.log('NEGATIVO_SUCESSO_INDEVIDO', { commits: h.stats.commits, transacoes: h.stats.tx });
   expect(result).toBeInstanceOf(Error);
   expect(result.message).not.toContain('/manus-storage/');
   expect(result.message).not.toContain('synthetic.xml');
@@ -191,7 +224,7 @@ describe('XML corretiva finalização/compensação/readback material', () => {
     expect(insert.text).not.toContain("SYN'QUOTE"); expect(insert.values).toContain(JSON.stringify(params.guias));
     const finalLote = h.stats.queries.find(q => /^UPDATE lotesRecurso/.test(q.text));
     expect(finalLote.text).toMatch(/convenioId = \? AND userId = \? AND numeroLote = \?/);
-    expect(finalLote.values).toEqual(['/manus-storage/synthetic.xml', 'synthetic.xml', 77, 6, 8, 42, 'SYN77']);
+    expect(finalLote.values).toEqual(['/manus-storage/synthetic.xml', 'synthetic.xml', '2026-11-23 12:00:00', 77, 6, 8, 42, 'SYN77']);
     expect(finalLote.text).toContain("status = 'pendente_envio'");
     const flags = h.stats.queries.find(q => /^UPDATE conciliados_automatico/.test(q.text));
     expect(flags.text).toContain('AND convenioId = ? AND id IN (?, ?)');
@@ -376,5 +409,117 @@ describe('XML corretiva finalização/compensação/readback material', () => {
     if (guard === 'crossscope') p.guias.push('INEXISTENTE');
     await expect(gerarXmlRecurso(p)).rejects.toThrow();
     expect(h.stats.writes).toBe(0); expect(mocks.storage).not.toHaveBeenCalled();
+  });
+});
+
+describe('XML-COMPLEMENTAR RI01–RI04 produto real', () => {
+  it('RI01 mínimo: rejeita mudança de glosa/status mantendo identidade e reserva', async () => {
+    afterStorage(() => Object.assign(h.state.items[1], { statusConciliacao: 'conciliado', valorGlosa: '0.0000', valorPago: '50.0000' }));
+    await failsControlled();
+    expect(h.stats.writes).toBe(0); expect(h.stats.commits).toBe(0);
+    expect(h.state.records).toHaveLength(0); expect(h.state.items[1].xmlRecursoLoteId).toBe(77);
+  });
+  it.each(['codigoItem', 'descricaoItem', 'tipoItem', 'dataExecucao', 'valorFaturado', 'valorPago', 'valorGlosa',
+    'quantidade', 'statusConciliacao', 'codigoGlosa'])('RI01 fixa material efetivamente renderizado %s inclusive item pago', async field => {
+    afterStorage(() => { h.state.items[0][field] = ['valorFaturado', 'valorPago', 'valorGlosa', 'quantidade'].includes(field) ? '7.0000' :
+      field === 'dataExecucao' ? '2026-11-02' : 'DIVERGENTE'; });
+    await failsControlled(); expect(h.stats.writes).toBe(0); expect(h.stats.commits).toBe(0);
+  });
+  it('RI01 confirma código tabela fonte empregado no XML', async () => {
+    const execute = h.execute.getMockImplementation()!;
+    afterStorage(() => h.execute.mockImplementation(async query =>
+      /FROM faturamento_tiss/.test(dialect.sqlToQuery(query).sql) ? [[{ numeroGuia: params.guias[0], codigoItem: 'SYN2', codigoTabela: '02' }]] : execute(query)));
+    await failsControlled(); expect(h.stats.writes).toBe(0); expect(h.stats.commits).toBe(0);
+  });
+  it('RI02 mínimo: rejeita totais reserva alterados durante upload antes de writes', async () => {
+    afterStorage(() => Object.assign(h.state.lote, { valorTotalGlosado: '999.00', valorTotalRecursado: '999.00' }));
+    await failsControlled(); expect(h.stats.writes).toBe(0); expect(h.stats.commits).toBe(0);
+    expect(h.state.items[1].xmlRecursoLoteId).toBe(77);
+  });
+  it('RI02 mínimo: rejeita total lote corrompido na finalização após ACK1', async () => {
+    h.fault.lotePayload = 'valorTotalRecursado';
+    await failsControlled(); expect(h.state.records).toHaveLength(0);
+    expect(h.stats.rollbacks).toBe(1); expect(h.state.lote.status).toBe('rascunho');
+    expect(h.stats.queries.some(q => /^INSERT INTO xml_recursos_gerados/.test(q.text))).toBe(true);
+  });
+  it('RI02 positivo: recursado distinto de glosado, HALF_UP duas casas e registro quatro', async () => {
+    Object.assign(h.state.items[1], { valorGlosa: '12.3450', valorRecurso: '7.8950' });
+    await expect(run()).resolves.toMatchObject({ registroId: 11, valorTotalGlosado: 12.345 });
+    expect(h.state.lote).toMatchObject({ valorTotalGlosado: '12.35', valorTotalRecursado: '7.90' });
+    expect(h.state.records[0].valorTotalGlosado).toBe('12.3450'); expect(h.stats.commits).toBe(1);
+  });
+  it.each([null, undefined, '0.0000'])('RI02 valorRecurso %s respeita fallback nullish e zero explícito', async value => {
+    h.state.items[1].valorRecurso = value;
+    await expect(run()).resolves.toMatchObject({ registroId: 11 });
+    expect(h.state.lote.valorTotalRecursado).toBe(value == null ? '50.00' : '0.00');
+    expect(h.state.lote.valorTotalGlosado).toBe('50.00'); expect(h.stats.commits).toBe(1);
+  });
+  it('RI02 fixa valorRecurso fonte mesmo que glosa e identidade permaneçam iguais', async () => {
+    h.state.items[1].valorRecurso = '7.8950';
+    afterStorage(() => { h.state.items[1].valorRecurso = '9.00'; });
+    await failsControlled(); expect(h.stats.writes).toBe(0); expect(h.stats.commits).toBe(0);
+  });
+  it.each([null, undefined, '', ' ', 'NaN', 'Infinity', '0.00000000000000000001'])('RI03 zero legítimo NÃO confirma total registro inválido %s', async value => {
+    h.state.items[1].valorGlosa = '0.0000'; h.fault.registroTotal = value;
+    await failsControlled(); expect(h.state.records).toHaveLength(0);
+    expect(h.stats.rollbacks).toBe(1);
+    expect(h.stats.queries.some(q => /^INSERT INTO xml_recursos_gerados/.test(q.text))).toBe(true);
+  });
+  it('RI03 zero legítimo NÃO confirma campo registro missing', async () => {
+    h.state.items[1].valorGlosa = '0.0000'; h.fault.registroMissing = true;
+    await failsControlled(); expect(h.state.records).toHaveLength(0); expect(h.stats.rollbacks).toBe(1);
+  });
+  it('RI03 Decimal distingue diferença perdida por Number; prova adapter, não escala física XML', async () => {
+    h.fault.registroTotal = '50.000000000000000001';
+    await failsControlled(); expect(h.state.records).toHaveLength(0); expect(h.stats.rollbacks).toBe(1);
+  });
+  it('RI03 positivo total zero legítimo é gravado e confirmado sem assumir DDL XML', async () => {
+    h.state.items[1].valorGlosa = '0.0000';
+    await expect(run()).resolves.toMatchObject({ registroId: 11, valorTotalGlosado: 0 });
+    expect(h.state.records[0].valorTotalGlosado).toBe('0.0000');
+    expect(h.state.lote).toMatchObject({ valorTotalGlosado: '0.00', valorTotalRecursado: '0.00' });
+    expect(h.stats.commits).toBe(1);
+  });
+  it('RI04 mínimo: ACK1 sem estado com flag1/data antiga não confirma finalização', async () => {
+    h.state.items.forEach((r: any) => Object.assign(r, { xmlRecursoGerado: 1, xmlRecursoData: '2026-11-20' }));
+    h.fault.ack = 'flags'; await failsControlled();
+    expect(h.state.records).toHaveLength(0); expect(h.stats.rollbacks).toBe(1);
+    expect(h.state.items.map((r: any) => r.xmlRecursoData)).toEqual(['2026-11-20', '2026-11-20']);
+  });
+  it.each(['string', 'Date'])('RI04 positivo dataDriver %s do banco própria TX enviado e readback preciso', async driver => {
+    h.fault.dataDriver = driver;
+    await expect(run()).resolves.toMatchObject({ registroId: 11 });
+    const captura = h.stats.queries.find(q => /^SELECT NOW\(\)/.test(q.text));
+    expect(captura.inTx).toBe(true);
+    const valor = driver === 'Date' ? new Date('2026-11-23T12:00:00Z') : '2026-11-23 12:00:00';
+    expect(h.state.items.map((r: any) => r.xmlRecursoData)).toEqual([valor, valor]);
+    expect(h.state.lote.xmlGeradoEm).toEqual(valor);
+    const flags = h.stats.queries.find(q => /^UPDATE conciliados_automatico/.test(q.text));
+    const lote = h.stats.queries.find(q => /^UPDATE lotesRecurso/.test(q.text));
+    expect(flags.values[0]).toEqual(valor); expect(lote.values[2]).toEqual(valor);
+    expect(flags.text).toContain('xmlRecursoData = ?'); expect(lote.text).toContain('xmlGeradoEm = ?');
+    expect(h.stats.commits).toBe(1);
+  });
+  it.each(['string', 'Date'])('RI04 positivo timestamp readback representado pelo driver %s equivalente', async driver => {
+    h.fault.dataDriver = driver === 'Date' ? 'string' : 'Date'; h.fault.readbackDriver = driver;
+    await expect(run()).resolves.toMatchObject({ registroId: 11 });
+    expect(h.stats.commits).toBe(1); expect(h.stats.rollbacks).toBe(0);
+    expect(h.stats.queries.filter(q => /^SELECT NOW\(\)/.test(q.text))).toHaveLength(1);
+  });
+  it('RI04 driver data com seis zeros fracionários confirma o segundo exato enviado', async () => {
+    h.fault.flagDate = '2026-11-23 12:00:00.000000'; h.fault.loteDate = '2026-11-23 12:00:00.000000';
+    await expect(run()).resolves.toMatchObject({ registroId: 11 });
+    expect(h.stats.commits).toBe(1); expect(h.stats.rollbacks).toBe(0);
+  });
+  it.each(['flags', 'lote'])('RI04 datas parseáveis porém diferentes %s rejeitadas exatamente', async target => {
+    if (target === 'flags') h.fault.flagDate = '2026-11-23T12:00:00.001Z';
+    else h.fault.loteDate = '2026-11-23T12:00:01Z';
+    await failsControlled(); expect(h.state.records).toHaveLength(0); expect(h.stats.rollbacks).toBe(1);
+  });
+  it.each(['totais', 'data'])('RI02/RI04 póscommit %s divergente não desfaz commit confirmado', async mutation => {
+    h.fault.postMutation = mutation;
+    const error = await failsControlled();
+    expect(error.code).toBe('XML_POS_COMMIT_NAO_CONFIRMADO'); expect(error.compensacao).toBe('nao_executada');
+    expect(h.stats.commits).toBe(1); expect(h.stats.tx).toBe(1); expect(h.state.items[1].xmlRecursoLoteId).toBe(77);
   });
 });
