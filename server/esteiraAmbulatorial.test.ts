@@ -1,4 +1,28 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getTableName } from "drizzle-orm";
+/** PR216: modela a nova releitura/lock TISS sem mockar o serviço ou reduzir asserts. */
+function instalarFixtureTiss(db: any) {
+  const state: Record<string, any[]> = {};
+  const select = db.select, insert = db.insert, del = db.delete;
+  db.select = vi.fn((...args: any[]) => ({ from: (table: any) => {
+    const name = getTableName(table);
+    if (!["arquivos", "faturamento_tiss", "xml_itens_auditoria_tiss"].includes(name)) return select(...args).from(table);
+    const q: any = { where: () => q, limit: () => q, for: () => q, then: (ok: any, fail: any) => Promise.resolve(state[name] || []).then(ok, fail) };
+    return q;
+  } }));
+  db.insert = vi.fn((table: any) => ({ values: async (values: any) => {
+    const result = await insert(table).values(values);
+    const name = getTableName(table), id = result?.[0]?.insertId;
+    (state[name] ||= []).push(...(Array.isArray(values) ? values : [values]).map(row => ({ id, ...row })));
+    return result;
+  } }));
+  db.delete = vi.fn((table: any) => ({ where: async (condition: any) => {
+    const result = await del(table).where(condition);
+    state[getTableName(table)] = [];
+    return result;
+  } }));
+}
+
 
 const scope = vi.hoisted(() => ({
   exigirAcessoFabrica: vi.fn(),
@@ -146,6 +170,7 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
       transaction: vi.fn(async (cb: (tx: any) => Promise<unknown>) => cb(db)),
     };
 
+    instalarFixtureTiss(db);
     vi.mocked(getDb).mockResolvedValue(db as any);
     vi.mocked(getConvenioById).mockResolvedValue(convenioUnimed as any);
 
@@ -323,6 +348,7 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
       transaction: vi.fn(async (cb: (tx: any) => Promise<unknown>) => cb(db)),
     };
 
+    instalarFixtureTiss(db);
     vi.mocked(getDb).mockResolvedValue(db as any);
     vi.mocked(getConvenioById).mockResolvedValue(convenioUnimed as any);
 
@@ -461,6 +487,7 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
       execute: vi.fn().mockResolvedValue([[{ codigoPrestador: "PRESTADOR-FICTICIO" }]]),
       transaction: vi.fn(async (cb: (tx: any) => Promise<unknown>) => cb(db)),
     };
+    instalarFixtureTiss(db);
     vi.mocked(getDb).mockResolvedValue(db as any);
     vi.mocked(getConvenioById).mockResolvedValue(convenioUnimed as any);
 

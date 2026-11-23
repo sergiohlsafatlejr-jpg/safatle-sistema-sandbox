@@ -5227,3 +5227,5 @@ export * from "./schema-xml-importacao-lote";
 export * from "./schema-fabrica-faturamento";
 export * from "./schema-rpa-envio-xml";
 export * from "./schema-bi-personalizado";
+export * from "./schema-relatorios-inteligentes";
+export * from "./schema-catalogo-tiss";

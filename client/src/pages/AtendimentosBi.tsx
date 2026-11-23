@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import DashboardLayout from "@/components/DashboardLayout";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
 import { trpc } from "@/lib/trpc";
 import { ATENDIMENTOS_BI_QUERY_OPTIONS } from "@shared/atendimentosBiRefresh";
@@ -102,7 +103,7 @@ function AtendimentosBiPainel() {
         <header className="overflow-hidden rounded-2xl border border-teal-900/20 bg-gradient-to-r from-slate-950 via-teal-950 to-teal-800 px-6 py-6 text-white shadow-lg">
           <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-end">
             <div><div className="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.16em] text-teal-200"><Building2 className="h-4 w-4" /> Relatórios BI · Atendimentos</div><h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Fluxo de contas e permanência</h1><p className="mt-2 max-w-2xl text-sm text-teal-100">Visão gerencial agregada de <strong>{estabelecimentoAtual?.nome}</strong>. Não são exibidos pacientes, contas ou identificadores individuais.</p></div>
-            <Button variant="secondary" onClick={() => dashboardQuery.refetch()} disabled={dashboardQuery.isFetching} className="bg-white text-teal-900 hover:bg-teal-50"><RefreshCw className={`mr-2 h-4 w-4 ${dashboardQuery.isFetching ? "animate-spin" : ""}`} />Atualizar</Button>
+            <div className="flex flex-wrap items-center gap-2"><BotaoRelatorioInteligente tipoRelatorio="atendimentos_bi" aparencia="escuro" size="default" /><Button variant="secondary" onClick={() => dashboardQuery.refetch()} disabled={dashboardQuery.isFetching} className="bg-white text-teal-900 hover:bg-teal-50"><RefreshCw className={`mr-2 h-4 w-4 ${dashboardQuery.isFetching ? "animate-spin" : ""}`} />Atualizar</Button></div>
           </div>
         </header>
 

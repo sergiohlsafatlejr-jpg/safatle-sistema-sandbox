@@ -1,4 +1,5 @@
 import DashboardLayout from "@/components/DashboardLayout";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -176,7 +177,7 @@ export default function RelatorioUltrassom() {
             </h1>
             <p className="text-muted-foreground">Exames de ultrassonografia específicos — Pronto Socorro</p>
           </div>
-          <Button variant="outline" onClick={() => refetch()}><RefreshCw className="mr-2 h-4 w-4" /> Atualizar</Button>
+          <div className="flex flex-wrap items-center gap-2"><BotaoRelatorioInteligente tipoRelatorio="ultrassom" size="default" /><Button variant="outline" onClick={() => refetch()}><RefreshCw className="mr-2 h-4 w-4" /> Atualizar</Button></div>
         </div>
 
         <BiAutoRefreshBar

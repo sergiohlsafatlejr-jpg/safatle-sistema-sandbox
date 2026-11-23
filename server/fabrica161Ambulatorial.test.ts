@@ -36,7 +36,7 @@ vi.mock("./fabricaXmlSeguro", () => ({
 vi.mock("./faturamentoUnificadoService", () => ({ popularDeXmlTissArquivoRestrito: mocks.popular }));
 
 import { fabricaFaturamentoRouter } from "./routers/fabricaFaturamentoRouter";
-import { fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo } from "../drizzle/schema";
+import { arquivos, faturamentoTiss, xmlItensAuditoriaTiss, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo } from "../drizzle/schema";
 
 const usuario = { id: 71, role: "user", name: "Faturista sintético", email: "factory161@example.test" };
 const caller = () => fabricaFaturamentoRouter.createCaller({ user: usuario, req: {}, res: {} } as any);
@@ -66,6 +66,7 @@ function expectedSnapshots(contas: any[]) {
     contaConvenioResumoId: c.contaConvenioResumoId, updatedAt: c.updatedAt.toISOString() }));
 }
 const campos: Record<string, string> = {
+  arquivo_id: "arquivoId", estabelecimento_id: "estabelecimentoId",
   hospital_estabelecimento_id: "hospitalEstabelecimentoId", convenio_id: "convenioId", numero_guia: "numeroGuia",
   numero_lote: "numeroLote", arquivo_xml_final_id: "arquivoXmlFinalId", conta_convenio_resumo_id: "contaConvenioResumoId",
   tipo_atendimento: "tipoAtendimento", setor_atual: "setorAtual", status_setor: "statusSetor", status_auditoria_regras: "statusAuditoriaRegras",
@@ -90,8 +91,9 @@ function corresponde(row: any, condition: any) {
 }
 
 /** Conexão externa recusa queries de recursos; estado só é publicado no commit. */
-function banco(contas: any[], options: { snapshots?: any[]; erroHistorico?: boolean; stale?: boolean; perfil?: any } = {}) {
+function banco(contas: any[], options: { snapshots?: any[]; erroHistorico?: boolean; stale?: boolean; perfil?: any; falharSatelite?: boolean } = {}) {
   let estado = { contas: structuredClone(contas), snapshots: structuredClone(options.snapshots || contas.map(c => resumo(c))),
+    arquivos: [] as any[], financeiros: [] as any[], satelite: [] as any[],
     erros: contas.map(c => ({ fabricaContaId: c.id, hospitalEstabelecimentoId: c.hospitalEstabelecimentoId, convenioId: c.convenioId, corrigido: "nao" })), historico: [] as any[] };
   const consultas: { tabela: string; sql: string; params: any[]; lock: string }[] = [];
   const escritas: { tabela: string; valores: any }[] = [];
@@ -107,17 +109,21 @@ function banco(contas: any[], options: { snapshots?: any[]; erroHistorico?: bool
     transaction: vi.fn(async (fn: (tx: any) => Promise<any>) => {
       const pendente = structuredClone(estado);
       function rows(table: any) {
-        return table === fabricaContas ? pendente.contas : table === contasConvenioResumo ? pendente.snapshots : table === fabricaErrosConta ? pendente.erros : [];
+        return table === arquivos ? pendente.arquivos : table === faturamentoTiss ? pendente.financeiros : table === xmlItensAuditoriaTiss ? pendente.satelite : table === fabricaContas ? pendente.contas : table === contasConvenioResumo ? pendente.snapshots : table === fabricaErrosConta ? pendente.erros : [];
       }
       const tx = {
         execute,
-        select: () => ({ from: (table: any) => ({ where: (condition: any) => ({
-          for: async (lock: string) => {
-            const query = dialect.sqlToQuery(condition);
-            consultas.push({ tabela: getTableName(table), ...query, lock });
-            return structuredClone(rows(table).filter(r => corresponde(r, condition)));
-          },
-        }) }) }),
+        select: () => ({ from: (table: any) => {
+          let condition: any, max = Infinity;
+          const q: any = { where: (c: any) => { condition = c; return q; }, limit: (n: number) => { max = n; return q; },
+            for: (lock: string) => { consultas.push({ tabela: getTableName(table), ...dialect.sqlToQuery(condition), lock }); return q; },
+            then: (ok: any, fail: any) => Promise.resolve(structuredClone(rows(table).filter(r => corresponde(r, condition)).slice(0, max))).then(ok, fail) };
+          return q;
+        } }),
+        delete: (table: any) => ({ where: async (condition: any) => {
+          const target = rows(table), kept = target.filter(r => !corresponde(r, condition));
+          target.splice(0, target.length, ...kept);
+        } }),
         update: (table: any) => ({ set: (values: any) => ({ where: async (condition: any) => {
           escritas.push({ tabela: getTableName(table), valores: structuredClone(values) });
           if (table === fabricaContas && options.stale) return [{ affectedRows: 0 }];
@@ -127,9 +133,13 @@ function banco(contas: any[], options: { snapshots?: any[]; erroHistorico?: bool
         } }) }),
         insert: (table: any) => ({ values: async (values: any) => {
           escritas.push({ tabela: getTableName(table), valores: structuredClone(values) });
+          if (table === xmlItensAuditoriaTiss && options.falharSatelite) throw new Error("SATELLITE_INSERT_FAIL");
           if (table === fabricaHistoricoFluxo && options.erroHistorico) throw new Error("Falha sintética de histórico");
           const id = ++nextId;
           const lista = Array.isArray(values) ? values : [values];
+          if (table === arquivos) pendente.arquivos.push(...lista);
+          if (table === faturamentoTiss) pendente.financeiros.push(...lista);
+          if (table === xmlItensAuditoriaTiss) pendente.satelite.push(...lista);
           if (table === fabricaContas) pendente.contas.push(...lista.map(v => ({ id, updatedAt: new Date(), ...v })));
           if (table === contasConvenioResumo) pendente.snapshots.push(...lista.map(v => ({ id, ...v })));
           if (table === fabricaHistoricoFluxo) pendente.historico.push(...lista);
@@ -145,6 +155,12 @@ function banco(contas: any[], options: { snapshots?: any[]; erroHistorico?: bool
       } catch (e) { rollbacks(); throw e; }
     }),
   };
+  let arquivoIdFixture = 199;
+  mocks.criarXml.mockImplementation(async (tx: any) => {
+    const id = ++arquivoIdFixture;
+    await tx.insert(arquivos).values({ id, estabelecimentoId: 3, convenioId: 55 });
+    return id;
+  });
   mocks.getDb.mockResolvedValue(outer);
   return { outer, consultas, escritas, commits, rollbacks, estado: () => estado };
 }
@@ -327,6 +343,13 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
     expect(db.commits).not.toHaveBeenCalled();
   });
 
+  it("PR216 falha satélite da importação ambulatorial desfaz financeiro/snapshot/conta", async () => {
+    const b = banco([divergente(1)], { falharSatelite: true }), before = structuredClone(b.estado());
+    await expect(caller().importarLoteAmbulatorialXml(importInput)).rejects.toThrow("SATELLITE_INSERT_FAIL");
+    expect(b.escritas.some(e => e.tabela === "faturamento_tiss")).toBe(true);
+    expect(b.estado()).toEqual(before); expect(b.rollbacks).toHaveBeenCalledOnce(); expect(b.commits).not.toHaveBeenCalled();
+    expect(mocks.confirmarXml).not.toHaveBeenCalled();
+  });
   it("falha de materialização e de histórico na importação não é ignorada", async () => {
     const db = banco([divergente(1)]);
     const inicial = structuredClone(db.estado());

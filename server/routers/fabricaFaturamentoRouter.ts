@@ -62,6 +62,7 @@ import {
   normalizarTextoConvenio,
   registrosAnsEquivalentes,
 } from "../convenioAnsCatalogo";
+import { persistirXmlItensAuditoriaTissEmTransacao, sequencialItemTissPorArquivo } from "../catalogoBrasindiceSimproService";
 import { parseContaHonorarios } from "../contaHonorariosParser";
 import { criarServicoContaContextoMedicoParaUsuario } from "../contaContextoMedicoDrizzle";
 import { compararContaComPadroes, executarComparacaoESalvar } from "../services/comparadorPadroes";
@@ -2355,7 +2356,7 @@ export const fabricaFaturamentoRouter = router({
           numeroGuiaOperadora: p.numeroGuiaOperadora || null,
           senha: p.senha || senhaExtraida,
           carteiraBeneficiario: p.pacienteCarteirinha || carteiraExtraida,
-          sequencialItem: idx + 1,
+          sequencialItem: sequencialItemTissPorArquivo(idx),
           dataExecucao: parseDataCivilFabrica(p.dataExecucao || conta.dataEntrada),
           tipoItem: tipoItemPadronizado,
           codigoDespesa: p.codigoDespesa || null,
@@ -2376,6 +2377,18 @@ export const fabricaFaturamentoRouter = router({
 
       if (tissValues.length > 0) {
         await db.insert(faturamentoTiss).values(tissValues as any);
+        await persistirXmlItensAuditoriaTissEmTransacao(db, {
+          arquivoId,
+          estabelecimentoId: hospitalEstabId,
+          convenioId: convenioIdFinal,
+          itens: procsConta.map((p, idx) => ({
+            sequencialItem: sequencialItemTissPorArquivo(idx),
+            estabelecimentoId: hospitalEstabId,
+            convenioId: convenioIdFinal,
+            codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
+            proc: p,
+          })),
+        });
       }
 
       // 3. Popular `contas_convenio_itens` e `contas_convenio_resumo` no estabelecimento do HOSPITAL
@@ -3835,7 +3848,7 @@ export const fabricaFaturamentoRouter = router({
               numeroGuiaOperadora: guiaOperadora,
               senha,
               carteiraBeneficiario: carteira,
-              sequencialItem: idx + 1,
+              sequencialItem: sequencialItemTissPorArquivo(todosTissValues.length),
               dataExecucao: dataExecucaoItemAmbulatorial(p.dataExecucao),
               tipoItem: tipoItemPadronizado,
               codigoDespesa: p.codigoDespesa || null,
@@ -3970,6 +3983,20 @@ export const fabricaFaturamentoRouter = router({
         const BATCH_SIZE = 200;
         for (let i = 0; i < todosTissValues.length; i += BATCH_SIZE) {
           await db.insert(faturamentoTiss).values(todosTissValues.slice(i, i + BATCH_SIZE) as any);
+        }
+        if (todosProcs.length > 0 && arquivoId) {
+          await persistirXmlItensAuditoriaTissEmTransacao(db, {
+            arquivoId,
+            estabelecimentoId: hospitalEstabId,
+            convenioId: convenioIdFinal,
+            itens: Array.from(mapaGuias.values()).flat().map((p, idx) => ({
+              sequencialItem: sequencialItemTissPorArquivo(idx),
+              estabelecimentoId: hospitalEstabId,
+              convenioId: convenioIdFinal,
+              codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
+              proc: p,
+            })),
+          });
         }
         for (let i = 0; i < todosCcItensValues.length; i += BATCH_SIZE) {
           await db
@@ -5254,7 +5281,7 @@ export const fabricaFaturamentoRouter = router({
               numeroGuiaOperadora: guiaOperadora,
               senha,
               carteiraBeneficiario: carteira,
-              sequencialItem: idx + 1,
+              sequencialItem: sequencialItemTissPorArquivo(todosTissValues.length),
               dataExecucao: dataExecucaoItemAmbulatorial(p.dataExecucao),
               tipoItem: tipoItemPadronizado,
               codigoDespesa: p.codigoDespesa || null,
@@ -5381,6 +5408,20 @@ export const fabricaFaturamentoRouter = router({
         const BATCH_SIZE = 200;
         for (let i = 0; i < todosTissValues.length; i += BATCH_SIZE) {
           await db.insert(faturamentoTiss).values(todosTissValues.slice(i, i + BATCH_SIZE) as any);
+        }
+        if (todosProcs.length > 0 && arquivoId) {
+          await persistirXmlItensAuditoriaTissEmTransacao(db, {
+            arquivoId,
+            estabelecimentoId: hospitalEstabId,
+            convenioId: convenioIdFinal,
+            itens: Array.from(mapaGuias.values()).flat().map((p, idx) => ({
+              sequencialItem: sequencialItemTissPorArquivo(idx),
+              estabelecimentoId: hospitalEstabId,
+              convenioId: convenioIdFinal,
+              codigoTabela: p.codigoTabela || p.codigoDespesa || "22",
+              proc: p,
+            })),
+          });
         }
         for (let i = 0; i < todosCcItensValues.length; i += BATCH_SIZE) {
           await db

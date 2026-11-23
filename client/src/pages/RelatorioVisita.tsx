@@ -1,4 +1,5 @@
 import DashboardLayout from "@/components/DashboardLayout";
+import { BotaoRelatorioInteligente } from "@/components/relatorios-inteligentes/BotaoRelatorioInteligente";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -215,7 +216,7 @@ export default function RelatorioVisita() {
             </h1>
             <p className="text-muted-foreground">Código TUSS 10102019 · {estabelecimentoAtual?.nome || "Estabelecimento"} · Médico e CRM recuperados do XML por guia ou carteirinha</p>
           </div>
-          <Button variant="outline" onClick={() => refetch()}><RefreshCw className="mr-2 h-4 w-4" /> Atualizar</Button>
+          <div className="flex flex-wrap items-center gap-2"><BotaoRelatorioInteligente tipoRelatorio="visita_hospitalar" size="default" /><Button variant="outline" onClick={() => refetch()}><RefreshCw className="mr-2 h-4 w-4" /> Atualizar</Button></div>
         </div>
 
         <BiAutoRefreshBar
