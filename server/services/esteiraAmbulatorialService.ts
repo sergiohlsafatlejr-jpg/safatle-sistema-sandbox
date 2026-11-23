@@ -12,6 +12,15 @@ import {
   itensRegraNegocio,
   regrasNegocio,
 } from "../../drizzle/schema";
+import {
+  avaliarItemXmlContraRegraContratual,
+  avaliarPrazoEnvioTiss,
+  buscarReferenciaMatMedNoMapa,
+  construirRegraPadrao,
+  obterRegraAuditoriaPorConvenioHospital,
+  resolverReferenciasMatMedParaItens,
+  type RegraAuditoriaContratoConfig,
+} from "../contratoRegrasAuditoriaService";
 import type { ParsedProcedimento } from "../parsers";
 import {
   compararItensComPadroes,
@@ -63,6 +72,7 @@ export interface ContextoRegrasConvenioAmbulatorial {
   convenioId: number;
   convenioNome: string;
   exigirSenhaSadt?: boolean;
+  regraAuditoria?: RegraAuditoriaContratoConfig | null;
   mapaPrecosPorCodigo: Map<
     string,
     PrecoAplicavel[]
@@ -113,6 +123,7 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
     convenioId: number;
     convenioNome: string;
     exigirSenhaSadt?: boolean;
+    regraAuditoria?: RegraAuditoriaContratoConfig | null;
   }
 ): Promise<ContextoRegrasConvenioAmbulatorial> {
   const mapaPrecosPorCodigo = new Map<string, PrecoAplicavel[]>();
@@ -139,7 +150,8 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
         ...row, codigo: codBruto,
         vigenciaInicio: inicioIso ? new Date(`${inicioIso}T00:00:00.000Z`) : new Date(NaN),
       };
-      for (const chave of new Set([codBruto, normalizarCodigoProcedimento(codBruto)].filter(Boolean))) {
+      const codAlt = String(row.codigoAlternativo || "").trim();
+      for (const chave of new Set([codBruto, normalizarCodigoProcedimento(codBruto), codAlt, normalizarCodigoProcedimento(codAlt)].filter(Boolean))) {
         const versoes = mapaPrecosPorCodigo.get(chave) ?? [];
         versoes.push(preco);
         mapaPrecosPorCodigo.set(chave, versoes);
@@ -249,6 +261,7 @@ export async function carregarContextoRegrasConvenioAmbulatorial(
     convenioId: params.convenioId,
     convenioNome: params.convenioNome,
     exigirSenhaSadt: params.exigirSenhaSadt,
+    regraAuditoria: params.regraAuditoria ?? null,
     mapaPrecosPorCodigo,
     regrasAtivas,
   };
@@ -346,7 +359,8 @@ export async function validarGuiaAmbulatorial(
 
   // Verificar identificação do profissional/prestador executante nos procedimentos
   for (const proc of guia.procedimentos) {
-    const qtd = Number(proc.quantidade) || 1;
+    const qtd = Number(proc.quantidade);
+    if (!Number.isFinite(qtd) || qtd <= 0) throw falhaValidacaoAmbulatorial();
     const vu = Number(proc.valorUnitario) || 0;
     const vt = Number(proc.valorTotal) || qtd * vu;
 
@@ -386,53 +400,155 @@ export async function validarGuiaAmbulatorial(
   // =========================================================================
   // CAMADA 1: TABELA DE PREÇOS CONTRATUAL DO CONVÊNIO (tabelasPreco)
   // =========================================================================
-  const codigosComErroPrecoTabela = new Set<string>();
+  const candidatosPorProc: Array<{
+    proc: ParsedProcedimento; codBruto: string; codNorm: string; dataReferencia: string;
+    precoContratado: (Omit<PrecoAplicavel, "valor"> & { valor: number }) | undefined;
+    regra: RegraAuditoriaContratoConfig;
+    catRef: ReturnType<typeof buscarReferenciaMatMedNoMapa>;
+  }> = [];
   for (const proc of guia.procedimentos) {
-    const codBruto = String(proc.codigo || "").trim();
-    const codNorm = normalizarCodigoProcedimento(codBruto);
-    const candidatos = contexto.mapaPrecosPorCodigo.get(codBruto) || contexto.mapaPrecosPorCodigo.get(codNorm) || [];
+    const codBruto = String(proc.codigo || "").trim(), codNorm = normalizarCodigoProcedimento(codBruto);
     const dataReferencia = normalizarDataExecucao(proc.dataExecucao);
-    if (candidatos.length > 0 && !dataReferencia) {
-      logErroValidacaoAmbulatorialSeguro("item_sem_data_execucao", new Error("data_execucao_ausente"), contexto);
-      throw falhaValidacaoAmbulatorial();
-    }
-    const precoSelecionado = dataReferencia ? selecionarPrecosAplicaveis(candidatos, {
+    if (!dataReferencia) throw falhaValidacaoAmbulatorial();
+    const regra = await obterRegraAuditoriaPorConvenioHospital(db, {
+      estabelecimentoId: contexto.hospitalEstabId, convenioId: contexto.convenioId, dataReferencia,
+    });
+    if (!regra || !regra.salvaNoBanco || regra.origemConfiguracao !== "manual") throw falhaValidacaoAmbulatorial();
+    const candidatos = contexto.mapaPrecosPorCodigo.get(codBruto) || contexto.mapaPrecosPorCodigo.get(codNorm) || [];
+    const somenteCatalogo = ["brasindice_simpro", "somente_brasindice", "somente_simpro"].includes(String(regra.tipoTabelaMatMed));
+    const ehMatMed = candidatos.some(p => p.tipo === "mat_med") ||
+      /material|medicamento|mat_med|opme/i.test(String(proc.tipoDespesa ?? "")) || ["18", "19", "20"].includes(String(proc.codigoTabela ?? ""));
+    const precoSelecionado = somenteCatalogo && ehMatMed ? undefined : selecionarPrecosAplicaveis(candidatos, {
       estabelecimentoId: contexto.hospitalEstabId, convenioId: contexto.convenioId,
-      dataReferencia, codigos: candidatos.map(preco => preco.codigo),
-    })[0] : undefined;
+      dataReferencia, codigos: [codBruto, codNorm].filter(Boolean),
+    })[0];
     const precoContratado = precoSelecionado ? { ...precoSelecionado, valor: Number(precoSelecionado.valor) } : undefined;
+    let catRef;
+    if (ehMatMed && regra.tipoTabelaMatMed !== "tabela_propria") {
+      const mapa = await resolverReferenciasMatMedParaItens(db, { estabelecimentoId: contexto.hospitalEstabId, regra,
+        itens: [{ codigoItem: codBruto, dataExecucao: dataReferencia, codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null,
+          tipoItem: proc.tipoDespesa ?? null }] });
+      catRef = buscarReferenciaMatMedNoMapa(mapa, { codigoItem: codBruto, dataExecucao: dataReferencia,
+        codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null, tipoItem: proc.tipoDespesa ?? null });
+      if (!catRef && somenteCatalogo) throw falhaValidacaoAmbulatorial();
+    }
+    candidatosPorProc.push({ proc, codBruto, codNorm, dataReferencia, precoContratado, regra, catRef });
+  }
+  const hojeIso = new Date().toISOString().slice(0, 10);
+  const codigosComErroPrecoTabela = new Set<string>();
+  let prazoGuiaVerificado = false;
 
-    if (precoContratado && Number.isFinite(precoContratado.valor) && precoContratado.valor >= 0) {
-      const qtd = Number(proc.quantidade) || 1;
-      const vuXml =
-        Number(proc.valorUnitario) ||
-        (Number(proc.valorTotal) ? Number(proc.valorTotal) / qtd : 0);
-      const diffUnitario = Math.abs(vuXml - precoContratado.valor);
+  for (const { proc, codBruto, codNorm, dataReferencia, precoContratado, regra: regraEfetiva, catRef } of candidatosPorProc) {
+    const qtd = Number(proc.quantidade);
+    if (!Number.isFinite(qtd) || qtd <= 0) throw falhaValidacaoAmbulatorial();
+    const vuXml =
+      Number(proc.valorUnitario) ||
+      (Number(proc.valorTotal) ? Number(proc.valorTotal) / qtd : 0);
+    const vtXml = Number(proc.valorTotal) || Number((vuXml * qtd).toFixed(2));
 
-      if (vuXml > 0 && (precoContratado.valor === 0 || diffUnitario > 0.05)) {
-        const impacto = Math.abs((vuXml - precoContratado.valor) * qtd);
-        codigosComErroPrecoTabela.add(codBruto);
-        codigosComErroPrecoTabela.add(codNorm);
+    if (!prazoGuiaVerificado && regraEfetiva.prazoEnvioDias) {
+      const dataBase = proc.dataFinalFaturamento ?? dataReferencia;
+      const avalPrazo = avaliarPrazoEnvioTiss({
+        dataReferenciaAltaOuExecucao: dataBase,
+        dataEnvioEfetiva: proc.dataRegistroTransacao ?? hojeIso,
+        regra: regraEfetiva,
+      });
+      if (avalPrazo && avalPrazo.status !== "dentro_prazo") {
+        prazoGuiaVerificado = true;
         erros.push({
-          tipoErro: "preco_divergente",
-          camada: "TABELA_PRECO",
-          severidade: "critico",
-          codigoItem: codBruto,
-          descricaoErro: `Divergência na Tabela do Convênio (${contexto.convenioNome}): item ${codBruto} (${proc.descricao || precoContratado.nome}) cobrado a R$ ${vuXml.toFixed(2)}, mas valor contratado na tabela é R$ ${precoContratado.valor.toFixed(2)}.`,
-          impactoFinanceiro: Number(impacto.toFixed(2)),
-          valorEsperado: `R$ ${precoContratado.valor.toFixed(2)}`,
-          valorEncontrado: `R$ ${vuXml.toFixed(2)}`,
-        });
-        divergenciasPadrao.push({
-          tipo: "PRECO",
-          severidade: "critico",
-          codigoItem: codBruto,
-          descricaoItem: proc.descricao || precoContratado.nome,
-          mensagem: `Preço divergente da Tabela do Convênio: cobrado R$ ${vuXml.toFixed(2)} vs tabela R$ ${precoContratado.valor.toFixed(2)}`,
-          valorEsperado: `R$ ${precoContratado.valor.toFixed(2)}`,
-          valorEncontrado: `R$ ${vuXml.toFixed(2)}`,
+          tipoErro: "dados_cadastrais",
+          camada: "CAMPOS_TISS",
+          severidade: avalPrazo.status === "fora_prazo" ? "critico" : "alerta",
+          codigoItem: codBruto || null,
+          descricaoErro: `Guia ${guia.numeroGuia}: ${avalPrazo.mensagem}`,
+          impactoFinanceiro: Number(vtXml.toFixed(2)),
+          valorEsperado: `Até ${avalPrazo.prazoMaximoDias} dias após alta/execução`,
+          valorEncontrado: `${avalPrazo.diasAposAlta} dia(s)`,
         });
       }
+    }
+
+    if (!precoContratado && !catRef && regraEfetiva.permiteAcrescimoUrgencia !== "sim") {
+      continue;
+    }
+
+    const aval = avaliarItemXmlContraRegraContratual({
+      codigoItem: codBruto,
+      descricaoItem: proc.descricao || precoContratado?.nome || catRef?.descricao || "Item",
+      quantidade: qtd,
+      valorUnitarioXml: vuXml,
+      valorTotalXml: vtXml,
+      dataExecucao: dataReferencia ?? null,
+      senha: guia.senhaAutorizacao,
+      tipoItem: proc.tipoDespesa ?? null,
+      tabelaPortal: precoContratado
+        ? {
+            origem: "tabela_portal",
+            valorUnitarioBase: precoContratado.valor,
+            descricao: precoContratado.nome,
+            fonteTexto: `Tabela Portal (${contexto.convenioNome})`,
+          }
+        : undefined,
+      catalogoMatMed: catRef,
+      metadadosTiss: {
+        codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null,
+        tipoItem: proc.tipoDespesa ?? null,
+        reducaoAcrescimo: proc.reducaoAcrescimo ?? null,
+        horaInicial: proc.horaInicial ?? null,
+        caraterAtendimento: proc.caraterAtendimento ?? null,
+        dataFinalFaturamento: proc.dataFinalFaturamento ?? null,
+        dataRegistroTransacao: proc.dataRegistroTransacao ?? null,
+      },
+      regra: regraEfetiva,
+    });
+
+  if (aval.valorUnitarioContrato !== null) {
+    // Marca item como avaliado pela Camada 1 (evita falso-positivo na Camada 2B caso acréscimo de urgência ou Brasíndice/Simpro seja legítimo)
+    codigosComErroPrecoTabela.add(codBruto);
+    codigosComErroPrecoTabela.add(codNorm);
+  }
+  const cobrancaContraZero = aval.valorUnitarioContrato === 0 && vtXml > 0;
+  if (vuXml > 0 && aval.valorUnitarioContrato !== null && (cobrancaContraZero || aval.statusCobranca === "subfaturado" || aval.statusCobranca === "acima_contrato")) {
+      const impacto = Math.abs(aval.diferencaTotal);
+      const sentidoContrato = cobrancaContraZero || aval.statusCobranca === "acima_contrato"
+        ? "ACIMA do contrato (risco de glosa)"
+        : aval.oportunidadeAcrescimoUrgencia
+          ? "ABAIXO do contrato (acréscimo de urgência/horário especial não cobrado)"
+          : "ABAIXO do contrato (receita não faturada)";
+      const nomeItem = proc.descricao || precoContratado?.nome || catRef?.descricao || codBruto;
+      const detalheFonte = aval.origemPreco === "catalogo_matmed" && aval.fontePreco ? ` [${aval.fontePreco}]` : "";
+      codigosComErroPrecoTabela.add(codBruto);
+      codigosComErroPrecoTabela.add(codNorm);
+      erros.push({
+        tipoErro: "preco_divergente",
+        camada: "TABELA_PRECO",
+        severidade: aval.oportunidadeAcrescimoUrgencia && Math.abs(vuXml - (precoContratado?.valor ?? catRef?.valorUnitarioBase ?? vuXml)) <= 0.05 ? "alerta" : "critico",
+        codigoItem: codBruto,
+        descricaoErro: `Divergência na Tabela do Convênio (${contexto.convenioNome}): item ${codBruto} (${nomeItem}) cobrado a R$ ${vuXml.toFixed(2)}, mas valor contratado é R$ ${aval.valorUnitarioContrato.toFixed(2)}${detalheFonte} — ${sentidoContrato}.`,
+        impactoFinanceiro: Number(impacto.toFixed(2)),
+        valorEsperado: `R$ ${aval.valorUnitarioContrato.toFixed(2)}`,
+        valorEncontrado: `R$ ${vuXml.toFixed(2)}`,
+      });
+      divergenciasPadrao.push({
+        tipo: "PRECO",
+        severidade: aval.oportunidadeAcrescimoUrgencia && Math.abs(vuXml - (precoContratado?.valor ?? catRef?.valorUnitarioBase ?? vuXml)) <= 0.05 ? "alerta" : "critico",
+        codigoItem: codBruto,
+        descricaoItem: nomeItem,
+        mensagem: `Preço divergente do contrato: cobrado R$ ${vuXml.toFixed(2)} vs contratado R$ ${aval.valorUnitarioContrato.toFixed(2)}${detalheFonte} (${sentidoContrato})`,
+        valorEsperado: `R$ ${aval.valorUnitarioContrato.toFixed(2)}`,
+        valorEncontrado: `R$ ${vuXml.toFixed(2)}`,
+      });
+    } else if (vuXml > 0 && aval.oportunidadeAcrescimoUrgencia && aval.valorOportunidadeAcrescimo > 0) {
+      erros.push({
+        tipoErro: "preco_divergente",
+        camada: "TABELA_PRECO",
+        severidade: "alerta",
+        codigoItem: codBruto,
+        descricaoErro: `Oportunidade (${contexto.convenioNome}): ${aval.alertaRegra || "Acréscimo de urgência/horário especial não aplicado no XML"}`,
+        impactoFinanceiro: aval.valorOportunidadeAcrescimo,
+        valorEsperado: `+${regraEfetiva.percentualAcrescimoUrgencia}%`,
+        valorEncontrado: proc.reducaoAcrescimo ? String(proc.reducaoAcrescimo) : "1.00 (sem acréscimo)",
+      });
     }
   }
 
@@ -447,7 +563,8 @@ export async function validarGuiaAmbulatorial(
     const norm = normalizarCodigoProcedimento(proc.codigo);
     if (!norm) continue;
     const atual = codigosNaGuiaNorm.get(norm);
-    const qtd = Number(proc.quantidade) || 1;
+    const qtd = Number(proc.quantidade);
+    if (!Number.isFinite(qtd) || qtd <= 0) throw falhaValidacaoAmbulatorial();
     const vu = Number(proc.valorUnitario) || 0;
     if (atual) {
       atual.quantidade += qtd;

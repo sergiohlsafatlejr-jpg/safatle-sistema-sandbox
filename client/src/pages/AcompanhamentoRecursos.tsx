@@ -51,6 +51,7 @@ import {
 } from "@/lib/recursoEnvioUi";
 import { isLoteUnimed } from "@/lib/recursoLoteExport";
 import { Link } from "wouter";
+import { EsteiraRecursoGlosaNav } from "@/components/recurso-glosa/EsteiraRecursoGlosaNav";
 
 const formatCurrency = (value: number | string | null | undefined) => {
   const num = typeof value === "string" ? parseFloat(value) : value;
@@ -723,6 +724,7 @@ export default function AcompanhamentoRecursos() {
     <DashboardLayout>
     <div className="space-y-6">
       {/* Header */}
+      <EsteiraRecursoGlosaNav etapaAtiva="acompanhamento" />
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold">Gestão de Lotes de Recursos</h1>

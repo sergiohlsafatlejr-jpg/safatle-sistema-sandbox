@@ -5,6 +5,7 @@ import {
   int,
   mysqlEnum,
   mysqlTable,
+  text,
   timestamp,
   uniqueIndex,
   varchar,
@@ -24,7 +25,7 @@ export type CatalogoTipoItem = (typeof catalogoTipoItemEnum)[number];
 
 /**
  * Catálogo versionado de materiais, medicamentos e taxas (Brasíndice, Simpro, TNUMM)
- * com vigência temporal e suporte a override por hospital (`estabelecimentoId`) ou global (`NULL`).
+ * com vigência temporal, UF/ICMS estadual e suporte a override por hospital (`estabelecimentoId`) ou global (`NULL`).
  */
 export const catalogoBrasindiceSimpro = mysqlTable(
   "catalogo_brasindice_simpro",
@@ -32,6 +33,8 @@ export const catalogoBrasindiceSimpro = mysqlTable(
     id: int("id").autoincrement().primaryKey(),
     estabelecimentoId: int("estabelecimento_id"),
     fonte: mysqlEnum("fonte", catalogoFonteEnum).notNull(),
+    uf: varchar("uf", { length: 2 }).default("BR").notNull(),
+    aliquotaIcms: decimal("aliquota_icms", { precision: 5, scale: 2 }),
     tipoItem: mysqlEnum("tipo_item", catalogoTipoItemEnum).default("medicamento").notNull(),
     edicao: varchar("edicao", { length: 40 }).notNull(),
     codigo: varchar("codigo", { length: 64 }).notNull(),
@@ -51,6 +54,10 @@ export const catalogoBrasindiceSimpro = mysqlTable(
     valorUnitarioPf: decimal("valor_unitario_pf", { precision: 14, scale: 4 }),
     valorUnitarioPmc: decimal("valor_unitario_pmc", { precision: 14, scale: 4 }),
     valorUnitarioPmvg: decimal("valor_unitario_pmvg", { precision: 14, scale: 4 }),
+    restritoHospitalar: mysqlEnum("restrito_hospitalar", ["sim", "nao"]).default("nao").notNull(),
+    generico: mysqlEnum("generico", ["sim", "nao"]).default("nao").notNull(),
+    registroAnvisa: varchar("registro_anvisa", { length: 32 }),
+    listaPisCofins: varchar("lista_pis_cofins", { length: 16 }),
     vigenciaInicio: date("vigencia_inicio").notNull(),
     vigenciaFim: date("vigencia_fim"),
     ativo: mysqlEnum("ativo", ["sim", "nao"]).default("sim").notNull(),
@@ -63,6 +70,12 @@ export const catalogoBrasindiceSimpro = mysqlTable(
   (table) => ({
     idxCatBsFonteCodigo: index("idx_cat_bs_fonte_codigo").on(
       table.fonte,
+      table.codigo,
+      table.vigenciaInicio,
+    ),
+    idxCatBsFonteUfCodigo: index("idx_cat_bs_fonte_uf_codigo").on(
+      table.fonte,
+      table.uf,
       table.codigo,
       table.vigenciaInicio,
     ),
@@ -138,3 +151,135 @@ export const xmlItensAuditoriaTiss = mysqlTable(
 
 export type XmlItemAuditoriaTiss = typeof xmlItensAuditoriaTiss.$inferSelect;
 export type InsertXmlItemAuditoriaTiss = typeof xmlItensAuditoriaTiss.$inferInsert;
+
+export const contratoMatMedBaseEnum = ["pf", "pmc", "pmvg", "auto"] as const;
+export type ContratoMatMedBase = (typeof contratoMatMedBaseEnum)[number];
+
+export const contratoAplicaAcrescimoEnum = [
+  "todos_procedimentos",
+  "honorarios_e_sadt",
+  "consultas_ps",
+] as const;
+export type ContratoAplicaAcrescimo = (typeof contratoAplicaAcrescimoEnum)[number];
+
+/**
+ * Regras estruturadas de auditoria contratual por contrato (`contratoId`), cobrindo:
+ * - Mat/Med (base PF/PMC/PMVG + margens/deflatores Brasíndice/Simpro/TNUMM)
+ * - Prazo de envio de contas/XML TISS após alta/execução
+ * - Acréscimo de urgência / horário noturno / fim de semana
+ */
+export const contratoRegrasAuditoria = mysqlTable(
+  "contrato_regras_auditoria",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    contratoId: int("contrato_id").notNull(),
+    estabelecimentoId: int("estabelecimento_id").notNull(),
+    convenioId: int("convenio_id").notNull(),
+    matMedBasePreco: mysqlEnum("mat_med_base_preco", contratoMatMedBaseEnum)
+      .default("pf")
+      .notNull(),
+    brasindiceMargemDeflator: decimal("brasindice_margem_deflator", {
+      precision: 7,
+      scale: 2,
+    })
+      .default("0.00")
+      .notNull(),
+    simproMargemDeflator: decimal("simpro_margem_deflator", {
+      precision: 7,
+      scale: 2,
+    })
+      .default("0.00")
+      .notNull(),
+    tnummMargemDeflator: decimal("tnumm_margem_deflator", {
+      precision: 7,
+      scale: 2,
+    })
+      .default("0.00")
+      .notNull(),
+    priorizarTabelaFixaSobreCatalogo: mysqlEnum(
+      "priorizar_tabela_fixa_sobre_catalogo",
+      ["sim", "nao"],
+    )
+      .default("sim")
+      .notNull(),
+    prazoEnvioDias: int("prazo_envio_dias"),
+    alertaPreventivoPercentual: int("alerta_preventivo_percentual")
+      .default(80)
+      .notNull(),
+    permiteAcrescimoUrgencia: mysqlEnum("permite_acrescimo_urgencia", ["sim", "nao"])
+      .default("nao")
+      .notNull(),
+    percentualAcrescimoUrgencia: decimal("percentual_acrescimo_urgencia", {
+      precision: 6,
+      scale: 2,
+    })
+      .default("30.00")
+      .notNull(),
+    horaInicioNoturno: varchar("hora_inicio_noturno", { length: 5 })
+      .default("22:00")
+      .notNull(),
+    horaFimNoturno: varchar("hora_fim_noturno", { length: 5 })
+      .default("07:00")
+      .notNull(),
+    horarioEspecialFds: mysqlEnum("horario_especial_fds", ["sim", "nao"])
+      .default("sim")
+      .notNull(),
+    aplicaAcrescimoEm: mysqlEnum("aplica_acrescimo_em", contratoAplicaAcrescimoEnum)
+      .default("honorarios_e_sadt")
+      .notNull(),
+    origemConfiguracao: mysqlEnum("origem_configuracao", [
+      "manual",
+      "inferido_pdf",
+      "padrao_sistema",
+    ])
+      .default("padrao_sistema")
+      .notNull(),
+    observacoesRegra: varchar("observacoes_regra", { length: 1000 }),
+    atualizadoPorId: int("atualizado_por_id"),
+    atualizadoPorNome: varchar("atualizado_por_nome", { length: 255 }),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => ({
+    uqCraContratoId: uniqueIndex("uq_cra_contrato_id").on(table.contratoId),
+    idxCraEstabConvenio: index("idx_cra_estab_convenio").on(
+      table.estabelecimentoId,
+      table.convenioId,
+    ),
+  }),
+);
+
+export type ContratoRegraAuditoria = typeof contratoRegrasAuditoria.$inferSelect;
+export type InsertContratoRegraAuditoria = typeof contratoRegrasAuditoria.$inferInsert;
+
+/**
+ * Rascunhos e decisões de justificativa de recurso por item da Conciliação Cruzada
+ * antes do fechamento em lote oficial (`lotesRecurso` / `recursosGlosaJustificativas`),
+ * isolados por `estabelecimentoId` + `conciliacaoId`.
+ */
+export const recursosGlosaConciliacaoJustificativas = mysqlTable(
+  "recursos_glosa_conciliacao_justificativas",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    estabelecimentoId: int("estabelecimentoId").notNull(),
+    conciliacaoId: int("conciliacaoId").notNull(),
+    numeroGuia: varchar("numeroGuia", { length: 50 }).notNull(),
+    codigoProcedimento: varchar("codigoProcedimento", { length: 50 }),
+    justificativa: text("justificativa").notNull(),
+    valorRecurso: decimal("valorRecurso", { precision: 12, scale: 2 }),
+    classificacaoGlosa: varchar("classificacaoGlosa", { length: 30 }).default("recursar").notNull(),
+    origemSugestao: varchar("origemSugestao", { length: 30 }).default("manual").notNull(),
+    atualizadoPorId: int("atualizadoPorId"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => ({
+    uqRgConcId: uniqueIndex("uq_rg_conc_id").on(table.estabelecimentoId, table.conciliacaoId),
+    idxRgConcGuia: index("idx_rg_conc_guia").on(table.estabelecimentoId, table.numeroGuia),
+  }),
+);
+
+export type RecursoGlosaConciliacaoJustificativa =
+  typeof recursosGlosaConciliacaoJustificativas.$inferSelect;
+export type InsertRecursoGlosaConciliacaoJustificativa =
+  typeof recursosGlosaConciliacaoJustificativas.$inferInsert;

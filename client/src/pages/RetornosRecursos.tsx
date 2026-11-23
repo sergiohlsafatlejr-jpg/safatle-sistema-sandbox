@@ -2,6 +2,7 @@ import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import { FileCode2, FileSpreadsheet, FileUp, Loader2, RefreshCw, Search, ShieldAlert, Upload } from "lucide-react";
 import { toast } from "sonner";
 import DashboardLayout from "@/components/DashboardLayout";
+import { EsteiraRecursoGlosaNav } from "@/components/recurso-glosa/EsteiraRecursoGlosaNav";
 import RetornosRecursosDetalhe, { type ArquivoRetornoTipo, type RevisarRetornoInput } from "@/components/recursos/RetornosRecursosDetalhe";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -389,6 +390,7 @@ export default function RetornosRecursos() {
   return (
     <DashboardLayout>
       <div className="space-y-6">
+        <EsteiraRecursoGlosaNav etapaAtiva="retornos" />
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div>
             <h1 className="text-2xl font-bold">Retornos de Recursos (CASSI / Bradesco)</h1>

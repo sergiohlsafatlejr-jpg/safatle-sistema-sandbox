@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
-import { arquivos, catalogoBrasindiceSimpro, estabelecimentos, faturamentoTiss, xmlItensAuditoriaTiss } from "../drizzle/schema";
+import { arquivos, auditLog, catalogoBrasindiceSimpro, estabelecimentos, faturamentoTiss, xmlItensAuditoriaTiss } from "../drizzle/schema";
 const state = vi.hoisted(() => ({ db: null as any, mods: ["relatoriosGlosasBi"], perms: [] as any[] }));
 vi.mock("./db", () => ({
   getDb: async () => state.db, getRawPool: async () => null,
@@ -131,7 +131,7 @@ describe("PR216 produto: controles de segurança", () => {
               return b;
             },
           }),
-          insert: () => ({ values: async (rows: any[]) => { expect(held).toBe(true); committed.push(...rows.map((r, i) => ({ ...r, id: committed.length + i + 1 }))); return [{ affectedRows: rows.length }]; } }),
+          insert: (table: any) => ({ values: async (rows: any) => { expect(held).toBe(true); if (table === auditLog) return [{ affectedRows: 1 }]; committed.push(...rows.map((r: any, i: number) => ({ ...r, id: committed.length + i + 1 }))); return [{ affectedRows: rows.length }]; } }),
           update: () => ({ set: (payload: any) => ({ where: async () => { Object.assign(committed[0], payload); return [{ affectedRows: 1 }]; } }) }),
         };
         try { return await fn(tx); } finally { if (held) release(); }
@@ -160,6 +160,7 @@ describe("PR216 produto: controles de segurança", () => {
             return b;
           },
         }),
+        insert: () => ({ values: async () => [{ affectedRows: 1 }] }),
         update: () => ({ set: () => ({ where: async () => [{ affectedRows: 1 }] }) }),
         delete: () => ({ where: async () => [{ affectedRows: 1 }] }),
       }),
@@ -187,7 +188,7 @@ describe("PR216 produto: controles de segurança", () => {
             return builder(persisted);
           },
         }),
-        insert: () => ({ values: async (rows: any[]) => { persisted.push(...rows); } }),
+        insert: (table: any) => ({ values: async (rows: any) => { if (table === auditLog) return [{ affectedRows: 1 }]; persisted.push(...rows); return [{ affectedRows: rows.length }]; } }),
       }),
     };
     const adminCtx = { user: { ...user, role: "admin" }, req: {}, res: {} } as any;
@@ -204,7 +205,7 @@ describe("PR216 produto: controles de segurança", () => {
   });
   it("F07 rollback do segundo chunk preserva edição e usa âncora persistente", async () => {
     let saved: any[] = [], count = 0, locks = 0;
-    const tx: any = { select: () => { const b = builder([{ id: 10 }]); b.from = (table: any) => { const x = builder(table === estabelecimentos ? [{ id: 10 }] : []); x.for = () => { if (table === estabelecimentos) ++locks; return x; }; return x; }; return b; }, insert: () => ({ values: async (rows: any[]) => { if (++count === 2) throw new Error("SEGUNDO_CHUNK"); saved.push(...rows); } }) };
+    const tx: any = { select: () => { const b = builder([{ id: 10 }]); b.from = (table: any) => { const x = builder(table === estabelecimentos ? [{ id: 10 }] : saved); x.for = () => { if (table === estabelecimentos) ++locks; return x; }; return x; }; return b; }, insert: (table: any) => ({ values: async (rows: any) => { if (table === auditLog) return [{ affectedRows: 1 }]; if (++count === 2) throw new Error("SEGUNDO_CHUNK"); saved.push(...rows); return [{ affectedRows: rows.length }]; } }) };
     const db: any = { transaction: async (fn: any) => { const before = saved.slice(); try { return await fn(tx); } catch (err) { saved = before; throw err; } } };
     await expect(importarCatalogoBrasindiceSimpro(db, { estabelecimentoId: 10, fonte: "brasindice", edicao: "S", vigenciaInicio: "2026-01-01", itensManuais: Array.from({ length: 201 }, (_, i) => ({ codigo: `S${i}`, descricao: "S", pf: "10" })) })).rejects.toThrow("SEGUNDO_CHUNK");
     expect(saved).toEqual([]); expect(count).toBe(2); expect(locks).toBe(1);
@@ -245,8 +246,8 @@ describe("PR216 produto: controles de segurança", () => {
           }
           const b: any = { where: () => b, for: () => b, then: async (ok: any) => { expect(anchorHeld).toBe(true); return ok(persisted.slice()); } }; return b;
         } }),
-        insert: () => ({ values: async (rows: any[]) => { expect(anchorHeld).toBe(true); await new Promise(r => setTimeout(r, 5)); persisted.push(...rows.map((row, i) => ({ ...row, id: persisted.length + i + 1 }))); } }),
-        update: () => ({ set: (payload: any) => ({ where: async () => Object.assign(persisted[0], payload) }) }),
+        insert: (table: any) => ({ values: async (rows: any) => { expect(anchorHeld).toBe(true); if (table === auditLog) return [{ affectedRows: 1 }]; await new Promise(r => setTimeout(r, 5)); persisted.push(...rows.map((row: any, i: number) => ({ ...row, id: persisted.length + i + 1 }))); return [{ affectedRows: rows.length }]; } }),
+        update: () => ({ set: (payload: any) => ({ where: async () => { Object.assign(persisted[0], payload); return [{ affectedRows: 1 }]; } }) }),
       };
       try { return await fn(tx); } finally { if (anchorHeld) release(); }
     } };

@@ -17,6 +17,10 @@ vi.mock("./db", () => ({ getDb: vi.fn(), getRawPool: vi.fn() }));
 vi.mock("./storage", () => ({ storagePut: vi.fn(), storageGet: vi.fn() }));
 vi.mock("pdf-parse", () => ({ default: vi.fn() }));
 vi.mock("./_core/llm", () => ({ invokeLLM: vi.fn() }));
+vi.mock("./recursoGlosaPermissions", () => ({
+  exigirAcessoEstabelecimento: vi.fn().mockResolvedValue(undefined),
+  exigirConvenioDoEstabelecimento: vi.fn().mockResolvedValue(undefined),
+}));
 
 const params = { estabelecimentoId: 7, convenioId: 8, codigos: ["X", "Y"], dataReferencia: "2026-02-28" };
 function preco(id: number, extra: Partial<PrecoAplicavel> = {}): PrecoAplicavel {
@@ -33,7 +37,39 @@ function bancoSintetico(options: { precos?: PrecoAplicavel[]; itens?: object[]; 
   const filtros: Array<{ tabela: string; query: ReturnType<MySqlDialect["sqlToQuery"]> }> = [];
   const selecoes: Array<Record<string, unknown> | undefined> = [];
   const dialect = new MySqlDialect();
-  const execute = vi.fn().mockResolvedValue([options.itens ?? [], []]);
+  const execute = vi.fn(async (q: any) => {
+      const query = dialect.sqlToQuery(q), s = query.sql;
+      if (s.includes("information_schema.TABLES")) return [[{ nome: "recursos_glosa_conciliacao_justificativas" }, { nome: "recursos_glosa_justificativas" }], []];
+      if (s.includes("LIMIT 0")) return [[], []];
+      if (s.includes("LEFT JOIN conciliados_automatico ca") || s.includes("AND NOT (BINARY")) return [[], []];
+      if (s.includes("SELECT ca.* FROM conciliados_automatico")) {
+        return [[{
+          id: 1,
+          estabelecimentoId: 7,
+          convenioId: 8,
+          numeroGuia: "SYN",
+          codigoItem: "X",
+          descricaoItem: "Sintético",
+          dataExecucao: "2026-02-28",
+          quantidade: "1",
+          valorPago: "0.00",
+          valorGlosa: "100.00",
+          statusConciliacao: "glosa_total",
+          glosaAceita: 0,
+          xmlRecursoGerado: 0,
+          xmlRecursoLoteId: null,
+          statusRecursoItem: null,
+        }], []];
+      }
+      if (s.includes("SELECT conciliadoId FROM recursos_glosa_itens")) return [[], []];
+      if (s.includes("FROM contratos_convenios cc")) return [[{ id: 12, dataInicio: "2026-01-01", dataFim: "2026-12-31", status: "ativo" }], []];
+      if (s.includes("FROM tabelasPreco")) {
+        filtros.push({ tabela: "tabelasPreco", query });
+        if (options.falha === "tabelasPreco") throw new Error("SQL sintético indisponível");
+        return [options.precos ?? [], []];
+      }
+      return [options.itens ?? [], []];
+    });
   const select = vi.fn((campos?: Record<string, unknown>) => {
     selecoes.push(campos);
     let tabela = "";
@@ -53,7 +89,7 @@ function bancoSintetico(options: { precos?: PrecoAplicavel[]; itens?: object[]; 
     };
     return chain;
   });
-  const db = { select, execute } as unknown as BancoContratosPreco;
+  const db: any = { select, execute, transaction: async (fn: any) => fn(db) };
   vi.mocked(getDb).mockResolvedValue(db);
   return { db, select, execute, filtros, selecoes };
 }
@@ -76,18 +112,18 @@ describe("preço aplicável — seleção e SQL", () => {
       preco(3, { codigo: "Y", estabelecimentoId: null }),
     ], params).map(p => p.id)).toEqual([1, 3]);
   });
-  it("escolhe início mais recente e maior ID no empate, independentemente da ordem", () => {
+  it("R13 rejeita empate independentemente da ordem, não usa maior ID", () => {
     const rows = [preco(1), preco(9, { vigenciaInicio: new Date("2026-02-01T00:00:00Z") }),
       preco(10, { vigenciaInicio: new Date("2026-02-01T00:00:00Z") })];
-    expect(selecionarPrecosAplicaveis(rows, params)[0].id).toBe(10);
-    expect(selecionarPrecosAplicaveis([...rows].reverse(), params)[0].id).toBe(10);
+    expect(() => selecionarPrecosAplicaveis(rows, params)).toThrow("ambíguo");
+    expect(() => selecionarPrecosAplicaveis([...rows].reverse(), params)).toThrow("ambíguo");
   });
   it("inclui todo o dia inicial e não corta versões antes da deduplicação", async () => {
     const { db, filtros } = bancoSintetico({ precos: [
-      ...Array.from({ length: 35 }, (_, n) => preco(n + 1)),
+      ...Array.from({ length: 35 }, (_, n) => preco(n + 1, { vigenciaInicio: new Date(Date.UTC(2026, 0, 1 + n)) })),
       preco(40, { codigo: "Y", vigenciaInicio: new Date("2026-02-28T23:59:59Z") }),
     ] });
-    expect((await buscarPrecosAplicaveis(db, params)).map(p => p.codigo)).toEqual(["Y", "X"]);
+    expect((await buscarPrecosAplicaveis(db, params)).map(p => p.codigo).sort()).toEqual(["X", "Y"]);
     const filtro = filtros[0].query;
     expect(filtro.sql).toContain("DATE(`tabelasPreco`.`vigenciaInicio`) <= ?");
     expect(filtro.sql).toContain("EXISTS");
@@ -190,7 +226,7 @@ describe("fulfillment por item e proteção dos callers IA", () => {
   });
   it("caller IA normal não usa getExternalPool e bloqueia IA na falha contextual", async () => {
     bancoSintetico({ falha: "regrasNegocio" });
-    await expect(gerarJustificativasIA({ estabelecimentoId: 7, convenioId: 8,
+    await expect(gerarJustificativasIA({ estabelecimentoId: 7, convenioId: 8, userId: 42,
       itens: [{ id: 1, codigoItem: "X", descricaoItem: "Sintético", dataExecucao: "2026-02-28" }] }))
       .rejects.toMatchObject({ code: "CONTEXTO_CONTRATUAL_INDISPONIVEL" });
     expect(invokeLLM).not.toHaveBeenCalled();
@@ -206,8 +242,13 @@ describe("fulfillment por item e proteção dos callers IA", () => {
   });
   it("falha de leitura do dicionário também bloqueia IA com erro de negócio", async () => {
     const { execute } = bancoSintetico();
-    execute.mockRejectedValueOnce(new Error("SQL sintético"));
-    await expect(gerarJustificativasIA({ estabelecimentoId: 7,
+    const baseImpl = execute.getMockImplementation()!;
+    execute.mockImplementation(async (q: any) => {
+      const s = new MySqlDialect().sqlToQuery(q).sql;
+      if (s.includes("FROM motivosGlosa")) throw new Error("SQL sintético");
+      return baseImpl(q);
+    });
+    await expect(gerarJustificativasIA({ estabelecimentoId: 7, userId: 42,
       itens: [{ id: 1, codigoItem: "X", descricaoItem: "Sintético", codigoGlosa: "100" }] }))
       .rejects.toThrow("Contexto de negócio indisponível");
     expect(invokeLLM).not.toHaveBeenCalled();
@@ -228,7 +269,7 @@ describe("fulfillment por item e proteção dos callers IA", () => {
   });
   it("caller IA normal usa a execução no prompt e não hoje", async () => {
     bancoSintetico({ precos: [preco(1)] });
-    await gerarJustificativasIA({ estabelecimentoId: 7, convenioId: 8,
+    await gerarJustificativasIA({ estabelecimentoId: 7, convenioId: 8, userId: 42,
       itens: [{ id: 1, codigoItem: "X", descricaoItem: "Sintético", dataExecucao: "2026-02-28" }] });
     expect(JSON.stringify(vi.mocked(invokeLLM).mock.calls[0][0])).toContain("28/02/2026");
   });

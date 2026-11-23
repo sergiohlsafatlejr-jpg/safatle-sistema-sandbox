@@ -31,6 +31,7 @@ import { formatDateBR, formatDateTimeBR } from "@/lib/dateUtils";
 import { getConciliacaoStatusLabel } from "@/lib/conciliacaoStatus";
 import HupConciliacaoPiloto from "@/components/HupConciliacaoPiloto";
 import ConciliacaoGuiasTabela from "@/components/ConciliacaoGuiasTabela";
+import { EsteiraRecursoGlosaNav } from "@/components/recurso-glosa/EsteiraRecursoGlosaNav";
 import { chaveContextoConciliacao, lerFonteConciliacao, lerContextoBanco, salvarFonteConciliacao, salvarContextoBanco, limparBuscasDeOutrosUsuarios } from "@/lib/conciliacaoBancoContexto";
 
 export default function ConciliacaoCruzada() {
@@ -864,7 +865,8 @@ function ConciliacaoCruzadaAtual() {
     <DashboardLayout>
       <div className="p-6 space-y-4 flex flex-col h-[calc(100vh-4rem)] overflow-hidden">
         {/* Seção fixa: cabeçalho + filtros */}
-        <div className="flex-shrink-0 space-y-4">
+        <div className="flex-shrink-0 space-y-3">
+        <EsteiraRecursoGlosaNav etapaAtiva="conciliacao" />
         {/* Cabeçalho */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
           <div>

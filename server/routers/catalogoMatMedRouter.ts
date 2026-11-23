@@ -5,6 +5,7 @@ import { z } from "zod";
 import { catalogoBrasindiceSimpro } from "../../drizzle/schema";
 import { protectedProcedure, router } from "../_core/trpc";
 import {
+  ALIQUOTAS_ICMS_UF_PADRAO,
   buscarReferenciasMatMedPorItens,
   desativarItemCatalogoBrasindiceSimpro,
   excluirEdicaoCatalogoBrasindiceSimpro,
@@ -62,12 +63,18 @@ export const catalogoMatMedRouter = router({
       if (!db) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Banco indisponível." });
       return lerXmlItensAuditoriaTissPorArquivo(db, input);
     }),
+
+  aliquotasPadraoUf: protectedProcedure.query(() => {
+    return ALIQUOTAS_ICMS_UF_PADRAO;
+  }),
+
   listar: protectedProcedure
     .input(
       z.object({
         estabelecimentoId: z.number().int().positive().nullable().optional(),
         incluirGlobais: z.boolean().optional(),
         fonte: fonteSchema.optional(),
+        uf: z.string().max(4).optional(),
         tipoItem: tipoItemSchema.optional(),
         edicao: z.string().max(40).optional(),
         busca: z.string().max(120).optional(),
@@ -153,6 +160,8 @@ export const catalogoMatMedRouter = router({
       z.object({
         estabelecimentoId: z.number().int().positive().nullable().optional(),
         fonte: fonteSchema,
+        uf: z.string().max(4).nullable().optional(),
+        aliquotaIcms: z.number().min(0).max(40).nullable().optional(),
         edicao: z.string().trim().min(1).max(40),
         vigenciaInicio: z.string(),
         vigenciaFim: z.string().nullable().optional(),
@@ -179,7 +188,7 @@ export const catalogoMatMedRouter = router({
       if (!input.conteudoBase64 && (!input.itensManuais || !input.itensManuais.length)) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: "Envie um arquivo CSV/Excel em base64 ou uma lista de itens para importação.",
+          message: "Envie um arquivo TXT/DBF/CSV/Excel ou uma lista de itens para importação.",
         });
       }
 
@@ -195,6 +204,8 @@ export const catalogoMatMedRouter = router({
         return await importarCatalogoBrasindiceSimpro(db, {
           estabelecimentoId: escopoEstab,
           fonte: input.fonte,
+          uf: input.uf,
+          aliquotaIcms: input.aliquotaIcms ?? null,
           edicao: input.edicao,
           vigenciaInicio: input.vigenciaInicio,
           vigenciaFim: input.vigenciaFim ?? null,
@@ -218,6 +229,7 @@ export const catalogoMatMedRouter = router({
     .input(
       z.object({
         estabelecimentoId: z.number().int().positive().nullable().optional(),
+        ufHospital: z.string().max(4).nullable().optional(),
         codigoItem: z.string().trim().min(1).max(64),
         dataExecucao: z.string(),
         codigoTabela: z.string().max(8).nullable().optional(),
@@ -258,6 +270,7 @@ export const catalogoMatMedRouter = router({
         inferirFontePorCodigoTabelaTiss(input.codigoTabela, input.tipoDespesa);
       const mapa = await buscarReferenciasMatMedPorItens(db, {
         estabelecimentoId: input.estabelecimentoId ?? null,
+        ufHospital: input.ufHospital ?? null,
         itens: [
           {
             codigoItem: input.codigoItem,
@@ -347,6 +360,8 @@ export const catalogoMatMedRouter = router({
         ...input,
         estabelecimentoId: item.estabelecimentoId,
         autorizarGlobalAdmin: item.estabelecimentoId === null && ctx.user.role === "admin",
+        usuarioId: ctx.user.id,
+        usuarioNome: ctx.user.name ?? ctx.user.email ?? null,
       });
     }),
 
@@ -355,6 +370,7 @@ export const catalogoMatMedRouter = router({
       z.object({
         estabelecimentoId: z.number().int().positive().nullable(),
         fonte: fonteSchema,
+        uf: z.string().max(4).nullable().optional(),
         edicao: z.string().trim().min(1).max(40),
       }),
     )
@@ -376,6 +392,8 @@ export const catalogoMatMedRouter = router({
         return await excluirEdicaoCatalogoBrasindiceSimpro(db, {
           ...input,
           autorizarGlobalAdmin: input.estabelecimentoId === null && ctx.user.role === "admin",
+          usuarioId: ctx.user.id,
+          usuarioNome: ctx.user.name ?? ctx.user.email ?? null,
         });
       } catch (err) {
         if (isMissingCatalogoTissTableError(err)) {
