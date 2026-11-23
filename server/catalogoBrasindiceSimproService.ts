@@ -1141,6 +1141,46 @@ async function registrarAuditoriaCatalogoEmTransacao(
   confirmarAfetadosCatalogo(res, 1, "AUDITORIA_CATALOGO_NAO_CONFIRMADA");
 }
 
+const CAMPOS_DECIMAIS_READBACK_CATALOGO = new Set([
+  "aliquotaIcms", "fatorFracionamento", "valorPf", "valorPmc", "valorPmvg",
+  "valorUnitarioPf", "valorUnitarioPmc", "valorUnitarioPmvg",
+]);
+const CAMPOS_IDENTIDADE_READBACK_CATALOGO = new Set(["uf", "edicao", "codigo"]);
+
+function chaveReadbackCatalogo(row: Record<string, unknown>): string {
+  const partes = [row.uf, row.edicao, row.codigo];
+  if (partes.some(valor => typeof valor !== "string" || !valor.trim())) {
+    throw new Error("READBACK_CATALOGO_NAO_CONFIRMADO");
+  }
+  return partes.map(valor => normalizarIdentidadeCatalogo(valor as string)).join("::");
+}
+
+function campoPayloadCatalogoConfirmado(campo: string, lido: unknown, esperado: unknown): boolean {
+  // Ausência não confirma NULL nem defaults. O payload efetivo já inclui o merge.
+  if (lido === undefined || esperado === undefined) return false;
+  if (lido === null || esperado === null) return lido === esperado;
+  if (CAMPOS_DECIMAIS_READBACK_CATALOGO.has(campo)) {
+    // DECIMAL do driver deve permanecer string: nunca Number, float ou arredondamento
+    // no readback, inclusive divergências menores que a escala persistida.
+    if (typeof lido !== "string" || typeof esperado !== "string" ||
+        !/^[+-]?\d+(?:\.\d+)?$/.test(lido.trim()) ||
+        !/^[+-]?\d+(?:\.\d+)?$/.test(esperado.trim())) return false;
+    const atual = new Decimal(lido.trim());
+    const alvo = new Decimal(esperado.trim());
+    return atual.isFinite() && alvo.isFinite() && atual.eq(alvo);
+  }
+  if (campo === "vigenciaInicio" || campo === "vigenciaFim") {
+    const atual = normalizarDataExecucao(lido);
+    const alvo = normalizarDataExecucao(esperado);
+    return atual !== undefined && alvo !== undefined && atual === alvo;
+  }
+  if (CAMPOS_IDENTIDADE_READBACK_CATALOGO.has(campo)) {
+    return typeof lido === "string" && typeof esperado === "string" &&
+      normalizarIdentidadeCatalogo(lido) === normalizarIdentidadeCatalogo(esperado);
+  }
+  return lido === esperado;
+}
+
 async function persistirLoteCatalogoMerge(
   db: BancoCatalogoTiss,
   lote: CatalogoItemNormalizado[],
@@ -1213,6 +1253,7 @@ async function persistirLoteCatalogoMerge(
   let inseridos = 0;
   let atualizados = 0;
   const paraInserir: InsertCatalogoBrasindiceSimpro[] = [];
+  const payloadsEsperados = new Map<string, InsertCatalogoBrasindiceSimpro>();
 
   for (const item of lote) {
     const chaveItem = `${normalizarIdentidadeCatalogo(item.uf || "BR")}::${normalizarIdentidadeCatalogo(item.edicao)}::${normalizarIdentidadeCatalogo(item.codigo)}`;
@@ -1253,6 +1294,10 @@ async function persistirLoteCatalogoMerge(
       importadoPorId: params.importadoPorId ?? null,
       importadoPorNome: params.importadoPorNome?.slice(0, 255) ?? null,
     };
+    payloadsEsperados.set(chaveItem, {
+      ...payloadBase,
+      ...(existing !== undefined ? { id: existing.id } : {}),
+    });
 
     if (existing !== undefined) {
       const updRes = await db
@@ -1300,34 +1345,29 @@ async function persistirLoteCatalogoMerge(
   }
 
   const qReadback = db
-    .select({
-      uf: catalogoBrasindiceSimpro.uf,
-      edicao: catalogoBrasindiceSimpro.edicao,
-      codigo: catalogoBrasindiceSimpro.codigo,
-      ativo: catalogoBrasindiceSimpro.ativo,
-    })
+    .select()
     .from(catalogoBrasindiceSimpro)
     .where(and(escopoCondicao, eq(catalogoBrasindiceSimpro.fonte, params.fonte)));
   const lidos = (await (typeof qReadback.for === "function"
     ? qReadback.for("update")
-    : qReadback)) as Array<{
-    uf?: string | null;
-    edicao: string;
-    codigo: string;
-    ativo?: string | null;
-  }>;
-  const chavesConfirmadas = new Set(
-    lidos
-      .filter((r) => (r.ativo ?? "sim") === "sim")
-      .map(
-        (r) =>
-          `${normalizarIdentidadeCatalogo(r.uf || "BR")}::${normalizarIdentidadeCatalogo(r.edicao)}::${normalizarIdentidadeCatalogo(r.codigo)}`,
-      ),
-  );
-  for (const item of lote) {
-    const chaveEsperada = `${normalizarIdentidadeCatalogo(item.uf || "BR")}::${normalizarIdentidadeCatalogo(item.edicao)}::${normalizarIdentidadeCatalogo(item.codigo)}`;
-    if (!chavesConfirmadas.has(chaveEsperada)) {
+    : qReadback)) as CatalogoBrasindiceSimpro[];
+  const mapaLidos = new Map<string, CatalogoBrasindiceSimpro>();
+  for (const row of lidos) {
+    const chave = chaveReadbackCatalogo(row);
+    if (mapaLidos.has(chave)) throw new Error("READBACK_CATALOGO_IDENTIDADE_DUPLICADA");
+    mapaLidos.set(chave, row);
+  }
+  // Confirma TODOS os campos enviados (incluindo preservados no merge) antes
+  // de devolver contagens ao chamador, que só então pode auditar e comitar.
+  for (const [chave, esperado] of payloadsEsperados) {
+    const lido = mapaLidos.get(chave);
+    if (!lido) {
       throw new Error("READBACK_CATALOGO_NAO_CONFIRMADO");
+    }
+    for (const campo of Object.keys(esperado) as Array<keyof InsertCatalogoBrasindiceSimpro>) {
+      if (!campoPayloadCatalogoConfirmado(campo, lido[campo], esperado[campo])) {
+        throw new Error("READBACK_CATALOGO_PAYLOAD_DIVERGENTE");
+      }
     }
   }
 

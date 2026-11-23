@@ -173,6 +173,47 @@ export async function criarItemTabelaPreco220(db: any, params: {
   });
 }
 
+/** Somente o readback do writer de atualização: undefined é omitido pelo ORM,
+ * null é limpeza explícita e textos/códigos/aliases não são coerções numéricas.
+ */
+function campoAtualizacaoPrecoConfirmado(campo: string, solicitado: unknown, lido: unknown): boolean {
+  if (solicitado === null || lido === null || lido === undefined) return solicitado === null && lido === null;
+  if (campo === "valor" || campo === "valorPorteAnestesico") {
+    const decimalValido = (valor: unknown) =>
+      (typeof valor === "string" && valor.trim() !== "") || typeof valor === "number" || Decimal.isDecimal(valor);
+    if (!decimalValido(solicitado) || !decimalValido(lido)) return false;
+    try {
+      const esperado = new Decimal(solicitado as Decimal.Value);
+      const confirmado = new Decimal(lido as Decimal.Value);
+      return esperado.isFinite() && confirmado.isFinite() && confirmado.eq(esperado);
+    } catch { return false; }
+  }
+  if (["id", "convenioId", "estabelecimentoId", "numeroAuxiliares"].includes(campo)) {
+    const inteiroValido = (valor: unknown) =>
+      (typeof valor === "number" || (typeof valor === "string" && /^-?\d+$/.test(valor.trim()))) &&
+      Number.isSafeInteger(Number(valor));
+    return inteiroValido(solicitado) && inteiroValido(lido) && Number(lido) === Number(solicitado);
+  }
+  if (campo === "vigenciaInicio") {
+    const esperado = normalizarDataExecucao(solicitado);
+    return esperado !== undefined && normalizarDataExecucao(lido) === esperado;
+  }
+  if (campo === "createdAt" || campo === "updatedAt") {
+    // TIMESTAMP do schema tem precisão de segundos; strings SQL sem zona são UTC
+    // nesta comparação, como as representações ISO/Date usadas pelo writer.
+    const segundo = (valor: unknown) => {
+      if (!normalizarDataExecucao(valor)) return undefined;
+      const iso = String(valor).replace(" ", "T");
+      const comZona = /(?:Z|[+-]\d{2}:\d{2})$/.test(iso) ? iso : `${iso}${iso.length === 10 ? "T00:00:00" : ""}Z`;
+      const data = valor instanceof Date ? valor : new Date(comZona);
+      return Number.isFinite(data.getTime()) ? Math.floor(data.getTime() / 1000) : undefined;
+    };
+    const esperado = segundo(solicitado);
+    return esperado !== undefined && segundo(lido) === esperado;
+  }
+  return lido === solicitado;
+}
+
 export async function atualizarItemTabelaPreco220(db: any, params: {
   id: number;
   userId: number;
@@ -198,11 +239,21 @@ export async function atualizarItemTabelaPreco220(db: any, params: {
       throw new Error("Item global ou sem escopo hospitalar exige governança dedicada");
     }
     await adquirirLockConvenioPreco(tx, params.userId, convId, estabId);
-    const updRes = await tx.update(tabelasPreco).set(params.updateData).where(sql`id = ${params.id} AND convenioId = ${convId} AND estabelecimentoId = ${estabId}`);
+    const updateData = { ...params.updateData };
+    const updRes = await tx.update(tabelasPreco).set(updateData).where(sql`id = ${params.id} AND convenioId = ${convId} AND estabelecimentoId = ${estabId}`);
     confirmarAfetados(updRes, 1);
     const [depRows] = await tx.execute(sql`SELECT * FROM tabelasPreco WHERE id = ${params.id} AND convenioId = ${convId} AND estabelecimentoId = ${estabId} FOR UPDATE`);
     const depois = linhasConfirmadas(depRows);
     if (depois.length !== 1) throw new Error("Readback de atualização de preço não confirmado");
+    const confirmado = depois[0];
+    if (!campoAtualizacaoPrecoConfirmado("id", params.id, confirmado.id) ||
+        !campoAtualizacaoPrecoConfirmado("convenioId", convId, confirmado.convenioId) ||
+        !campoAtualizacaoPrecoConfirmado("estabelecimentoId", estabId, confirmado.estabelecimentoId) ||
+        Object.entries(updateData).some(([campo, solicitado]) => solicitado !== undefined &&
+          (!Object.prototype.hasOwnProperty.call(confirmado, campo) ||
+            !campoAtualizacaoPrecoConfirmado(campo, solicitado, confirmado[campo])))) {
+      throw new Error("Readback de atualização de preço divergente");
+    }
     confirmarAfetados(await tx.execute(sql`INSERT INTO auditLog
       (tabela, registroId, tipoAcao, usuarioId, estabelecimentoId, valoresAnteriores, valoresNovos)
       VALUES ('tabelasPreco', ${params.id}, 'update', ${params.userId}, ${estabId},

@@ -12,6 +12,8 @@ import { getDb } from "./db";
 import { sql, type SQL } from "drizzle-orm";
 import { storagePut } from "./storage";
 import { confirmarAfetados, linhasConfirmadas } from "./justificativasConciliacaoCompat";
+import { lerEstadoXml, confirmarReservaXml, confirmarRegistroXml, confirmarAuditXml,
+  capturarFinalizacaoXml, materialItemXml, erroControladoXml, type PinXmlRecurso } from "./xmlRecursoIntegridade";
 import * as crypto from "crypto";
 
 interface GuiaCompleta {
@@ -43,6 +45,8 @@ interface ItemGuia {
   statusConciliacao: string;
   codigoGlosa: string | null;
   motivoGlosa: string | null;
+  material: Record<string, unknown>;
+  tabelaFonte: string;
 }
 
 interface DadosPrestador {
@@ -146,6 +150,7 @@ async function buscarDadosGuiasCompletas(
       ca.valorFaturado,
       ca.valorPago,
       ca.valorGlosa,
+      ca.valorRecurso,
       ca.quantidade,
       ca.competencia,
       ca.convenio,
@@ -298,6 +303,8 @@ async function buscarDadosGuiasCompletas(
       statusConciliacao: statusConc,
       codigoGlosa: extrairCodigoGlosaNumerico(item.codigoGlosa ? String(item.codigoGlosa) : null),
       motivoGlosa: item.motivoGlosa ? String(item.motivoGlosa) : null,
+      material: materialItemXml(item),
+      tabelaFonte: codigoTabelaOriginal || '',
     });
 
     guiaObj.valorInformadoGuia += valorFaturado;
@@ -546,6 +553,8 @@ export async function gerarXmlRecurso(params: {
   if (params.userId === undefined || !Number.isSafeInteger(params.userId) || params.userId <= 0) {
     throw new Error("Identidade de usuário obrigatória para geração de XML");
   }
+  // Não permitir que o chamador mude autor/escopo enquanto aguardamos I/O.
+  params = { ...params, guias: [...params.guias] };
 
   const db = await getDb();
   if (!db) throw new Error("Database não disponível");
@@ -605,6 +614,10 @@ export async function gerarXmlRecurso(params: {
 
   if (idsItensGlosados.length === 0) {
     throw new Error("Nenhum item glosado elegível encontrado nas guias selecionadas");
+  }
+  if (idsTodosItens.some(id => !Number.isSafeInteger(id) || id <= 0) ||
+      new Set(idsTodosItens).size !== idsTodosItens.length) {
+    throw new Error("Identidade integral dos itens XML não confirmada");
   }
 
   const prestador = await buscarDadosPrestador(db, params.estabelecimentoId);
@@ -668,25 +681,54 @@ export async function gerarXmlRecurso(params: {
     throw new Error("Reserva oficial do lote de recurso não confirmada");
   }
 
-  // 3. Upload do XML e finalização atômica em transação (se falhar, libera reserva pendente e propaga erro)
+  const pin: PinXmlRecurso = {
+    estabelecimentoId: params.estabelecimentoId, convenioId: convenioIdResolvido, userId: params.userId!,
+    loteId: loteRecursoId, numeroLote: numeroLoteUnificado, guias: guiasUnicas,
+    itens: guiasData.flatMap(g => g.itens.map(i => ({ id: i.id, numeroGuia: g.numeroGuia,
+      material: i.material, tabelaFonte: i.tabelaFonte }))),
+    glosados: idsItensGlosados,
+  };
+  let uploadTentado = false;
+  let xmlKeyConhecida = fileKey;
+  let callbackConcluido = false;
+  let commitConfirmado = false;
+  let antesFinal: Awaited<ReturnType<typeof lerEstadoXml>> | undefined;
+  // 3. Upload seguido de locks/revalidação. ACK não autoriza sucesso sem estado.
   try {
+    uploadTentado = true;
     const stored = await storagePut(fileKey, xmlContent, 'application/xml');
     const xmlUrl = String(stored?.url ?? "").trim();
     const xmlKey = String(stored?.key ?? "").trim();
+    if (xmlKey) xmlKeyConhecida = xmlKey;
     if (!xmlUrl || !xmlKey) {
       throw new Error("Armazenamento do XML não confirmado");
     }
 
+    const payload = {
+      estabelecimentoId: pin.estabelecimentoId, convenioId: pin.convenioId, convenioNome,
+      guiasIncluidas: guiasJson, totalGuias: guiasData.length, totalItens,
+      valorTotalGlosado: valorTotalGlosado.toFixed(4), xmlUrl, xmlKey, nomeArquivo, tipo, userId: pin.userId,
+    };
+    const audit = { loteRecursoId, numeroLote: numeroLoteUnificado, guias: guiasUnicas, nomeArquivo };
+    let finalizadoEm: string | Date;
+    const confirmarFinal = async (fonte: any, regId: number, lock: boolean) => {
+      await confirmarRegistroXml(fonte, regId, payload, lock);
+      confirmarReservaXml(await lerEstadoXml(fonte, pin, lock), pin, 'gerado', { url: xmlUrl, key: xmlKey, finalizadoEm });
+      await confirmarAuditXml(fonte, pin, 'xml_recursos_gerados', regId, 'create', audit, lock);
+    };
     const registroId = await (db as any).transaction(async (tx: any) => {
+      antesFinal = await lerEstadoXml(tx, pin, true);
+      confirmarReservaXml(antesFinal, pin, 'pendente');
+      finalizadoEm = await capturarFinalizacaoXml(tx);
       const insertResult = await tx.execute(sql`
         INSERT INTO xml_recursos_gerados
         (estabelecimentoId, convenioId, convenioNome, guiasIncluidas, totalGuias, totalItens,
          valorTotalGlosado, xmlUrl, xmlKey, nomeArquivo, tipo, userId)
         VALUES
-        (${params.estabelecimentoId}, ${convenioIdResolvido}, ${convenioNome},
+        (${pin.estabelecimentoId}, ${pin.convenioId}, ${convenioNome},
          ${guiasJson}, ${guiasData.length}, ${totalItens},
          ${valorTotalGlosado.toFixed(4)}, ${xmlUrl}, ${xmlKey},
-         ${nomeArquivo}, ${tipo}, ${params.userId!})
+         ${nomeArquivo}, ${tipo}, ${pin.userId})
       `);
       confirmarAfetados(insertResult, 1);
       const insertHdr = Array.isArray(insertResult) ? insertResult[0] : insertResult;
@@ -701,32 +743,42 @@ export async function gerarXmlRecurso(params: {
         const updItens = await tx.execute(sql`
           UPDATE conciliados_automatico
           SET xmlRecursoGerado = 1,
-              xmlRecursoData = NOW()
-          WHERE estabelecimentoId = ${params.estabelecimentoId}
+              xmlRecursoData = ${finalizadoEm}
+          WHERE estabelecimentoId = ${pin.estabelecimentoId}
+            AND convenioId = ${pin.convenioId}
             AND id IN (${batchSql})
+            AND vinculadoAoId IS NULL AND COALESCE(glosaAceita, 0) = 0
+            AND (xmlRecursoLoteId = ${pin.loteId} OR xmlRecursoLoteId IS NULL)
         `);
         confirmarAfetados(updItens, batch.length);
       }
 
       const updLote = await tx.execute(sql`
         UPDATE lotesRecurso
-        SET xmlUrl = ${xmlUrl}, xmlKey = ${xmlKey}, xmlGeradoEm = NOW(), updatedAt = NOW()
-        WHERE id = ${loteRecursoId}
-          AND estabelecimentoId = ${params.estabelecimentoId}
+        SET xmlUrl = ${xmlUrl}, xmlKey = ${xmlKey}, xmlGeradoEm = ${finalizadoEm}, updatedAt = NOW()
+        WHERE id = ${pin.loteId}
+          AND estabelecimentoId = ${pin.estabelecimentoId}
+          AND convenioId = ${pin.convenioId} AND userId = ${pin.userId} AND numeroLote = ${pin.numeroLote}
           AND status = 'pendente_envio'
+          AND dataEnvio IS NULL AND xmlUrl IS NULL AND xmlKey IS NULL AND xmlGeradoEm IS NULL
       `);
       confirmarAfetados(updLote, 1);
 
       const audRes = await tx.execute(sql`
         INSERT INTO auditLog
         (tabela, registroId, tipoAcao, usuarioId, estabelecimentoId, valoresAnteriores, valoresNovos)
-        VALUES ('xml_recursos_gerados', ${regId}, 'create', ${params.userId!}, ${params.estabelecimentoId}, NULL,
-          ${JSON.stringify({ loteRecursoId, numeroLote: numeroLoteUnificado, guias: guiasUnicas, nomeArquivo })})
+        VALUES ('xml_recursos_gerados', ${regId}, 'create', ${pin.userId}, ${pin.estabelecimentoId}, NULL,
+          ${JSON.stringify(audit)})
       `);
       confirmarAfetados(audRes, 1);
-
+      await confirmarFinal(tx, regId, true);
+      callbackConcluido = true;
       return regId;
     });
+    commitConfirmado = true;
+    // O adapter disponibiliza execute após o COMMIT. Não divulgar a URL se a
+    // confirmação externa à callback estiver ausente/divergente/indisponível.
+    await confirmarFinal(db, registroId, false);
 
     return {
       xmlUrl,
@@ -741,26 +793,72 @@ export async function gerarXmlRecurso(params: {
       loteRecursoId,
       numeroLote: numeroLoteUnificado,
     };
-  } catch (err) {
-    // Libera a reserva de rascunho não enviada para não deixar itens presos em falha pós-reserva
-    try {
-      await db.execute(sql`
-        UPDATE conciliados_automatico
-        SET xmlRecursoLoteId = NULL, xmlRecursoGerado = 0, xmlRecursoData = NULL
-        WHERE estabelecimentoId = ${params.estabelecimentoId}
-          AND xmlRecursoLoteId = ${loteRecursoId}
-      `);
-      await db.execute(sql`
-        UPDATE lotesRecurso
-        SET status = 'cancelado', updatedAt = NOW()
-        WHERE id = ${loteRecursoId}
-          AND estabelecimentoId = ${params.estabelecimentoId}
-          AND status = 'pendente_envio'
-      `);
-    } catch {
-      // Preserva o erro primário sem ocultá-lo
+  } catch {
+    if (commitConfirmado) {
+      throw erroControladoXml('XML_POS_COMMIT_NAO_CONFIRMADO', 'nao_executada', 'persistencia_a_conferir');
     }
-    throw err;
+    if (callbackConcluido) {
+      // Callback confirmou estado mas o adapter falhou ao encerrar a TX:
+      // COMMIT pode ter persistido. Jamais compensar/desvincular às cegas.
+      throw erroControladoXml('XML_COMMIT_INCERTO', 'nao_executada', 'persistencia_a_conferir');
+    }
+    let compensacao = 'nao_confirmada';
+    try {
+      const auditComp = { operacao: 'liberacao_reserva_xml', numeroLote: pin.numeroLote,
+        quantidadeItensLiberados: pin.glosados.length, status: 'rascunho' };
+      const verificarLiberacao = async (fonte: any, lock: boolean) => {
+        const liberado = await lerEstadoXml(fonte, pin, lock);
+        confirmarReservaXml(liberado, pin, 'liberado');
+        await confirmarAuditXml(fonte, pin, 'lotesRecurso', pin.loteId, 'update', auditComp, lock);
+      };
+      await (db as any).transaction(async (tx: any) => {
+        const antes = await lerEstadoXml(tx, pin, true);
+        confirmarReservaXml(antes, pin, 'pendente');
+        // Também bloqueia compensação se rollback não confirmou a ausência de
+        // registro/flags da finalização. Não remove referência de sucesso parcial.
+        const [registros] = await tx.execute(sql`SELECT id FROM xml_recursos_gerados
+          WHERE xmlKey = ${xmlKeyConhecida} FOR UPDATE`);
+        if (linhasConfirmadas(registros).length) throw new Error('Registro XML existente; compensação bloqueada');
+        if (antesFinal && antes.itens.some(row => {
+          const original = antesFinal!.itens.find(i => Number(i.id) === Number(row.id));
+          return !original || Number(row.xmlRecursoGerado ?? 0) !== Number(original.xmlRecursoGerado ?? 0) ||
+            String(row.xmlRecursoData ?? '') !== String(original.xmlRecursoData ?? '');
+        })) throw new Error('Flags XML divergentes; compensação bloqueada');
+        const idsReserva = sql.join(pin.glosados.map(id => sql`${id}`), sql`, `);
+        confirmarAfetados(await tx.execute(sql`UPDATE conciliados_automatico SET xmlRecursoLoteId = NULL
+          WHERE estabelecimentoId = ${pin.estabelecimentoId} AND convenioId = ${pin.convenioId}
+            AND id IN (${idsReserva}) AND xmlRecursoLoteId = ${pin.loteId}
+            AND statusRecursoItem = 'iniciado' AND vinculadoAoId IS NULL AND COALESCE(glosaAceita, 0) = 0
+        `), pin.glosados.length);
+        // Não existe enum cancelado. Um rascunho vazio não declara envio,
+        // cancelamento ou recuperação de storage; os totais não ficam fictícios.
+        confirmarAfetados(await tx.execute(sql`UPDATE lotesRecurso
+          SET status = 'rascunho', quantidadeItens = 0, valorTotalGlosado = 0, valorTotalRecursado = 0,
+            xmlUrl = NULL, xmlKey = NULL, xmlGeradoEm = NULL, updatedAt = NOW()
+          WHERE id = ${pin.loteId} AND estabelecimentoId = ${pin.estabelecimentoId}
+            AND convenioId = ${pin.convenioId} AND userId = ${pin.userId} AND numeroLote = ${pin.numeroLote}
+            AND status = 'pendente_envio' AND dataEnvio IS NULL
+            AND xmlUrl IS NULL AND xmlKey IS NULL AND xmlGeradoEm IS NULL
+        `), 1);
+        confirmarAfetados(await tx.execute(sql`INSERT INTO auditLog
+          (tabela, registroId, tipoAcao, usuarioId, estabelecimentoId, valoresAnteriores, valoresNovos)
+          VALUES ('lotesRecurso', ${pin.loteId}, 'update', ${pin.userId}, ${pin.estabelecimentoId}, NULL,
+            ${JSON.stringify(auditComp)})`), 1);
+        await verificarLiberacao(tx, true);
+        const depois = await lerEstadoXml(tx, pin, true);
+        if (depois.itens.some(row => {
+          const original = antes.itens.find(i => Number(i.id) === Number(row.id))!;
+          return Number(row.xmlRecursoGerado ?? 0) !== Number(original.xmlRecursoGerado ?? 0) ||
+            String(row.xmlRecursoData ?? '') !== String(original.xmlRecursoData ?? '');
+        })) throw new Error('Flags alteradas na compensação XML');
+      });
+      await verificarLiberacao(db, false);
+      compensacao = 'confirmada';
+    } catch {
+      // Nunca alegar liberação sem affectedRows, TX e readback confirmados.
+    }
+    throw erroControladoXml('XML_GERACAO_NAO_CONFIRMADA', compensacao,
+      uploadTentado ? 'possivel_objeto_orfao' : 'nao_iniciado');
   }
 }
 
