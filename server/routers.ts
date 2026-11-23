@@ -1,3 +1,4 @@
+import { validarItensCalendarioFechamento } from "../shared/fabricaCicloFechamento";
 import { finalizarCsvBradescoInvalido } from "./bradescoCsvFinalizacao";
 import { delegarPlanilhaRetorno } from "./retornoUploadDispatch";
 import { assertInternalProcessingReady, dispatchInternalFileProcessing } from "./internalFileDispatch";
@@ -17,7 +18,7 @@ import {
 } from "./recursoPagamentoManual";
 import { importarDecisoesGlosaPlanilha } from "./importDecisoesGlosaPlanilhaService";
 import { importarDecisoesPlanilhaSchema, sanitizarErroImportacao } from "./importDecisoesGlosaGuardas";
-import { COOKIE_NAME } from "@shared/const";
+import { COOKIE_NAME, SAFATLE_ESTABELECIMENTO_ID } from "@shared/const";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { sdk } from "./_core/sdk";
 import { systemRouter } from "./_core/systemRouter";
@@ -297,6 +298,87 @@ async function obterArquivoAutorizado(
   return arquivo;
 }
 
+async function autorizarDonoConvenio(ctx: { user: { id: number; role: string } }, atual: any, acao: "visualizar" | "gerenciar") {
+  if (!atual) throw new TRPCError({ code: "NOT_FOUND", message: "Convênio não encontrado." });
+  const dono = atual.estabelecimentoId;
+  if (dono == null) {
+    if (ctx.user.role !== "admin") throw new TRPCError({ code: "FORBIDDEN", message: "Convênio global legado requer administrador." });
+    return;
+  }
+  if (!Number.isSafeInteger(dono) || dono <= 0 || dono === SAFATLE_ESTABELECIMENTO_ID
+    || (ctx.user.role !== "admin" && !await db.verificarPermissaoEstabelecimento(ctx.user.id, dono, acao))) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Sem permissão sobre o hospital proprietário do convênio." });
+  }
+}
+
+async function validarConvenioExclusivoHospital(params: {
+  ctx: { user: { id: number; role: string } };
+  estabelecimentoId: number | null | undefined;
+  nome: string;
+  registroAns?: string | null;
+  ignorarConvenioId?: number;
+}) {
+  if (params.estabelecimentoId === SAFATLE_ESTABELECIMENTO_ID) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message:
+        "Convênios são exclusivos de cada hospital de origem (não vincule à central SAFATLE).",
+    });
+  }
+  if (params.estabelecimentoId == null) {
+    if (params.ctx.user.role !== "admin") throw new TRPCError({ code: "FORBIDDEN", message: "Convênio global legado requer administrador." });
+    return;
+  }
+  if (
+    params.ctx.user.role !== "admin"
+  ) {
+    const permitido = await (db as any).verificarPermissaoEstabelecimento(
+      params.ctx.user.id,
+      params.estabelecimentoId,
+      "gerenciar"
+    );
+    if (!permitido) {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: "Sem permissão para gerenciar convênios nesta unidade.",
+      });
+    }
+  }
+  const existentes = await db.getConvenios(undefined, params.estabelecimentoId);
+  const normalizar = (s: string) =>
+    s
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .trim()
+      .toUpperCase()
+      .replace(/\s+/g, " ");
+  const nomeAlvo = normalizar(params.nome);
+  const ansAlvo = (params.registroAns || "").replace(/\D/g, "");
+  const duplicado = (existentes || []).find((c: any) => {
+    if (
+      params.ignorarConvenioId !== undefined &&
+      Number(c.id) === Number(params.ignorarConvenioId)
+    ) {
+      return false;
+    }
+    if (Number(c.estabelecimentoId) !== Number(params.estabelecimentoId)) {
+      return false;
+    }
+    const nomeExistente = normalizar(String(c.nome || ""));
+    const ansExistente = String(c.registroAns || "").replace(/\D/g, "");
+    return (
+      (nomeAlvo.length > 0 && nomeExistente === nomeAlvo) ||
+      (ansAlvo.length >= 4 && ansExistente === ansAlvo)
+    );
+  });
+  if (duplicado) {
+    throw new TRPCError({
+      code: "CONFLICT",
+      message: `Já existe um convênio neste hospital com o mesmo nome ou Registro ANS ("${duplicado.nome}"). Utilize o registro existente ou o Mapeamento de Convênios.`,
+    });
+  }
+}
+
 export const appRouter = router({
   system: systemRouter,
   relatorioAtendimentos: relatorioAtendimentosRouter,
@@ -446,13 +528,26 @@ export const appRouter = router({
       .input(
         z
           .object({
-        ativo: z.enum(["sim", "nao"]).optional(),
+            ativo: z.enum(["sim", "nao"]).optional(),
             estabelecimentoId: z.number().optional(),
+            apenasDoEstabelecimento: z.boolean().optional(),
           })
           .optional()
       )
       .query(async ({ input }) => {
-        return db.getConvenios(input?.ativo, input?.estabelecimentoId);
+        const estabId =
+          input?.estabelecimentoId &&
+          input.estabelecimentoId !== SAFATLE_ESTABELECIMENTO_ID &&
+          input.estabelecimentoId > 0
+            ? input.estabelecimentoId
+            : undefined;
+        const lista = await db.getConvenios(input?.ativo, estabId);
+        if (input?.apenasDoEstabelecimento && estabId) {
+          return (lista || []).filter(
+            (c: any) => Number(c.estabelecimentoId) === Number(estabId)
+          );
+        }
+        return lista;
       }),
 
     get: protectedProcedure
@@ -468,14 +563,34 @@ export const appRouter = router({
           codigo: z.string().optional(),
           registroAns: z.string().optional(),
           prazoRecursoGlosa: z.number().optional(),
+          modoFechamento: z.enum(["mes_civil", "regra_fixa", "calendario_mensal"]).optional(),
+          periodicidadeFechamento: z.enum(["mensal", "quinzenal"]).optional(),
+          diaFechamento1: z.number().int().min(1).max(31).nullable().optional(),
+          diaFechamento2: z.number().int().min(1).max(31).nullable().optional(),
+          slaMinimoHospitalHoras: z.number().int().min(0).max(720).optional(),
+          prazoVencimentoGuiaDias: z.number().int().min(1).max(365).optional(),
+          estabelecimentoId: z.number().int().positive().nullable().optional(),
         })
       )
-      .mutation(async ({ input }) => {
-        return db.createConvenio({
+      .mutation(async ({ ctx, input }) => {
+        await validarConvenioExclusivoHospital({
+          ctx,
+          estabelecimentoId: input.estabelecimentoId,
           nome: input.nome,
-          codigo: input.codigo || null,
-          registroAns: input.registroAns || null,
+          registroAns: input.registroAns,
+        });
+        return db.createConvenio({
+          nome: input.nome.trim(),
+          codigo: input.codigo?.trim() || null,
+          registroAns: input.registroAns?.trim() || null,
           prazoRecursoGlosa: input.prazoRecursoGlosa || 30,
+          modoFechamento: input.modoFechamento || "mes_civil",
+          periodicidadeFechamento: input.periodicidadeFechamento || "mensal",
+          diaFechamento1: input.diaFechamento1 ?? null,
+          diaFechamento2: input.diaFechamento2 ?? null,
+          slaMinimoHospitalHoras: input.slaMinimoHospitalHoras ?? 60,
+          prazoVencimentoGuiaDias: input.prazoVencimentoGuiaDias ?? 25,
+          estabelecimentoId: input.estabelecimentoId ?? null,
         });
       }),
 
@@ -487,12 +602,33 @@ export const appRouter = router({
           codigo: z.string().optional(),
           registroAns: z.string().optional(),
           prazoRecursoGlosa: z.number().optional(),
+          modoFechamento: z.enum(["mes_civil", "regra_fixa", "calendario_mensal"]).optional(),
+          periodicidadeFechamento: z.enum(["mensal", "quinzenal"]).optional(),
+          diaFechamento1: z.number().int().min(1).max(31).nullable().optional(),
+          diaFechamento2: z.number().int().min(1).max(31).nullable().optional(),
+          slaMinimoHospitalHoras: z.number().int().min(0).max(720).optional(),
+          prazoVencimentoGuiaDias: z.number().int().min(1).max(365).optional(),
           ativo: z.enum(["sim", "nao"]).optional(),
+          estabelecimentoId: z.number().int().positive().nullable().optional(),
         })
       )
-      .mutation(async ({ input }) => {
+      .mutation(async ({ ctx, input }) => {
         const { id, ...data } = input;
-        await db.updateConvenio(id, data);
+        const atual = await db.getConvenioById(id);
+        await autorizarDonoConvenio(ctx, atual, "gerenciar");
+        // Este CRUD não é uma operação privilegiada de transferência/reconciliação.
+        if (data.estabelecimentoId !== undefined && data.estabelecimentoId !== atual!.estabelecimentoId) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Transferência de convênio exige operação privilegiada específica." });
+        }
+        const estabAlvo = atual!.estabelecimentoId;
+        await validarConvenioExclusivoHospital({
+          ctx,
+          estabelecimentoId: estabAlvo,
+          nome: data.nome ?? atual?.nome ?? "",
+          registroAns: data.registroAns ?? atual?.registroAns ?? null,
+          ignorarConvenioId: id,
+        });
+        await db.updateConvenio(id, data, atual!.estabelecimentoId);
         return { success: true };
       }),
 
@@ -552,6 +688,98 @@ export const appRouter = router({
 
     listarTodosPrestadores: protectedProcedure.query(async () => {
         return db.listarTodosPrestadores();
+      }),
+
+    listarCalendarioFechamento: protectedProcedure
+      .input(
+        z.object({
+          convenioId: z.number().int().positive(),
+          ano: z.number().int().min(2020).max(2100).optional(),
+        })
+      )
+      .query(async ({ ctx, input }) => {
+        const atual = await db.getConvenioById(input.convenioId);
+        if (!atual) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Convênio não encontrado." });
+        }
+        await autorizarDonoConvenio(ctx, atual, "visualizar");
+        return db.listarCalendarioFechamentoConvenio(input.convenioId, input.ano, atual.estabelecimentoId);
+      }),
+
+    salvarCalendarioFechamento: protectedProcedure
+      .input(
+        z.object({
+          convenioId: z.number().int().positive(),
+          itens: z
+            .array(
+              z.object({
+                competencia: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
+                janela: z.number().int().min(1).max(2).optional().default(1),
+                dataInicioPeriodo: z
+                  .string()
+                  .regex(/^\d{4}-\d{2}-\d{2}$/)
+                  .nullable()
+                  .optional(),
+                dataFechamento: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+                observacao: z.string().max(255).nullable().optional(),
+              })
+            )
+            .min(1)
+            .max(48),
+        })
+      )
+      .mutation(async ({ ctx, input }) => {
+        const atual = await db.getConvenioById(input.convenioId);
+        if (!atual) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Convênio não encontrado." });
+        }
+        await autorizarDonoConvenio(ctx, atual, "gerenciar");
+        if (atual.estabelecimentoId) {
+          await validarConvenioExclusivoHospital({
+            ctx,
+            estabelecimentoId: atual.estabelecimentoId,
+            nome: atual.nome,
+            registroAns: atual.registroAns,
+            ignorarConvenioId: atual.id,
+          });
+        } else if (ctx.user.role !== "admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Somente administradores podem alterar calendário de convênio global." });
+        }
+        try { validarItensCalendarioFechamento(input.itens, atual.periodicidadeFechamento || "mensal"); }
+        catch (error) { throw new TRPCError({ code: "BAD_REQUEST", message: (error as Error).message }); }
+        return db.salvarCalendarioFechamentoConvenio({
+          convenioId: input.convenioId,
+          estabelecimentoId: atual.estabelecimentoId ?? null,
+          usuarioId: ctx.user.id,
+          itens: input.itens,
+        });
+      }),
+
+    excluirItemCalendarioFechamento: protectedProcedure
+      .input(
+        z.object({
+          id: z.number().int().positive(),
+          convenioId: z.number().int().positive(),
+        })
+      )
+      .mutation(async ({ ctx, input }) => {
+        const atual = await db.getConvenioById(input.convenioId);
+        if (!atual) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Convênio não encontrado." });
+        }
+        await autorizarDonoConvenio(ctx, atual, "gerenciar");
+        if (atual.estabelecimentoId) {
+          await validarConvenioExclusivoHospital({
+            ctx,
+            estabelecimentoId: atual.estabelecimentoId,
+            nome: atual.nome,
+            registroAns: atual.registroAns,
+            ignorarConvenioId: atual.id,
+          });
+        } else if (ctx.user.role !== "admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Somente administradores podem excluir item de convênio global." });
+        }
+        return db.excluirItemCalendarioFechamento(input.id, input.convenioId, atual.estabelecimentoId);
       }),
   }),
 

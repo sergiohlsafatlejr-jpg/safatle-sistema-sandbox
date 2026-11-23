@@ -44,6 +44,16 @@ export const fabricaTipoAtendimentoEnum = [
 
 export type FabricaTipoAtendimento = (typeof fabricaTipoAtendimentoEnum)[number];
 
+export const fabricaMotivoRepresamentoJanelaEnum = [
+  "nenhum",
+  "atraso_hospital_pos_corte",
+  "atraso_hospital_sla_curto",
+  "atraso_esteira_safatle",
+] as const;
+
+export type FabricaMotivoRepresamentoJanela =
+  (typeof fabricaMotivoRepresamentoJanelaEnum)[number];
+
 /**
  * Tabela central da Fábrica de Faturamento Safatle (Esteira em 6 Setores)
  */
@@ -65,6 +75,18 @@ export const fabricaContas = mysqlTable(
       .notNull(),
     dataEntrada: date("data_entrada", { mode: "string" }).notNull(),
     dataAlta: date("data_alta", { mode: "string" }),
+
+    competenciaOrigem: varchar("competencia_origem", { length: 7 }),
+    dataCorteOrigem: date("data_corte_origem", { mode: "string" }),
+    competenciaFaturamento: varchar("competencia_faturamento", { length: 7 }),
+    janelaFechamento: int("janela_fechamento").default(1),
+    dataCorteConvenio: date("data_corte_convenio", { mode: "string" }),
+    motivoRepresamentoJanela: mysqlEnum(
+      "motivo_represamento_janela",
+      fabricaMotivoRepresamentoJanelaEnum
+    )
+      .default("nenhum")
+      .notNull(),
     dataRecebimentoSafatle: datetime("data_recebimento_safatle", {
       mode: "string",
     }).notNull(),
@@ -142,6 +164,10 @@ export const fabricaContas = mysqlTable(
     guiaIdx: index("idx_fab_contas_guia").on(table.numeroGuia),
     atendIdx: index("idx_fab_contas_atend").on(table.numeroAtendimento),
     recebIdx: index("idx_fab_contas_receb").on(table.dataRecebimentoSafatle),
+    compFatIdx: index("idx_fab_contas_comp_fat").on(
+      table.competenciaFaturamento,
+      table.dataCorteConvenio
+    ),
   })
 );
 

@@ -17,7 +17,7 @@ vi.mock("./rpa/robos/RoboUnimed", () => ({ RoboUnimed: class { enviarLotesXml = 
 vi.mock("./rpa/robos/RoboIpasgo", () => ({ RoboIpasgo: class { enviarLotesXml = mocks.adapter; } }));
 vi.mock("./rpa/robos/RoboCassi", () => ({ RoboCassi: class { enviarLotesXml = mocks.adapter; } }));
 vi.mock("./rpa/robos/RoboSaudeCaixa", () => ({ RoboSaudeCaixa: class { enviarLotesXml = mocks.adapter; } }));
-import { arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, faturamentoTiss, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador } from "../drizzle/schema";
+import { arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, faturamentoTiss, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento } from "../drizzle/schema";
 import { fabricaFaturamentoRouter } from "./routers/fabricaFaturamentoRouter";
 import { executarCicloEnvioXmlRpa } from "./rpa/rpaEnvioService";
 import { carregarIntegridadeSadt, gravarEvidenciaSadt, codigoTabelaSadt, hashXmlSadt, hashSadt, manifestoXmlSadt, revisaoContaSadt } from "./fabricaSadtIntegridade";
@@ -26,7 +26,7 @@ const user = { id: 88, role: "user", name: "Operador sintético", email: "synthe
 const caller = () => fabricaFaturamentoRouter.createCaller({ user, req: {}, res: {} } as any);
 const dialect = new MySqlDialect();
 const fieldMap: Record<string, string> = {};
-for (const table of [arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador]) for (const [key, col] of Object.entries(table)) if (col && typeof col === "object" && "name" in col) fieldMap[String(col.name)] = key;
+for (const table of [arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento]) for (const [key, col] of Object.entries(table)) if (col && typeof col === "object" && "name" in col) fieldMap[String(col.name)] = key;
 function normalized(v: any) {
   if (v == null) return null;
   if (typeof v === "string" && /^[\[{]/.test(v)) { try { return hashSadt(JSON.parse(v)); } catch {} }
@@ -58,15 +58,30 @@ function banco(contas = [conta(1), conta(2)], options: any = {}) {
       rows(state, contasConvenioItens).push({ id: ++seq, origem: "XML", estabelecimentoId: 3, convenioId: 55, numeroConta: c.numeroGuia, numeroGuia: c.numeroGuia, numeroLote: c.numeroLote, arquivoId: id, competencia: "2026/11", statusAnalise: c.statusAuditoriaRegras, codigoItem: "00000001", codigoTabela: "22", dataExecucao: new Date("2026-11-12T12:00:00Z"), quantidade: "1", valorUnitario: "10.00", valorTotal: "10.00", atualizadoEm: now });
     }
   }
+  // A confirmação PR209 exige a regra canônica no mesmo estado transacional.
+  rows(state, convenios).push({ id: 55, estabelecimentoId: 3, modoFechamento: "mes_civil", periodicidadeFechamento: "mensal" });
   rows(state, fabricaContas).push(...structuredClone(contas));
   for (const id of new Set(contas.map(c => c.arquivoXmlFinalId).filter(Boolean))) addFile(id, contas.filter(c => c.arquivoXmlFinalId === id).map(c => c.id));
   rows(state, convenioEstabelecimentoPrestador).push({ id: 70, estabelecimentoId: 3, convenioId: 55, codigoPrestador: "SYN-AUTHORIZED", tipoPrestador: "proprio", ativo: "sim" });
   rows(state, credenciaisPortais).push({ id: 90, estabelecimentoId: 3, convenioId: 55, ativo: "sim", statusCredencial: "ATIVA", urlLogin: "https://synthetic.invalid", login: "SYNTHETIC", senha: "SYNTHETIC-CIPHER" });
   rows(state, filaEnvioXmlPortal).push({ id: 100, estabelecimentoId: 3, convenioId: 55, fabricaContaId: 1, arquivoId: 777, nomeArquivo: "synthetic.xml", numeroLote: "SYN-L1", registroAns: "123456", qtdGuias: contas.filter(c => c.arquivoXmlFinalId === 777).length, valorTotal: "20.00", hashXml: hashXmlSadt(xmlById.get(777) || Buffer.from("none")), resumoGuiasJson: contas.filter(c => c.arquivoXmlFinalId === 777).map(c => ({ numeroGuia: c.numeroGuia })), caminhoArquivoXml: "synthetic.xml", statusEsteira: "LIBERADO_ENVIO", tentativas: 0, convenioNome: "IPASGO sintético", estabelecimentoNome: "Hospital sintético" });
+  function selecionar(st: State, table: any, cond: any) {
+    if (table === convenios || table === convenioCalendarioFechamento) {
+      const q = dialect.sqlToQuery(cond);
+      expect(q.sql).toContain(" in (");
+      if (table === convenios) {
+        expect(q.sql).toContain(" or "); expect(q.sql).toContain("is null"); expect(q.params).toEqual([3]);
+        return rows(st, table).filter(r => r.estabelecimentoId == null || q.params.includes(r.estabelecimentoId));
+      }
+      expect(q.params).toEqual([55]);
+      if (q.sql.includes("EXISTS")) expect(q.sql).toContain("<=>");
+    }
+    return rows(st, table).filter(r => matches(r, cond));
+  }
   function connection(st: State): any {
     return {
       execute: vi.fn(async (query: any) => dialect.sqlToQuery(query).sql.includes("competencia = 'PERFIL'") ? [[{ observacao: JSON.stringify(options.perfil || { cargoSetor: "Limpeza sintética", setoresPermitidos: ["limpeza_prontuario"], hospitaisPermitidos: [3], verRelatoriosGerenciais: false }) }], []] : [[], []]),
-      select: () => ({ from: (table: any) => { let cond: any; let max = Infinity; const q: any = { where: (c: any) => { cond = c; return q; }, leftJoin: () => q, limit: (n: number) => { max = n; return q; }, for: (_: string) => q, then: (resolve: any, reject: any) => Promise.resolve((() => { const result = structuredClone(rows(st, table).filter(r => matches(r, cond)).slice(0, max)); options.afterSelect?.(table, st, result); return result; })()).then(resolve, reject) }; return q; } }),
+      select: () => ({ from: (table: any) => { let cond: any; let max = Infinity; const q: any = { where: (c: any) => { cond = c; return q; }, leftJoin: () => q, limit: (n: number) => { max = n; return q; }, for: (_: string) => q, then: (resolve: any, reject: any) => Promise.resolve((() => { const result = structuredClone(selecionar(st, table, cond).slice(0, max)); options.afterSelect?.(table, st, result); return result; })()).then(resolve, reject) }; return q; } }),
       update: (table: any) => ({ set: (values: any) => ({ where: async (condition: any) => {
         const found = rows(st, table).filter(r => matches(r, condition)); const name = getTableName(table); dml.push({ name, kind: "update", ids: found.map(r => r.id), values });
         if (table === contasConvenioResumo && values.detalhesRisco && (options.zeroMetadata || (values.detalhesRisco.sadtRetirada?.tratamento && options.zeroTratamento))) return [{ affectedRows: 0 }];

@@ -21,7 +21,7 @@ export function versaoContaBanco(row: any): string {
   return hashBanco(versionFields.map(([camel, snake]) => {
     const val = row[camel] ?? row[snake] ?? null;
     if (["updatedAt", "createdAt", "entradaSetorAtualEm", "dataEnvioConvenio", "dataRecebimentoSafatle"].includes(camel)) return val ? instanteVersaoBanco(val) : null;
-    if (["dataEntrada", "dataAlta"].includes(camel)) return normalizarDataExecucao(val) || null;
+    if (["dataEntrada", "dataAlta", "dataCorteOrigem", "dataCorteConvenio"].includes(camel)) return normalizarDataExecucao(val) || null;
     if (["valorFaturadoInicial", "valorFaturadoFinal"].includes(camel)) return val == null ? null : new Decimal(val).toFixed(2);
     return val instanceof Date ? val.toISOString() : val;
   }));

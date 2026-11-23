@@ -27,6 +27,7 @@ vi.mock("./faturamentoUnificadoService", () => ({ popularDeXmlTissArquivoRestrit
 import { getDb, verificarPermissaoEstabelecimento } from "./db";
 import { obterPerfilPersonalizadoColaborador } from "./fabricaPerfilColaborador";
 import { fabricaFaturamentoRouter } from "./routers/fabricaFaturamentoRouter";
+import { convenios, convenioCalendarioFechamento } from "../drizzle/schema";
 
 const dialect = new MySqlDialect();
 const user = { id: 71, role: "user", name: "Operador sintético", email: "operador@example.test" };
@@ -68,6 +69,7 @@ function predicado(query: Query): string {
 }
 function mockDb(observacao: string | null, otherProfiles: any[] = []) {
   const queries: Query[] = [];
+  const contextQueries: Query[] = [];
   const row = observacao === null ? [] : [{ id: 10, usuario_id: user.id, usuario_nome: "Nome salvo", observacao }];
   const execute = vi.fn(async (statement: SQL) => {
     const query = dialect.sqlToQuery(statement);
@@ -91,17 +93,33 @@ function mockDb(observacao: string | null, otherProfiles: any[] = []) {
         devolvidasErro: 0, emAndamento: 0, emFila: 0, valorTotal: 0, mediaHorasNoSetor: 0,
       })), []];
     }
-    if (q.sql.startsWith("SELECT COUNT(*) as total")) return [[{ total: rows.length }], []];
+    // PR209 totaliza/pagina a mesma população avaliada, sem COUNT/LIMIT paralelo.
+    expect(q.sql).not.toMatch(/\b(?:COUNT|LIMIT|OFFSET)\b/);
     return [rows, []];
   });
   const db = {
     execute,
+    select: vi.fn(() => ({ from: (table: any) => ({ where: async (condition: SQL) => {
+      const q = dialect.sqlToQuery(condition);
+      contextQueries.push(q);
+      if (table === convenios) {
+        expect(q.sql).toContain("`convenios`.`estabelecimentoId` in (");
+        expect(q.sql).toContain(" or "); expect(q.sql).toContain("is null");
+        const autorizados = await scope.resolverHospitaisAutorizados.mock.results.at(-1)!.value;
+        expect(q.params.length).toBeGreaterThan(0);
+        expect(q.params.every(id => autorizados.includes(id))).toBe(true);
+        // Estas contas sintéticas não têm convênio; ausência comprovada não é falha.
+        return [];
+      }
+      if (table === convenioCalendarioFechamento) throw new Error("Calendário sem IDs canônicos não deve ser consultado.");
+      throw new Error("Tabela inesperada no contexto sintético.");
+    } }) })),
     insert: vi.fn(() => ({ values: vi.fn().mockResolvedValue([{ insertId: 100 }]) })),
     update: vi.fn(),
     delete: vi.fn(),
   };
   vi.mocked(getDb).mockResolvedValue(db as any);
-  return { ...db, queries, accountQueries: () => queries.filter((q) => q.sql.includes("FROM fabrica_contas") && !q.sql.includes("responsavel_atual_id as usuarioId")) };
+  return { ...db, queries, contextQueries, accountQueries: () => queries.filter((q) => q.sql.includes("FROM fabrica_contas") && !q.sql.includes("responsavel_atual_id as usuarioId")) };
 }
 function esperarEscopo(query: Query, hospitais: number[], setores: string[], alias = "fc.") {
   expect(valoresIn(query, `${alias}hospital_estabelecimento_id`)).toEqual(hospitais);
@@ -152,48 +170,57 @@ describe("Issue155: perfil salvo isolado no DTO e leituras da Fábrica", () => {
     expect(db.accountQueries()).toEqual([]);
   });
 
-  it("todos é somente a união permitida; listagem e count usam o mesmo IN de setor e interseção hospitalar", async () => {
+  it("todos é somente a união permitida; total deriva da listagem com IN de setor e interseção hospitalar", async () => {
     const db = mockDb(perfil(["faturamento"], [20, 99]));
     const result = await caller().listarContas();
     expect(result.contas.map((c) => c.id)).toEqual([1]);
     expect(result).toMatchObject({ total: 1, totalPages: 1 });
-    const [list, count] = db.accountQueries();
-    expect(db.accountQueries()).toHaveLength(2);
+    const [list] = db.accountQueries();
+    expect(db.accountQueries()).toHaveLength(1);
     esperarEscopo(list, [20], ["faturamento"]);
-    esperarEscopo(count, [20], ["faturamento"]);
-    expect(predicado(list)).toBe(predicado(count));
-    expect(list.params.slice(0, -2)).toEqual(count.params);
+    expect(db.contextQueries.map(q => q.params)).toEqual([[20, 31]]);
+    expect(list.params).toEqual([20, "faturamento"]);
+    expect(list.sql).not.toMatch(/\b(?:COUNT|LIMIT|OFFSET)\b/);
   });
 
-  it("setor explícito autorizado continua limitado e listagem/count mantêm todos os filtros", async () => {
+  it("setor explícito autorizado continua limitado e população antes da paginação mantém todos os filtros", async () => {
     const db = mockDb(perfil(["faturamento", "auditoria_interna"], [20, 99]));
-    await caller().listarContas({
+    const result = await caller().listarContas({
       setorAtual: "faturamento", statusSetor: "fila", convenioId: 55,
       faturistaId: 71, responsavelAtualId: 72, search: "sintético",
       dataInicio: "2026-10-01", dataFim: "2026-10-31", page: 2, pageSize: 10,
     });
-    const [list, count] = db.accountQueries();
+    const [list] = db.accountQueries();
+    expect(db.accountQueries()).toHaveLength(1);
     esperarEscopo(list, [20], ["faturamento"]);
-    esperarEscopo(count, [20], ["faturamento"]);
-    expect(predicado(list)).toBe(predicado(count));
-    expect(list.params.slice(0, -2)).toEqual(count.params);
-    expect(count.params).toEqual([20, "faturamento", "fila", 55, 71, 72, "2026-10-01", "2026-10-31", ...Array(5).fill("%sintético%")]);
-    expect(list.params.slice(-2)).toEqual([10, 10]);
+    expect(list.params).toEqual([20, "faturamento", "fila", 55, 71, 72, "2026-10-01", "2026-10-31", ...Array(5).fill("%sintético%")]);
+    expect(predicado(list)).toContain("fc.status_setor = ?");
+    expect(predicado(list)).toContain("fc.convenio_id = ?");
+    expect(predicado(list)).toContain("fc.faturista_id = ?");
+    expect(predicado(list)).toContain("fc.responsavel_atual_id = ?");
+    expect(predicado(list)).toContain("DATE(fc.data_recebimento_safatle) >= ?");
+    expect(predicado(list)).toContain("DATE(fc.data_recebimento_safatle) <= ?");
+    for (const field of ["nome_paciente", "numero_atendimento", "numero_conta_hospital", "numero_guia", "convenio_nome"]) expect(predicado(list)).toContain(`fc.${field} LIKE ?`);
+    expect(list.sql).not.toMatch(/\b(?:COUNT|LIMIT|OFFSET)\b/);
+    // O mock acima interpreta apenas hospital/setor; estes asserts provam paginação,
+    // não a execução física dos filtros adicionais que são conferidos no SQL.
+    expect(result).toMatchObject({ contas: [], total: 1, page: 2, pageSize: 10, totalPages: 1 });
   });
 
-  it("resumo e seus COUNT agregados respeitam o mesmo escopo de listagem/count", async () => {
+  it("resumo e seus COUNT agregados respeitam o mesmo escopo da população totalizada na listagem", async () => {
     const db = mockDb(perfil(["faturamento"], [20, 99]));
-    await caller().listarContas();
+    const listResult = await caller().listarContas();
     const result = await caller().resumoSetores();
     expect(result.totalGeralContas).toBe(1);
+    expect(result.totalGeralContas).toBe(listResult.total);
     expect(result.porSetor.faturamento.totalContas).toBe(1);
     expect(result.porSetor.recepcao.totalContas).toBe(0);
-    const [list, count, summary] = db.accountQueries();
+    const [list, summary] = db.accountQueries();
+    expect(db.accountQueries()).toHaveLength(2);
     esperarEscopo(summary, [20], ["faturamento"], "");
     expect(summary.sql).toContain("COUNT(*) as totalContas");
-    expect(predicado(summary)).toBe(predicado(count).replaceAll("fc.", ""));
-    expect(predicado(list)).toBe(predicado(count));
-    expect(summary.params).toEqual(count.params);
+    expect(predicado(summary)).toBe(predicado(list).replaceAll("fc.", ""));
+    expect(summary.params).toEqual(list.params);
   });
 
   it("selecionar hospital autorizado mas fora do perfil resulta zero, nunca amplia", async () => {
@@ -201,7 +228,7 @@ describe("Issue155: perfil salvo isolado no DTO e leituras da Fábrica", () => {
     const db = mockDb(perfil());
     await expect(caller().listarContas({ hospitalEstabelecimentoId: 31 })).resolves.toMatchObject({ contas: [], total: 0 });
     await expect(caller().resumoSetores({ hospitalEstabelecimentoId: 31 })).resolves.toMatchObject({ totalGeralContas: 0 });
-    expect(db.accountQueries()).toHaveLength(3);
+    expect(db.accountQueries()).toHaveLength(2);
     for (const q of db.accountQueries()) expect(predicado(q)).toBe("FALSE");
   });
 
@@ -213,7 +240,7 @@ describe("Issue155: perfil salvo isolado no DTO e leituras da Fábrica", () => {
     expect(dto.podeGerenciarEquipe).toBe(true);
     await expect(caller().listarContas()).resolves.toMatchObject({ contas: [], total: 0, totalPages: 0 });
     await expect(caller().resumoSetores()).resolves.toMatchObject({ totalGeralContas: 0, totalGeralValor: 0 });
-    expect(db.accountQueries()).toHaveLength(3);
+    expect(db.accountQueries()).toHaveLength(2);
     for (const q of db.accountQueries()) {
       expect(predicado(q)).toBe("FALSE");
       expect(q.sql).not.toContain("IN ()");
@@ -226,6 +253,39 @@ describe("Issue155: perfil salvo isolado no DTO e leituras da Fábrica", () => {
     const result = await caller().listarContas();
     expect(result.contas.map((c) => c.id)).toEqual([1, 2]);
     for (const q of db.accountQueries()) esperarEscopo(q, [20, 31], ["faturamento"]);
+  });
+
+  it("PR209 total e páginas usam somente a população permitida, nunca hospital ou setor excluído", async () => {
+    const db = mockDb(perfil(["faturamento"], []));
+    const page1 = await caller().listarContas({ page: 1, pageSize: 1 });
+    const page2 = await caller().listarContas({ page: 2, pageSize: 1 });
+    const page3 = await caller().listarContas({ page: 3, pageSize: 1 });
+    expect(page1).toMatchObject({ total: 2, totalPages: 2, page: 1, pageSize: 1 });
+    expect(page2).toMatchObject({ total: 2, totalPages: 2, page: 2, pageSize: 1 });
+    expect(page3).toMatchObject({ contas: [], total: 2, totalPages: 2 });
+    expect(page1.contas.map(c => c.id)).toEqual([1]);
+    expect(page2.contas.map(c => c.id)).toEqual([2]);
+    expect(db.accountQueries()).toHaveLength(3);
+    for (const q of db.accountQueries()) {
+      esperarEscopo(q, [20, 31], ["faturamento"]);
+      expect(q.params).toEqual([20, 31, "faturamento"]);
+      expect(q.sql).not.toMatch(/\b(?:COUNT|LIMIT|OFFSET)\b/);
+    }
+    expect(db.contextQueries.map(q => q.params)).toEqual([[20, 31], [20, 31], [20, 31]]);
+  });
+
+  it.each(["dadosAuxiliares", "listarContas"] as const)("PR209 erro de contexto nega %s sem fallback ou escrita", async endpoint => {
+    const db = mockDb(perfil());
+    db.select.mockImplementation(() => { throw new Error("SYNTHETIC_CONTEXT_FAILURE"); });
+    await expect(caller()[endpoint]()).rejects.toThrow("SYNTHETIC_CONTEXT_FAILURE");
+    // Auxiliares tenta dois mapeamentos hospitalares (falha capturada) antes do
+    // contexto canônico; listagem lê somente o contexto. Nenhuma falha libera DTO.
+    expect(db.select).toHaveBeenCalledTimes(endpoint === "dadosAuxiliares" ? 3 : 1);
+    expect(db.insert).not.toHaveBeenCalled(); expect(db.update).not.toHaveBeenCalled(); expect(db.delete).not.toHaveBeenCalled();
+    if (endpoint === "listarContas") {
+      expect(db.accountQueries()).toHaveLength(1);
+      esperarEscopo(db.accountQueries()[0], [20], ["faturamento"]);
+    }
   });
 
   it.each(["{corrompido", perfil(["setor_invalido"]), perfil(["faturamento"], [0])])("perfil corrupto nega DTO, listagem e resumo sem fallback: %s", async (saved) => {
@@ -288,10 +348,10 @@ describe("Issue155: perfil salvo isolado no DTO e leituras da Fábrica", () => {
     for (const selected of ["limpeza_prontuario", "enviado_convenio", "recursos"] as const) {
       const result = await caller().listarContas({ setorAtual: selected });
       expect(result.contas.map((c) => c.id)).toEqual([6, 7, 8]);
-      for (const q of db.accountQueries().slice(-2)) esperarEscopo(q, [20], ["limpeza_prontuario", "enviado_convenio", "recursos"]);
+      esperarEscopo(db.accountQueries().at(-1)!, [20], ["limpeza_prontuario", "enviado_convenio", "recursos"]);
     }
     await expect(caller().listarContas({ setorAtual: "finalizado" })).resolves.toMatchObject({ total: 1 });
-    for (const q of db.accountQueries().slice(-2)) esperarEscopo(q, [20], ["finalizado"]);
+    esperarEscopo(db.accountQueries().at(-1)!, [20], ["finalizado"]);
     await expect(caller().resumoSetores()).resolves.toMatchObject({ totalGeralContas: 4 });
     esperarEscopo(db.accountQueries().at(-1)!, [20], ["limpeza_prontuario", "enviado_convenio", "recursos", "finalizado"], "");
     await expect(caller().listarContas({ setorAtual: "faturamento" })).rejects.toMatchObject({ code: "FORBIDDEN" });

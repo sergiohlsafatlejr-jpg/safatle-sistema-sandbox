@@ -17,7 +17,7 @@ vi.mock("./rpa/robos/RoboUnimed", () => ({ RoboUnimed: class { enviarLotesXml = 
 vi.mock("./rpa/robos/RoboIpasgo", () => ({ RoboIpasgo: class { enviarLotesXml = mocks.adapter; } }));
 vi.mock("./rpa/robos/RoboCassi", () => ({ RoboCassi: class { enviarLotesXml = mocks.adapter; } }));
 vi.mock("./rpa/robos/RoboSaudeCaixa", () => ({ RoboSaudeCaixa: class { enviarLotesXml = mocks.adapter; } }));
-import { arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, faturamentoTiss, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador } from "../drizzle/schema";
+import { arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, faturamentoTiss, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento } from "../drizzle/schema";
 import { fabricaFaturamentoRouter } from "./routers/fabricaFaturamentoRouter";
 import { executarCicloEnvioXmlRpa } from "./rpa/rpaEnvioService";
 import { carregarIntegridadeSadt, gravarEvidenciaSadt, codigoTabelaSadt, hashXmlSadt, hashSadt, manifestoXmlSadt, revisaoContaSadt } from "./fabricaSadtIntegridade";
@@ -26,7 +26,7 @@ const user = { id: 88, role: "user", name: "Operador sintético", email: "synthe
 const caller = () => fabricaFaturamentoRouter.createCaller({ user, req: {}, res: {} } as any);
 const dialect = new MySqlDialect();
 const fieldMap: Record<string, string> = {};
-for (const table of [arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador]) for (const [key, col] of Object.entries(table)) if (col && typeof col === "object" && "name" in col) fieldMap[String(col.name)] = key;
+for (const table of [arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento]) for (const [key, col] of Object.entries(table)) if (col && typeof col === "object" && "name" in col) fieldMap[String(col.name)] = key;
 function normalized(v: any) {
   if (v == null) return null;
   if (typeof v === "string" && /^[\[{]/.test(v)) { try { return hashSadt(JSON.parse(v)); } catch {} }
@@ -58,15 +58,33 @@ function banco(contas = [conta(1), conta(2)], options: any = {}) {
       rows(state, contasConvenioItens).push({ id: ++seq, origem: "XML", estabelecimentoId: 3, convenioId: 55, numeroConta: c.numeroGuia, numeroGuia: c.numeroGuia, numeroLote: c.numeroLote, arquivoId: id, competencia: "2026/11", statusAnalise: c.statusAuditoriaRegras, codigoItem: "00000001", codigoTabela: "22", dataExecucao: new Date("2026-11-12T12:00:00Z"), quantidade: "1", valorUnitario: "10.00", valorTotal: "10.00", atualizadoEm: now });
     }
   }
+  // PR209 exige regra real no contexto transacional; getConvenioById não a substitui.
+  rows(state, convenios).push({ id: 55, estabelecimentoId: 3, modoFechamento: "mes_civil", periodicidadeFechamento: "mensal" });
   rows(state, fabricaContas).push(...structuredClone(contas));
   for (const id of new Set(contas.map(c => c.arquivoXmlFinalId).filter(Boolean))) addFile(id, contas.filter(c => c.arquivoXmlFinalId === id).map(c => c.id));
   rows(state, convenioEstabelecimentoPrestador).push({ id: 70, estabelecimentoId: 3, convenioId: 55, codigoPrestador: "SYN-AUTHORIZED", tipoPrestador: "proprio", ativo: "sim" });
   rows(state, credenciaisPortais).push({ id: 90, estabelecimentoId: 3, convenioId: 55, ativo: "sim", statusCredencial: "ATIVA", urlLogin: "https://synthetic.invalid", login: "SYNTHETIC", senha: "SYNTHETIC-CIPHER" });
   rows(state, filaEnvioXmlPortal).push({ id: 100, estabelecimentoId: 3, convenioId: 55, fabricaContaId: 1, arquivoId: 777, nomeArquivo: "synthetic.xml", numeroLote: "SYN-L1", registroAns: "123456", qtdGuias: contas.filter(c => c.arquivoXmlFinalId === 777).length, valorTotal: "20.00", hashXml: hashXmlSadt(xmlById.get(777) || Buffer.from("none")), resumoGuiasJson: contas.filter(c => c.arquivoXmlFinalId === 777).map(c => ({ numeroGuia: c.numeroGuia })), caminhoArquivoXml: "synthetic.xml", statusEsteira: "LIBERADO_ENVIO", tentativas: 0, convenioNome: "IPASGO sintético", estabelecimentoNome: "Hospital sintético" });
+  function selecionar(st: State, table: any, cond: any) {
+    if (table === convenios || table === convenioCalendarioFechamento) {
+      const q = dialect.sqlToQuery(cond);
+      expect(q.sql).toContain(" in (");
+      if (table === convenios) {
+        expect(q.sql).toContain(" or ");
+        expect(q.sql).toContain("is null");
+        expect(q.params).toEqual([3]);
+        if (options.failContext) throw new Error("SYNTHETIC_CONTEXT_FAILURE");
+        return rows(st, table).filter(r => r.estabelecimentoId == null || q.params.includes(r.estabelecimentoId));
+      }
+      expect(q.params).toEqual([55]);
+      if (q.sql.includes("EXISTS")) expect(q.sql).toContain("<=>");
+    }
+    return rows(st, table).filter(r => matches(r, cond));
+  }
   function connection(st: State): any {
     return {
       execute: vi.fn(async (query: any) => dialect.sqlToQuery(query).sql.includes("competencia = 'PERFIL'") ? [[{ observacao: JSON.stringify(options.perfil || { cargoSetor: "Limpeza sintética", setoresPermitidos: ["limpeza_prontuario"], hospitaisPermitidos: [3], verRelatoriosGerenciais: false }) }], []] : [[], []]),
-      select: () => ({ from: (table: any) => { let cond: any; let max = Infinity; const q: any = { where: (c: any) => { cond = c; return q; }, leftJoin: () => q, limit: (n: number) => { max = n; return q; }, for: (_: string) => q, then: (resolve: any, reject: any) => Promise.resolve(structuredClone(rows(st, table).filter(r => matches(r, cond)).slice(0, max))).then(resolve, reject) }; return q; } }),
+      select: () => ({ from: (table: any) => { let cond: any; let max = Infinity; const q: any = { where: (c: any) => { cond = c; return q; }, leftJoin: () => q, limit: (n: number) => { max = n; return q; }, for: (_: string) => q, then: (resolve: any, reject: any) => Promise.resolve().then(() => structuredClone(selecionar(st, table, cond).slice(0, max))).then(resolve, reject) }; return q; } }),
       update: (table: any) => ({ set: (values: any) => ({ where: async (condition: any) => {
         const found = rows(st, table).filter(r => matches(r, condition)); const name = getTableName(table); dml.push({ name, kind: "update", ids: found.map(r => r.id), values });
         if (table === contasConvenioResumo && values.detalhesRisco && options.zeroMetadata) return [{ affectedRows: 0 }];
@@ -113,7 +131,7 @@ describe("SADT corretivas D — produto real / SQLflow mock adversarial", () => 
   it.each(["mixed-lot", "raw-hidden-lot", "mixed-ANS", "raw-hidden-ANS", "manual-lot", "not-SADT", "empty-guide", "missing-identity"])("D6/D7 preflight %s rejeita todos antes de persistir", async kind => { const b = banco([]); const r: any = parsed(["SYN-G1", "SYN-G2"]); if (kind === "mixed-lot") r.procedimentos[1].numeroLote = "SYN-L2"; if (kind === "raw-hidden-lot") r.rawData.hidden = { numeroLote: "SYN-L2" }; if (kind === "mixed-ANS") r.procedimentos[1].registroANS = "654321"; if (kind === "raw-hidden-ANS") r.rawData.hidden = { registroANS: "654321" }; if (kind === "not-SADT") r.rawData = { guiaResumoInternacao: {} }; if (kind === "empty-guide") r.guias = [{ guiaNumero: "SYN-G1", itensSemCodigo: 1 }]; if (kind === "missing-identity") delete r.procedimentos[1].guiaNumero; await expect(caller().importarXmlLimpoLoteSadt({ ...b.inputXml(r), ...(kind === "manual-lot" ? { numeroLoteManual: "SYN-L2" } : {}) })).rejects.toMatchObject({ code: "BAD_REQUEST" }); expect(mocks.createXml).not.toHaveBeenCalled(); expect(b.dml).toEqual([]); });
   it("codigoTabela extrai campo existente tipado sem p.codigoTabela", async () => { expect(codigoTabelaSadt(proc("SYN-G1", { dadosExtras: { procedimento: { codigoTabela: { _: "20" } } } }))).toBe("20"); expect(codigoTabelaSadt(proc("SYN-G1", { dadosExtras: { codigoTabela: "19" } }))).toBe("19"); });
   it("C1 expected envio incompleto rejeita mesmo com XML válido", async () => { const b = banco(); const lote = await b.prepare(); b.dml.length = 0; await expect(caller().enviarLoteSadtConvenio(manualInput(lote, { contaIds: [1] }))).rejects.toMatchObject({ code: "CONFLICT" }); expect(b.dml).toEqual([]); });
-  it.each(["zero", "header", "historico"])("C2 rollback publicação manual %s", async kind => { const b = banco(undefined, kind === "zero" ? { zeroGuia: 2 } : kind === "header" ? { semHeader: 2 } : { falharHistorico: 2 }); const lote = await b.prepare(); await expect(caller().enviarLoteSadtConvenio(manualInput(lote))).rejects.toBeDefined(); expect(b.rows(fabricaContas).every(c => c.setorAtual === "limpeza_prontuario")).toBe(true); expect(b.rows(fabricaHistoricoFluxo)).toHaveLength(0); expect(b.rollback).toHaveBeenCalled(); });
+  it.each(["zero", "header", "historico"])("C2 rollback publicação manual %s", async kind => { const b = banco(undefined, kind === "zero" ? { zeroGuia: 2 } : kind === "header" ? { semHeader: 2 } : { falharHistorico: 2 }); const lote = await b.prepare(); b.dml.length = 0; await expect(caller().enviarLoteSadtConvenio(manualInput(lote))).rejects.toBeDefined(); expect(b.dml.filter(d => d.name === "fabrica_contas").map(d => d.ids)).toEqual([[1], [2]]); expect(b.dml.filter(d => d.name === "fabrica_historico_fluxo")).toHaveLength(kind === "historico" ? 2 : 1); expect(b.rows(fabricaContas).every(c => c.setorAtual === "limpeza_prontuario")).toBe(true); expect(b.rows(fabricaHistoricoFluxo)).toHaveLength(0); expect(b.rollback).toHaveBeenCalled(); });
   it("C4/C5 ownership negado não confirma", async () => { const b = banco(); const lote = await b.prepare(); mocks.scope.exigirHospitalProprietario.mockRejectedValue(new Error("SYN_OWNER_DENIED")); await expect(caller().enviarLoteSadtConvenio(manualInput(lote))).rejects.toThrow("SYN_OWNER_DENIED"); expect(b.rows(fabricaContas)[0].setorAtual).toBe("limpeza_prontuario"); });
   it("D9 retirada arbitrária sem conciliação persistida é recusada", async () => { const b = banco(); await b.prepare(); await expect(caller().tratarGuiasRetiradasLoteSadt({ contaIds: [2], arquivoConciliadoId: 777, revisaoOrigemEsperada: "a".repeat(64), revisoesEsperadas: [{ id: 2, revisao: "b".repeat(64) }], acao: "manter_limpeza_sem_lote" })).rejects.toMatchObject({ code: "CONFLICT" }); expect(b.rows(fabricaContas)[1].arquivoXmlFinalId).toBe(777); });
   it("D5/D9 duas DML metadata + retirada atual válida e replay obsoleto rejeitado", async () => { const b = banco(); const origem = await b.prepare(); b.dml.length = 0; const res = await caller().importarXmlLimpoLoteSadt({ ...b.inputXml(), numeroLoteOrigem: "SYN-L1", arquivoXmlFinalIdOrigem: 777, contaIdsEsperadasLimpeza: [1, 2], revisaoOrigemEsperada: origem.revisao }); expect(res.guiasForaDoXml.map(g => g.id)).toEqual([2]); expect(b.dml.filter(d => d.name === "contas_convenio_resumo" && d.kind === "update" && d.values.detalhesRisco)).toHaveLength(2); const input = { contaIds: [2], arquivoConciliadoId: 888, revisaoOrigemEsperada: origem.revisao, revisoesEsperadas: [{ id: 2, revisao: res.guiasForaDoXml[0].revisaoEsperada }], acao: "manter_limpeza_sem_lote" as const }; await caller().tratarGuiasRetiradasLoteSadt(input); expect(b.rows(fabricaContas)[1].arquivoXmlFinalId).toBeNull(); await expect(caller().tratarGuiasRetiradasLoteSadt(input)).rejects.toMatchObject({ code: "CONFLICT" }); });
@@ -147,7 +165,16 @@ describe("SADT — limites adversariais adicionais", () => {
     const b = banco([conta(1, { setorAtual: "auditoria_externa" })]);
     await expect(caller().revisoesGuiasAdicionaisSadt({ hospitalEstabelecimentoId: 3, convenioId: 55, contaIds: [1] })).rejects.toMatchObject({ code: "FORBIDDEN" }); expect(mocks.createXml).not.toHaveBeenCalled();
   });
-  it("histórico manual affectedRows zero desfaz todas as guias", async () => { const b = banco(undefined, { zeroHistory: true }); const lote = await b.prepare(); await expect(caller().enviarLoteSadtConvenio(manualInput(lote))).rejects.toMatchObject({ code: "CONFLICT" }); expect(b.rows(fabricaContas).every(c => c.setorAtual === "limpeza_prontuario")).toBe(true); });
+  it("histórico manual affectedRows zero desfaz todas as guias", async () => { const b = banco(undefined, { zeroHistory: true }); const lote = await b.prepare(); b.dml.length = 0; await expect(caller().enviarLoteSadtConvenio(manualInput(lote))).rejects.toMatchObject({ code: "CONFLICT" }); expect(b.dml.map(d => d.name)).toEqual(["fabrica_contas", "fabrica_historico_fluxo"]); expect(b.rows(fabricaContas).every(c => c.setorAtual === "limpeza_prontuario")).toBe(true); expect(b.rows(fabricaHistoricoFluxo)).toEqual([]); expect(b.rollback).toHaveBeenCalled(); });
+  it.each(["falha", "ausente", "outro_hospital", "calendario_owner"])("PR209 contexto %s impede confirmação antes de CAS/histórico", async kind => {
+    const b = banco(undefined, { failContext: kind === "falha" }); const lote = await b.prepare();
+    if (kind === "ausente") b.mutate(convenios, r => r.splice(0));
+    if (kind === "outro_hospital") b.mutate(convenios, r => r[0].estabelecimentoId = 9);
+    if (kind === "calendario_owner") b.mutate(convenioCalendarioFechamento, r => r.push({ convenioId: 55, estabelecimentoId: 9, competencia: "2026-11", dataFechamento: "2026-11-20" }));
+    const baseline = hashSadt(b.state()); b.dml.length = 0;
+    await expect(caller().enviarLoteSadtConvenio(manualInput(lote))).rejects.toThrow(kind === "falha" ? "SYNTHETIC_CONTEXT_FAILURE" : kind === "calendario_owner" ? "Calendário inconsistente" : "Regra do convênio indisponível");
+    expect(b.dml).toEqual([]); expect(hashSadt(b.state())).toBe(baseline); expect(b.rollback).toHaveBeenCalled(); expect(mocks.adapter).not.toHaveBeenCalled();
+  });
   it("R4 histórico ACK affectedRows zero não declara sucesso", async () => { const b = banco(undefined, { zeroHistory: true }); await b.prepare(); const res = await runRpa(); expect(res.protocolados).toBe(0); expect(res.erros).toBe(1); expect(b.rows(fabricaContas).every(c => c.setorAtual === "limpeza_prontuario")).toBe(true); expect(b.rows(filaEnvioXmlPortal)[0].statusEsteira).toBe("AGUARDANDO_PORTAL"); });
   it("R4 identidade da fila mudou no ACK, recuperação local sem sucesso falso", async () => {
     const b = banco(); await b.prepare(); mocks.adapter.mockImplementationOnce(async () => { b.mutate(filaEnvioXmlPortal, a => a[0].hashXml = "d".repeat(64)); return { estabelecimentoId: 3, convenioId: 55, loginSucesso: true, resultadosLotes: [{ filaId: 100, numeroLote: "SYN-L1", sucesso: true, status: "PROTOCOLADO", protocolo: "SYN-EXTERNAL-ACK" }] }; });

@@ -1,3 +1,5 @@
+import { TRPCError } from "@trpc/server";
+import { validarItensCalendarioFechamento, resolverJanelasDaCompetencia } from "../shared/fabricaCicloFechamento";
 import { assertConsumidorXmlAtivo, type ControleConsumidorXml } from "./xmlImportacaoLoteControle";
 import { eq, and, desc, like, sql, gte, lte, lt, gt, or, inArray, count, isNull, isNotNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
@@ -12,6 +14,7 @@ import {
   InsertUser,
   users,
   convenios,
+  convenioCalendarioFechamento,
   arquivos,
   comparacoes,
   divergencias,
@@ -363,14 +366,101 @@ export async function getConvenioById(
   return result[0] || null;
 }
 
-export async function updateConvenio(
-  id: number,
-  data: Partial<InsertConvenio>
-) {
+function predicadoDonoConvenio(id: number, estabelecimentoId: number | null) {
+  return and(eq(convenios.id, id), sql`${convenios.estabelecimentoId} <=> ${estabelecimentoId}`);
+}
+
+async function bloquearDonoConvenio(tx: any, id: number, estabelecimentoId: number | null) {
+  const [atual] = await tx.select().from(convenios).where(predicadoDonoConvenio(id, estabelecimentoId)).limit(1).for("update");
+  if (!atual || atual.estabelecimentoId !== estabelecimentoId) {
+    throw new TRPCError({ code: "CONFLICT", message: "O proprietário do convênio mudou. Atualize a tela." });
+  }
+  return atual;
+}
+
+function predicadoCalendarioDono(convenioId: number, estabelecimentoId: number | null) {
+  return and(
+    eq(convenioCalendarioFechamento.convenioId, convenioId),
+    sql`${convenioCalendarioFechamento.estabelecimentoId} <=> ${estabelecimentoId}`,
+    sql`EXISTS (SELECT 1 FROM ${convenios} WHERE ${convenios.id} = ${convenioCalendarioFechamento.convenioId}
+      AND ${convenios.estabelecimentoId} <=> ${estabelecimentoId})`
+  );
+}
+
+export async function updateConvenio(id: number, data: Partial<InsertConvenio>, estabelecimentoIdEsperado: number | null) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
+  if (data.estabelecimentoId !== undefined && data.estabelecimentoId !== estabelecimentoIdEsperado) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Transferência não permitida neste endpoint." });
+  }
+  return db.transaction(async tx => {
+    await bloquearDonoConvenio(tx, id, estabelecimentoIdEsperado);
+    await tx.update(convenios).set(data).where(predicadoDonoConvenio(id, estabelecimentoIdEsperado));
+  });
+}
 
-  await db.update(convenios).set(data).where(eq(convenios.id, id));
+export async function listarCalendarioFechamentoConvenio(convenioId: number, ano: number | undefined, estabelecimentoIdEsperado: number | null) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const conds = [predicadoCalendarioDono(convenioId, estabelecimentoIdEsperado)];
+  if (ano) conds.push(like(convenioCalendarioFechamento.competencia, `${ano}-%`));
+  return db.select().from(convenioCalendarioFechamento).where(and(...conds))
+    .orderBy(convenioCalendarioFechamento.competencia, convenioCalendarioFechamento.janela);
+}
+
+export async function salvarCalendarioFechamentoConvenio(params: {
+  convenioId: number; estabelecimentoId: number | null; usuarioId: number;
+  itens: Array<{ competencia: string; janela?: number; dataInicioPeriodo?: string | null; dataFechamento: string; observacao?: string | null }>;
+}) {
+  validarItensCalendarioFechamento(params.itens);
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  // Transação e lock do dono são requisitos de produto, nunca opcionais para mocks.
+  return db.transaction(async tx => {
+    const atual = await bloquearDonoConvenio(tx, params.convenioId, params.estabelecimentoId);
+    const existentes = await tx.select().from(convenioCalendarioFechamento)
+      .where(eq(convenioCalendarioFechamento.convenioId, params.convenioId)).for("update");
+    if (existentes.some(r => r.estabelecimentoId !== params.estabelecimentoId)) {
+      throw new TRPCError({ code: "CONFLICT", message: "Calendário e proprietário inconsistentes; requer revisão privilegiada." });
+    }
+    const chaves = new Set(params.itens.map(i => `${i.competencia}:${i.janela ?? 1}`));
+    const calendarioEfetivo = [...existentes.filter(i => !chaves.has(`${i.competencia}:${i.janela}`)), ...params.itens];
+    validarItensCalendarioFechamento(calendarioEfetivo, atual.periodicidadeFechamento || "mensal");
+    for (const competencia of new Set(calendarioEfetivo.map(i => i.competencia))) {
+      const [ano, mes] = competencia.split("-").map(Number);
+      resolverJanelasDaCompetencia(ano, mes, atual, calendarioEfetivo);
+    }
+    for (const item of params.itens) {
+      const janela = item.janela ?? 1;
+      const existente = existentes.find(r => r.competencia === item.competencia && r.janela === janela);
+      const valores = { dataInicioPeriodo: item.dataInicioPeriodo ?? null, dataFechamento: item.dataFechamento,
+        observacao: item.observacao?.trim() || null, atualizadoPorId: params.usuarioId };
+      if (existente) {
+        await tx.update(convenioCalendarioFechamento).set(valores).where(and(
+          predicadoCalendarioDono(params.convenioId, params.estabelecimentoId),
+          eq(convenioCalendarioFechamento.id, existente.id),
+          eq(convenioCalendarioFechamento.competencia, item.competencia),
+          eq(convenioCalendarioFechamento.janela, janela)
+        ));
+      } else {
+        await tx.insert(convenioCalendarioFechamento).values({ ...valores, convenioId: params.convenioId,
+          estabelecimentoId: params.estabelecimentoId, competencia: item.competencia, janela });
+      }
+    }
+    return { success: true };
+  });
+}
+
+export async function excluirItemCalendarioFechamento(id: number, convenioId: number, estabelecimentoIdEsperado: number | null) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  return db.transaction(async tx => {
+    await bloquearDonoConvenio(tx, convenioId, estabelecimentoIdEsperado);
+    await tx.delete(convenioCalendarioFechamento).where(and(
+      eq(convenioCalendarioFechamento.id, id), predicadoCalendarioDono(convenioId, estabelecimentoIdEsperado)
+    ));
+    return { success: true };
+  });
 }
 
 // ============ ARQUIVO FUNCTIONS ============
