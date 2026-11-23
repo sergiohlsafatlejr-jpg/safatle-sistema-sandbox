@@ -40,7 +40,7 @@ import { arquivos, faturamentoTiss, xmlItensAuditoriaTiss, fabricaContas, fabric
 
 const usuario = { id: 71, role: "user", name: "Faturista sintético", email: "factory161@example.test" };
 const caller = () => fabricaFaturamentoRouter.createCaller({ user: usuario, req: {}, res: {} } as any);
-const identidade = { hospitalEstabelecimentoId: 3, convenioId: 55, numeroLote: "MESMO|LOTE", competencia: "2026/10", arquivoXmlFinalId: 100 };
+const identidade = { confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual" as const, protocoloEnvio: "EXT-SYN-778899", hospitalEstabelecimentoId: 3, convenioId: 55, numeroLote: "MESMO|LOTE", competencia: "2026/10", arquivoXmlFinalId: 100 };
 const perfil = { cargoSetor: "Faturista", setoresPermitidos: ["faturamento"], hospitaisPermitidos: [3], verRelatoriosGerenciais: false };
 
 function conta(id: number, extras: any = {}) {
@@ -213,7 +213,7 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
 
   it("irmã em setor não autorizado impede revisão inteira antes da primeira escrita", async () => {
     const db = banco([divergente(1), conta(2, { setorAtual: "auditoria_interna" })]);
-    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([divergente(1)]), justificativa: "Exceção contratual sintética", enviarAoConvenioAgora: true }))
+    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([divergente(1)]), confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Exceção contratual sintética", enviarAoConvenioAgora: true }))
       .rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(db.escritas).toHaveLength(0);
     expect(db.rollbacks).toHaveBeenCalledOnce();
@@ -224,7 +224,7 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
     const a = divergente(1);
     const b = divergente(2, { convenioId: 56, numeroGuia: a.numeroGuia, setorAtual: "auditoria_interna" });
     const db = banco([a, b, conta(3)]);
-    expect(await caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([a]), justificativa: "Exceção sintética" }))
+    expect(await caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([a]), confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Exceção sintética" }))
       .toMatchObject({ totalRevisadas: 1, guiasConformesLiberadasJunto: 1 });
     expect(db.estado().contas[0]).toMatchObject({ statusAuditoriaRegras: "revisado", setorAtual: "enviado_convenio" });
     expect(db.estado().contas[1]).toMatchObject({ statusAuditoriaRegras: "divergente", setorAtual: "auditoria_interna" });
@@ -233,7 +233,7 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
 
   it("recusa internação na revisão sem corrigir erros nem gravar histórico", async () => {
     const db = banco([divergente(1, { tipoAtendimento: "internacao" })]);
-    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([divergente(1)]), justificativa: "Exceção sintética" }))
+    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([divergente(1)]), confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Exceção sintética" }))
       .rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(db.escritas).toHaveLength(0);
   });
@@ -259,7 +259,7 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
     const db = banco([op === "revisar" ? divergente(1) : conta(1)], { erroHistorico: true });
     const inicial = structuredClone(db.estado());
     const action = op === "revisar"
-      ? caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([divergente(1)]), justificativa: "Exceção sintética", enviarAoConvenioAgora: false })
+      ? caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([divergente(1)]), confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Exceção sintética", enviarAoConvenioAgora: false })
       : caller().liberarLoteAmbulatorialEnvio(identidade);
     await expect(action).rejects.toThrow("Falha sintética de histórico");
     expect(db.escritas.some(e => e.tabela === "fabrica_contas")).toBe(true);
@@ -329,7 +329,7 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
   it("snapshot incompatível impede revisão sem writes", async () => {
     const a = divergente(1);
     const db = banco([a], { snapshots: [resumo(a, { convenioId: 56 })] });
-    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([a]), justificativa: "Exceção sintética" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([a]), confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Exceção sintética" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(db.escritas).toHaveLength(0);
   });
 
@@ -365,7 +365,7 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
 
   it("irmã divergente não selecionada bloqueia envio de lote parcial antes de writes", async () => {
     const db = banco([divergente(1), divergente(2)]);
-    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([divergente(1)]), justificativa: "Exceção sintética" }))
+    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([divergente(1)]), confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Exceção sintética" }))
       .rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(db.escritas).toHaveLength(0);
     expect(db.estado().contas.every(c => c.statusAuditoriaRegras === "divergente")).toBe(true);
@@ -373,7 +373,7 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
 
   it("revisão mista conforme/divergente não reclassifica a guia conforme", async () => {
     const db = banco([divergente(1), conta(2)]);
-    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1, 2], expectedSnapshots: expectedSnapshots([divergente(1), conta(2)]), justificativa: "Exceção sintética", enviarAoConvenioAgora: false }))
+    await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1, 2], expectedSnapshots: expectedSnapshots([divergente(1), conta(2)]), confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Exceção sintética", enviarAoConvenioAgora: false }))
       .rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(db.escritas).toHaveLength(0);
   });
@@ -417,7 +417,7 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
     const db = banco([abertaA, divergente(2, alteracao)]);
     const inicial = structuredClone(db.estado());
     await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1, 2], expectedSnapshots: expected,
-      justificativa: "Justificativa da versão X", enviarAoConvenioAgora: false })).rejects.toMatchObject({ code: "CONFLICT" });
+      confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Justificativa da versão X", enviarAoConvenioAgora: false })).rejects.toMatchObject({ code: "CONFLICT" });
     expect(db.escritas).toEqual([]);
     expect(db.estado()).toEqual(inicial);
     expect(db.estado().historico).toEqual([]);
@@ -439,11 +439,11 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
     const antes = db.escritas.length;
     const historicoAntes = db.estado().historico.length;
     await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedX,
-      justificativa: "Justificativa X", enviarAoConvenioAgora: false })).rejects.toMatchObject({ code: "CONFLICT" });
+      confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Justificativa X", enviarAoConvenioAgora: false })).rejects.toMatchObject({ code: "CONFLICT" });
     expect(db.escritas).toHaveLength(antes);
     expect(db.estado().historico).toHaveLength(historicoAntes);
     expect(await caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expectedSnapshots([conferidaY]),
-      justificativa: "Justificativa Y conferida", enviarAoConvenioAgora: false })).toMatchObject({ totalRevisadas: 1 });
+      confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Justificativa Y conferida", enviarAoConvenioAgora: false })).toMatchObject({ totalRevisadas: 1 });
     expect(db.estado().contas[0].statusAuditoriaRegras).toBe("revisado");
   });
 
@@ -451,7 +451,7 @@ describe("Issue161: identidade canônica e atomicidade ambulatorial", () => {
     "não aceita expected ausente, incompleto, extra ou duplicado (%j)", async expected => {
       const db = banco([divergente(1)]);
       await expect(caller().justificarELiberarGuiasAmbulatoriais({ contaIds: [1], expectedSnapshots: expected,
-        justificativa: "Exceção sintética", enviarAoConvenioAgora: false } as any)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+        confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899", justificativa: "Exceção sintética", enviarAoConvenioAgora: false } as any)).rejects.toMatchObject({ code: "BAD_REQUEST" });
       expect(db.escritas).toEqual([]);
     });
 

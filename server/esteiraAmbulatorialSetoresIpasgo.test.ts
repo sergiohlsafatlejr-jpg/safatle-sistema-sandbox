@@ -61,7 +61,7 @@ describe("Esteira Ambulatorial & Pronto Socorro — Regra IPASGO > R$ 800 e Seto
     mocks.scope.resolverHospitaisAutorizados.mockResolvedValue([3]);
     mocks.scope.autorizarLoteHospitalar.mockResolvedValue(true);
     mocks.verificarPermissaoEstabelecimento.mockResolvedValue(true);
-    mocks.getConvenioById.mockResolvedValue({ id: 55, nome: "IPASGO SAUDE", estabelecimentoId: 3, registroAns: "359017" });
+    mocks.getConvenioById.mockResolvedValue({ id: 55, nome: "IPASGO SAUDE", estabelecimentoId: 3, registroAns: "417548" });
     mocks.criarXml.mockResolvedValue(101);
     mocks.confirmarXml.mockResolvedValue(undefined);
     mocks.popular.mockResolvedValue(undefined);
@@ -85,7 +85,7 @@ describe("Esteira Ambulatorial & Pronto Socorro — Regra IPASGO > R$ 800 e Seto
         valorTotal: 850.0,
         tipoDespesa: "Procedimentos",
         dataExecucao: "2026-10-15",
-        registroANS: "359017",
+        registroANS: "417548",
       },
     ];
 
@@ -110,10 +110,10 @@ describe("Esteira Ambulatorial & Pronto Socorro — Regra IPASGO > R$ 800 e Seto
       select: vi.fn().mockImplementation(() => ({
         from: vi.fn().mockImplementation((table: any) => {
           if (table === credenciaisPortais) {
-            return createSelectChain([{ id: 1, estabelecimentoId: 3, convenioId: 55, registroAns: "359017", ativo: "sim" }]);
+            return createSelectChain([{ id: 1, estabelecimentoId: 3, convenioId: 55, registroAns: "417548", ativo: "sim" }]);
           }
           if (table === convenios) {
-            return createSelectChain([{ id: 55, estabelecimentoId: 3, nome: "IPASGO SAUDE", registroAns: "359017" }]);
+            return createSelectChain([{ id: 55, estabelecimentoId: 3, nome: "IPASGO SAUDE", registroAns: "417548" }]);
           }
           if (table === arquivos) {
             return createSelectChain([{ id: 101, estabelecimentoId: 3, convenioId: 55 }]);
@@ -156,7 +156,7 @@ describe("Esteira Ambulatorial & Pronto Socorro — Regra IPASGO > R$ 800 e Seto
       nomeArquivo: "lote_ipasgo_sadt.xml",
       conteudoBase64: Buffer.from("<xml>test</xml>").toString("base64"),
       tipoAtendimento: "ambulatorio_sadt" as const,
-      enviarDiretoSeConforme: true,
+      enviarDiretoSeConforme: true, confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899",
     };
 
     const res = await caller().importarLoteAmbulatorialXml(input);
@@ -187,7 +187,7 @@ describe("Esteira Ambulatorial & Pronto Socorro — Regra IPASGO > R$ 800 e Seto
         valorTotal: 120.0, // <= 800
         tipoDespesa: "Procedimentos",
         dataExecucao: "2026-10-15",
-        registroANS: "359017",
+        registroANS: "417548",
       },
     ];
 
@@ -210,10 +210,10 @@ describe("Esteira Ambulatorial & Pronto Socorro — Regra IPASGO > R$ 800 e Seto
       select: vi.fn().mockImplementation(() => ({
         from: vi.fn().mockImplementation((table: any) => {
           if (table === credenciaisPortais) {
-            return createSelectChain([{ id: 1, estabelecimentoId: 3, convenioId: 55, registroAns: "359017", ativo: "sim" }]);
+            return createSelectChain([{ id: 1, estabelecimentoId: 3, convenioId: 55, registroAns: "417548", ativo: "sim" }]);
           }
           if (table === convenios) {
-            return createSelectChain([{ id: 55, estabelecimentoId: 3, nome: "IPASGO SAUDE", registroAns: "359017" }]);
+            return createSelectChain([{ id: 55, estabelecimentoId: 3, nome: "IPASGO SAUDE", registroAns: "417548" }]);
           }
           if (table === arquivos) {
             return createSelectChain([{ id: 101, estabelecimentoId: 3, convenioId: 55 }]);
@@ -256,7 +256,7 @@ describe("Esteira Ambulatorial & Pronto Socorro — Regra IPASGO > R$ 800 e Seto
       nomeArquivo: "lote_ipasgo_pequeno.xml",
       conteudoBase64: Buffer.from("<xml>test</xml>").toString("base64"),
       tipoAtendimento: "ambulatorio_sadt" as const,
-      enviarDiretoSeConforme: true,
+      enviarDiretoSeConforme: true, confirmacaoEnvioExterno: true, metodoEnvioConvenio: "manual", protocoloEnvio: "EXT-SYN-778899",
     };
 
     const res = await caller().importarLoteAmbulatorialXml(input);
@@ -270,114 +270,4 @@ describe("Esteira Ambulatorial & Pronto Socorro — Regra IPASGO > R$ 800 e Seto
     expect(contaCriada.statusSetor).toBe("concluido");
   });
 
-  it("transicionarSetor: bloqueia envio direto para limpeza_prontuario de guia IPASGO > 800 que não passou pela auditoria externa", async () => {
-    const contaIpasgo800 = {
-      id: 999,
-      hospitalEstabelecimentoId: 3,
-      convenioId: 55,
-      convenioNome: "IPASGO SAUDE",
-      numeroGuia: "GUIA-IPASGO-999",
-      nomePaciente: "PACIENTE BLOQUEADO SEM AUDITOR",
-      tipoAtendimento: "pronto_socorro",
-      setorAtual: "faturamento",
-      statusSetor: "fila",
-      valorFaturadoInicial: "1200.00",
-      valorFaturadoFinal: "1200.00",
-      faturistaId: 71,
-      faturistaNome: "Faturista",
-      entradaSetorAtualEm: new Date(),
-    };
-
-    const mockDb = {
-      select: vi.fn().mockImplementation(() => ({
-        from: vi.fn().mockImplementation((table: any) => {
-          if (table === convenios) {
-            return createSelectChain([{ id: 55, estabelecimentoId: 3 }]);
-          }
-          if (table === convenioCalendarioFechamento) {
-            return createSelectChain([]);
-          }
-          return createSelectChain([contaIpasgo800]);
-        }),
-      })),
-      execute: vi.fn().mockImplementation(async (query: any) => {
-        return [[], []];
-      }),
-      update: vi.fn().mockReturnValue({
-        set: vi.fn().mockReturnValue({
-          where: vi.fn().mockResolvedValue([{ affectedRows: 1 }]),
-        }),
-      }),
-      insert: vi.fn().mockReturnValue({
-        values: vi.fn().mockResolvedValue([{ insertId: 1 }]),
-      }),
-    };
-
-    mocks.getDb.mockResolvedValue(mockDb);
-
-    await expect(
-      caller().transicionarSetor({
-        contaIds: [999],
-        setorDestino: "limpeza_prontuario",
-        statusDestino: "fila",
-      })
-    ).rejects.toThrow(
-      /A conta\/guia.*IPASGO possui valor de R\$ 1200\.00.*deve obrigatoriamente passar pelo setor de Auditoria Externa/
-    );
-  });
-
-  it("transicionarSetor: permite avançar para limpeza_prontuario a partir de auditoria_externa registrando o auditor", async () => {
-    const contaIpasgo800 = {
-      id: 999,
-      hospitalEstabelecimentoId: 3,
-      convenioId: 55,
-      convenioNome: "IPASGO SAUDE",
-      numeroGuia: "GUIA-IPASGO-999",
-      nomePaciente: "PACIENTE LIBERADO PELO AUDITOR",
-      tipoAtendimento: "pronto_socorro",
-      setorAtual: "auditoria_externa", // Já está na auditoria externa!
-      statusSetor: "fila",
-      valorFaturadoInicial: "1200.00",
-      valorFaturadoFinal: "1200.00",
-      faturistaId: 71,
-      faturistaNome: "Faturista",
-      entradaSetorAtualEm: new Date(),
-    };
-
-    const mockDb = {
-      select: vi.fn().mockImplementation(() => ({
-        from: vi.fn().mockImplementation((table: any) => {
-          if (table === convenios) {
-            return createSelectChain([{ id: 55, estabelecimentoId: 3 }]);
-          }
-          if (table === convenioCalendarioFechamento) {
-            return createSelectChain([]);
-          }
-          return createSelectChain([contaIpasgo800]);
-        }),
-      })),
-      execute: vi.fn().mockResolvedValue([[], []]),
-      update: vi.fn().mockReturnValue({
-        set: vi.fn().mockReturnValue({
-          where: vi.fn().mockResolvedValue([{ affectedRows: 1 }]),
-        }),
-      }),
-      insert: vi.fn().mockReturnValue({
-        values: vi.fn().mockResolvedValue([{ insertId: 1 }]),
-      }),
-    };
-
-    mocks.getDb.mockResolvedValue(mockDb);
-
-    const res = await caller().transicionarSetor({
-      contaIds: [999],
-      setorDestino: "limpeza_prontuario",
-      statusDestino: "fila",
-      auditorExternoNome: "Dr. Roberto Costa - Auditor IPASGO",
-      observacao: "Conferido e aprovado pelo auditor do convênio.",
-    });
-
-    expect(res.sucesso).toBe(true);
-    expect(res.mensagem).toContain("1 conta(s) movimentada(s) com sucesso");
-  });
 });

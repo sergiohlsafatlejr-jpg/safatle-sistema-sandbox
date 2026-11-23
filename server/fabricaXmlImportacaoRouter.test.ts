@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getTableName } from "drizzle-orm";
+import { getTableColumns, getTableName, type SQL } from "drizzle-orm";
+import { MySqlDialect, type MySqlTable } from "drizzle-orm/mysql-core";
 import { TRPCError } from "@trpc/server";
+import { convenios, credenciaisPortais, fabricaContas } from "../drizzle/schema";
 const deps = vi.hoisted(() => ({
   getDb: vi.fn(), convenio: vi.fn(), parseXML: vi.fn(), parseHonorarios: vi.fn(), comparar: vi.fn(),
   criarServico: vi.fn(), indexar: vi.fn(), consultar: vi.fn(), cofre: vi.fn(),
@@ -32,19 +34,49 @@ const conta = {
   id: 9, hospitalEstabelecimentoId: 20, convenioId: 30, convenioNome: "Convênio Sintético", setorAtual: "faturamento", statusSetor: "em_processamento",
   numeroGuia: "GUIA-SINTETICA", numeroLote: "LOTE-SINTETICO", nomePaciente: "Paciente Sintético", dataEntrada: "2026-10-01", dataAlta: "2026-10-03", valorFaturadoInicial: "0.00",
 };
-function banco(contaDaFixture = conta, options: { falharSatelite?: boolean } = {}) {
+const convenioAutorizado = { id: 30, nome: "Convênio Sintético", estabelecimentoId: 20, ativo: "sim", registroAns: "382876" };
+const credencialSintetica = { convenioId: 30, estabelecimentoId: 20, ativo: "sim", registroAns: "382876" };
+const dialect = new MySqlDialect();
+function corresponde(table: MySqlTable, row: any, condition?: SQL): boolean {
+  if (!condition) return true;
+  const query = dialect.sqlToQuery(condition);
+  const fields = Object.fromEntries(Object.entries(getTableColumns(table)).map(([key, col]) => [col.name, key]));
+  let offset = 0;
+  const checks: boolean[] = [];
+  const remaining = query.sql.replace(/`([^`]+)`\.`([^`]+)`\s*(=|in)\s*(\?|\([^)]*\))/gi, (_match, name, column, _op, placeholders) => {
+    if (name !== getTableName(table) || !fields[column]) throw new Error(`SYNTHETIC_WRONG_COLUMN ${name}.${column}`);
+    const count = (placeholders.match(/\?/g) || []).length;
+    checks.push(query.params.slice(offset, offset + count).includes(row[fields[column]]));
+    offset += count;
+    return "";
+  }).replace(/\band\b|[()\s]/gi, "");
+  if (remaining || !checks.length || offset !== query.params.length) throw new Error(`SYNTHETIC_UNKNOWN_SQL ${query.sql}`);
+  return checks.every(Boolean);
+}
+function banco(contaDaFixture: typeof conta & { tipoAtendimento?: string } = conta, options: { falharSatelite?: boolean; catalogo?: any[]; credenciais?: any[] } = {}) {
   let id = 100;
   const pendentes: Array<{ tabela: string; valor: any }> = [];
   const confirmados: typeof pendentes = [];
   const eventos: string[] = [];
-  const materializados: Record<string, any[]> = {};
+  const materializados: Record<string, any[]> = {
+    [getTableName(fabricaContas)]: [contaDaFixture],
+    [getTableName(convenios)]: options.catalogo ?? [convenioAutorizado],
+    [getTableName(credenciaisPortais)]: options.credenciais ?? [credencialSintetica],
+    arquivos: [], faturamento_tiss: [], xml_itens_auditoria_tiss: [], contas_convenio_itens: [], contas_convenio_resumo: [],
+  };
   const tx: any = {
-    select: () => ({ from: (table: any) => {
+    select: vi.fn(() => ({ from: (table: any) => {
       const name = getTableName(table);
-      const rows = ["arquivos", "faturamento_tiss", "xml_itens_auditoria_tiss"].includes(name) ? (materializados[name] || []) : [contaDaFixture];
-      const q: any = { where: () => q, limit: () => q, for: () => { eventos.push(`lock:${name}`); return q; }, then: (ok: any, fail: any) => Promise.resolve(rows).then(ok, fail) };
+      if (!(name in materializados)) throw new Error(`SYNTHETIC_UNEXPECTED_TABLE ${name}`);
+      let condition: SQL | undefined, max = Infinity;
+      const q: any = {
+        where: (value: SQL) => { condition = value; return q; },
+        limit: (n: number) => { max = n; return q; },
+        for: (mode: string) => { expect(mode).toBe("update"); eventos.push(`lock:${name}`); return q; },
+        then: (ok: any, fail: any) => Promise.resolve(materializados[name].filter(row => corresponde(table, row, condition)).slice(0, max)).then(ok, fail),
+      };
       return q;
-    } }),
+    } })),
     delete: (table: any) => ({ where: async () => { materializados[getTableName(table)] = []; } }),
     execute: vi.fn(async () => [[{ observacao: JSON.stringify({ cargoSetor: "Faturista", setoresPermitidos: ["faturamento"], hospitaisPermitidos: [20], verRelatoriosGerenciais: false }) }], []]),
     insert: (table: any) => ({ values: async (valor: any) => {
@@ -75,7 +107,7 @@ const request = { fabricaContaId: 9, nomeArquivo: "conta.xml", conteudoBase64: h
 describe("Fábrica: API de dois XMLs, proteção e transação", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    deps.convenio.mockResolvedValue({ id: 30, nome: "Convênio Sintético" });
+    deps.convenio.mockResolvedValue(convenioAutorizado);
     deps.parseXML.mockResolvedValue({ success: true, procedimentos: [{ guiaNumero: "GUIA-SINTETICA", numeroLote: "LOTE-SINTETICO", tipoDespesa: "medicamento", codigo: "HOSP-SINTETICO", quantidade: 1, valorTotal: 10, valorUnitario: 10 }] });
     deps.parseHonorarios.mockReturnValue({ recognized: false, guias: [] });
     deps.indexar.mockResolvedValue({ indexadas: 1, jaIndexadas: 0, semCorrespondencia: 0, ambiguas: 0 });
@@ -99,6 +131,47 @@ describe("Fábrica: API de dois XMLs, proteção e transação", () => {
     expect(b.eventos.indexOf("processado")).toBeGreaterThan(b.eventos.lastIndexOf("cofre"));
     expect(b.confirmados.filter(r => r.tabela === "arquivos" && r.valor.status === "processado")).toHaveLength(2);
     expect(JSON.stringify(b.confirmados)).not.toContain("local://");
+  });
+  it.each(["382876", "IPASGO-INVALIDO"])("PR228 gate ANS recusa credencial efetiva %s sem confirmar importação", async registroAns => {
+    const catalogo = [{ ...convenioAutorizado, registroAns: "417548" }];
+    const b = banco({ ...conta, tipoAtendimento: "pronto_socorro" }, {
+      catalogo, credenciais: [{ ...credencialSintetica, registroAns }],
+    });
+    deps.convenio.mockResolvedValue(catalogo[0]);
+    deps.parseXML.mockResolvedValue({ success: true, procedimentos: [{ guiaNumero: conta.numeroGuia, numeroLote: conta.numeroLote, tipoDespesa: "medicamento", codigo: "SINTETICO", quantidade: 1, valorTotal: 801, valorUnitario: 801 }] });
+    await expect(caller().importarXmlNaConta({ ...request, conteudoHonorariosBase64: undefined }))
+      .rejects.toMatchObject({ code: "BAD_REQUEST", message: expect.stringContaining("Registro ANS") });
+    expect(b.confirmados).toEqual([]);
+    expect(b.eventos.at(-1)).toBe("rollback");
+    expect(b.eventos).not.toContain("commit");
+    expect(b.pendentes.filter(r => r.tabela === "fabrica_contas" || r.tabela === "fabrica_historico_fluxo")).toEqual([]);
+  });
+  it("PR228 gate ANS usa identidade autorizada/credenciais efetivas e retém PS >800 sem envio", async () => {
+    const catalogo = [{ ...convenioAutorizado, registroAns: "417548" }];
+    const b = banco({ ...conta, tipoAtendimento: "pronto_socorro" }, {
+      catalogo,
+      credenciais: [
+        { ...credencialSintetica, registroAns: "0417548" },
+        { ...credencialSintetica, estabelecimentoId: null, registroAns: "382876" },
+        { ...credencialSintetica, estabelecimentoId: 99, registroAns: "382876" },
+        { ...credencialSintetica, ativo: "nao", registroAns: "382876" },
+        { ...credencialSintetica, convenioId: 999, registroAns: "382876" },
+      ],
+    });
+    deps.convenio.mockResolvedValue(catalogo[0]);
+    deps.parseXML.mockResolvedValue({ success: true, procedimentos: [{ guiaNumero: conta.numeroGuia, numeroLote: conta.numeroLote, tipoDespesa: "medicamento", codigo: "SINTETICO", quantidade: 1, valorTotal: 801, valorUnitario: 801 }] });
+    await expect(caller().importarXmlNaConta({ ...request, conteudoHonorariosBase64: undefined }))
+      .resolves.toMatchObject({ sucesso: true, novoSetor: "auditoria_externa" });
+    expect(deps.convenio).toHaveBeenLastCalledWith(71, 30, 20, "editar", b.tx);
+    expect(b.tx.select).toHaveBeenCalledWith({ convenioId: credenciaisPortais.convenioId, estabelecimentoId: credenciaisPortais.estabelecimentoId, ativo: credenciaisPortais.ativo, registroAns: credenciaisPortais.registroAns });
+    expect(b.confirmados.find(r => r.tabela === "fabrica_contas")?.valor).toMatchObject({
+      setorAtual: "auditoria_externa", statusSetor: "fila", auditorExternoNome: null,
+      protocoloEnvioConvenio: null, metodoEnvioConvenio: null, dataEnvioConvenio: null, valorFaturadoFinal: "801.00",
+    });
+    const historicos = b.confirmados.filter(r => r.tabela === "fabrica_historico_fluxo");
+    expect(historicos).toHaveLength(1);
+    expect(historicos[0].valor).toMatchObject({ setorDestino: "auditoria_externa", acao: "xml_importado" });
+    expect(b.eventos.at(-1)).toBe("commit");
   });
   it("PR216 falha satélite propaga e impede commit financeiro/arquivo/setor", async () => {
     const b = banco(conta, { falharSatelite: true });
@@ -132,33 +205,17 @@ describe("Fábrica: API de dois XMLs, proteção e transação", () => {
   });
 
   it.each(["UNIMED", "SEM-CORRESPONDENCIA"])("convênio %s sem escolha única bloqueia antes do cofre", async nome => {
-    const b = banco();
     const convenios = [{ id: 30, nome: "UNIMED SINTETICA A", estabelecimentoId: 20, ativo: "sim" }, { id: 31, nome: "UNIMED SINTETICA B", estabelecimentoId: 20, ativo: "sim" }];
-    b.tx.select = () => ({ from: (table: any) => {
-      const rows = getTableName(table) === "fabrica_contas" ? [{ ...conta, convenioId: null, convenioNome: nome }] : convenios;
-      const query = Object.assign(Promise.resolve(rows), { limit: async () => rows });
-      return Object.assign(query, { where: () => query });
-    } });
+    const b = banco({ ...conta, convenioId: null, convenioNome: nome }, { catalogo: convenios });
     await expect(caller().importarXmlNaConta(request)).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(deps.cofre).not.toHaveBeenCalled(); expect(b.confirmados).toEqual([]);
   });
 
   it("convênio existente só em outro hospital não é selecionado e a validação final nega antes do cofre", async () => {
-    const b = banco({ ...conta, convenioId: 31, convenioNome: "Convênio de outra unidade" });
     const convenioDeOutroHospital = {
       id: 31, nome: "Convênio de outra unidade", estabelecimentoId: 99, ativo: "sim",
     };
-    let selecao = 0;
-    b.tx.select = vi.fn(() => ({
-      from: () => {
-        const rows = selecao++ === 0 ? [{ ...conta, convenioId: 31, convenioNome: "Convênio de outra unidade" }] : [convenioDeOutroHospital];
-        const query: any = Object.assign(Promise.resolve(rows), {
-          where: () => query,
-          limit: async () => rows,
-        });
-        return query;
-      },
-    }));
+    const b = banco({ ...conta, convenioId: 31, convenioNome: "Convênio de outra unidade" }, { catalogo: [convenioDeOutroHospital] });
     deps.convenio.mockRejectedValue(new TRPCError({ code: "FORBIDDEN", message: "Convênio pertence a outro hospital." }));
 
     await expect(caller().importarXmlNaConta({ ...request, conteudoHonorariosBase64: undefined }))
@@ -171,13 +228,7 @@ describe("Fábrica: API de dois XMLs, proteção e transação", () => {
 
   it("não usa catálogo de outro hospital mesmo quando a validação mockada aceitaria o convênio", async () => {
     const contaSemConvenio = { ...conta, convenioId: null, convenioNome: "Convênio Exclusivo Sintético" };
-    const b = banco();
-    b.tx.select = () => ({ from: (table: any) => {
-      const rows = getTableName(table) === "fabrica_contas" ? [contaSemConvenio]
-        : [{ id: 31, nome: "Convênio Exclusivo Sintético", estabelecimentoId: 99, ativo: "sim" }];
-      const query: any = Object.assign(Promise.resolve(rows), { limit: async () => rows });
-      return Object.assign(query, { where: () => query });
-    } });
+    const b = banco(contaSemConvenio, { catalogo: [{ id: 31, nome: "Convênio Exclusivo Sintético", estabelecimentoId: 99, ativo: "sim" }] });
     deps.convenio.mockResolvedValue({ id: 31, nome: "Convênio Exclusivo Sintético" });
     await expect(caller().importarXmlNaConta({ ...request, conteudoHonorariosBase64: undefined }))
       .rejects.toMatchObject({ code: "BAD_REQUEST" });
@@ -187,13 +238,7 @@ describe("Fábrica: API de dois XMLs, proteção e transação", () => {
   });
 
   it("candidato do catálogo recusado pela validação não é devolvido pelo catch", async () => {
-    const b = banco();
-    b.tx.select = () => ({ from: (table: any) => {
-      const rows = getTableName(table) === "fabrica_contas" ? [conta]
-        : [{ id: 30, nome: "Convênio Sintético", estabelecimentoId: 20, ativo: "sim" }];
-      const query: any = Object.assign(Promise.resolve(rows), { limit: async () => rows });
-      return Object.assign(query, { where: () => query });
-    } });
+    const b = banco(conta, { catalogo: [{ id: 30, nome: "Convênio Sintético", estabelecimentoId: 20, ativo: "sim" }] });
     deps.convenio.mockRejectedValue(new TRPCError({ code: "FORBIDDEN", message: "Permissão sintética negada." }));
     await expect(caller().importarXmlNaConta({ ...request, conteudoHonorariosBase64: undefined }))
       .rejects.toMatchObject({ code: "FORBIDDEN", message: "Convênio não pertence ao hospital da conta." });

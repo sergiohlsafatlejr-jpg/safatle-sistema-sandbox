@@ -258,7 +258,7 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
       nomeArquivo: "lote-ambulatorial-ok.xml",
       conteudoBase64: Buffer.from(xmlLoteConforme, "utf8").toString("base64"),
       enviarDiretoSeConforme: true,
-      metodoEnvioConvenio: "rpa_portal",
+      metodoEnvioConvenio: "manual", confirmacaoEnvioExterno: true, protocoloEnvio: "EXT-SYN-778899",
     });
 
     expect(res.sucesso).toBe(true);
@@ -268,7 +268,7 @@ describe("Esteira Ambulatorial (Lotes XML com Múltiplas Guias e Validador Tripl
     expect(res.guiasDivergentes).toBe(0);
     expect(res.valorTotalLote).toBe(145);
     expect(res.enviadoDiretoConvenio).toBe(true);
-    expect(res.protocoloEnvio).toContain("PROT-AMB-3-LOTE-AMB-9001");
+    expect(res.protocoloEnvio).toBe("EXT-SYN-778899");
 
     // Verificar que ambas as guias foram criadas em fabrica_contas já em enviado_convenio
     const contasCriadas = insertedValues.filter(

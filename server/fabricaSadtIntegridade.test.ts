@@ -17,7 +17,7 @@ vi.mock("./rpa/robos/RoboUnimed", () => ({ RoboUnimed: class { enviarLotesXml = 
 vi.mock("./rpa/robos/RoboIpasgo", () => ({ RoboIpasgo: class { enviarLotesXml = mocks.adapter; } }));
 vi.mock("./rpa/robos/RoboCassi", () => ({ RoboCassi: class { enviarLotesXml = mocks.adapter; } }));
 vi.mock("./rpa/robos/RoboSaudeCaixa", () => ({ RoboSaudeCaixa: class { enviarLotesXml = mocks.adapter; } }));
-import { arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, faturamentoTiss, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento } from "../drizzle/schema";
+import { users, arquivos, fabricaContas, fabricaErrosConta, fabricaHistoricoFluxo, contasConvenioResumo, contasConvenioItens, faturamentoTiss, filaEnvioXmlPortal, credenciaisPortais, convenioEstabelecimentoPrestador, convenios, convenioCalendarioFechamento } from "../drizzle/schema";
 import { fabricaFaturamentoRouter } from "./routers/fabricaFaturamentoRouter";
 import { executarCicloEnvioXmlRpa } from "./rpa/rpaEnvioService";
 import { carregarIntegridadeSadt, gravarEvidenciaSadt, codigoTabelaSadt, hashXmlSadt, hashSadt, manifestoXmlSadt, revisaoContaSadt } from "./fabricaSadtIntegridade";
@@ -60,6 +60,7 @@ function banco(contas = [conta(1), conta(2)], options: any = {}) {
   }
   // PR209 exige regra real no contexto transacional; getConvenioById não a substitui.
   rows(state, convenios).push({ id: 55, estabelecimentoId: 3, modoFechamento: "mes_civil", periodicidadeFechamento: "mensal" });
+  rows(state, users).push({ id: 88, role: "user", name: "Operador sintético" });
   rows(state, fabricaContas).push(...structuredClone(contas));
   for (const id of new Set(contas.map(c => c.arquivoXmlFinalId).filter(Boolean))) addFile(id, contas.filter(c => c.arquivoXmlFinalId === id).map(c => c.id));
   rows(state, convenioEstabelecimentoPrestador).push({ id: 70, estabelecimentoId: 3, convenioId: 55, codigoPrestador: "SYN-AUTHORIZED", tipoPrestador: "proprio", ativo: "sim" });
@@ -218,4 +219,29 @@ describe("SADT corretivas R — ACK simulado nunca é produção real", () => {
   it.each(["guia", "zero", "historico", "queue"])("R4 ACK + falha %s faz rollback integral e recuperação SEM retransmissão", async kind => { const b = banco(undefined, kind === "guia" ? { falharGuia: 2 } : kind === "zero" ? { zeroGuia: 2 } : kind === "historico" ? { falharHistorico: 2 } : { zeroQueue: true }); await b.prepare(); const res = await runRpa(); expect(res.protocolados).toBe(0); expect(res.erros).toBe(1); expect(b.rows(fabricaContas).every(c => c.setorAtual === "limpeza_prontuario")).toBe(true); expect(b.rows(fabricaHistoricoFluxo)).toHaveLength(0); expect(b.rows(filaEnvioXmlPortal)[0]).toMatchObject({ statusEsteira: "AGUARDANDO_PORTAL", protocoloRetorno: "SYN-EXTERNAL-ACK" }); expect(res.detalhesGrupos[0].resultados[0].mensagem).toContain("NÃO reenviar"); await runRpa(); expect(mocks.adapter).toHaveBeenCalledTimes(1); });
   it("R4 revisão mudou durante ACK: recuperação local, nenhuma irmã avança", async () => { const b = banco(); await b.prepare(); mocks.adapter.mockImplementationOnce(async () => { b.mutate(fabricaContas, a => a[0].updatedAt = new Date("2026-11-18T10:00:00Z")); return { estabelecimentoId: 3, convenioId: 55, loginSucesso: true, resultadosLotes: [{ filaId: 100, numeroLote: "SYN-L1", sucesso: true, status: "PROTOCOLADO", protocolo: "SYN-EXTERNAL-ACK" }] }; }); const res = await runRpa(); expect(res.protocolados).toBe(0); expect(b.rows(filaEnvioXmlPortal)[0].statusEsteira).toBe("AGUARDANDO_PORTAL"); expect(b.rows(fabricaContas).every(c => c.setorAtual === "limpeza_prontuario")).toBe(true); });
   it("R5 simulação não avança mesmo com protocolo retornado pelo mock", async () => { const b = banco(); await b.prepare(); const res = await runRpa("simulacao"); expect(res.protocolados).toBe(0); expect(b.rows(fabricaContas).every(c => c.setorAtual === "limpeza_prontuario")).toBe(true); expect(b.rows(fabricaHistoricoFluxo)).toHaveLength(0); expect(b.rows(filaEnvioXmlPortal)[0].protocoloRetorno).toBeNull(); });
+});
+
+describe("PR228 — invariante externa canônica também nas rotas irmãs SADT", () => {
+  it.each(["800.00", "800.01"])("XML limpo %s cria revisão sem herdar envio; >800 retém externa", async valor => {
+    const b = banco([]);
+    mocks.convenio.mockResolvedValue({ id: 55, estabelecimentoId: 3, nome: "FUNDO SEM MARCA", ativo: "sim", registroAns: "417548" });
+    const r = parsed(["SYN-G1"], { registrosANS: ["417548"], procedimentos: [proc("SYN-G1", { registroANS: "417548", valorTotal: Number(valor), valorUnitario: Number(valor) })] });
+    const res = await caller().importarXmlLimpoLoteSadt(b.inputXml(r));
+    expect(b.rows(fabricaContas)[0]).toMatchObject({ setorAtual: valor === "800.01" ? "auditoria_externa" : "limpeza_prontuario", statusSetor: valor === "800.01" ? "fila" : "concluido", valorFaturadoFinal: valor, auditorExternoNome: null, protocoloEnvioConvenio: null, dataEnvioConvenio: null, metodoEnvioConvenio: null });
+    expect(res.valorTotalLote).toBe(Number(valor));
+    expect(b.rows(fabricaHistoricoFluxo).some(h => h.acao === "enviado_convenio")).toBe(false);
+  });
+  it("envio manual SADT >800 não usa entrada histórica como aprovação, falha antes de DML", async () => {
+    const b = banco([conta(1)]);
+    mocks.convenio.mockResolvedValue({ id: 55, estabelecimentoId: 3, nome: "FUNDO SEM MARCA", ativo: "sim", registroAns: "417548" });
+    b.mutate(fabricaContas, rows => { rows[0].valorFaturadoFinal = "900.00"; rows[0].valorFaturadoInicial = "900.00"; });
+    b.mutate(contasConvenioResumo, rows => rows[0].valorTotal = "900.00");
+    b.mutate(contasConvenioItens, rows => { rows[0].valorTotal = "900.00"; rows[0].valorUnitario = "900.00"; });
+    mocks.parse.mockResolvedValue(parsed(["SYN-G1"], { registrosANS: ["417548"], procedimentos: [proc("SYN-G1", { registroANS: "417548", valorTotal: 900, valorUnitario: 900 })] }));
+    const lote = await b.prepare();
+    b.mutate(fabricaHistoricoFluxo, rows => rows.push({ id: 9, fabricaContaId: 1, hospitalEstabelecimentoId: 3, setorDestino: "auditoria_externa", acao: "xml_importado" }));
+    b.dml.length = 0;
+    await expect(caller().enviarLoteSadtConvenio(manualInput(lote))).rejects.toThrow(/Auditoria Externa/);
+    expect(b.dml).toEqual([]); expect(b.rows(fabricaContas)[0].setorAtual).toBe("limpeza_prontuario"); expect(mocks.adapter).not.toHaveBeenCalled();
+  });
 });
