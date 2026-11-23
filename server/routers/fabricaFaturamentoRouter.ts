@@ -1501,6 +1501,7 @@ export const fabricaFaturamentoRouter = router({
           SUM(CASE WHEN status_setor = 'devolvido_erro' THEN 1 ELSE 0 END) as devolvidasErro,
           SUM(CASE WHEN status_setor = 'em_andamento' THEN 1 ELSE 0 END) as emAndamento,
           SUM(CASE WHEN status_setor = 'fila' THEN 1 ELSE 0 END) as emFila,
+          SUM(CASE WHEN UPPER(convenio_nome) LIKE '%IPASGO%' AND COALESCE(valor_faturado_final, valor_faturado_inicial, 0) > 800 THEN 1 ELSE 0 END) as ipasgoAcima800,
           COALESCE(SUM(CASE WHEN valor_faturado_final > 0 THEN valor_faturado_final ELSE valor_faturado_inicial END), 0) as valorTotal,
           AVG(TIMESTAMPDIFF(HOUR, entrada_setor_atual_em, NOW())) as mediaHorasNoSetor
         FROM fabrica_contas
@@ -1609,6 +1610,7 @@ export const fabricaFaturamentoRouter = router({
           statusAuditoriaRegras: z.enum(["pendente", "conforme", "divergente", "revisado"]).optional(),
           apenasComDivergencia: z.boolean().optional(),
           incluirComparativoContratual: z.boolean().optional(),
+          apenasIpasgoAcima800: z.boolean().optional(),
           page: z.number().int().positive().default(1),
           pageSize: z.number().int().positive().default(30),
         })
@@ -1935,6 +1937,26 @@ export const fabricaFaturamentoRouter = router({
         contas.map((c) => Number(c.hospitalEstabelecimentoId))
       );
       for (const conta of contas) {
+        const isAmbulatorialOuPS = ehTipoAmbulatorialPS(conta.tipoAtendimento);
+        const valorConta = Number(conta.valorFaturadoFinal || conta.valorFaturadoInicial || 0);
+        const isIpasgoAcima800 = isAmbulatorialOuPS && (conta.convenioNome || "").toUpperCase().includes("IPASGO") && valorConta > 800;
+
+        if (isIpasgoAcima800) {
+          if (["limpeza_prontuario", "enviado_convenio"].includes(input.setorDestino) && conta.setorAtual !== "auditoria_externa") {
+            const [passouAuditoria]: any = await db.execute(sql`
+              SELECT id FROM fabrica_historico_fluxo
+              WHERE fabrica_conta_id = ${conta.id} AND setor_destino = 'auditoria_externa'
+              LIMIT 1
+            `);
+            const jaPassou = Array.isArray(passouAuditoria) && passouAuditoria.length > 0;
+            if (!jaPassou) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: `A conta/guia #${conta.numeroGuia || conta.numeroConta || conta.id} (${conta.nomePaciente}) do convênio IPASGO possui valor de R$ ${valorConta.toFixed(2)} (> R$ 800,00) e deve obrigatoriamente passar pelo setor de Auditoria Externa do convênio antes de seguir para ${input.setorDestino === "limpeza_prontuario" ? "Limpeza e Envio" : "Envio"}.`,
+              });
+            }
+          }
+        }
         const entradaAnterior = conta.entradaSetorAtualEm ? new Date(conta.entradaSetorAtualEm) : now;
         const duracaoSegundos = Math.max(0, Math.floor((now.getTime() - entradaAnterior.getTime()) / 1000));
         const isDevolucaoErro = input.setorDestino === "faturamento" && ["auditoria_interna", "auditoria_externa", "limpeza_prontuario"].includes(conta.setorAtual);
@@ -4107,15 +4129,23 @@ export const fabricaFaturamentoRouter = router({
           const existente = existentesMap.get(g.numeroGuia);
           const isDivergente = g.validacao.statusAuditoriaRegras === "divergente";
           const isPendente = g.validacao.statusAuditoriaRegras === "pendente";
+          const isIpasgoAcima800 = (convenioNomeFinal || "").toUpperCase().includes("IPASGO") && Number(g.valorTotalGuia) > 800;
 
-          const setorAlvo = enviadoDiretoConvenio ? "enviado_convenio" : "faturamento";
-          const statusSetorAlvo = enviadoDiretoConvenio
-            ? "concluido"
-            : isDivergente
-              ? "devolvido_erro"
-              : isPendente
-                ? "fila"
-                : "concluido";
+          // Regra IPASGO: Ambulatorial/PS acima de R$ 800,00 deve obrigatoriamente passar pelo auditor externo do convênio
+          const setorAlvo = isIpasgoAcima800
+            ? "auditoria_externa"
+            : enviadoDiretoConvenio
+              ? "enviado_convenio"
+              : "faturamento";
+          const statusSetorAlvo = isIpasgoAcima800
+            ? "fila"
+            : enviadoDiretoConvenio
+              ? "concluido"
+              : isDivergente
+                ? "devolvido_erro"
+                : isPendente
+                  ? "fila"
+                  : "concluido";
 
           let contaId: number;
 
@@ -4151,7 +4181,9 @@ export const fabricaFaturamentoRouter = router({
               qtdRetrabalhos: isDivergente
                 ? (Number(existente.qtdRetrabalhos) || 0) + 1
                 : Number(existente.qtdRetrabalhos) || 0,
-              ultimoMotivoRetorno: g.validacao.resumoMotivoRetorno,
+              ultimoMotivoRetorno: isIpasgoAcima800
+                ? `Auditoria Externa Obrigatória IPASGO: Paciente ambulatorial/PS com valor de R$ ${g.valorTotalGuia.toFixed(2)} (> R$ 800,00) deve passar pelo auditor do convênio.`
+                : g.validacao.resumoMotivoRetorno,
             });
 
             if (!modoPuroSemComparativos) await db
@@ -4205,7 +4237,9 @@ export const fabricaFaturamentoRouter = router({
               observacoes: isPendente
                 ? `Lote XML Ambulatorial #${numeroLoteFinal} (${input.nomeArquivo}) — Entrada XML puro (sem comparativos)`
                 : `Lote XML Ambulatorial #${numeroLoteFinal} (${input.nomeArquivo})`,
-              ultimoMotivoRetorno: g.validacao.resumoMotivoRetorno,
+              ultimoMotivoRetorno: isIpasgoAcima800
+                ? `Auditoria Externa Obrigatória IPASGO: Paciente ambulatorial/PS com valor de R$ ${g.valorTotalGuia.toFixed(2)} (> R$ 800,00) deve passar pelo auditor do convênio.`
+                : g.validacao.resumoMotivoRetorno,
             });
             contaId = Number((insConta as any).insertId);
           }
