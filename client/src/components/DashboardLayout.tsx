@@ -92,6 +92,8 @@ import {
   Factory,
   Sparkles,
   Target,
+  Layers,
+  Hospital,
 } from "lucide-react";
 import { CSSProperties, useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
@@ -118,6 +120,7 @@ type MenuItem = {
   estabelecimentoIds?: number[]; // Se definido, item só aparece para estes estabelecimentos
   setorFabrica?: string; // Se definido, filtra pelo perfil de setores da Esteira de Faturamento
   relatoriosFabrica?: boolean; // Se true, exige permissão de relatórios gerenciais na Esteira
+  reuniaoFabrica?: boolean; // Se true, exige ao menos 1 setor autorizado na Esteira
   children?: MenuItem[]; // Sub-itens para menus expansíveis
 };
 
@@ -125,8 +128,8 @@ const menuItems: MenuItem[] = [
   // Início
   { icon: Home, label: "Início", path: "/" },
 
-  // Fábrica de Faturamento Safatle (Esteira 6 Setores)
-  { icon: Factory, label: "Esteira de Faturamento", path: "/fabrica-faturamento", modulo: "faturamento", children: [
+  // Fábrica de Faturamento Safatle (Esteira Hospitalar 6 Setores)
+  { icon: Hospital, label: "Esteira Hospitalar (Internação)", path: "/fabrica-faturamento", modulo: "faturamento", children: [
     { icon: Inbox, label: "1. Recepção de Contas", path: "/fabrica-faturamento?aba=recepcao&setor=recepcao", modulo: "faturamento", setorFabrica: "recepcao" },
     { icon: FileText, label: "2. Setor de Faturamento", path: "/fabrica-faturamento?aba=esteira&setor=faturamento", modulo: "faturamento", setorFabrica: "faturamento" },
     { icon: ClipboardCheck, label: "3. Auditoria Interna", path: "/fabrica-faturamento?aba=esteira&setor=auditoria_interna", modulo: "faturamento", setorFabrica: "auditoria_interna" },
@@ -135,7 +138,11 @@ const menuItems: MenuItem[] = [
     { icon: Gavel, label: "6. Setor de Recursos", path: "/fabrica-faturamento?aba=esteira&setor=enviado_convenio", modulo: "faturamento", setorFabrica: "recursos" },
     { icon: List, label: "Contas Feitas (Conta Convênio)", path: "/conta-convenio", modulo: "contaConvenio" },
     { icon: BarChart3, label: "Relatórios & Metas Safatle", path: "/fabrica-faturamento?aba=relatorios", modulo: "faturamento", relatoriosFabrica: true },
+    { icon: Sparkles, label: "Reunião Matinal (07:30)", path: "/fabrica-faturamento?aba=reuniao", modulo: "faturamento", reuniaoFabrica: true },
   ]},
+
+  // Esteira Ambulatorial & Pronto Socorro (Alto Volume de Guias - SADT / PS / Lotes)
+  { icon: Layers, label: "Esteira Ambulatorial & PS", path: "/esteira-ambulatorial", modulo: "faturamento" },
 
   // Módulo 7 - Gerenciamento
   { icon: Gauge, label: "Gerenciamento", path: "/dashboard", modulo: "dashboard", children: [
@@ -183,10 +190,10 @@ const menuItems: MenuItem[] = [
     { icon: Package, label: "3. Lotes XML / Excel", path: "/envio-recursos-lote", modulo: "recursosGlosa" },
     { icon: Send, label: "4. Acompanhamento & Envio", path: "/acompanhamento-recursos", modulo: "recursosGlosa" },
     { icon: FileCode2, label: "5. Retornos de Recursos", path: "/retornos-recursos", modulo: "recursosGlosa" },
-    { icon: Eye, label: "Recursos Analisados", path: "/recursos", modulo: "recursosGlosa" },
     { icon: ShieldCheck, label: "Aceite Automático", path: "/aceite-automatico-glosa", modulo: "recursosGlosa" },
     { icon: Brain, label: "Vinculação Inteligente", path: "/vinculacao-inteligente", modulo: "conciliacaoContasPagas" },
     { icon: BookOpen, label: "Vinculações / De-Para", path: "/vinculacoes-padrao", modulo: "conciliacaoContasPagas" },
+    { icon: Eye, label: "Recursos Analisados", path: "/recursos", modulo: "recursosGlosa" },
     { icon: Search, label: "Relatório de Glosas", path: "/analise-glosa", modulo: "analiseGlosa" },
   ]},
 
@@ -684,6 +691,7 @@ function DashboardLayoutContent({
                                 if (child.estabelecimentoIds && estabelecimentoAtual && !child.estabelecimentoIds.includes(estabelecimentoAtual.id)) return false;
                                 if (child.setorFabrica && !podeAcessarSetorVisivelFabrica(acessoFabrica, child.setorFabrica)) return false;
                                 if (child.relatoriosFabrica && !acessoFabrica.podeVerRelatorios) return false;
+                                if (child.reuniaoFabrica && !acessoFabrica.podeConsultarSetores) return false;
                                 if (!child.modulo && !child.adminOnly) return true;
                                 if (child.adminOnly && !isGestor) return false;
                                 if (child.modulo && !temAcessoModulo(child.modulo)) return false;

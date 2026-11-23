@@ -29,10 +29,8 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc";
-import { montarLinkItensAmbulatoriais } from "@/lib/ambulatorialItensNavegacao";
 import { toast } from "sonner";
 import { useLocation } from "wouter";
-import { CobrancaContratualResumoAviso } from "@/components/contas/CobrancaContratualResumoAviso";
 import {
   Upload,
   CheckCircle2,
@@ -102,7 +100,6 @@ export default function EsteiraAmbulatorialPanel({
   );
   const [impConvenioId, setImpConvenioId] = useState<string>("auto");
   const [impNumeroLoteManual, setImpNumeroLoteManual] = useState<string>("");
-  const [impEntradaPuraSemComparativos, setImpEntradaPuraSemComparativos] = useState<boolean>(false);
   const [impEnviarDireto, setImpEnviarDireto] = useState<boolean>(true);
   const [impExigirSenhaSadt, setImpExigirSenhaSadt] = useState<boolean>(false);
   const [impMetodoEnvio, setImpMetodoEnvio] = useState<
@@ -111,6 +108,8 @@ export default function EsteiraAmbulatorialPanel({
   const [impProtocoloManual, setImpProtocoloManual] = useState<string>("");
   const [arquivoXmlLote, setArquivoXmlLote] = useState<File | null>(null);
   const [ultimoResultadoImportacao, setUltimoResultadoImportacao] = useState<any | null>(null);
+  const [filtroTipoAtendimento, setFiltroTipoAtendimento] = useState<"todos" | "ambulatorio_sadt" | "pronto_socorro">("todos");
+  const [impTipoAtendimento, setImpTipoAtendimento] = useState<"ambulatorio_sadt" | "pronto_socorro">("ambulatorio_sadt");
 
   // Filtros da Esteira Ambulatorial
   const [loteSelecionado, setLoteSelecionado] = useState<string>("todos");
@@ -122,16 +121,10 @@ export default function EsteiraAmbulatorialPanel({
     arquivoXmlFinalId: number;
   } | null>(null);
   const [filtroConformidade, setFiltroConformidade] = useState<
-    "todas" | "pendentes" | "divergentes" | "conformes" | "revisadas" | "enviadas"
+    "todas" | "divergentes" | "conformes" | "revisadas" | "enviadas"
   >("todas");
   const [buscaGuia, setBuscaGuia] = useState<string>("");
   const [guiasSelecionadas, setGuiasSelecionadas] = useState<number[]>([]);
-
-  const chaveAvisoContratual = JSON.stringify([hospitalFiltroGlobal, convenioFiltroGlobal,
-    identidadeLoteSelecionado, loteSelecionado, filtroConformidade, buscaGuia]);
-  const [avisoContratual, setAvisoContratual] = useState<{ chave: string; ativo: boolean } | null>(null);
-  const leituraAvisoContratual = avisoContratual?.chave === chaveAvisoContratual && avisoContratual.ativo;
-  useEffect(() => { setAvisoContratual(null); }, [chaveAvisoContratual]);
 
   useEffect(() => {
     setLoteSelecionado("todos");
@@ -165,6 +158,7 @@ export default function EsteiraAmbulatorialPanel({
   } = trpc.fabricaFaturamento.resumoLotesAmbulatoriais.useQuery({
     hospitalEstabelecimentoId: hospitalQueryId,
     convenioId: convenioQueryId,
+    tipoAtendimento: filtroTipoAtendimento,
   });
 
   // Query 2: Listagem de Guias Ambulatoriais (cada guia = 1 conta em fabrica_contas)
@@ -172,10 +166,9 @@ export default function EsteiraAmbulatorialPanel({
     data: guiasData,
     isLoading: loadingGuias,
     refetch: refetchGuias,
-    isFetching: consultandoGuias,
-    isError: erroGuias,
   } = trpc.fabricaFaturamento.listarContas.useQuery({
-    tipoAtendimento: "ambulatorio_sadt",
+    escopoAtendimento: "ambulatorial_ps",
+    tipoAtendimento: filtroTipoAtendimento !== "todos" ? filtroTipoAtendimento : undefined,
     hospitalEstabelecimentoId: identidadeLoteSelecionado?.hospitalEstabelecimentoId ?? hospitalQueryId,
     convenioId: identidadeLoteSelecionado?.convenioId ?? convenioQueryId,
     numeroLote: loteSelecionado !== "todos" ? loteSelecionado : undefined,
@@ -183,18 +176,15 @@ export default function EsteiraAmbulatorialPanel({
     arquivoXmlFinalId: identidadeLoteSelecionado?.arquivoXmlFinalId,
     setorAtual: filtroConformidade === "enviadas" ? "enviado_convenio" : undefined,
     statusAuditoriaRegras:
-      filtroConformidade === "pendentes"
-        ? "pendente"
-        : filtroConformidade === "divergentes"
-          ? "divergente"
-          : filtroConformidade === "conformes"
-            ? "conforme"
-            : filtroConformidade === "revisadas"
-              ? "revisado"
-              : undefined,
+      filtroConformidade === "divergentes"
+        ? "divergente"
+        : filtroConformidade === "conformes"
+          ? "conforme"
+          : filtroConformidade === "revisadas"
+            ? "revisado"
+            : undefined,
     apenasComDivergencia: filtroConformidade === "divergentes" ? true : undefined,
     search: buscaGuia.trim() || undefined,
-    incluirComparativoContratual: leituraAvisoContratual ? true : undefined,
     page: 1,
     pageSize: 300,
   });
@@ -218,9 +208,6 @@ export default function EsteiraAmbulatorialPanel({
         if (res.guiasDivergentes > 0) {
           setFiltroConformidade("divergentes");
           toast.warning(res.mensagem);
-        } else if (res.entradaPuraSemComparativos || (res.guiasPendentes ?? 0) > 0) {
-          setFiltroConformidade("pendentes");
-          toast.success(res.mensagem);
         } else {
           setFiltroConformidade("todas");
           toast.success(res.mensagem);
@@ -292,9 +279,9 @@ export default function EsteiraAmbulatorialPanel({
       nomeArquivo: arquivoXmlLote.name,
       conteudoBase64: base64,
       numeroLoteManual: impNumeroLoteManual.trim() || null,
-      entradaPuraSemComparativos: impEntradaPuraSemComparativos,
-      enviarDiretoSeConforme: impEntradaPuraSemComparativos ? false : impEnviarDireto,
-      exigirSenhaSadt: impEntradaPuraSemComparativos ? false : impExigirSenhaSadt,
+      tipoAtendimento: impTipoAtendimento,
+      enviarDiretoSeConforme: impEnviarDireto,
+      exigirSenhaSadt: impExigirSenhaSadt,
       metodoEnvioConvenio: impMetodoEnvio,
       protocoloEnvio: impProtocoloManual.trim() || null,
     });
@@ -380,12 +367,24 @@ export default function EsteiraAmbulatorialPanel({
               </Badge>
             </div>
             <CardDescription>
-              Importe o XML em modo de validação ou selecione explicitamente <strong>XML puro</strong>. XML puro registra guias <strong>Pendentes</strong>, sem comparativos e sem envio automático; mantém as verificações de documento, hospital, convênio e identidade. Para validar depois, reimporte em modo de validação.
+              Importe o arquivo XML com múltiplas guias ambulatoriais. O sistema cria cada guia como uma conta separada, valida <strong>Tabela de Preços</strong>, <strong>Gabaritos/Regras</strong> e <strong>Campos TISS</strong>, e se estiver 100% OK já envia direto para <strong>Enviado ao Convênio</strong>.
             </CardDescription>
           </CardHeader>
           <CardContent>
             <form onSubmit={handleImportarLoteXml} className="space-y-4">
-              <div className="grid sm:grid-cols-3 gap-4">
+              <div className="grid sm:grid-cols-4 gap-4">
+                <div className="space-y-1.5">
+                  <Label>Tipo do Lote *</Label>
+                  <Select value={impTipoAtendimento} onValueChange={(v: any) => setImpTipoAtendimento(v)}>
+                    <SelectTrigger className="font-medium">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="ambulatorio_sadt">Ambulatório / SADT</SelectItem>
+                      <SelectItem value="pronto_socorro">Pronto Socorro / Urgência</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
                 <div className="space-y-1.5">
                   <Label>Hospital (Estabelecimento) *</Label>
                   <Select value={impHospitalId} onValueChange={setImpHospitalId}>
@@ -469,26 +468,11 @@ export default function EsteiraAmbulatorialPanel({
               </div>
 
               <div className="rounded-lg border p-3.5 bg-indigo-50/50 dark:bg-indigo-950/20 space-y-2.5">
-                <label className="flex items-start gap-2 text-sm font-medium cursor-pointer pb-2 border-b border-indigo-200/60 dark:border-indigo-800/50">
-                  <input
-                    type="checkbox"
-                    checked={impEntradaPuraSemComparativos}
-                    disabled={importarLoteMutation.isPending}
-                    onChange={(e) => setImpEntradaPuraSemComparativos(e.target.checked)}
-                    className="h-4 w-4 mt-0.5 rounded border-gray-300"
-                  />
-                  <span>
-                    <strong>Entrada XML puro (sem comparativos):</strong> Dar entrada das guias no Faturamento como{" "}
-                    <strong>Pendente</strong>, sem validar Tabela de Preços, Regras/Gabaritos ou Campos TISS e sem envio automático ao convênio
-                  </span>
-                </label>
-
-                <div className={`flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 ${impEntradaPuraSemComparativos ? "opacity-50" : ""}`}>
-                  <label className={`flex items-center gap-2 text-sm font-medium ${impEntradaPuraSemComparativos ? "cursor-not-allowed" : "cursor-pointer"}`}>
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <label className="flex items-center gap-2 text-sm font-medium cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={!impEntradaPuraSemComparativos && impEnviarDireto}
-                      disabled={impEntradaPuraSemComparativos}
+                      checked={impEnviarDireto}
                       onChange={(e) => setImpEnviarDireto(e.target.checked)}
                       className="h-4 w-4 rounded border-gray-300"
                     />
@@ -497,11 +481,10 @@ export default function EsteiraAmbulatorialPanel({
                     </span>
                   </label>
 
-                  <label className={`flex items-center gap-2 text-xs text-muted-foreground ${impEntradaPuraSemComparativos ? "cursor-not-allowed" : "cursor-pointer"}`}>
+                  <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={!impEntradaPuraSemComparativos && impExigirSenhaSadt}
-                      disabled={impEntradaPuraSemComparativos}
+                      checked={impExigirSenhaSadt}
                       onChange={(e) => setImpExigirSenhaSadt(e.target.checked)}
                       className="h-3.5 w-3.5 rounded border-gray-300"
                     />
@@ -518,12 +501,8 @@ export default function EsteiraAmbulatorialPanel({
                 >
                   <Upload className="h-4 w-4" />
                   {importarLoteMutation.isPending
-                    ? impEntradaPuraSemComparativos
-                      ? "Desmembrando Guias do XML..."
-                      : "Desmembrando Guias e Validando Regras..."
-                    : impEntradaPuraSemComparativos
-                      ? "Importar XML Puro (Sem Comparativos)"
-                      : "Importar Lote XML e Validar Regras do Convênio"}
+                    ? "Desmembrando Guias e Validando Regras..."
+                    : "Importar Lote XML e Validar Regras do Convênio"}
                 </Button>
               </div>
             </form>
@@ -538,9 +517,7 @@ export default function EsteiraAmbulatorialPanel({
               Motor de Regras Ambulatorial (3 Camadas)
             </CardTitle>
             <CardDescription>
-              {impEntradaPuraSemComparativos
-                ? "XML puro selecionado: estas 3 camadas não serão executadas. Guias permanecem pendentes, sem liberação automática."
-                : "Verificações executadas em modo de validação (não no XML puro):"}
+              Verificações executadas em cada guia do XML importado:
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
@@ -583,11 +560,9 @@ export default function EsteiraAmbulatorialPanel({
             {ultimoResultadoImportacao && (
               <div
                 className={`p-3 rounded-lg border ${
-                  ultimoResultadoImportacao.entradaPuraSemComparativos || (ultimoResultadoImportacao.guiasPendentes ?? 0) > 0
-                    ? "bg-slate-50 border-slate-300 text-slate-900 dark:bg-slate-900/40 dark:text-slate-200"
-                    : ultimoResultadoImportacao.guiasDivergentes > 0
-                      ? "bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200"
-                      : "bg-emerald-50 border-emerald-300 text-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200"
+                  ultimoResultadoImportacao.guiasDivergentes > 0
+                    ? "bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200"
+                    : "bg-emerald-50 border-emerald-300 text-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200"
                 }`}
               >
                 <div className="font-bold text-xs flex items-center justify-between">
@@ -596,21 +571,13 @@ export default function EsteiraAmbulatorialPanel({
                 </div>
                 <div className="mt-1 text-[11px]">
                   Total: <strong>{ultimoResultadoImportacao.totalGuias} guias</strong> •{" "}
-                  {ultimoResultadoImportacao.entradaPuraSemComparativos || (ultimoResultadoImportacao.guiasPendentes ?? 0) > 0 ? (
-                    <span className="text-amber-700 dark:text-amber-300 font-semibold">
-                      {ultimoResultadoImportacao.guiasPendentes ?? ultimoResultadoImportacao.totalGuias} pendentes (XML puro)
-                    </span>
-                  ) : (
-                    <>
-                      <span className="text-emerald-700 font-semibold">
-                        {ultimoResultadoImportacao.guiasConformes} OK
-                      </span>{" "}
-                      •{" "}
-                      <span className="text-red-600 font-semibold">
-                        {ultimoResultadoImportacao.guiasDivergentes} c/ divergência
-                      </span>
-                    </>
-                  )}
+                  <span className="text-emerald-700 font-semibold">
+                    {ultimoResultadoImportacao.guiasConformes} OK
+                  </span>{" "}
+                  •{" "}
+                  <span className="text-red-600 font-semibold">
+                    {ultimoResultadoImportacao.guiasDivergentes} c/ divergência
+                  </span>
                 </div>
               </div>
             )}
@@ -635,7 +602,30 @@ export default function EsteiraAmbulatorialPanel({
                 Clique em um lote para filtrar suas guias ou liberar o lote inteiro para Envio ao Convênio.
               </CardDescription>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex rounded-md border p-0.5 bg-muted/40">
+                <button
+                  type="button"
+                  onClick={() => setFiltroTipoAtendimento("todos")}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded ${filtroTipoAtendimento === "todos" ? "bg-background shadow-xs text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                >
+                  Todos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFiltroTipoAtendimento("ambulatorio_sadt")}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded ${filtroTipoAtendimento === "ambulatorio_sadt" ? "bg-background shadow-xs text-indigo-700 font-bold" : "text-muted-foreground hover:text-foreground"}`}
+                >
+                  SADT / Exames
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFiltroTipoAtendimento("pronto_socorro")}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded ${filtroTipoAtendimento === "pronto_socorro" ? "bg-background shadow-xs text-amber-700 font-bold" : "text-muted-foreground hover:text-foreground"}`}
+                >
+                  Pronto Socorro (PS)
+                </button>
+              </div>
               {loteSelecionado !== "todos" && (
                 <Button
                   variant="outline"
@@ -699,7 +689,7 @@ export default function EsteiraAmbulatorialPanel({
                       );
                       setIdentidadeLoteSelecionado(selecionado ? null : identidade);
                       setGuiasSelecionadas([]);
-                      if (lote.guiasDivergentes > 0) {
+                      if (temErro) {
                         setFiltroConformidade("divergentes");
                       } else {
                         setFiltroConformidade("todas");
@@ -753,16 +743,12 @@ export default function EsteiraAmbulatorialPanel({
                       </span>
                       <span
                         className={
-                          lote.guiasDivergentes > 0
+                          temErro
                             ? "text-red-600 font-bold"
-                            : temErro && !jaEnviado
-                              ? "text-amber-700 font-semibold"
-                              : "text-muted-foreground"
+                            : "text-muted-foreground"
                         }
                       >
-                        {lote.guiasDivergentes === 0 && lote.guiasInelegiveis > 0 && !jaEnviado
-                          ? `${lote.guiasInelegiveis} inelegível(is) para envio`
-                          : `⚠ ${lote.guiasDivergentes} divergentes`}
+                        ⚠ {lote.guiasDivergentes} divergentes
                       </span>
                     </div>
 
@@ -821,14 +807,6 @@ export default function EsteiraAmbulatorialPanel({
                 className="h-8 text-xs"
               >
                 Todas ({guiasData?.total || 0})
-              </Button>
-              <Button
-                size="sm"
-                variant={filtroConformidade === "pendentes" ? "default" : "outline"}
-                onClick={() => setFiltroConformidade("pendentes")}
-                className="h-8 text-xs"
-              >
-                Pendentes
               </Button>
               <Button
                 size="sm"
@@ -912,21 +890,6 @@ export default function EsteiraAmbulatorialPanel({
         </CardHeader>
 
         <CardContent>
-          <label className="mb-3 flex flex-wrap items-center gap-2 text-xs font-semibold">
-            Modo de leitura da listagem
-            <select className="rounded border bg-background p-2 text-foreground"
-              value={leituraAvisoContratual ? "aviso_contratual" : "xml_puro"}
-              onChange={event => setAvisoContratual({ chave: chaveAvisoContratual, ativo: event.target.value === "aviso_contratual" })}>
-              <option value="xml_puro">XML puro (sem comparativo)</option>
-              <option value="aviso_contratual">XML x Contrato (apenas aviso)</option>
-            </select>
-          </label>
-          {leituraAvisoContratual && <p className="mb-3 text-xs text-muted-foreground">
-            Aviso somente leitura, por guia e snapshot XML vigente; não retém, justifica, libera nem altera as regras da esteira.
-          </p>}
-          {leituraAvisoContratual && erroGuias && <p role="status" className="mb-3 text-xs">
-            Comparativo indisponível. Nenhuma ausência de divergência pode ser inferida.
-          </p>}
           {loadingGuias ? (
             <div className="py-8 text-center text-sm text-muted-foreground">
               Carregando guias ambulatoriais...
@@ -970,10 +933,8 @@ export default function EsteiraAmbulatorialPanel({
                   {guias.map((g: any) => {
                     const isDivergente = g.statusAuditoriaRegras === "divergente";
                     const isRevisado = g.statusAuditoriaRegras === "revisado";
-                    const isPendente = g.statusAuditoriaRegras === "pendente";
                     const isEnviado = g.setorAtual === "enviado_convenio";
                     const checked = guiasSelecionadas.includes(g.id);
-                    const linkItens = montarLinkItensAmbulatoriais(g);
 
                     return (
                       <TableRow
@@ -1008,8 +969,17 @@ export default function EsteiraAmbulatorialPanel({
                           <div className="font-bold text-xs text-indigo-700 dark:text-indigo-400">
                             Lote #{g.numeroLote || "-"}
                           </div>
-                          <div className="font-mono text-xs font-semibold">
-                            Guia: {g.numeroGuia || g.numeroContaHospital || "-"}
+                          <div className="font-mono text-xs font-semibold flex items-center gap-1.5 flex-wrap">
+                            <span>Guia: {g.numeroGuia || g.numeroContaHospital || "-"}</span>
+                            {g.tipoAtendimento === "pronto_socorro" ? (
+                              <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-800 border-amber-300 py-0 px-1 font-semibold">
+                                PS
+                              </Badge>
+                            ) : (
+                              <Badge variant="outline" className="text-[10px] bg-indigo-50 text-indigo-800 border-indigo-200 py-0 px-1">
+                                SADT
+                              </Badge>
+                            )}
                           </div>
                           {g.senhaAutorizacao && (
                             <div className="text-[11px] text-muted-foreground">
@@ -1053,6 +1023,14 @@ export default function EsteiraAmbulatorialPanel({
                                 <ShieldAlert className="h-3 w-3" />
                                 {g.totalDivergenciasRegras || 1} Divergência(s) nas Regras
                               </Badge>
+                              {Number(g.qtdDivergenciasPrecoContrato) > 0 && (
+                                <p
+                                  className="text-[11px] font-semibold text-orange-700 dark:text-orange-300"
+                                  title="Itens com valor unitário diferente da tabela contratual vigente na data de execução"
+                                >
+                                  {g.qtdDivergenciasPrecoContrato} item(ns) fora da tabela contratual · {formatCurrency(Number(g.impactoPrecoContrato) || 0)}
+                                </p>
+                              )}
                               {g.ultimoMotivoRetorno && (
                                 <p className="text-[11px] text-red-700 dark:text-red-300 leading-snug line-clamp-2">
                                   {g.ultimoMotivoRetorno}
@@ -1071,18 +1049,12 @@ export default function EsteiraAmbulatorialPanel({
                                 </p>
                               )}
                             </div>
-                          ) : isPendente ? (
-                            <Badge variant="outline" className="border-slate-400 text-slate-700 bg-slate-50 text-[10px]">
-                              Pendente — não validada
-                            </Badge>
                           ) : (
                             <Badge className="bg-emerald-100 text-emerald-800 border-emerald-300 text-[10px]">
                               <CheckCircle2 className="h-3 w-3 mr-1" />
                               100% Conforme Regras
                             </Badge>
                           )}
-                          {leituraAvisoContratual && <CobrancaContratualResumoAviso
-                            resumo={erroGuias ? undefined : g.avisoContratual} carregando={consultandoGuias} />}
                         </TableCell>
 
                         <TableCell>
@@ -1104,13 +1076,6 @@ export default function EsteiraAmbulatorialPanel({
                             >
                               Retida no Faturamento (Erro)
                             </Badge>
-                          ) : isPendente ? (
-                            <Badge
-                              variant="outline"
-                              className="border-amber-400 text-amber-800 bg-amber-50 text-[10px]"
-                            >
-                              Em Faturamento (Pendente)
-                            </Badge>
                           ) : (
                             <Badge
                               variant="outline"
@@ -1123,19 +1088,23 @@ export default function EsteiraAmbulatorialPanel({
 
                         <TableCell className="text-right">
                           <div className="flex items-center justify-end gap-1.5">
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="h-7 px-2 text-xs gap-1"
-                              disabled={!linkItens}
-                              title={linkItens ? "Abrir itens deste XML" : "Identidade da guia indisponível. Atualize a listagem."}
-                              onClick={() => {
-                                if (linkItens) setLocation(linkItens);
-                              }}
-                            >
-                              <Eye className="h-3.5 w-3.5" />
-                              Itens
-                            </Button>
+                            {g.numeroGuia && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 px-2 text-xs gap-1"
+                                onClick={() =>
+                                  setLocation(
+                                    `/conta-convenio/${encodeURIComponent(
+                                      g.numeroGuia
+                                    )}?estabelecimentoId=${g.hospitalEstabelecimentoId}&origem=XML`
+                                  )
+                                }
+                              >
+                                <Eye className="h-3.5 w-3.5" />
+                                Itens
+                              </Button>
+                            )}
 
                             {guiasDivergentesVisiveis.some((guia: any) => guia.id === g.id) && (
                               <Button

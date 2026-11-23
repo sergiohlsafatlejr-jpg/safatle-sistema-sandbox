@@ -110,10 +110,9 @@ const RpaManager = lazy(() => import("./pages/RpaManager"));
 const VinculacaoInteligente = lazy(() => import("./pages/VinculacaoInteligente"));
 const RelatorioFisioterapia = lazy(() => import("./pages/RelatorioFisioterapia"));
 const ComparativoMesAMes = lazy(() => import("./pages/ComparativoMesAMes"));
-const DashboardLayout = lazy(() => import("./components/DashboardLayout"));
-const EsteiraRecursoGlosa = lazy(() => import("./pages/EsteiraRecursoGlosa"));
 const RecursoGlosaConciliacao = lazy(() => import("./pages/RecursoGlosaConciliacao"));
 const RecursoGlosaDemonstrativo = lazy(() => import("./pages/RecursoGlosaDemonstrativo"));
+const EsteiraRecursoGlosa = lazy(() => import("./pages/EsteiraRecursoGlosa"));
 const AceiteAutomaticoGlosa = lazy(() => import("./pages/AceiteAutomaticoGlosa"));
 const FaturamentoDigitacao = lazy(() => import("./pages/FaturamentoDigitacao"));
 const FaturamentoGuiaEditor = lazy(() => import("./pages/FaturamentoGuiaEditor"));
@@ -124,6 +123,7 @@ const LoginSenha = lazy(() => import("./pages/LoginSenha"));
 const EsqueciSenha = lazy(() => import("./pages/EsqueciSenha"));
 const RedefinirSenha = lazy(() => import("./pages/RedefinirSenha"));
 const FabricaFaturamento = lazy(() => import("./pages/FabricaFaturamento"));
+const EsteiraAmbulatorial = lazy(() => import("./pages/EsteiraAmbulatorial"));
 
 function PageLoader() {
   return (
@@ -201,15 +201,9 @@ function Router() {
         <Route path={"/motor-regras"} component={DashboardMotorRegras} />
         <Route path={"/conciliacao-cruzada"} component={ConciliacaoCruzada} />
         <Route path={"/vinculacoes-padrao"} component={VinculacoesPadrao} />
-        <Route path={"/esteira-recurso-glosa"} component={EsteiraRecursoGlosa} />
         <Route path={"/recurso-glosa-conciliacao"} component={RecursoGlosaConciliacao} />
-        <Route path={"/recurso-glosa-demonstrativo"}>
-          {() => (
-            <DashboardLayout>
-              <RecursoGlosaDemonstrativo />
-            </DashboardLayout>
-          )}
-        </Route>
+        <Route path={"/recurso-glosa-demonstrativo"} component={RecursoGlosaDemonstrativo} />
+        <Route path={"/esteira-recurso-glosa"} component={EsteiraRecursoGlosa} />
         <Route path={"/contas-faturadas"} component={ConciliacaoContasFaturadas} />
         <Route path={"/contas-faturadas/:conta"} component={DetalhesContaFaturada} />
         <Route path={"/recebimentos-xml"} component={RecebimentosXml} />
@@ -280,6 +274,7 @@ function Router() {
         <Route path={"/faturamento/nova-guia"} component={FaturamentoGuiaEditor} />
         <Route path={"/faturamento/guia/:id"} component={FaturamentoGuiaEditor} />
         <Route path={"/fabrica-faturamento"} component={FabricaFaturamento} />
+        <Route path={"/esteira-ambulatorial"} component={EsteiraAmbulatorial} />
         <Route path={"/404"} component={NotFound} />
         <Route component={NotFound} />
       </Switch>
