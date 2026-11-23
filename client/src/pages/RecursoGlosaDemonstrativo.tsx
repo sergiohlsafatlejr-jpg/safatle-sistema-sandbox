@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useRef, Fragment } from "react";
+import { useEffect, useMemo, useState, useRef, useCallback, Fragment } from "react";
 import { trpc } from "@/lib/trpc";
 import { useMutation } from "@tanstack/react-query";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
@@ -15,7 +15,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
 import { Search, ChevronDown, ChevronRight, Sparkles, Copy, Check, Ban, Users, ListTree, Tag, ArrowLeft, BarChart3, FileText, FilePlus2, Download, Loader2, BookOpen, Gavel, RotateCcw, Zap, Scale } from "lucide-react";
 import * as XLSX from "xlsx";
-import { resolverGlosaDicionario } from "@shared/glossaryGlosas";
+import { useRevisaoDemonstrativo, indexarDicionarioDemonstrativo } from "@/components/recurso-glosa/demonstrativoIdentidade";
+import { DemonstrativoDetalheLinha } from "@/components/recurso-glosa/DemonstrativoDetalheLinha";
 import { LancamentoGlosaManualDialog } from "@/components/LancamentoGlosaManualDialog";
 import { ContratoDossieModal } from "@/components/ContratoDossieModal";
 import { AVISO_CONTEXTO_INDETERMINADO, DOSSIE_STALE_TIME } from "@/lib/contratoDossieIssue182";
@@ -58,6 +59,8 @@ import {
   CLASSIFICACAO_CONTRATO_UI, contestavelPorContrato, idsContestaveisContrato,
   resumirComparativoContratual, type ClassificacaoGlosaContrato,
 } from "@/components/recurso-glosa/recursoGlosaContrato";
+
+const DETALHE_VAZIO: any[] = [];
 
 export default function RecursoGlosaDemonstrativo() {
   const [filtroTipoGlosa, setFiltroTipoGlosa] = useState<NaturezaOperacionalGlosa | "todas">("todas");
@@ -341,47 +344,62 @@ export default function RecursoGlosaDemonstrativo() {
     }
   }, [dataPagtoOptions, datasPagamento, datasPagtoSelecionadas, incorporacaoPendente, scopeKey]);
 
+  // Invalidar os quatro caches da ORIGEM não força observadores disabled.
+  // React Query relê somente lista e detalhe ativos, com seus inputs válidos.
+  const origemMutacao = () => ({ scope: scopeKey, geracao: geracaoAcaoRender,
+    estabelecimentoId, convenioId: convenioIdNumero });
+  const encerrarMutacao = (_data: unknown, _erro: unknown, _variaveis: unknown,
+    origem: ReturnType<typeof origemMutacao> | undefined) => {
+    if (origem) invalidarCachesRecursarOrigem(origem);
+  };
+  const erroMutacaoIncerta = (_erro: unknown, _variaveis: unknown,
+    origem: ReturnType<typeof origemMutacao> | undefined) => {
+    if (!origem || !paginaMontada.current || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
+    toast.error("Não foi possível confirmar a operação. O resultado pode ser incerto; aguarde a releitura e confira os itens antes de tentar novamente. Não houve repetição automática.");
+    setSelectedDetalheIds(new Set());
+  };
+
   // Mutations
   const salvarJustificativaMutation = trpc.faturamentoUnificado.salvarJustificativaDemonstrativo.useMutation({
-    onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
+    retry: false,
+    onMutate: origemMutacao,
+    onSettled: encerrarMutacao,
+    onError: erroMutacaoIncerta,
     onSuccess: (_data, _variables, origem) => {
       if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
       toast.success("Justificativa salva!");
       setEditingJustificativa(null);
-      refetchDetalheGuia();
-      refetchDetalheItem();
-      refetchDetalheMotivo();
-      refetch();
     },
   });
 
   const salvarValorRecursoMutation = trpc.faturamentoUnificado.salvarValorRecursoDemonstrativo.useMutation({
-    onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
+    retry: false,
+    onMutate: origemMutacao,
+    onSettled: encerrarMutacao,
+    onError: erroMutacaoIncerta,
     onSuccess: (_data, _variables, origem) => {
       if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
       toast.success("Valor recurso salvo!");
       setEditingValorRecurso(null);
-      refetchDetalheGuia();
-      refetchDetalheItem();
-      refetchDetalheMotivo();
-      refetch();
     },
   });
 
   const marcarGlosaAceitaMutation = trpc.faturamentoUnificado.marcarGlosaAceitaDemonstrativo.useMutation({
-    onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
+    retry: false,
+    onMutate: origemMutacao,
+    onSettled: encerrarMutacao,
+    onError: erroMutacaoIncerta,
     onSuccess: (_data, variables, origem) => {
       if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
       toast.success(variables.aceita ? "Glosa aceita atualizada!" : "Glosa retornada para recurso!");
-      refetchDetalheGuia();
-      refetchDetalheItem();
-      refetchDetalheMotivo();
-      refetch();
     },
   });
 
   const aceitarEmLoteMutation = trpc.faturamentoUnificado.marcarGlosaAceitaEmLoteDemonstrativo.useMutation({
-    onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
+    retry: false,
+    onMutate: origemMutacao,
+    onSettled: encerrarMutacao,
+    onError: erroMutacaoIncerta,
     onSuccess: (data, variables, origem) => {
       if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
       toast.success(
@@ -390,15 +408,14 @@ export default function RecursoGlosaDemonstrativo() {
           : `${data.affected} item(ns) retornado(s) para recurso!`,
       );
       setSelectedDetalheIds(new Set());
-      refetchDetalheGuia();
-      refetchDetalheItem();
-      refetchDetalheMotivo();
-      refetch();
     },
   });
 
   const colocarEmAceiteAutomaticoMutation = trpc.faturamentoUnificado.colocarEmAceiteAutomaticoDemonstrativo.useMutation({
-    onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
+    retry: false,
+    onMutate: origemMutacao,
+    onSettled: encerrarMutacao,
+    onError: erroMutacaoIncerta,
     onSuccess: (data, _variables, origem) => {
       if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
       const partes = [`${data.itensMarcados} item(ns) em aceite automático`];
@@ -411,19 +428,14 @@ export default function RecursoGlosaDemonstrativo() {
       setAceiteAutoAplicarDemais(false);
       setSelectedDetalheIds(new Set());
       void utils.aceiteAutomatico.listar.invalidate();
-      refetchDetalheGuia();
-      refetchDetalheItem();
-      refetchDetalheMotivo();
-      refetch();
-    },
-    onError: (_err, _variables, origem) => {
-      if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
-      toast.error("Não foi possível concluir a operação. Atualize o detalhe e confira o resultado antes de tentar novamente.");
     },
   });
 
   const gerarIAMutation = trpc.faturamentoUnificado.gerarJustificativasIADemonstrativo.useMutation({
-    onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
+    retry: false,
+    onMutate: origemMutacao,
+    onSettled: encerrarMutacao,
+    onError: erroMutacaoIncerta,
     onSuccess: (data: any, _variables, origem) => {
       if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
       if (data?.contextoContratual?.possuiContratoAtivo) {
@@ -432,19 +444,14 @@ export default function RecursoGlosaDemonstrativo() {
         toast.success("Justificativas geradas com IA!");
       }
       setSelectedDetalheIds(new Set());
-      refetchDetalheGuia();
-      refetchDetalheItem();
-      refetchDetalheMotivo();
-      refetch();
-    },
-    onError: (_err, _variables, origem) => {
-      if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
-      toast.error("Não foi possível concluir a operação. Atualize o detalhe e confira o resultado antes de tentar novamente.");
     },
   });
 
   const aplicarContratoMutation = trpc.faturamentoUnificado.aplicarSugestaoContratualDemonstrativo.useMutation({
-    onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
+    retry: false,
+    onMutate: origemMutacao,
+    onSettled: encerrarMutacao,
+    onError: erroMutacaoIncerta,
     onSuccess: (res, _variables, origem) => {
       if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
       if (res.aplicados > 0) toast.success(`Fundamentação contratual aplicada em ${res.aplicados} item(ns) · ${formatCurrency(res.valorTotalSugerido)} em recurso`);
@@ -454,11 +461,6 @@ export default function RecursoGlosaDemonstrativo() {
       const outros = Object.values(res.ignorados).reduce((total, qtd) => total + qtd, 0) - mantidos;
       if (outros > 0) toast.warning(`${outros} item(ns) ignorados (aceitos, vinculados, fora do recorte ou não contestáveis).`);
       setSelectedDetalheIds(new Set());
-      refetchDetalheGuia(); refetchDetalheItem(); refetchDetalheMotivo(); refetch();
-    },
-    onError: (err, _variables, origem) => {
-      if (!origem || escopoVigente.current !== origem.scope || cicloAcao.current.geracao !== origem.geracao) return;
-      toast.error(`Erro ao aplicar fundamentação contratual: ${err.message}`);
     },
   });
 
@@ -523,7 +525,7 @@ export default function RecursoGlosaDemonstrativo() {
   };
 
   const toggleSelecionarItem = (id: number) => {
-    if (!podeAgirNoDetalhe() || !detalheAtivoRows.some(row => row.id === id && row.fonte === "demo" && Number.isSafeInteger(row.id) && row.id > 0 && !row.somenteLeitura)) return;
+    if (!podeAgirNoDetalhe() || !(() => { const row = linhasPorId.get(id); return row && row.fonte === "demo" && Number.isSafeInteger(row.id) && row.id > 0 && !row.somenteLeitura; })()) return;
     setSelectedDetalheIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -633,14 +635,15 @@ export default function RecursoGlosaDemonstrativo() {
     return d;
   };
 
-  // Nunca exibir recebimentos de placeholder/cache enquanto o recorte é atualizado.
-  const listaVisivel = incorporacaoPendente || entradaBloqueada || !estabelecimentoId || isLoading || listaAtualizando || listaComErro || listaPlaceholder ? undefined : itensGlosados;
+  // Cache pertence ao input exato do hook (sem placeholder). Refresh do mesmo
+  // recorte mantém leitura visível, mas nunca autoriza ações antes do frescor.
+  const listaVisivel = incorporacaoPendente || entradaBloqueada || !estabelecimentoId || isLoading || listaComErro || listaPlaceholder ? undefined : itensGlosados;
   const glosaAcatadaResumo = resumoGlosaAcatadaExibicao(listaVisivel?.resumo);
   const items = listaVisivel?.items || [];
   const totalPages = listaVisivel?.totalPages || 1;
-  const detalheGuiaAtual = isScopeAtual && listaVisivel && !detalheGuiaCarregando && !detalheGuiaAtualizando && !detalheGuiaComErro && !detalheGuiaPlaceholder ? (detalheGuia || []) : [];
-  const detalheItemAtual = isScopeAtual && listaVisivel && !detalheItemCarregando && !detalheItemAtualizando && !detalheItemComErro && !detalheItemPlaceholder ? (detalheItem || []) : [];
-  const detalheMotivoAtual = isScopeAtual && listaVisivel && !detalheMotivoCarregando && !detalheMotivoAtualizando && !detalheMotivoComErro && !detalheMotivoPlaceholder ? (detalheMotivo || []) : [];
+  const detalheGuiaAtual = isScopeAtual && listaVisivel && !detalheGuiaCarregando && !detalheGuiaComErro && !detalheGuiaPlaceholder ? (detalheGuia || DETALHE_VAZIO) : DETALHE_VAZIO;
+  const detalheItemAtual = isScopeAtual && listaVisivel && !detalheItemCarregando && !detalheItemComErro && !detalheItemPlaceholder ? (detalheItem || DETALHE_VAZIO) : DETALHE_VAZIO;
+  const detalheMotivoAtual = isScopeAtual && listaVisivel && !detalheMotivoCarregando && !detalheMotivoComErro && !detalheMotivoPlaceholder ? (detalheMotivo || DETALHE_VAZIO) : DETALHE_VAZIO;
   const opcoesMotivosInternos = useMemo(
     () => derivarOpcoesMotivoGlosa(detalheItemAtual),
     [detalheItemAtual],
@@ -681,7 +684,7 @@ export default function RecursoGlosaDemonstrativo() {
     () => idsRecursaveisDemonstrativo(selectedVisibleRows),
     [selectedVisibleRows],
   );
-  const assinaturaRecursar = JSON.stringify([scopeKey, geracaoAcaoRender, selectedUniqueIds,
+  const assinaturaRecursar = useRevisaoDemonstrativo([scopeKey, geracaoAcaoRender, selectedUniqueIds,
     selectedRecursaveisIds, user?.id, isLoading, listaAtualizando, listaComErro, listaPlaceholder,
     itensGlosados, detalheGuia, detalheItem, detalheMotivo,
     listaRevisao, detalheGuiaRevisao, detalheItemRevisao, detalheMotivoRevisao,
@@ -696,11 +699,11 @@ export default function RecursoGlosaDemonstrativo() {
   if (cicloRecursar.current.assinatura !== assinaturaRecursar) {
     cicloRecursar.current = { assinatura: assinaturaRecursar, geracao: cicloRecursar.current.geracao + 1 };
   }
-  const tokenRecursar = JSON.stringify([assinaturaRecursar, cicloRecursar.current.geracao]);
+  const tokenRecursar = assinaturaRecursar;
   const tokenRecursarVigente = useRef(tokenRecursar);
   tokenRecursarVigente.current = tokenRecursar;
   const recursarEmCurso = useRef(false);
-  const invalidarCachesRecursarOrigem = (input: RecursarItensMarcadosDemonstrativoInput) => {
+  const invalidarCachesRecursarOrigem = (input: { estabelecimentoId: number; convenioId?: number }) => {
     // Uma conclusão tardia ainda altera o banco da origem. A-B-A não pode
     // reapresentar um cache anterior ao COMMIT como se estivesse atualizado.
     const escopo = { estabelecimentoId: input.estabelecimentoId,
@@ -712,21 +715,21 @@ export default function RecursoGlosaDemonstrativo() {
       utils.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.invalidate(escopo),
     ]).catch(() => {});
   };
-  const fontesReplicacao = fontesJustificativaSalvaDemonstrativo(detalheAtivoRows, estabelecimentoId, editingJustificativa?.id);
-  const assinaturaReplicarBase = JSON.stringify([tokenRecursar, editingJustificativa]);
+  const fontesReplicacao = useMemo(() => fontesJustificativaSalvaDemonstrativo(detalheAtivoRows, estabelecimentoId, editingJustificativa?.id), [detalheAtivoRows, estabelecimentoId, editingJustificativa?.id]);
+  const assinaturaReplicarBase = useRevisaoDemonstrativo([tokenRecursar, editingJustificativa]);
   const cicloReplicarBase = useRef({ assinatura: assinaturaReplicarBase, geracao: 0 });
   if (cicloReplicarBase.current.assinatura !== assinaturaReplicarBase) {
     cicloReplicarBase.current = { assinatura: assinaturaReplicarBase, geracao: cicloReplicarBase.current.geracao + 1 };
   }
-  const tokenReplicarBase = JSON.stringify([assinaturaReplicarBase, cicloReplicarBase.current.geracao]);
-  const previaReplicacao = previaReplicarJustificativaDemonstrativo(detalheAtivoRows, selectedUniqueIds,
-    replicarConfirmacao?.fonteId ?? null, estabelecimentoId, replicarConfirmacao?.sobrescreverExistentes ?? false);
-  const assinaturaReplicar = JSON.stringify([tokenReplicarBase, replicarConfirmacao, previaReplicacao]);
+  const tokenReplicarBase = assinaturaReplicarBase;
+  const previaReplicacao = useMemo(() => previaReplicarJustificativaDemonstrativo(detalheAtivoRows, selectedUniqueIds,
+    replicarConfirmacao?.fonteId ?? null, estabelecimentoId, replicarConfirmacao?.sobrescreverExistentes ?? false), [detalheAtivoRows, selectedUniqueIds, replicarConfirmacao?.fonteId, estabelecimentoId, replicarConfirmacao?.sobrescreverExistentes]);
+  const assinaturaReplicar = useRevisaoDemonstrativo([tokenReplicarBase, replicarConfirmacao]);
   const cicloReplicar = useRef({ assinatura: assinaturaReplicar, geracao: 0 });
   if (cicloReplicar.current.assinatura !== assinaturaReplicar) {
     cicloReplicar.current = { assinatura: assinaturaReplicar, geracao: cicloReplicar.current.geracao + 1 };
   }
-  const tokenReplicar = JSON.stringify([assinaturaReplicar, cicloReplicar.current.geracao]);
+  const tokenReplicar = assinaturaReplicar;
   const tokenReplicarVigente = useRef(tokenReplicar);
   tokenReplicarVigente.current = tokenReplicar;
   const replicarItensMutation = useMutation({
@@ -772,10 +775,6 @@ export default function RecursoGlosaDemonstrativo() {
       setSelectedDetalheIds(new Set());
       setRecursarConfirmacao(null);
       // Sem atualização otimista de valores ou Glosa acatada: leitura do servidor.
-      void refetch();
-      if (agrupamento === "guia") void refetchDetalheGuia();
-      else if (agrupamento === "item") void refetchDetalheItem();
-      else void refetchDetalheMotivo();
     },
     onError: (_err, origem) => {
       if (tokenRecursarVigente.current !== origem.token || !renderVigente()) {
@@ -787,10 +786,6 @@ export default function RecursoGlosaDemonstrativo() {
       setSelectedDetalheIds(new Set());
       setRecursarConfirmacao(null);
       // Releitura não é reenvio da mutação, inclusive se o COMMIT ficou incerto.
-      void refetch();
-      if (agrupamento === "guia") void refetchDetalheGuia();
-      else if (agrupamento === "item") void refetchDetalheItem();
-      else void refetchDetalheMotivo();
     },
     onSettled: (_res, _err, origem) => {
       invalidarCachesRecursarOrigem(origem.input);
@@ -802,9 +797,9 @@ export default function RecursoGlosaDemonstrativo() {
     [selectedVisibleRows, aceiteAutoEscopoConvenio],
   );
   const excedeLimiteAcoes = (rows: Array<{ id: number }>) => idsRecebimentosVisiveis(rows).length > MAX_RECEBIMENTO_IDS_DEMONSTRATIVO;
-  const acoesGuiaBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || detalheGuiaPlaceholder || !detalheGuia || detalheGuiaCarregando || detalheGuiaAtualizando || detalheGuiaComErro || excedeLimiteAcoes(detalheGuiaAtual);
-  const acoesItemBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || detalheItemPlaceholder || !detalheItem || detalheItemCarregando || detalheItemAtualizando || detalheItemComErro || excedeLimiteAcoes(detalheItemFiltrado);
-  const acoesMotivoBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || detalheMotivoPlaceholder || !detalheMotivo || detalheMotivoCarregando || detalheMotivoAtualizando || detalheMotivoComErro || excedeLimiteAcoes(detalheMotivoAtual);
+  const acoesGuiaBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || listaAtualizando || listaComErro || detalheGuiaPlaceholder || !detalheGuia || detalheGuiaCarregando || detalheGuiaAtualizando || detalheGuiaComErro || excedeLimiteAcoes(detalheGuiaAtual);
+  const acoesItemBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || listaAtualizando || listaComErro || detalheItemPlaceholder || !detalheItem || detalheItemCarregando || detalheItemAtualizando || detalheItemComErro || excedeLimiteAcoes(detalheItemFiltrado);
+  const acoesMotivoBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || listaAtualizando || listaComErro || detalheMotivoPlaceholder || !detalheMotivo || detalheMotivoCarregando || detalheMotivoAtualizando || detalheMotivoComErro || excedeLimiteAcoes(detalheMotivoAtual);
   acoesVigentesPermitidas.current = !!user?.id && !operacaoBloqueada && !recursarItensMutation.isPending && !replicarItensMutation.isPending &&
     !(agrupamento === 'guia' ? acoesGuiaBloqueadas : agrupamento === 'item' ? acoesItemBloqueadas : acoesMotivoBloqueadas);
   const podeAgirNoDetalhe = () => {
@@ -878,6 +873,28 @@ export default function RecursoGlosaDemonstrativo() {
       codigoGlosa: agrupamento === "motivo" ? expandedMotivo || undefined : undefined,
     } });
   };
+
+  const linhasPorId = useMemo(() => new Map(detalheAtivoRows.map(row => [row.id, row])), [detalheAtivoRows]);
+  const resolverDicionario = useMemo(() => indexarDicionarioDemonstrativo(motivosGlosaDb as any[]), [motivosGlosaDb]);
+  const glosasPorLinha = useMemo(() => new Map(detalheAtivoRows.map(row => [row, resolverDicionario(row.codigoGlosa, row.motivoGlosa)])), [detalheAtivoRows, resolverDicionario]);
+  const handlersLinha = useRef<(acao: string, row: any, valor?: any) => void>(() => {});
+  handlersLinha.current = (acao, row, valor) => {
+    if (!podeAgirNoDetalhe() || linhasPorId.get(row.id) !== row || mutacaoDetalhePendente) return;
+    if (acao === "selecionar") toggleSelecionarItem(row.id);
+    else if (acao === "contrato") handleAplicarContratoItem(row);
+    else if (acao === "aceitar") marcarGlosaAceitaMutation.mutate({ recebimentoId: row.id, aceita: valor,
+      fonte: row.fonte, estabelecimentoId, guia: expandedGuia || row.guia });
+    else if (acao === "valorEditar") setEditingValorRecurso({ id: row.id, value: String(row.valorRecurso), fonte: row.fonte });
+    else if (acao === "justificativaEditar") setEditingJustificativa({ id: row.id, value: row.justificativa || '', fonte: row.fonte });
+    else if (acao === "valorChange" && editingValorRecurso && editingValorRecurso.id === row.id) setEditingValorRecurso({ ...editingValorRecurso, value: valor });
+    else if (acao === "justificativaChange" && editingJustificativa && editingJustificativa.id === row.id) setEditingJustificativa({ ...editingJustificativa, value: valor });
+    else if (acao === "valorSalvar" && editingValorRecurso?.id === row.id) handleSalvarValorRecurso();
+    else if (acao === "justificativaSalvar" && editingJustificativa?.id === row.id) handleSalvarJustificativa();
+  };
+  const agirNaLinha = useCallback((acao: string, row: any, valor?: any) => {
+    if (paginaMontada.current && escopoVigente.current === scopeKey && cicloAcao.current.geracao === geracaoAcaoRender)
+      handlersLinha.current(acao, row, valor);
+  }, [scopeKey, geracaoAcaoRender]);
 
   // Não remover automaticamente um motivo durante refetch: isso ampliaria a
   // seleção para "Todos". Apenas a troca explícita de item/filtro limpa o recorte.
@@ -1282,7 +1299,7 @@ export default function RecursoGlosaDemonstrativo() {
           Tentar carregar novamente
         </Button>
       </div>}
-      {(isLoading || listaAtualizando || listaPlaceholder) && <p role="status" className="text-sm text-muted-foreground">Atualizando o recorte; glosa acatada indisponível até confirmar os dados atuais.</p>}
+      {(isLoading || listaAtualizando || listaPlaceholder) && <p role="status" className="text-sm text-muted-foreground">Atualizando o recorte; dados exibidos são da última leitura deste recorte. Ações e seleções bloqueadas até confirmar os dados atuais.</p>}
 
       {/* Tabs de agrupamento */}
       <Tabs value={agrupamento} onValueChange={(v) => { if (!renderVigente()) return; setAgrupamento(v as any); resetarPorFiltro(); }}>
@@ -1321,6 +1338,8 @@ export default function RecursoGlosaDemonstrativo() {
                   <tbody>
                     {isLoading ? (
                       <tr><td colSpan={16} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
+                    ) : listaComErro ? (
+                      <tr><td colSpan={16} className="p-4 text-center text-destructive">Recorte indisponível; confira o aviso acima.</td></tr>
                     ) : items.length === 0 ? (
                       <tr><td colSpan={16} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
                     ) : items.map((item: any) => (
@@ -1355,7 +1374,7 @@ export default function RecursoGlosaDemonstrativo() {
                                   <span className="text-sm font-medium">Itens glosados da guia {item.guia} ({detalheGuiaAtual.length} itens)</span>
                                   {renderAcoesDetalhe(detalheGuiaAtual, acoesGuiaBloqueadas)}
                                 </div>
-                                {renderDetalheTable(detalheGuiaAtual, 'guia', detalheGuiaCarregando || detalheGuiaAtualizando, detalheGuiaComErro, acoesGuiaBloqueadas)}
+                                {renderDetalheTable(detalheGuiaAtual, 'guia', detalheGuiaCarregando, detalheGuiaComErro, acoesGuiaBloqueadas)}
                               </div>
                             </td>
                           </tr>
@@ -1393,6 +1412,8 @@ export default function RecursoGlosaDemonstrativo() {
                   <tbody>
                     {isLoading ? (
                       <tr><td colSpan={11} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
+                    ) : listaComErro ? (
+                      <tr><td colSpan={16} className="p-4 text-center text-destructive">Recorte indisponível; confira o aviso acima.</td></tr>
                     ) : items.length === 0 ? (
                       <tr><td colSpan={11} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
                     ) : items.map((item: any) => (
@@ -1431,7 +1452,7 @@ export default function RecursoGlosaDemonstrativo() {
                                   </div>
                                   {renderAcoesDetalhe(detalheItemFiltrado, acoesItemBloqueadas, { item: item.codigo })}
                                 </div>
-                                {renderDetalheTable(detalheItemFiltrado, 'item', detalheItemCarregando || detalheItemAtualizando, detalheItemComErro, acoesItemBloqueadas)}
+                                {renderDetalheTable(detalheItemFiltrado, 'item', detalheItemCarregando, detalheItemComErro, acoesItemBloqueadas)}
                               </div>
                             </td>
                           </tr>
@@ -1469,6 +1490,8 @@ export default function RecursoGlosaDemonstrativo() {
                   <tbody>
                     {isLoading ? (
                       <tr><td colSpan={10} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
+                    ) : listaComErro ? (
+                      <tr><td colSpan={16} className="p-4 text-center text-destructive">Recorte indisponível; confira o aviso acima.</td></tr>
                     ) : items.length === 0 ? (
                       <tr><td colSpan={10} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
                     ) : items.map((item: any) => {
@@ -1495,7 +1518,7 @@ export default function RecursoGlosaDemonstrativo() {
                                     <span className="text-sm font-medium">Itens com motivo {item.codigoGlosa === 'SEM_CODIGO' ? 'Sem código' : item.codigoGlosa} ({detalheMotivoAtual.length} ocorrências)</span>
                                     {renderAcoesDetalhe(detalheMotivoAtual, acoesMotivoBloqueadas, { codigoGlosa: motivoKey })}
                                   </div>
-                                  {renderDetalheTable(detalheMotivoAtual, 'motivo', detalheMotivoCarregando || detalheMotivoAtualizando, detalheMotivoComErro, acoesMotivoBloqueadas)}
+                                  {renderDetalheTable(detalheMotivoAtual, 'motivo', detalheMotivoCarregando, detalheMotivoComErro, acoesMotivoBloqueadas)}
                                 </div>
                               </td>
                             </tr>
@@ -1740,7 +1763,7 @@ export default function RecursoGlosaDemonstrativo() {
             size="sm"
             variant="ghost"
             className="h-7 px-2 text-xs text-muted-foreground"
-            disabled={mutacaoDetalhePendente}
+            disabled={bloqueadas || mutacaoDetalhePendente}
             onClick={() => { if (podeAgirNoDetalhe() && !mutacaoDetalhePendente) setSelectedDetalheIds(new Set()); }}
           >
             Limpar
@@ -1844,52 +1867,6 @@ export default function RecursoGlosaDemonstrativo() {
     );
   }
 
-  // Colunas "Contratado" e "Contrato" da tabela de detalhe
-  function renderCelulasContrato(row: any, acoesBloqueadas: boolean) {
-    const ui = row.classificacaoContrato ? CLASSIFICACAO_CONTRATO_UI[row.classificacaoContrato as ClassificacaoGlosaContrato] : undefined;
-    const detalhePreco = row.valorContratadoUnitario != null
-      ? `Unitário contratado ${formatCurrency(Number(row.valorContratadoUnitario))}${row.tabelaContratual ? ` · ${row.tabelaContratual}` : ''}${row.vigenciaTabelaContratual ? ` (vigente desde ${formatDate(row.vigenciaTabelaContratual)})` : ''}`
-      : undefined;
-    return (
-      <>
-        <td className="p-2 text-right" title={detalhePreco}>
-          {row.valorContratadoTotal != null ? (
-            formatCurrency(Number(row.valorContratadoTotal))
-          ) : row.valorContratadoUnitario != null ? (
-            <span className="text-muted-foreground">{formatCurrency(Number(row.valorContratadoUnitario))}/un</span>
-          ) : (
-            <span className="text-muted-foreground">-</span>
-          )}
-        </td>
-        <td className="p-2">
-          {ui ? (
-            <div className="flex flex-col items-start gap-0.5">
-              <Badge variant="outline" className={`text-[10px] ${ui.className}`} title={ui.descricao}>{ui.label}</Badge>
-              {row.tabelaContratual && (
-                <span className="text-[10px] text-muted-foreground max-w-[140px] truncate" title={row.tabelaContratual}>
-                  {row.tabelaContratual}
-                </span>
-              )}
-              {contestavelPorContrato(row) && (
-                <button
-                  type="button"
-                  className="text-[10px] font-medium text-emerald-700 hover:underline disabled:opacity-50"
-                  disabled={acoesBloqueadas || operacaoBloqueada || aplicarContratoMutation.isPending}
-                  title="Aplicar valor de recurso e fundamentação contratual neste item"
-                  onClick={(e) => { e.stopPropagation(); handleAplicarContratoItem(row); }}
-                >
-                  Fundamentar {formatCurrency(Number(row.valorRecursoSugeridoContrato))}
-                </button>
-              )}
-            </div>
-          ) : (
-            <span className="text-muted-foreground">-</span>
-          )}
-        </td>
-      </>
-    );
-  }
-
   // Função auxiliar para renderizar tabela de detalhe
   function renderDetalheTable(data: any[], tipo: 'guia' | 'item' | 'motivo', carregando = false, comErro = false, acoesBloqueadas = false) {
     if (carregando) return <p className="text-sm text-muted-foreground">Carregando detalhes...</p>;
@@ -1904,6 +1881,7 @@ export default function RecursoGlosaDemonstrativo() {
 
     return (
       <div className="overflow-x-auto">
+        {(listaAtualizando || (tipo === "guia" ? detalheGuiaAtualizando : tipo === "item" ? detalheItemAtualizando : detalheMotivoAtualizando)) && <p role="status" className="mb-2 text-xs text-muted-foreground">Atualizando detalhes; ações e seleções bloqueadas.</p>}
         {excedeLimiteAcoes(data) && <p role="status" className="mb-2 text-xs text-amber-700">As ações em lote aceitam até {MAX_RECEBIMENTO_IDS_DEMONSTRATIVO} registros. Reduza o período ou selecione um motivo para continuar; nenhuma linha será omitida automaticamente.</p>}
         <BarraSeparacaoTipoGlosa
           itens={data}
@@ -1947,151 +1925,13 @@ export default function RecursoGlosaDemonstrativo() {
           </thead>
           <tbody>
             {dataExibida.map((row: any, index: number) => {
-              const exibicao = aceiteValorRecursoExibicao(row);
-              const pagamento = detalheGlosaAcatadaExibicao(row);
-              const selecionado = !detalheAtivoInformativo && selectedDetalheIds.has(row.id);
-              const isAceiteAuto = Boolean(row.glosaAceitaPor && (row.glosaAceitaPor.includes('Aceite Auto') || row.glosaAceitaPor.includes('(Auto:')));
-              return (
-              <tr key={`${row.id}:${index}`} className={`border-b hover:bg-muted/20 ${selecionado ? 'bg-blue-50/50 dark:bg-blue-950/20' : ''}`} data-detalhe-id={row.id}>
-                <td className="p-2 text-center" onClick={(e) => e.stopPropagation()}>
-                  <Checkbox
-                    aria-label={`Selecionar item ${row.codigo || row.id}`}
-                    checked={selecionado}
-                    disabled={checkboxDesabilitado || row.fonte !== "demo" || !Number.isSafeInteger(row.id) || row.id <= 0 || !!row.somenteLeitura}
-                    onCheckedChange={() => toggleSelecionarItem(row.id)}
-                  />
-                </td>
-                {tipo !== 'guia' && <td className="p-2 font-mono">{row.guia}</td>}
-                {tipo !== 'guia' && <td className="p-2">{row.paciente}</td>}
-                {tipo !== 'guia' && <td className="p-2 font-mono">{row.lote || '-'}</td>}
-                {tipo !== 'guia' && <td className="p-2 font-mono">{row.protocolo || '-'}</td>}
-                {tipo === 'guia' && <td className="p-2 font-mono">{row.codigo}</td>}
-                {tipo === 'guia' && <td className="p-2 max-w-[200px] truncate">{row.descricao}</td>}
-                {tipo === 'guia' && <td className="p-2">{row.tipo || '-'}</td>}
-                <td className="p-2">{formatDate(row.dataExecucao)}</td>
-                <td className="p-2 text-right">{row.qtde}</td>
-                <td className="p-2 text-right">{formatCurrency(row.valorFaturado)}</td>
-                <td className="p-2 text-right">{formatCurrency(row.valorPago)}</td>
-                <td className="p-2 text-right text-red-600">{formatCurrency(row.valorGlosa)}</td>
-                <td className="p-2 text-right" data-glosa-acatada-detalhe>
-                  <span className={pagamento.paga ? 'font-semibold text-green-700' : 'text-muted-foreground'}>{pagamento.valor}</span>
-                  {pagamento.paga && <Badge variant="outline" className="mt-1 border-green-300 bg-green-50 text-green-800" data-glosa-acatada-badge>Recurso acatado</Badge>}
-                  <p className="mt-1 text-[10px] text-muted-foreground">{pagamento.observacao}</p>
-                  {pagamento.origem && <p className="mt-1 text-[10px] text-muted-foreground" data-glosa-acatada-origem>{pagamento.origem}</p>}
-                  {pagamento.dataTextual && <p className="mt-1 text-[10px] text-muted-foreground" data-glosa-acatada-data>Data informada na orientação: {pagamento.dataTextual}</p>}
-                </td>
-                {renderCelulasContrato(row, acoesBloqueadas)}
-                <td className="p-2 font-mono" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.textoFormatado || ""}>{row.codigoGlosa || '-'}</td>
-                <td className="p-2 max-w-[180px] truncate" title={resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa || ""}>{resolverGlosaDicionario(row.codigoGlosa, row.motivoGlosa, motivosGlosaDb as any[])?.descricao || row.motivoGlosa}</td>
-                <td className="p-2"><CelulaTipoGlosaBadge row={row} /></td>
-                <td className="p-2 text-right" data-valor-recurso-exibicao>
-                  {exibicao.aceita ? (
-                    <span className="text-muted-foreground">{formatCurrency(exibicao.valorRecurso)}</span>
-                  ) : !acoesVigentesPermitidas.current ? (
-                    <span>{formatCurrency(row.valorRecurso)}</span>
-                  ) : editingValorRecurso?.id === row.id ? (
-                    <div className="flex items-center gap-1">
-                      <Input
-                        className="h-6 w-20 text-xs"
-                        value={editingValorRecurso!.value}
-                        onChange={(e) => setEditingValorRecurso({ ...editingValorRecurso!, value: e.target.value })}
-                        onKeyDown={(e) => e.key === 'Enter' && handleSalvarValorRecurso()}
-                        onBlur={handleSalvarValorRecurso}
-                        autoFocus
-                      />
-                    </div>
-                  ) : (
-                    <span className="cursor-pointer text-blue-600 hover:underline" onClick={(e) => { e.stopPropagation(); if (!podeAgirNoDetalhe()) return; setEditingValorRecurso({ id: row.id, value: String(row.valorRecurso), fonte: row.fonte }); }}>
-                      {formatCurrency(row.valorRecurso)}
-                    </span>
-                  )}
-                </td>
-                <td className="p-2 text-center" data-aceite-origem={exibicao.origem || undefined}>
-                  {exibicao.aceita ? (
-                    <div className="flex flex-col items-center gap-1">
-                      <Badge variant="destructive" className="text-xs">
-                        <Ban className="h-3 w-3 mr-1" /> Não recorrer
-                      </Badge>
-                      {!exibicao.aceiteDecisao && exibicao.aceiteOperacional && row.glosaAceitaPor ? (
-                        <div className="text-[10px] text-muted-foreground flex items-center justify-center gap-1 max-w-[160px]" title={row.glosaAceitaPor}>
-                          {isAceiteAuto && (
-                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700 text-[9px] font-semibold border border-purple-200 shrink-0">
-                              <Zap className="h-2.5 w-2.5" />
-                              Auto
-                            </span>
-                          )}
-                          <span className="truncate">{row.glosaAceitaPor}</span>
-                        </div>
-                      ) : exibicao.origem ? (
-                        <p className="text-[10px] text-muted-foreground">{exibicao.origem}</p>
-                      ) : null}
-                      {acoesVigentesPermitidas.current && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-6 px-2 text-[11px] border-blue-300 text-blue-700 hover:bg-blue-50"
-                          disabled={marcarGlosaAceitaMutation.isPending || recursarItensMutation.isPending}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (!podeAgirNoDetalhe()) return;
-                            marcarGlosaAceitaMutation.mutate({
-                              recebimentoId: row.id,
-                              aceita: false,
-                              fonte: row.fonte,
-                              estabelecimentoId,
-                              guia: expandedGuia || row.guia,
-                            });
-                          }}
-                        >
-                          <RotateCcw className="h-3 w-3 mr-1" /> Voltar p/ recurso
-                        </Button>
-                      )}
-                    </div>
-                  ) : !acoesVigentesPermitidas.current ? (
-                    <span>Não marcado</span>
-                  ) : (
-                    <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={(e) => { e.stopPropagation(); if (!podeAgirNoDetalhe()) return; marcarGlosaAceitaMutation.mutate({ recebimentoId: row.id, aceita: true, fonte: row.fonte, estabelecimentoId, guia: expandedGuia || row.guia }); }}>
-                      <Check className="h-3 w-3 mr-1" /> Aceitar
-                    </Button>
-                  )}
-                </td>
-                <td className="p-2 min-w-[240px] max-w-sm" data-decisao-registrada>
-                  {renderStatusDecisao(statusDecisaoIndividual(row.classificacaoGlosa))}
-                  {(row.classificacaoGlosa === 'recursar' || row.classificacaoGlosa === 'aceitar') && <>
-                    <p className="whitespace-pre-wrap break-words">Orientação da análise: {row.classificacaoMotivo || 'Não informada'}</p>
-                    {row.classificacaoGlosa === 'aceitar' && <>
-                      <p className="whitespace-pre-wrap break-words">Motivo do aceite (decisão): {row.motivoAceite || 'Não informado'}</p>
-                      <p>Data da decisão de aceite: {row.dataAceite ? new Date(row.dataAceite).toLocaleDateString('pt-BR') : 'Não informada'}</p>
-                    </>}
-                    {modoConferencia && ((row.classificacaoGlosa === 'recursar' && exibicao.aceiteOperacional) || (row.classificacaoGlosa === 'aceitar' && (row.justificativa || row.recursoId))) &&
-                      <p className="text-amber-700">Decisão e dados operacionais existentes podem divergir; nenhuma defesa, aceite ou recurso foi alterado por esta conferência.</p>}
-                  </>}
-                </td>
-                <td className="p-2">
-                  {!acoesVigentesPermitidas.current ? (
-                    <span className="whitespace-pre-wrap">{row.justificativa || 'Sem justificativa de recurso'}</span>
-                  ) : editingJustificativa?.id === row.id ? (
-                    <div className="flex items-center gap-1">
-                      <Input
-                        className="h-6 text-xs"
-                        value={editingJustificativa!.value}
-                        onChange={(e) => setEditingJustificativa({ ...editingJustificativa!, value: e.target.value })}
-                        onKeyDown={(e) => e.key === 'Enter' && handleSalvarJustificativa()}
-                        onBlur={handleSalvarJustificativa}
-                        autoFocus
-                      />
-                    </div>
-                  ) : (
-                    <span
-                      className={`cursor-pointer hover:underline ${row.justificativa ? 'text-green-700' : 'text-muted-foreground italic'}`}
-                      onClick={(e) => { e.stopPropagation(); if (!podeAgirNoDetalhe()) return; setEditingJustificativa({ id: row.id, value: row.justificativa || '', fonte: row.fonte }); }}
-                    >
-                      {row.justificativa || 'Clique para adicionar'} ✏️
-                    </span>
-                  )}
-                </td>
-              </tr>
-              );
+              return <DemonstrativoDetalheLinha key={`${row.id}:${index}`} row={row} tipo={tipo}
+                selecionado={!detalheAtivoInformativo && selectedDetalheIds.has(row.id)}
+                checkboxDesabilitado={checkboxDesabilitado} acoesPermitidas={acoesVigentesPermitidas.current}
+                mutacaoPendente={mutacaoDetalhePendente} modoConferencia={modoConferencia}
+                editingJustificativa={editingJustificativa?.id === row.id ? editingJustificativa : null}
+                editingValorRecurso={editingValorRecurso?.id === row.id ? editingValorRecurso : null}
+                glosa={glosasPorLinha.get(row) ?? null} agir={agirNaLinha} />;
             })}
           </tbody>
         </table>

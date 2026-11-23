@@ -293,26 +293,45 @@ describe("PR220 precisão e contexto de preços", () => {
 
 describe("PR220 preço MatMed por vigência e modo", () => {
   function bancoMatmed(mode: string, opts: any = {}) {
-    let currentRule = 11;
+    const contratos = [
+      { id: 11, estabelecimentoId: 7, convenioId: 8, dataInicio: "2026-01-01", dataFim: "2026-06-30", status: "ativo" },
+      { id: 12, estabelecimentoId: 7, convenioId: 8, dataInicio: "2026-07-01", dataFim: "2026-12-31", status: "ativo" },
+    ];
     const queries: any[] = [];
     const db: any = { execute: vi.fn(async (q: any) => {
       const c = compile(q); queries.push(c);
-      if (c.sql.includes("FROM contratos_convenios")) return [[{ id: currentRule, dataInicio: currentRule === 11 ? "2026-01-01" : "2026-07-01", dataFim: currentRule === 11 ? "2026-06-30" : "2026-12-31", status: "ativo" }]];
-      if (c.sql.includes("FROM tabelasPreco")) return [[preco({ tipo: "mat_med" })]];
+      const consultaContratos = c.sql.includes("FROM contratos_convenios");
+      if (consultaContratos || c.sql.includes("FROM tabelasPreco")) {
+        let offset = 0;
+        const rows = c.sql.split(/\) UNION ALL \(/).flatMap(ramo => {
+          const etiquetado = ramo.includes("AS contextoLeituraContratual");
+          const etiqueta = etiquetado ? c.params[offset++] : undefined;
+          const args = c.params.slice(offset, offset + 5); offset += 5;
+          const selecionados = consultaContratos
+            ? contratos.filter(row => row.estabelecimentoId === args[0] && row.convenioId === args[1] &&
+              // O convênio sintético 8 é global (sem estabelecimentoId), como no select abaixo.
+              args[1] === 8 && ["ativo", "vencendo", "renovado", "vencido"].includes(row.status) &&
+              row.dataInicio <= String(args[3]) && row.dataFim >= String(args[4]))
+            : [preco({ tipo: "mat_med" })].filter(row => row.convenioId === args[0] &&
+              (row.estabelecimentoId == null || row.estabelecimentoId === args[1]) &&
+              (row.codigo === args[2] || row.codigoAlternativo === args[3]) &&
+              String(row.vigenciaInicio).slice(0, 10) <= String(args[4]));
+          return selecionados.map(row => etiquetado ? { ...row, contextoLeituraContratual: etiqueta } : row);
+        });
+        if (offset !== c.params.length) throw new Error("SYN_SQL_BINDS_UNCONSUMED");
+        return [rows];
+      }
       throw new Error("SYN_SQL_UNKNOWN");
     }), select: vi.fn((fields: any) => {
       if (fields?.tipoTabelaMatMed) return { from: () => chain([{ id: 8, tipoTabelaMatMed: mode }]) };
       if (fields?.uf) return { from: () => chain([{ uf: "GO" }]) };
       return { from: (table: any) => {
         const name = (table as any)[Symbol.for("drizzle:Name")];
-        if (name === "contratos_convenios") return chain([
-          { id: 11, estabelecimentoId: 7, convenioId: 8, dataInicio: "2026-01-01", dataFim: "2026-06-30", status: "ativo" },
-          { id: 12, estabelecimentoId: 7, convenioId: 8, dataInicio: "2026-07-01", dataFim: "2026-12-31", status: "ativo" },
-        ]);
+        if (name === "contratos_convenios") return chain(contratos);
         if (name === "contrato_regras_auditoria") {
           const c: any = chain([]);
           c.where = (where: any) => {
-            const id = Number(compile(where).params.at(-1)); currentRule = id;
+            const id = Number(compile(where).params.at(-1));
             return chain([{ ...construirRegraPadrao({ contratoId: id, estabelecimentoId: 7, convenioId: 8 }), origemConfiguracao: "manual", brasindiceMargemDeflator: id === 11 ? "10" : "20" }]);
           };
           return c;

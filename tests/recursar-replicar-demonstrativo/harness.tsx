@@ -73,6 +73,7 @@ const client = { faturamentoUnificado: Object.fromEntries(["recursarItensMarcado
 const invalidate = (name: string) => async (input = {}) => { model.invalidations.push([name, JSON.parse(JSON.stringify(input))]); };
 const faturamentoUtils = new Proxy({ ...Object.fromEntries(["itensGlosadosDemonstrativo", ...detailProcedures, "competenciasDemonstrativo", "conveniosDemonstrativo", "datasPagamentoDemonstrativo"].map(name => [name, { invalidate: invalidate(name) }])), invalidate: invalidate("faturamentoUnificado") }, { get: (target, key: string) => { if (!(key in target)) throw new Error(`Cache inexistente na fixture: ${key}`); return (target as any)[key]; } });
 const utils = { client, faturamentoUnificado: faturamentoUtils, aceiteAutomatico: { listar: { invalidate: invalidate("aceiteAutomatico.listar") } }, glosa: { invalidate: invalidate("glosa") }, recursos: { invalidate: invalidate("recursos") }, contratosConvenios: { invalidate: invalidate("contratosConvenios") } };
+const queryCache = new Map<string, any>();
 function procedure(name: string) { return {
   useQuery: (input: any = {}, opts: any = {}) => {
     model.queries.push([name, JSON.parse(JSON.stringify(input)), { enabled: opts.enabled }]);
@@ -85,6 +86,12 @@ function procedure(name: string) { return {
     if (name === "list") data = [];
     const state = name === "itensGlosadosDemonstrativo" ? model.listState : detailProcedures.includes(name) ? model.detailState : "ready";
     if (opts.enabled === false || state === "absent") data = undefined;
+    // Mock cache reproduz identidade imutável do React Query, não arrays novos por render.
+    const cacheKey = JSON.stringify([name, input, model.hospital, model.revision, model.scenario, model.overrides]);
+    if (data !== undefined) {
+      if (!queryCache.has(cacheKey)) queryCache.set(cacheKey, data);
+      data = queryCache.get(cacheKey);
+    }
     return { data, dataUpdatedAt: model.revision, isLoading: state === "loading", isFetching: ["loading", "fetching"].includes(state), isError: state === "error", isPlaceholderData: state === "placeholder", isStale: false, refetch: () => { model.refetches.push(name); } };
   },
   useMutation: (opts: any = {}) => {
@@ -92,7 +99,7 @@ function procedure(name: string) { return {
     return { isPending, mutate: (input: any) => {
       const context = opts.onMutate?.(input);
       setPending(true);
-      deferred(name, input).then(data => opts.onSuccess?.(data, input, context), err => opts.onError?.(err, input, context)).finally(() => setPending(false));
+      deferred(name, input).then(data => { opts.onSuccess?.(data, input, context); opts.onSettled?.(data, null, input, context); }, err => { opts.onError?.(err, input, context); opts.onSettled?.(undefined, err, input, context); }).finally(() => setPending(false));
     } };
   },
 }; }

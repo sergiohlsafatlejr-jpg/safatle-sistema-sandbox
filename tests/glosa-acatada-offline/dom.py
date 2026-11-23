@@ -75,7 +75,26 @@ with sync_playwright() as p:
             page.screenshot(path=str(preview.parent/'desktop-pagamento-sintetico.png'), full_page=True)
             page.locator('[data-glosa-acatada-kpi]').screenshot(path=str(preview.parent/'cartao-glosa-acatada-sintetico.png'))
     passed('nenhuma_mutation_por_render_pagamento_nas_tres_abas')
-    for state in ['fetching','error','loading','placeholder','absent']:
+    # Só o cache do MESMO input permanece visível; não autoriza decisão financeira.
+    set_fixture(detailState='fetching')
+    assert page.locator('[data-glosa-acatada-badge]').count() == 2
+    assert page.locator('[data-detalhe-id]').count() == 8
+    assert kpi() == 'R$ 1.234,56'
+    assert 'Atualizando' in page.inner_text('body')
+    boxes = page.get_by_role('checkbox', name='Selecionar')
+    assert boxes.count() == 9
+    for box in boxes.all(): assert box.is_disabled()
+    for name in ['Aceitar', 'Voltar p/ recurso', 'Aceitar filtradas', 'Gerar IA', 'Replicar filtradas']:
+        for button in page.get_by_role('button', name=name, exact=True).all():
+            assert button.is_disabled()
+    row = page.locator('[data-detalhe-id="14"]')
+    row.locator('[data-valor-recurso-exibicao]').click()
+    row.get_by_text('Defesa sintética preservada', exact=True).click()
+    assert row.locator('input,textarea').count() == 0
+    assert page.evaluate('fixture.calls.length') == 0
+    set_fixture(detailState='ready')
+    passed('detalhe_fetching_mesmo_input_visivel_atualizando_sem_acoes_ou_mutations')
+    for state in ['error','loading','placeholder','absent']:
         set_fixture(detailState=state)
         assert page.locator('[data-glosa-acatada-badge]').count() == 0
         assert page.locator('[data-detalhe-id]').count() == 0
@@ -83,7 +102,19 @@ with sync_playwright() as p:
         set_fixture(detailState='ready')
         assert page.locator('[data-glosa-acatada-badge]').count() == 2
         passed('detalhe_'+state+'_sem_fatos_stale')
-    for state in ['fetching','error','loading','placeholder','absent']:
+    set_fixture(listState='fetching')
+    assert kpi() == 'R$ 1.234,56'
+    assert page.locator('[data-glosa-acatada-grupo]').count() == 1
+    assert page.locator('[data-glosa-acatada-badge]').count() == 2
+    assert page.locator('[data-detalhe-id]').count() == 8
+    assert 'Atualizando o recorte' in page.inner_text('body')
+    for box in page.get_by_role('checkbox', name='Selecionar').all(): assert box.is_disabled()
+    for name in ['Aceitar', 'Voltar p/ recurso', 'Aceitar filtradas', 'Gerar IA', 'Replicar filtradas']:
+        for button in page.get_by_role('button', name=name, exact=True).all(): assert button.is_disabled()
+    assert page.evaluate('fixture.calls.length') == 0
+    set_fixture(listState='ready')
+    passed('lista_fetching_mesmo_input_visivel_atualizando_sem_acoes_ou_mutations')
+    for state in ['error','loading','placeholder','absent']:
         set_fixture(listState=state)
         assert kpi() == 'Indisponível'
         assert page.locator('[data-glosa-acatada-grupo]').count() == 0
