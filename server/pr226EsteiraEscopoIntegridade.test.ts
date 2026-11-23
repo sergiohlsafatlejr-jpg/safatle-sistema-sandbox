@@ -288,6 +288,20 @@ describe("PR226 escopo por AND no caller real, preservando ciclo0147 e autoriza�
     const empty = await caller().listarContas({ tiposAtendimento: [] }); expect(empty.total).toBe(0);
     const singular = await caller().listarContas({ escopoAtendimento: "hospitalar", tipoAtendimento: "pronto_socorro" }); expect(singular.total).toBe(0);
   });
+  it.each(["listarContas", "resumoSetores", "relatoriosGerenciais", "meuDesempenhoSetor"] as const)("%s preserva todos sem seleção e sem restringir estados legados por tipo", async endpoint => {
+    const rows = [linha(1), linha(9, "legado_desconhecido"), linha(11, "internacao", { tipo_atendimento: null }),
+      linha(13, "internacao", { hospital_estabelecimento_id: 4 })];
+    const f = leitura({ rows });
+    for (const escopoAtendimento of [undefined, "todos"]) {
+      const out = await (caller("admin")[endpoint] as any)({ escopoAtendimento, competencia: "2026-11", hospitalEstabelecimentoId: 3 });
+      if (endpoint === "listarContas") expect(out.contas.map((c: any) => c.id)).toEqual([1, 9, 11]);
+    }
+    expect(f.queries.some(q => /FROM fabrica_contas/.test(q.sql))).toBe(true);
+    expect(f.queries.every(q => !/tipo_atendimento\s+IN\s*\(/i.test(q.sql))).toBe(true);
+    const filtered = await caller("admin").listarContas({ escopoAtendimento: "todos", tiposAtendimento: ["internacao"] });
+    expect(filtered.contas.map(c => c.id)).toEqual([1]);
+    expect((await caller("admin").listarContas({ tiposAtendimento: [] })).total).toBe(0);
+  });
   it("admin ainda recebe hospital finito e escopo atendimento, mas seu legado mantém todos os setores", async () => {
     leitura();
     const out = await caller("admin").listarContas({ hospitalEstabelecimentoId: 3, escopoAtendimento: "hospitalar" });

@@ -11,7 +11,7 @@ const common = { hospitalEstabelecimentoId: 701, hospitalNome: hospitais[0].nome
   setorAtual: "faturamento", statusSetor: "em_andamento", statusAuditoriaRegras: "pendente",
   totalDivergenciasRegras: 0, numeroContaHospital: null, numeroGuia: "00007 / A&B +? #ç",
   numeroLote: "LOTE-FICTICIO", arquivoXmlFinalId: 4101, contaConvenioResumoId: 5101,
-  competencia: "2026-11", competenciaFaturamento: "2026-11", dataEntrada: "2026-11-01",
+  competencia: "2026/11", competenciaFaturamento: "2026-11", dataEntrada: "2026-11-01",
   dataRecebimentoConta: "2026-11-01", entradaSetorAtualEm: "2026-11-01", updatedAt: "2026-11-01T00:00:00.000Z",
   valorFaturadoInicial: 123.45, totalItensXml: 2, expectedVersion: "a".repeat(64), faturistaNome: "Operador Fictício" };
 export const initialRows = [

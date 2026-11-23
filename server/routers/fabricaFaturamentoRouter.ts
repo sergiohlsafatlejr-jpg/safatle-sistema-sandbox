@@ -823,6 +823,16 @@ function filtroAtendimentoSql(
   return tipos.length ? sql`${sql.raw(colunaTipo)} IN (${sql.join(tipos.map(tipo => sql`${tipo}`), sql`, `)})` : sql`FALSE`;
 }
 
+function restringirAtendimentoSql(
+  autoridade: ReturnType<typeof filtroEscopoLeituraSql>,
+  colunaTipo: string,
+  input?: Parameters<typeof filtroAtendimentoSql>[1],
+) {
+  // "todos" sem seleção preserva exatamente a população/SQL legados, inclusive estados antigos.
+  if ((input?.escopoAtendimento ?? "todos") === "todos" && input?.tiposAtendimento === undefined) return autoridade;
+  return sql`${autoridade} AND ${filtroAtendimentoSql(colunaTipo, input)}`;
+}
+
 async function exigirColaboradorNoEscopo(
   colaboradorId: number,
   hospitalIds: readonly number[],
@@ -1470,7 +1480,7 @@ export const fabricaFaturamentoRouter = router({
       const db = await obterDbFabrica();
       const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitalIds);
       let whereSql = filtroEscopoLeituraSql("hospital_estabelecimento_id", "setor_atual", escopo);
-      whereSql = sql`${whereSql} AND ${filtroAtendimentoSql("tipo_atendimento", input)}`;
+      whereSql = restringirAtendimentoSql(whereSql, "tipo_atendimento", input);
 
       if (input?.convenioId) {
         whereSql = sql`${whereSql} AND convenio_id = ${input.convenioId}`;
@@ -1613,7 +1623,7 @@ export const fabricaFaturamentoRouter = router({
       const pageSize = Math.min(500, Math.max(1, input?.pageSize ?? 30));
       const offset = (page - 1) * pageSize;
       let whereSql = filtroEscopoLeituraSql("fc.hospital_estabelecimento_id", "fc.setor_atual", escopo);
-      whereSql = sql`${whereSql} AND ${filtroAtendimentoSql("fc.tipo_atendimento", input)}`;
+      whereSql = restringirAtendimentoSql(whereSql, "fc.tipo_atendimento", input);
 
       if (input?.statusSetor) {
         whereSql = sql`${whereSql} AND fc.status_setor = ${input.statusSetor}`;
@@ -2760,14 +2770,13 @@ export const fabricaFaturamentoRouter = router({
       const dataIni = input.dataInicio || defaultIni;
       const dataFim = input.dataFim || defaultFim;
       const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitalIds);
-      const filtroHospFc = sql`${filtroEscopoLeituraSql("fc.hospital_estabelecimento_id", "fc.setor_atual", escopo)} AND ${filtroAtendimentoSql("fc.tipo_atendimento", input)}`;
+      const filtroHospFc = restringirAtendimentoSql(filtroEscopoLeituraSql("fc.hospital_estabelecimento_id", "fc.setor_atual", escopo), "fc.tipo_atendimento", input);
       // Histórico/erros não possuem tipo: vincular à mesma conta e ao mesmo proprietário.
       const filtroContaRelacionada = (tabela: "fabrica_historico_fluxo" | "fabrica_erros_conta") => sql`EXISTS (
         SELECT 1 FROM fabrica_contas escopo_fc
         WHERE escopo_fc.id = ${sql.raw(tabela + ".fabrica_conta_id")}
           AND escopo_fc.hospital_estabelecimento_id = ${sql.raw(tabela + ".hospital_estabelecimento_id")}
-          AND ${filtroEscopoLeituraSql("escopo_fc.hospital_estabelecimento_id", "escopo_fc.setor_atual", escopo)}
-          AND ${filtroAtendimentoSql("escopo_fc.tipo_atendimento", input)}
+          AND ${restringirAtendimentoSql(filtroEscopoLeituraSql("escopo_fc.hospital_estabelecimento_id", "escopo_fc.setor_atual", escopo), "escopo_fc.tipo_atendimento", input)}
       )`;
       const filtroHistorico = filtroContaRelacionada("fabrica_historico_fluxo");
       const filtroErros = filtroContaRelacionada("fabrica_erros_conta");
@@ -4705,13 +4714,12 @@ export const fabricaFaturamentoRouter = router({
       // dataIni calculado por intervaloMesCompetencia
       // dataFim calculado por intervaloMesCompetencia
       const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitalIds);
-      const filtroFila = sql`${filtroEscopoLeituraSql("hospital_estabelecimento_id", "setor_atual", escopo)} AND ${filtroAtendimentoSql("tipo_atendimento", input)}`;
+      const filtroFila = restringirAtendimentoSql(filtroEscopoLeituraSql("hospital_estabelecimento_id", "setor_atual", escopo), "tipo_atendimento", input);
       const filtroRelacionado = (tabela: "fabrica_historico_fluxo" | "fabrica_erros_conta") => sql`EXISTS (
         SELECT 1 FROM fabrica_contas escopo_fc
         WHERE escopo_fc.id = ${sql.raw(tabela + ".fabrica_conta_id")}
           AND escopo_fc.hospital_estabelecimento_id = ${sql.raw(tabela + ".hospital_estabelecimento_id")}
-          AND ${filtroEscopoLeituraSql("escopo_fc.hospital_estabelecimento_id", "escopo_fc.setor_atual", escopo)}
-          AND ${filtroAtendimentoSql("escopo_fc.tipo_atendimento", input)}
+          AND ${restringirAtendimentoSql(filtroEscopoLeituraSql("escopo_fc.hospital_estabelecimento_id", "escopo_fc.setor_atual", escopo), "escopo_fc.tipo_atendimento", input)}
       )`;
 
       const [prodRes, metasRes, errosRes, filaMinhaRes] = await Promise.all([

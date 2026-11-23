@@ -77,7 +77,7 @@ with sync_playwright() as p:
   page.get_by_placeholder('Protocolo confirmado no portal do convênio',exact=True).fill('PROTOCOLO-FICTICIO-PS')
   ps.get_by_role('button',name='Registrar envio assistido do lote',exact=True).click();page.wait_for_function('fixture.mutations.length===1')
   call=page.evaluate('fixture.mutations[0]');assert call['name']=='liberarLoteAmbulatorialEnvio'
-  assert call['input']=={'hospitalEstabelecimentoId':701,'convenioId':801,'numeroLote':'LOTE-COMPARTILHADO','competencia':'2026-11','arquivoXmlFinalId':4101,'tipoAtendimento':'pronto_socorro','metodoEnvioConvenio':'manual','protocoloEnvio':'PROTOCOLO-FICTICIO-PS'}
+  assert call['input']=={'hospitalEstabelecimentoId':701,'convenioId':801,'numeroLote':'LOTE-COMPARTILHADO','competencia':'2026/11','arquivoXmlFinalId':4101,'tipoAtendimento':'pronto_socorro','metodoEnvioConvenio':'manual','protocoloEnvio':'PROTOCOLO-FICTICIO-PS'}
  def pending():
   goto('/esteira-ambulatorial')
   assert page.get_by_text('Pendente — não validada',exact=True).count()==2
@@ -90,7 +90,7 @@ with sync_playwright() as p:
    goto('/esteira-ambulatorial');g=page.evaluate('name=>fixture.rows.find(r=>r.nomePaciente===name)',name)
    row(name).get_by_role('button',name='Itens',exact=True).click();page.locator('[data-destination="ContaConvenioDetalhes"]').wait_for()
    params=dict(parse_qsl(urlsplit(page.url).query));assert urlsplit(page.url).path=='/conta-convenio-detalhes'
-   assert params=={'numeroConta':g['numeroGuia'],'estabelecimentoId':'701','sourceHospitalId':'701','origem':'XML','numeroLote':g['numeroLote'],'competencia':'2026-11','arquivoId':str(g['arquivoXmlFinalId'])}
+   assert params=={'numeroConta':g['numeroGuia'],'estabelecimentoId':'701','sourceHospitalId':'701','origem':'XML','numeroLote':g['numeroLote'],'competencia':'2026/11','arquivoId':str(g['arquivoXmlFinalId'])}
   goto('/esteira-ambulatorial');page.evaluate('setFixture({rows:[{...initialRows[2],hospitalEstabelecimentoId:0}]})');assert row('Pessoa SADT Fictícia').get_by_role('button',name='Itens',exact=True).is_disabled()
  def pure_flags_and_import_ps():
   goto('/esteira-ambulatorial');pure=page.get_by_role('checkbox',name='Entrada XML puro (sem comparativos):',exact=False);assist=page.get_by_role('checkbox',name='Envio assistido:',exact=False)
