@@ -391,20 +391,50 @@ describe("Issue155: perfil salvo isolado no DTO e leituras da Fábrica", () => {
     await expect(caller("admin").cadastrarContaRecepcao(cadastro)).resolves.toMatchObject({ sucesso: true });
   });
 
-  it.each(["limpeza_prontuario", "recursos"])("perfil %s preserva grupo Limpeza/Envio/Recursos e estado final apenas permitido", async (setor) => {
+  it.each(["limpeza_prontuario", "recursos"])("perfil %s preserva acesso compartilhado mas isola Limpeza de Enviado/Recursos na listagem", async (setor) => {
     const db = mockDb(perfil([setor]));
     const all = await caller().listarContas();
     expect(all.contas.map((c) => c.id)).toEqual([6, 7, 8, 9]);
     for (const q of db.accountQueries()) esperarEscopo(q, [20], ["limpeza_prontuario", "enviado_convenio", "recursos", "finalizado"]);
-    for (const selected of ["limpeza_prontuario", "enviado_convenio", "recursos"] as const) {
+
+    // Etapa 5 (Limpeza) deve listar apenas contas em limpeza_prontuario (não duplica contas já enviadas)
+    const limpeza = await caller().listarContas({ setorAtual: "limpeza_prontuario" });
+    expect(limpeza.contas.map((c) => c.id)).toEqual([6]);
+    esperarEscopo(db.accountQueries().at(-1)!, [20], ["limpeza_prontuario"]);
+
+    // Etapa 6 (Enviado / Recursos) deve listar apenas enviado_convenio + recursos + finalizado (não inclui limpeza)
+    for (const selected of ["enviado_convenio", "recursos"] as const) {
       const result = await caller().listarContas({ setorAtual: selected });
-      expect(result.contas.map((c) => c.id)).toEqual([6, 7, 8]);
-      esperarEscopo(db.accountQueries().at(-1)!, [20], ["limpeza_prontuario", "enviado_convenio", "recursos"]);
+      expect(result.contas.map((c) => c.id)).toEqual([7, 8, 9]);
+      esperarEscopo(db.accountQueries().at(-1)!, [20], ["enviado_convenio", "recursos", "finalizado"]);
     }
+
     await expect(caller().listarContas({ setorAtual: "finalizado" })).resolves.toMatchObject({ total: 1 });
     esperarEscopo(db.accountQueries().at(-1)!, [20], ["finalizado"]);
-    await expect(caller().resumoSetores()).resolves.toMatchObject({ totalGeralContas: 4 });
+
+    const resumo = await caller().resumoSetores();
+    expect(resumo.totalGeralContas).toBe(4);
+    expect(resumo.porSetor.limpeza_prontuario.totalContas).toBe(1);
+    expect(resumo.porSetor.enviado_convenio.totalContas).toBe(3);
     esperarEscopo(db.accountQueries().at(-1)!, [20], ["limpeza_prontuario", "enviado_convenio", "recursos", "finalizado"], "");
     await expect(caller().listarContas({ setorAtual: "faturamento" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it("resumoSetores soma enviado_convenio + recursos + finalizado independentemente da ordem do GROUP BY", async () => {
+    const db = mockDb(null);
+    db.execute.mockImplementationOnce(async () => [[
+      { setor: "finalizado", totalContas: 2, devolvidasErro: 0, emAndamento: 0, emFila: 0, ipasgoAcima800: 1, valorTotal: 200, mediaHorasNoSetor: 10 },
+      { setor: "recursos", totalContas: 3, devolvidasErro: 1, emAndamento: 1, emFila: 2, ipasgoAcima800: 0, valorTotal: 300, mediaHorasNoSetor: 25 },
+      { setor: "enviado_convenio", totalContas: 4, devolvidasErro: 0, emAndamento: 0, emFila: 0, ipasgoAcima800: 2, valorTotal: 400, mediaHorasNoSetor: 15 },
+      { setor: "limpeza_prontuario", totalContas: 5, devolvidasErro: 0, emAndamento: 2, emFila: 3, ipasgoAcima800: 0, valorTotal: 500, mediaHorasNoSetor: 5 },
+    ], []]);
+
+    const resumo = await caller("admin").resumoSetores();
+    expect(resumo.porSetor.limpeza_prontuario.totalContas).toBe(5);
+    expect(resumo.porSetor.enviado_convenio.totalContas).toBe(9);
+    expect(resumo.porSetor.enviado_convenio.ipasgoAcima800).toBe(3);
+    expect(resumo.porSetor.enviado_convenio.valorTotal).toBe(900);
+    expect(resumo.porSetor.enviado_convenio.mediaHorasNoSetor).toBe(25);
+    expect(resumo.totalGeralContas).toBe(14);
   });
 });
