@@ -13,6 +13,7 @@ export async function exigirAcessoEstabelecimento(
   estabelecimentoId: number | null | undefined,
   permissao: PermissaoRecurso = "visualizar",
   connection?: Parameters<typeof verificarPermissaoEstabelecimento>[3],
+  canal?: { permitirSomenteEsteira: true },
 ) {
   if (!estabelecimentoId) {
     throw new TRPCError({
@@ -21,7 +22,9 @@ export async function exigirAcessoEstabelecimento(
     });
   }
 
-  const permitido = connection === undefined
+  const permitido = canal?.permitirSomenteEsteira === true
+    ? await verificarPermissaoEstabelecimento(userId, estabelecimentoId, permissao, connection, canal)
+    : connection === undefined
     ? await verificarPermissaoEstabelecimento(userId, estabelecimentoId, permissao)
     : await verificarPermissaoEstabelecimento(userId, estabelecimentoId, permissao, connection);
   if (!permitido) {
@@ -76,8 +79,10 @@ export async function exigirConvenioDoEstabelecimento(
   estabelecimentoId: number | null | undefined,
   permissao: PermissaoRecurso = "visualizar",
   connection?: Parameters<typeof verificarPermissaoEstabelecimento>[3],
+  canal?: { permitirSomenteEsteira: true },
 ) {
-  await exigirAcessoEstabelecimento(userId, estabelecimentoId, permissao, connection);
+  // Opt-in interno exclusivo de operação Esteira; Portal permanece no default deny.
+  await exigirAcessoEstabelecimento(userId, estabelecimentoId, permissao, connection, canal);
 
   const convenio = connection === undefined
     ? await getConvenioById(convenioId)

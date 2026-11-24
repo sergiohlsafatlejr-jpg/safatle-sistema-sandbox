@@ -65,4 +65,12 @@ describe("autorização dos recursos de glosa", () => {
 
     await expect(exigirConvenioDoEstabelecimento(7, 30, 3, "editar")).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
+  it("canal Esteira opt-in usa autoridade operacional sem alterar default Portal", async () => {
+    mocks.getConvenioById.mockResolvedValue({ id: 30, estabelecimentoId: 3 });
+    mocks.verificarPermissaoEstabelecimento.mockImplementation(async (...args: any[]) => args[4]?.permitirSomenteEsteira === true);
+    await expect(exigirConvenioDoEstabelecimento(7, 30, 3, "editar")).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(exigirConvenioDoEstabelecimento(7, 30, 3, "editar", undefined, { permitirSomenteEsteira: true })).resolves.toMatchObject({ id: 30 });
+    mocks.getConvenioById.mockResolvedValue({ id: 30, estabelecimentoId: 4 });
+    await expect(exigirConvenioDoEstabelecimento(7, 30, 3, "editar", undefined, { permitirSomenteEsteira: true })).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
 });

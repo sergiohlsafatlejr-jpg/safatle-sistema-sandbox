@@ -254,6 +254,8 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preserva
       execute: vi.fn(async (statement: SQL) => {
         const q = dialect.sqlToQuery(statement);
         sqlExecutados.push({ sql: q.sql.replace(/\s+/g, " ").trim(), params: q.params });
+        if (q.sql.includes("SELECT id, estabelecimentoId, somenteEsteira")) return [[{ id: 600, estabelecimentoId: 31, somenteEsteira: "sim" }], []];
+        if (q.sql.includes("DELETE FROM permissoesEstabelecimento")) return [{ affectedRows: 1 }, []];
         return [[], []];
       }),
     };
@@ -313,7 +315,7 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preserva
       (q) => q.sql.includes("DELETE FROM permissoesEstabelecimento") && q.sql.includes("somenteEsteira = 'sim'"),
     );
     expect(deleteForaEscopo).toBeDefined();
-    expect(deleteForaEscopo!.params).toEqual([88, 2160001, 20]);
+    expect(deleteForaEscopo!.params).toEqual([600, 88, 31]);
   });
 
   it("P1·5: vínculo direto preexistente de portal (somenteEsteira='nao') NUNCA é reclassificado para 'sim' nem apagado", async () => {
@@ -358,11 +360,8 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preserva
     const updateHospital20 = sqlExecutados.find(
       (q) => q.sql.includes("UPDATE permissoesEstabelecimento") && q.params.includes(20),
     );
-    expect(updateHospital20).toBeDefined();
-    // JAMAIS inclui somenteEsteira = 'sim' nem reescreve a flag de portal preexistente!
-    expect(updateHospital20!.sql).not.toContain("SET somenteEsteira");
-    expect(updateHospital20!.sql).toContain("AND somenteEsteira = 'nao'");
-    expect(updateHospital20!.params).not.toContain("sim");
+    // Preservação integral é mais estrita que apenas não reclassificar: NENHUMA write.
+    expect(updateHospital20).toBeUndefined();
   });
 
   it("P1·4: removerColaboradorEsteira roda em transação real com FOR UPDATE, CAS, affectedRows, readback e preserva vínculos de portal", async () => {
@@ -428,7 +427,7 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preserva
           ], []];
         }
         if (s.startsWith("DELETE FROM permissoesEstabelecimento")) {
-          return [{ affectedRows: 2 }, []];
+          return [{ affectedRows: 1 }, []];
         }
         return [{ affectedRows: 1 }, []];
       }),
@@ -471,7 +470,7 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preserva
     const deleteEsteira = sqlExecutados.find((q) => q.sql.includes("DELETE FROM permissoesEstabelecimento"));
     expect(deleteEsteira).toBeDefined();
     expect(deleteEsteira!.sql).toContain("somenteEsteira = 'sim'");
-    expect(deleteEsteira!.sql).toContain("estabelecimentoId !=");
+    expect(deleteEsteira!.params).toEqual([2, 88, 20]);
   });
 
   it("P1·4: removerColaboradorEsteira aborta pré-escrita se escopo hospitalar falhar e faz rollback se conta mudar concorrentemente", async () => {
@@ -647,6 +646,9 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preserva
         const q = dialect.sqlToQuery(statement);
         const s = q.sql.replace(/\s+/g, " ").trim();
         sqlExecutados.push({ sql: s, params: q.params });
+        if (s.includes("FROM fabrica_metas") && s.includes("FOR UPDATE")) return [[{
+          id: 2, usuario_id: 10, observacao: JSON.stringify({ cargoSetor: "Faturista", setoresPermitidos: ["faturamento"], hospitaisPermitidos: [20], verRelatoriosGerenciais: false, ativo: true, somenteViaSafatle: true }),
+        }], []];
         return [[], []];
       }),
     };

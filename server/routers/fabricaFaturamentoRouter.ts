@@ -234,6 +234,7 @@ async function resolverConvenioDoHospital(
         hospitalEstabId,
         "editar",
         connection,
+        { permitirSomenteEsteira: true },
       );
     } catch {
       // Preserva a busca legada de equivalente hospitalar, sem engolir erros de identidade abaixo.
@@ -365,6 +366,7 @@ async function resolverConvenioDoHospital(
         hospitalEstabId,
         "editar",
         connection,
+        { permitirSomenteEsteira: true },
       );
       // A releitura autorizada também deve confirmar a identidade, não só o ID do candidato.
       if (ansRef && !await buscarConvenioCandidatoPorAns(db, hospitalEstabId, [convValidado], ansRef, lista => lista[0])) {
@@ -384,6 +386,7 @@ async function resolverConvenioDoHospital(
       hospitalEstabId,
       "editar",
       connection,
+      { permitirSomenteEsteira: true },
     );
     return { id: convValidado.id, nome: convValidado.nome };
   }
@@ -924,10 +927,9 @@ async function exigirColaboradorNoEscopo(
 
   const rows = resPerfil[0] as any[];
   if (rows.length === 0) {
-    // Política de transição legada documentada: colaborador sem nenhuma linha PERFIL
-    // ainda opera com permissão hospitalar já validada acima; qualquer linha existente
-    // (ativa, removida ou corrompida) governa integralmente com fail-closed.
-    return;
+    // Inclusão legítima é exclusivamente salvarPerfilColaborador, com revisão ativa persistida.
+    // Permissão hospitalar legada, isoladamente, não prova inclusão na equipe.
+    throw new TRPCError({ code: "FORBIDDEN", message: "Inclua explicitamente o colaborador na Esteira antes de atribuir contas." });
   }
 
   const latest = rows[0];
@@ -981,27 +983,51 @@ async function exigirColaboradorNoEscopo(
   }
 }
 
+const LIMITE_PLANO_EQUIPE = 10000;
+
+function extrairPlanoEquipe(res: unknown): any[] {
+  if (!Array.isArray(res) || !Array.isArray(res[0]) || res[0].some((row: unknown) => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Leitura incompleta do plano da equipe; nenhuma alteração aplicada." });
+  }
+  return res[0];
+}
+
+/** Uma linha estável comum serializa inclusão, remoção e sincronização, inclusive sem PERFIL. */
+async function bloquearColaboradorEsteira(tx: any, targetUserId: number) {
+  await tx.execute(sql`SELECT id FROM users WHERE id = ${targetUserId} FOR UPDATE`);
+}
+
+/** Plano completo sob lock. Overflow e toda autorização são resolvidos ANTES da primeira write. */
+async function planejarPermissoesColaboradorEsteira(db: any, usuario: UsuarioHospital, targetUserId: number, selecionados: number[]) {
+  let hospitais = [...new Set(selecionados)];
+  if (!hospitais.length) {
+    const res = await db.execute(sql`SELECT id FROM estabelecimentos WHERE ativo = 'sim' AND id != ${ESTABELECIMENTO_CENTRAL_SAFATLE} ORDER BY id LIMIT 10001`);
+    hospitais = extrairPlanoEquipe(res).map((r: any) => Number(r.id));
+  }
+  const res = await db.execute(sql`SELECT id, estabelecimentoId, somenteEsteira FROM permissoesEstabelecimento WHERE userId = ${targetUserId} ORDER BY id LIMIT 10001 FOR UPDATE`);
+  const existentes = extrairPlanoEquipe(res);
+  if (hospitais.length > LIMITE_PLANO_EQUIPE || existentes.length > LIMITE_PLANO_EQUIPE) {
+    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Plano da equipe excede o limite seguro; nenhuma alteração aplicada." });
+  }
+  const removidos = selecionados.length ? existentes.filter((p: any) => Number(p.estabelecimentoId) !== ESTABELECIMENTO_CENTRAL_SAFATLE && p.somenteEsteira === "sim" && !hospitais.includes(Number(p.estabelecimentoId))) : [];
+  for (const id of [...new Set([...hospitais, ...removidos.map((p: any) => Number(p.estabelecimentoId))])]) {
+    await exigirHospitalProprietario(usuario, id, "editar", db);
+  }
+  return { hospitais, removidos };
+}
+
 async function sincronizarPermissoesColaboradorEsteira(params: {
   db: any;
   targetUserId: number;
   hospitaisSelecionados: number[];
   somenteViaSafatle: boolean;
   isAdminTarget?: boolean;
+  plano: Awaited<ReturnType<typeof planejarPermissoesColaboradorEsteira>>;
 }): Promise<number> {
   const { db, targetUserId, hospitaisSelecionados, somenteViaSafatle, isAdminTarget } = params;
   if (isAdminTarget) return 0;
 
-  let hospitaisParaLiberar = hospitaisSelecionados.filter(
-    (id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE,
-  );
-  if (hospitaisParaLiberar.length === 0) {
-    const [todosHospRes] = await db.execute(
-      sql`SELECT id FROM estabelecimentos WHERE ativo = 'sim' AND id != ${ESTABELECIMENTO_CENTRAL_SAFATLE} ORDER BY id LIMIT 1000`
-    );
-    hospitaisParaLiberar = extrairLinhasSql(todosHospRes)
-      .map((r: any) => Number(r.id))
-      .filter((id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE);
-  }
+  const hospitaisParaLiberar = params.plano.hospitais;
 
   // 1. Central SAFATLE: sempre visível no seletor (somenteEsteira = 'nao') com acesso à Esteira,
   // sem escalar acessoFaturamentoExterno automaticamente.
@@ -1050,16 +1076,8 @@ async function sincronizarPermissoesColaboradorEsteira(params: {
       const jaEhPortalDireto = String(existente.somenteEsteira ?? "nao") !== "sim";
       if (jaEhPortalDireto) {
         // Preserva proveniência de portal direto (somenteEsteira = 'nao') e módulos de portal intactos.
-        await db.execute(sql`
-          UPDATE permissoesEstabelecimento
-          SET podeVisualizar = 'sim',
-              podeEditar = 'sim',
-              acessoFaturamento = 'sim'
-          WHERE id = ${existente.id}
-            AND userId = ${targetUserId}
-            AND estabelecimentoId = ${estabId}
-            AND somenteEsteira = 'nao'
-        `);
+        // Não há write no vínculo direto: preserva TODOS os bits, inclusive nao/null.
+        // Perfil operacional não constitui consentimento para ampliar o Portal.
       } else {
         // Vínculo já originário da Esteira (somenteEsteira = 'sim'): mantém segregação de portal.
         await db.execute(sql`
@@ -1089,19 +1107,10 @@ async function sincronizarPermissoesColaboradorEsteira(params: {
     }
   }
 
-  // 3. Se o gestor restringiu a hospitais específicos, limpar APENAS vínculos comprovadamente
-  //    somenteEsteira = 'sim' de hospitais que saíram do escopo.
-  if (hospitaisSelecionados.length > 0) {
-    const idsMantidos = hospitaisParaLiberar;
-    if (idsMantidos.length > 0) {
-      await db.execute(sql`
-        DELETE FROM permissoesEstabelecimento
-        WHERE userId = ${targetUserId}
-          AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
-          AND somenteEsteira = 'sim'
-          AND estabelecimentoId NOT IN (${sql.join(idsMantidos.map((id) => sql`${id}`), sql`, `)})
-      `);
-    }
+  // DELETE somente das identidades pré-planejadas/autorizadas, com CAS da origem.
+  for (const p of params.plano.removidos) {
+    const [header] = await db.execute(sql`DELETE FROM permissoesEstabelecimento WHERE id = ${Number(p.id)} AND userId = ${targetUserId} AND estabelecimentoId = ${Number(p.estabelecimentoId)} AND somenteEsteira = 'sim'`);
+    if (Number((header as any)?.affectedRows) !== 1) throw new TRPCError({ code: "CONFLICT", message: "Vínculo mudou durante a sincronização; operação revertida." });
   }
 
   return hospitaisParaLiberar.length;
@@ -3847,6 +3856,8 @@ export const fabricaFaturamentoRouter = router({
       });
 
       const executarPersistenciaPerfil = async (tx: any) => {
+        await bloquearColaboradorEsteira(tx, targetUserId);
+        const plano = await planejarPermissoesColaboradorEsteira(tx, usuario, targetUserId, hospitaisSelecionados);
         // Append-only: o leitor seleciona a revisão mais recente; histórico e autor permanecem preservados.
         await tx.insert(fabricaMetas).values({
           competencia: "PERFIL",
@@ -3866,6 +3877,7 @@ export const fabricaFaturamentoRouter = router({
           hospitaisSelecionados,
           somenteViaSafatle: input.somenteViaSafatle,
           isAdminTarget: colab.role === "admin",
+          plano,
         });
       };
 
@@ -3926,9 +3938,7 @@ export const fabricaFaturamentoRouter = router({
 
       // Autorização integral PRÉ-ESCRITA: se o gestor não puder editar hospitais ao devolver contas,
       // aborta antes de abrir a transação e antes de gravar qualquer revisão de perfil.
-      const hospitalIdsEscopo = input.devolverContasParaFila
-        ? await resolverEscopoFabrica(usuario, null, "editar")
-        : [];
+      if (input.devolverContasParaFila) await resolverEscopoFabrica(usuario, null, "editar");
 
       const nomeColab = colab.name || `Usuário #${input.colaboradorId}`;
       const payloadJson = JSON.stringify({
@@ -3951,12 +3961,41 @@ export const fabricaFaturamentoRouter = router({
 
       const { contasDevolvidasFila, permissoesEsteiraLimpas, hospitaisPortalMantidos } =
         await db.transaction(async (tx: any) => {
-          // 1. Serializa no histórico de perfil do usuário e grava revisão append-only ativo = false
-          await tx.execute(sql`
-            SELECT id FROM fabrica_metas
-            WHERE competencia = 'PERFIL' AND usuario_id = ${input.colaboradorId}
-            ORDER BY id DESC LIMIT 1 FOR UPDATE
+          await bloquearColaboradorEsteira(tx, input.colaboradorId);
+          await tx.execute(sql`SELECT id FROM fabrica_metas WHERE competencia = 'PERFIL' AND usuario_id = ${input.colaboradorId} ORDER BY id DESC LIMIT 1 FOR UPDATE`);
+          const contasRes = await tx.execute(sql`
+            SELECT id, hospital_estabelecimento_id as hospitalEstabelecimentoId,
+                   setor_atual as setorAtual, status_setor as statusSetor,
+                   responsavel_atual_id as responsavelAtualId
+            FROM fabrica_contas
+            WHERE responsavel_atual_id = ${input.colaboradorId}
+              AND setor_atual NOT IN ('enviado_convenio', 'finalizado')
+            ORDER BY id LIMIT 10001 FOR UPDATE
           `);
+          const contasAtribuidas = extrairPlanoEquipe(contasRes);
+          const permsRes = await tx.execute(sql`SELECT id, estabelecimentoId, somenteEsteira, podeGerenciar FROM permissoesEstabelecimento WHERE userId = ${input.colaboradorId} ORDER BY id LIMIT 10001 FOR UPDATE`);
+          const perms = extrairPlanoEquipe(permsRes);
+          if (contasAtribuidas.length > LIMITE_PLANO_EQUIPE || perms.length > LIMITE_PLANO_EQUIPE) {
+            throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Plano de remoção excede o limite seguro; nenhuma alteração aplicada." });
+          }
+          if (!input.devolverContasParaFila && contasAtribuidas.length) {
+            throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Devolva todas as contas ativas à fila antes de remover o colaborador." });
+          }
+          const esteiraRows = perms.filter((p: any) => Number(p.estabelecimentoId) !== ESTABELECIMENTO_CENTRAL_SAFATLE && p.somenteEsteira === "sim");
+          const portalRows = perms.filter((p: any) => Number(p.estabelecimentoId) !== ESTABELECIMENTO_CENTRAL_SAFATLE && p.somenteEsteira !== "sim");
+          for (const hospitalId of [...new Set([
+            ...contasAtribuidas.map((c: any) => Number(c.hospitalEstabelecimentoId)),
+            ...esteiraRows.map((p: any) => Number(p.estabelecimentoId)),
+          ])]) {
+            await exigirHospitalProprietario(usuario, hospitalId, "editar", tx);
+          }
+          // Validar o plano inteiro antes de qualquer write, não só cada linha durante UPDATE.
+          if (contasAtribuidas.some((c: any) => !Number.isSafeInteger(Number(c.id)) || Number(c.id) <= 0 || !c.setorAtual || !c.statusSetor || Number(c.responsavelAtualId) !== input.colaboradorId)) {
+            throw new TRPCError({ code: "CONFLICT", message: "Plano de contas inconsistente; nenhuma alteração aplicada." });
+          }
+          if (new Set(contasAtribuidas.map((c: any) => Number(c.id))).size !== contasAtribuidas.length || esteiraRows.some((p: any) => !Number.isSafeInteger(Number(p.id)) || Number(p.id) <= 0)) {
+            throw new TRPCError({ code: "CONFLICT", message: "Plano de remoção inconsistente; nenhuma alteração aplicada." });
+          }
 
           await tx.insert(fabricaMetas).values({
             competencia: "PERFIL",
@@ -3997,20 +4036,6 @@ export const fabricaFaturamentoRouter = router({
           // 2. Devolver contas em andamento atribuídas a este colaborador sob lock + CAS + affectedRows + readback
           let devolvidas = 0;
           if (input.devolverContasParaFila) {
-            const contasAtribuidasRes = await tx.execute(sql`
-              SELECT id, hospital_estabelecimento_id as hospitalEstabelecimentoId,
-                     setor_atual as setorAtual, status_setor as statusSetor,
-                     responsavel_atual_id as responsavelAtualId
-              FROM fabrica_contas
-              WHERE responsavel_atual_id = ${input.colaboradorId}
-                AND setor_atual NOT IN ('enviado_convenio', 'finalizado')
-                AND ${filtroHospitaisSql("hospital_estabelecimento_id", hospitalIdsEscopo)}
-              ORDER BY id
-              LIMIT 500
-              FOR UPDATE
-            `);
-            const contasAtribuidas = extrairLinhasSql(contasAtribuidasRes);
-
             for (const conta of contasAtribuidas) {
               const contaId = Number(conta.id);
               const hospitalId = Number(conta.hospitalEstabelecimentoId);
@@ -4084,37 +4109,17 @@ export const fabricaFaturamentoRouter = router({
           let limpas = 0;
           let portalMantidos = 0;
           if (input.limparPermissoesEsteira) {
-            const permsRes = await tx.execute(sql`
-              SELECT id, estabelecimentoId, somenteEsteira, podeGerenciar
-              FROM permissoesEstabelecimento
-              WHERE userId = ${input.colaboradorId}
-              ORDER BY id
-              LIMIT 500
-              FOR UPDATE
-            `);
-            const perms = extrairLinhasSql(permsRes);
-            const esteiraRows = perms.filter(
-              (p: any) => Number(p.estabelecimentoId) !== ESTABELECIMENTO_CENTRAL_SAFATLE && String(p.somenteEsteira) === "sim",
-            );
-            const portalRows = perms.filter(
-              (p: any) => Number(p.estabelecimentoId) !== ESTABELECIMENTO_CENTRAL_SAFATLE && String(p.somenteEsteira) !== "sim",
-            );
             limpas = esteiraRows.length;
             portalMantidos = portalRows.length;
-
-            if (limpas > 0) {
+            for (const p of esteiraRows) {
               const [delHeader] = await tx.execute(sql`
                 DELETE FROM permissoesEstabelecimento
-                WHERE userId = ${input.colaboradorId}
-                  AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
+                WHERE id = ${Number(p.id)} AND userId = ${input.colaboradorId}
+                  AND estabelecimentoId = ${Number(p.estabelecimentoId)}
                   AND somenteEsteira = 'sim'
               `);
-              const removidas = Number((delHeader as any)?.affectedRows ?? 0);
-              if (removidas !== limpas) {
-                throw new TRPCError({
-                  code: "CONFLICT",
-                  message: "Conflito concorrente ao limpar permissões somente-Esteira do colaborador.",
-                });
+              if (Number((delHeader as any)?.affectedRows ?? 0) !== 1) {
+                throw new TRPCError({ code: "CONFLICT", message: "Conflito concorrente ao limpar vínculo somente-Esteira; operação revertida." });
               }
             }
 
@@ -4194,16 +4199,22 @@ export const fabricaFaturamentoRouter = router({
       const perfil = mapaPerfis.get(uId);
       if (!perfilEstaAtivoNaEsteira(perfil)) continue;
 
-      await db.transaction(async (tx: any) => {
+      const liberado = await db.transaction(async (tx: any) => {
+        await bloquearColaboradorEsteira(tx, uId);
+        const latestRes = await tx.execute(sql`SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas WHERE competencia = 'PERFIL' AND usuario_id = ${uId} ORDER BY id DESC LIMIT 1 FOR UPDATE`);
+        const rows = extrairLinhasSql(latestRes);
+        const latest = rows.length === 1 ? parsePerfilObservacao(rows[0].observacao, uId, String(u.name || `Usuário #${uId}`)) : null;
+        if (!perfilEstaAtivoNaEsteira(latest)) return false;
+        const plano = await planejarPermissoesColaboradorEsteira(tx, usuario, uId, latest!.hospitaisPermitidos);
         await sincronizarPermissoesColaboradorEsteira({
-          db: tx,
-          targetUserId: uId,
-          hospitaisSelecionados: perfil!.hospitaisPermitidos,
-          somenteViaSafatle: perfil!.somenteViaSafatle ?? true,
-          isAdminTarget: false,
+          db: tx, targetUserId: uId,
+          hospitaisSelecionados: latest!.hospitaisPermitidos,
+          somenteViaSafatle: latest!.somenteViaSafatle ?? true,
+          isAdminTarget: false, plano,
         });
+        return true;
       });
-      totalUsuariosLiberados++;
+      if (liberado) totalUsuariosLiberados++;
     }
 
     return {

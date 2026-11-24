@@ -212,7 +212,6 @@ function formatDateStr(d: string | Date | null | undefined) {
 export default function FabricaFaturamento() {
   const utils = typeof trpc.useUtils === "function" ? trpc.useUtils() : null;
   const { user } = useAuth();
-  const utils = typeof trpc.useUtils === "function" ? trpc.useUtils() : null;
   const invalidarCachesPermissoesEquipe = () => {
     if (typeof utils?.permissoes?.invalidate === "function") {
       void utils.permissoes.invalidate().catch(() => {});
@@ -349,7 +348,17 @@ export default function FabricaFaturamento() {
   const fileXmlHonorariosInputRef = useRef<HTMLInputElement>(null);
 
   // Modal de Configuração / Inclusão de Perfil de Colaborador por Setor / Hospital
-  const [modalPerfilOpen, setModalPerfilOpen] = useState(false);
+  const [modalPerfilOpen, setModalPerfilOpenState] = useState(false);
+  const equipeEpoch = useRef(0);
+  const equipeSessao = useRef({ id: user?.id, epoch: 0 });
+  if (equipeSessao.current.id !== user?.id) {
+    equipeSessao.current = { id: user?.id, epoch: equipeSessao.current.epoch + 1 };
+    equipeEpoch.current++;
+  }
+  const setModalPerfilOpen = (open: boolean) => {
+    equipeEpoch.current++;
+    setModalPerfilOpenState(open);
+  };
   const [colabAlvoPerfil, setColabAlvoPerfil] = useState<any | null>(null);
   const [usuarioAdicionarId, setUsuarioAdicionarId] = useState<number | null>(null);
   const [buscaUsuarioAdicionar, setBuscaUsuarioAdicionar] = useState<string>("");
@@ -361,7 +370,11 @@ export default function FabricaFaturamento() {
   const [perfilSomenteViaSafatle, setPerfilSomenteViaSafatle] = useState<boolean>(true);
 
   // Modal de Confirmação de Remoção de Colaborador da Esteira
-  const [modalRemoverColabOpen, setModalRemoverColabOpen] = useState(false);
+  const [modalRemoverColabOpen, setModalRemoverColabOpenState] = useState(false);
+  const setModalRemoverColabOpen = (open: boolean) => {
+    equipeEpoch.current++;
+    setModalRemoverColabOpenState(open);
+  };
   const [colabAlvoRemover, setColabAlvoRemover] = useState<any | null>(null);
   const [removerDevolverContas, setRemoverDevolverContas] = useState<boolean>(true);
   const [removerLimparPermissoes, setRemoverLimparPermissoes] = useState<boolean>(true);
@@ -439,6 +452,24 @@ export default function FabricaFaturamento() {
   useEffect(() => {
     setFiltroLoteSadtLimpeza(null);
   }, [setorSelecionado, hospitalFiltro, convenioFiltro, competenciaEsteiraFiltro]);
+
+  const equipeAutorizadaAtual = useRef(podeGerenciarEquipe);
+  equipeAutorizadaAtual.current = podeGerenciarEquipe;
+  const ticketEquipe = () => ({ epoch: equipeEpoch.current, sessao: equipeSessao.current.epoch, usuario: equipeSessao.current.id });
+  const ticketEquipeAtual = (ticket: ReturnType<typeof ticketEquipe>) =>
+    ticket.epoch === equipeEpoch.current && ticket.sessao === equipeSessao.current.epoch &&
+    ticket.usuario === equipeSessao.current.id && ticket.usuario != null && equipeAutorizadaAtual.current;
+  useEffect(() => {
+    equipeEpoch.current++;
+    setModalPerfilOpenState(false);
+    setModalRemoverColabOpenState(false);
+    setColabAlvoPerfil(null);
+    setUsuarioAdicionarId(null);
+    setBuscaUsuarioAdicionar("");
+    setColabAlvoRemover(null);
+    setSelecionadas([]);
+  }, [user?.id]);
+  useEffect(() => () => { equipeEpoch.current++; }, []);
 
   // Sugestões de autocompletar pacientes recorrentes na Recepção
   const { data: sugestoesPacientes } = trpc.fabricaFaturamento.buscarPacientesSugestao.useQuery(
@@ -784,61 +815,66 @@ export default function FabricaFaturamento() {
       onError: (err) => toast.error(err.message),
     });
 
-  const salvarPerfilColaboradorMutation =
-    trpc.fabricaFaturamento.salvarPerfilColaborador.useMutation({
-      retry: false,
+  // Callbacks pertencem à operação capturada, não ao observer/modal atualmente aberto.
+  const salvarPerfilColaboradorMutation = trpc.fabricaFaturamento.salvarPerfilColaborador.useMutation({ retry: false });
+  const salvarPerfilEquipe = (input: Parameters<typeof salvarPerfilColaboradorMutation.mutate>[0]) => {
+    const ticket = ticketEquipe();
+    salvarPerfilColaboradorMutation.mutate(input, {
       onSuccess: (res) => {
+        if (!ticketEquipeAtual(ticket)) return;
         toast.success(res.mensagem);
-        setModalPerfilOpen(false);
+        setModalPerfilOpenState(false);
         setColabAlvoPerfil(null);
         setUsuarioAdicionarId(null);
         setBuscaUsuarioAdicionar("");
         refetchAuxData();
       },
-      onError: (err) => toast.error(err.message),
-      onSettled: () => invalidarCachesPermissoesEquipe(),
+      onError: (err) => { if (ticketEquipeAtual(ticket)) toast.error(err.message); },
+      onSettled: () => { if (ticketEquipeAtual(ticket)) invalidarCachesPermissoesEquipe(); },
     });
+  };
 
-  const removerColaboradorEsteiraMutation =
-    trpc.fabricaFaturamento.removerColaboradorEsteira.useMutation({
-      retry: false,
+  const removerColaboradorEsteiraMutation = trpc.fabricaFaturamento.removerColaboradorEsteira.useMutation({ retry: false });
+  const removerPerfilEquipe = (input: Parameters<typeof removerColaboradorEsteiraMutation.mutate>[0]) => {
+    const ticket = ticketEquipe();
+    removerColaboradorEsteiraMutation.mutate(input, {
       onSuccess: (res) => {
+        if (!ticketEquipeAtual(ticket)) return;
         toast.success(res.mensagem);
-        if (res.hospitaisPortalMantidos > 0) {
-          toast.info(
-            `Observação: o usuário manteve acesso direto ao portal de ${res.hospitaisPortalMantidos} estabelecimento(s) configurado(s) em Gerenciar Permissões.`
-          );
-        }
-        setModalRemoverColabOpen(false);
+        if (res.hospitaisPortalMantidos > 0) toast.info(`Observação: o usuário manteve acesso direto ao portal de ${res.hospitaisPortalMantidos} estabelecimento(s) configurado(s) em Gerenciar Permissões.`);
+        setModalRemoverColabOpenState(false);
         setColabAlvoRemover(null);
         setRemoverMotivo("");
         refetchAuxData();
         recarregarTudo();
       },
       onError: (err) => {
+        if (!ticketEquipeAtual(ticket)) return;
         const code = (err as any)?.data?.code;
-        if (code === "BAD_REQUEST" || code === "FORBIDDEN" || code === "NOT_FOUND" || code === "CONFLICT") {
+        if (code === "BAD_REQUEST" || code === "FORBIDDEN" || code === "NOT_FOUND" || code === "CONFLICT" || code === "PRECONDITION_FAILED") {
           toast.error(err.message);
           return;
         }
-        toast.error(
-          "Não foi possível confirmar a remoção do colaborador. O resultado pode ser incerto; aguarde a releitura da equipe antes de tentar novamente. Não houve repetição automática."
-        );
+        toast.error("Não foi possível confirmar a remoção do colaborador. O resultado pode ser incerto; aguarde a releitura da equipe antes de tentar novamente. Não houve repetição automática.");
       },
-      onSettled: () => invalidarCachesPermissoesEquipe(),
+      onSettled: () => { if (ticketEquipeAtual(ticket)) invalidarCachesPermissoesEquipe(); },
     });
+  };
 
-  const liberarAcessoEquipeMutation =
-    trpc.fabricaFaturamento.liberarAcessoEquipeRecepcao.useMutation({
-      retry: false,
+  const liberarAcessoEquipeMutation = trpc.fabricaFaturamento.liberarAcessoEquipeRecepcao.useMutation({ retry: false });
+  const sincronizarEquipe = () => {
+    const ticket = ticketEquipe();
+    liberarAcessoEquipeMutation.mutate(undefined, {
       onSuccess: (res) => {
+        if (!ticketEquipeAtual(ticket)) return;
         toast.success(res.mensagem);
         refetchAuxData();
         recarregarTudo();
       },
-      onError: (err) => toast.error(err.message),
-      onSettled: () => invalidarCachesPermissoesEquipe(),
+      onError: (err) => { if (ticketEquipeAtual(ticket)) toast.error(err.message); },
+      onSettled: () => { if (ticketEquipeAtual(ticket)) invalidarCachesPermissoesEquipe(); },
     });
+  };
 
   const transicionarMutation = trpc.fabricaFaturamento.transicionarSetor.useMutation({
     onSuccess: (res) => {
@@ -4354,7 +4390,7 @@ export default function FabricaFaturamento() {
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => liberarAcessoEquipeMutation.mutate()}
+                      onClick={sincronizarEquipe}
                       disabled={liberarAcessoEquipeMutation.isPending || colaboradores.length === 0}
                       className="gap-2"
                       title="Reaplica o modo Somente SAFATLE e os hospitais de cada membro ativo da Esteira sem afetar outros usuários do sistema"
@@ -4950,7 +4986,7 @@ export default function FabricaFaturamento() {
                   toast.error("Selecione pelo menos 1 setor para o colaborador.");
                   return;
                 }
-                salvarPerfilColaboradorMutation.mutate({
+                salvarPerfilEquipe({
                   colaboradorId: targetId,
                   cargoSetor: perfilCargoSetor.trim() || "Operacional",
                   setoresPermitidos: perfilSetores as any,
@@ -5038,7 +5074,7 @@ export default function FabricaFaturamento() {
               variant="destructive"
               onClick={() => {
                 if (!colabAlvoRemover) return;
-                removerColaboradorEsteiraMutation.mutate({
+                removerPerfilEquipe({
                   colaboradorId: colabAlvoRemover.id,
                   devolverContasParaFila: removerDevolverContas,
                   limparPermissoesEsteira: removerLimparPermissoes,
