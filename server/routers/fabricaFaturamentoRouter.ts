@@ -998,8 +998,10 @@ async function executarPreCadastroRecepcaoBancoFabrica(params: {
   return montarRetornoBuscaBancoFabrica(remote, colecao);
 }
 export const fabricaFaturamentoRouter = router({
-  // =====================================================  // 1. LISTAR DADOS AUXILIARES (HOSPITAIS, CONVÊNIOS, COLABORADORES E PERFIS POR SETOR)
-  // =====================================================  dadosAuxiliares: fabricaProcedure.query(async ({ ctx }) => {
+  // ============================================================
+  // 1. LISTAR DADOS AUXILIARES (HOSPITAIS, CONVÊNIOS, COLABORADORES E PERFIS POR SETOR)
+  // ============================================================
+  dadosAuxiliares: fabricaProcedure.query(async ({ ctx }) => {
     const usuario = usuarioFabrica(ctx);
     const hospitalIdsBase = await resolverEscopoFabrica(usuario, null, "visualizar");
     const db = await obterDbFabrica();
@@ -1153,8 +1155,10 @@ export const fabricaFaturamentoRouter = router({
     };
   }),
 
-  // =====================================================  // 2. RECEPÇÃO DE CONTAS: CADASTRAR NOVA CONTA
-  // =====================================================  cadastrarContaRecepcao: fabricaProcedure
+  // ============================================================
+  // 2. RECEPÇÃO DE CONTAS: CADASTRAR NOVA CONTA
+  // ============================================================
+  cadastrarContaRecepcao: fabricaProcedure
     .input(
       z.object({
         hospitalEstabelecimentoId: z.number().positive("Selecione o hospital"),
@@ -1280,8 +1284,11 @@ export const fabricaFaturamentoRouter = router({
         idempotencyKey: input.idempotencyKey, encaminhar: input.encaminharDiretoFaturamento, observacao: input.observacoes || "" });
     }),
 
-  // =====================================================  // =====================================================  // 2B. BUSCAR CONTA DIRETO NO BANCO DO HOSPITAL (RECEPÇÃO / PRÉ-CADASTRO)
-  // =====================================================  buscarContaNoBancoHospital: fabricaProcedure
+  // ============================================================
+  // ============================================================
+  // 2B. BUSCAR CONTA DIRETO NO BANCO DO HOSPITAL (RECEPÇÃO / PRÉ-CADASTRO)
+  // ============================================================
+  buscarContaNoBancoHospital: fabricaProcedure
     .input(
       z.object({
         hospitalEstabelecimentoId: z.number().positive("Selecione o hospital"),
@@ -1365,8 +1372,10 @@ export const fabricaFaturamentoRouter = router({
       };
     }),
 
-  // =====================================================  // 2C. SINCRONIZAR / ATUALIZAR CONTA DO BANCO DO HOSPITAL NA ESTEIRA (SETOR 2 E SETOR 3)
-  // =====================================================  sincronizarContaDoBancoNaEsteira: fabricaProcedure
+  // ============================================================
+  // 2C. SINCRONIZAR / ATUALIZAR CONTA DO BANCO DO HOSPITAL NA ESTEIRA (SETOR 2 E SETOR 3)
+  // ============================================================
+  sincronizarContaDoBancoNaEsteira: fabricaProcedure
     .input(z.object({ fabricaContaId: z.number().int().positive(), numeroContaOverride: z.string().optional().nullable(),
       expectedVersion: z.string().regex(/^[a-f0-9]{64}$/), idempotencyKey: z.string().min(1).max(128).optional(),
       avancarParaAuditoriaInterna: z.boolean().optional().default(false) }))
@@ -1402,8 +1411,10 @@ export const fabricaFaturamentoRouter = router({
       return { ...result, configSource: remote.configSource };
     }),
 
-  // =====================================================  // EDITAR / EXCLUIR CONTA DA FÁBRICA
-  // =====================================================  editarConta: fabricaProcedure
+  // ============================================================
+  // EDITAR / EXCLUIR CONTA DA FÁBRICA
+  // ============================================================
+  editarConta: fabricaProcedure
     .input(z.object({
       id: z.number().positive(), hospitalEstabelecimentoId: z.number().positive().optional(), convenioId: z.number().optional().nullable(),
       numeroAtendimento: z.string().optional().nullable(), numeroContaHospital: z.string().optional().nullable(), numeroGuia: z.string().optional().nullable(),
@@ -1501,8 +1512,10 @@ export const fabricaFaturamentoRouter = router({
       return { sucesso: true };
     }),
 
-  // =====================================================  // 3. RESUMO DOS 6 SETORES DA ESTEIRA (KPIs em Tempo Real)
-  // =====================================================  resumoSetores: fabricaProcedure
+  // ============================================================
+  // 3. RESUMO DOS 6 SETORES DA ESTEIRA (KPIs em Tempo Real)
+  // ============================================================
+  resumoSetores: fabricaProcedure
     .input(
       z
         .object({
@@ -1635,8 +1648,10 @@ export const fabricaFaturamentoRouter = router({
       };
     }),
 
-  // =====================================================  // 4. LISTAR CONTAS NA ESTEIRA (COM FILTROS POR SETOR, HOSPITAL, ETC.)
-  // =====================================================  listarContas: fabricaProcedure
+  // ============================================================
+  // 4. LISTAR CONTAS NA ESTEIRA (COM FILTROS POR SETOR, HOSPITAL, ETC.)
+  // ============================================================
+  listarContas: fabricaProcedure
     .input(
       z
         .object({
@@ -1877,8 +1892,10 @@ export const fabricaFaturamentoRouter = router({
       };
     }),
 
-  // =====================================================  // 5. OBTER CONTA DA FÁBRICA VINCULADA AO CONTA CONVÊNIO (por numeroConta + estabelecimentoId)
-  // =====================================================  obterPorNumeroConta: fabricaProcedure
+  // ============================================================
+  // 5. OBTER CONTA DA FÁBRICA VINCULADA AO CONTA CONVÊNIO (por numeroConta + estabelecimentoId)
+  // ============================================================
+  obterPorNumeroConta: fabricaProcedure
     .input(z.object({
       numeroConta: z.string().min(1),
       estabelecimentoId: z.number().optional(),
@@ -1927,8 +1944,10 @@ export const fabricaFaturamentoRouter = router({
         protocoloEnvioConvenio: row.protocolo_envio_convenio, contaConvenioResumoId: row.conta_convenio_resumo_id, ...(await capacidadesAuditoriaExterna(db, usuario.id, row)), historico, erros };
     }),
 
-  // =====================================================  // 6. ASSUMIR CONTA NO SETOR ATUAL (INICIAR TRABALHO)
-  // =====================================================  assumirConta: fabricaProcedure
+  // ============================================================
+  // 6. ASSUMIR CONTA NO SETOR ATUAL (INICIAR TRABALHO)
+  // ============================================================
+  assumirConta: fabricaProcedure
     .input(z.object({ contaIds: z.array(z.number().positive()).min(1), responsavelId: z.number().positive().optional() }))
     .mutation(async ({ input, ctx }) => {
       const usuario = usuarioFabrica(ctx);
@@ -1964,8 +1983,10 @@ export const fabricaFaturamentoRouter = router({
       return { sucesso: true, mensagem: `${contas.length} conta(s) assumida(s).` };
     }),
 
-  // =====================================================  // 7. TRANSICIONAR CONTA DE SETOR (PASSAGEM DE BASTÃO + REGISTRO DE ERRO/SLA)
-  // =====================================================  transicionarSetor: fabricaProcedure
+  // ============================================================
+  // 7. TRANSICIONAR CONTA DE SETOR (PASSAGEM DE BASTÃO + REGISTRO DE ERRO/SLA)
+  // ============================================================
+  transicionarSetor: fabricaProcedure
     .input(z.object({
       contaIds: z.array(z.number().positive()).min(1), setorDestino: z.enum(fabricaSetorEnum), statusDestino: z.enum(fabricaStatusSetorEnum).default("fila"),
       responsavelDestinoId: z.number().positive().optional().nullable(), auditorExternoNome: z.string().max(255).optional().nullable(), observacao: z.string().max(4000).optional().nullable(),
@@ -2095,12 +2116,14 @@ export const fabricaFaturamentoRouter = router({
       });
     }),
 
-  // =====================================================  // 8. IMPORTAR XML DIRETO NA CONTA DA FÁBRICA
+  // ============================================================
+  // 8. IMPORTAR XML DIRETO NA CONTA DA FÁBRICA
   //    - Salva automaticamente no estabelecimentoId do HOSPITAL
   //    - Popula faturamento_tiss + contas_convenio_itens + contas_convenio_resumo
   //    - Executa Motor de Regras (compararContaComPadroes)
   //    - Encaminha para Auditoria Interna (se estiver no Faturamento)
-  // =====================================================  importarXmlNaConta: fabricaProcedure
+  // ============================================================
+  importarXmlNaConta: fabricaProcedure
     .input(
       z.object({
         fabricaContaId: z.number(),
@@ -2802,8 +2825,10 @@ export const fabricaFaturamentoRouter = router({
       });
     }),
 
-  // =====================================================  // 9. VINCULAR AUTOMATICAMENTE CONTAS EM FILA COM XMLs DE LOTE JÁ IMPORTADOS
-  // =====================================================  vincularAutomaticoComContaConvenio: fabricaProcedure
+  // ============================================================
+  // 9. VINCULAR AUTOMATICAMENTE CONTAS EM FILA COM XMLs DE LOTE JÁ IMPORTADOS
+  // ============================================================
+  vincularAutomaticoComContaConvenio: fabricaProcedure
     .input(z.object({ hospitalEstabelecimentoId: z.number().optional() }).optional())
     .mutation(async ({ input, ctx }) => {
       const usuario = usuarioFabrica(ctx);
@@ -2853,12 +2878,14 @@ export const fabricaFaturamentoRouter = router({
       return { sucesso: true, totalVinculadas, mensagem: totalVinculadas ? `${totalVinculadas} conta(s) vinculada(s).` : "Nenhuma correspondência inequívoca encontrada." };
     }),
 
-  // =====================================================  // 10. RELATÓRIOS GERENCIAIS SAFATLE:
+  // ============================================================
+  // 10. RELATÓRIOS GERENCIAIS SAFATLE:
   //     A) PRODUÇÃO POR FUNCIONÁRIO
   //     B) METAS DE FATURAMENTO
   //     C) ERROS DE CONTAS (QUALIDADE / RETRABALHO)
   //     D) TEMPO DE ENTREGA DE CONTAS (SLA / LEAD TIME)
-  // =====================================================  relatoriosGerenciais: fabricaProcedure
+  // ============================================================
+  relatoriosGerenciais: fabricaProcedure
     .input(
       z.object({
         competencia: z.string().optional(), // YYYY-MM
@@ -3285,8 +3312,10 @@ export const fabricaFaturamentoRouter = router({
       };
     }),
 
-  // =====================================================  // 11. SALVAR / EXCLUIR META DE FATURAMENTO
-  // =====================================================  salvarMeta: fabricaProcedure
+  // ============================================================
+  // 11. SALVAR / EXCLUIR META DE FATURAMENTO
+  // ============================================================
+  salvarMeta: fabricaProcedure
     .input(z.object({ competencia: z.string().regex(/^\d{4}-\d{2}$/), setor: z.enum(fabricaSetorEnum).default("faturamento"), usuarioId: z.number().positive().optional().nullable(),
       hospitalEstabelecimentoId: z.number().positive().optional().nullable(), metaQuantidadeContas: z.number().min(0), metaValorFaturado: z.number().min(0).default(0), metaSlaHoras: z.number().min(1).default(48), observacao: z.string().max(4000).optional().nullable() }))
     .mutation(async ({ input, ctx }) => {
@@ -3324,10 +3353,12 @@ export const fabricaFaturamentoRouter = router({
       return { sucesso: true };
     }),
 
-  // =====================================================  // 12. AUTOCOMPLETE DE PACIENTES NA RECEPÇÃO DE CONTAS
+  // ============================================================
+  // 12. AUTOCOMPLETE DE PACIENTES NA RECEPÇÃO DE CONTAS
   //     Busca pacientes recorrentes em fabrica_contas e contas_convenio_resumo
   //     para puxar automaticamente Hospital, Convênio e Tipo de Atendimento
-  // =====================================================  buscarPacientesSugestao: fabricaProcedure
+  // ============================================================
+  buscarPacientesSugestao: fabricaProcedure
     .input(
       z.object({
         termo: z.string().min(2),
@@ -3461,8 +3492,10 @@ export const fabricaFaturamentoRouter = router({
       return Array.from(vistos.values()).slice(0, 10);
     }),
 
-  // =====================================================  // 13. ATRIBUIR / DIRECIONAR CONTA A COLABORADOR OU DEVOLVER À FILA GERAL
-  // =====================================================  atribuirResponsavelConta: fabricaProcedure
+  // ============================================================
+  // 13. ATRIBUIR / DIRECIONAR CONTA A COLABORADOR OU DEVOLVER À FILA GERAL
+  // ============================================================
+  atribuirResponsavelConta: fabricaProcedure
     .input(
       z.object({
         contaIds: z.array(z.number().positive()).min(1),
@@ -3556,8 +3589,10 @@ export const fabricaFaturamentoRouter = router({
       };
     }),
 
-  // =====================================================  // 14. SALVAR PERFIL DE COLABORADOR POR SETOR / HOSPITAL (EQUIPE DA FÁBRICA)
-  // =====================================================  salvarPerfilColaborador: fabricaProcedure
+  // ============================================================
+  // 14. SALVAR PERFIL DE COLABORADOR POR SETOR / HOSPITAL (EQUIPE DA FÁBRICA)
+  // ============================================================
+  salvarPerfilColaborador: fabricaProcedure
     .input(
       z.object({
         usuarioId: z.number().positive().optional(),
@@ -3658,8 +3693,10 @@ export const fabricaFaturamentoRouter = router({
       };
     }),
 
-  // =====================================================  // 14B. LIBERAR ACESSO ÀS CONTAS DA RECEPÇÃO PARA TODA A EQUIPE
-  // =====================================================  liberarAcessoEquipeRecepcao: fabricaProcedure.mutation(async ({ ctx }) => {
+  // ============================================================
+  // 14B. LIBERAR ACESSO ÀS CONTAS DA RECEPÇÃO PARA TODA A EQUIPE
+  // ============================================================
+  liberarAcessoEquipeRecepcao: fabricaProcedure.mutation(async ({ ctx }) => {
     const usuario = usuarioFabrica(ctx);
     await exigirAcessoFabrica(usuario);
     if (!(await podeGerenciarMetaGlobal(usuario))) {
@@ -3716,9 +3753,13 @@ export const fabricaFaturamentoRouter = router({
     };
   }),
 
-  // =====================================================  // 15. MEU DESEMPENHO INDIVIDUAL & META NO MÊS (VISÃO DO COLABORADOR)
-  // =====================================================  // =====================================================  // 16. ESTEIRA AMBULATORIAL: IMPORTAR LOTE XML (MÚLTIPLAS GUIAS / SADT / CONSULTAS)
-  // =====================================================  importarLoteAmbulatorialXml: fabricaProcedure
+  // ============================================================
+  // 15. MEU DESEMPENHO INDIVIDUAL & META NO MÊS (VISÃO DO COLABORADOR)
+  // ============================================================
+  // ============================================================
+  // 16. ESTEIRA AMBULATORIAL: IMPORTAR LOTE XML (MÚLTIPLAS GUIAS / SADT / CONSULTAS)
+  // ============================================================
+  importarLoteAmbulatorialXml: fabricaProcedure
     .input(
       z.object({
         hospitalEstabelecimentoId: z.number().positive("Selecione o hospital do lote"),
@@ -4420,8 +4461,10 @@ export const fabricaFaturamentoRouter = router({
       return await dbOuter.transaction(executarNoBanco);
     }),
 
-  // =====================================================  // 17. ESTEIRA AMBULATORIAL: RESUMO DOS LOTES IMPORTADOS
-  // =====================================================  resumoLotesAmbulatoriaisLimpeza: fabricaProcedure
+  // ============================================================
+  // 17. ESTEIRA AMBULATORIAL: RESUMO DOS LOTES IMPORTADOS
+  // ============================================================
+  resumoLotesAmbulatoriaisLimpeza: fabricaProcedure
     .input(filtrosLotesAmbulatoriaisLimpezaSchema.optional())
     .query(async ({ input, ctx }) => {
       const usuario = usuarioFabrica(ctx);
@@ -4587,8 +4630,10 @@ export const fabricaFaturamentoRouter = router({
       };
     }),
 
-  // =====================================================  // 18. ESTEIRA AMBULATORIAL: JUSTIFICAR / ACEITAR DIVERGÊNCIAS E LIBERAR LOTE
-  // =====================================================  justificarELiberarGuiasAmbulatoriais: fabricaProcedure
+  // ============================================================
+  // 18. ESTEIRA AMBULATORIAL: JUSTIFICAR / ACEITAR DIVERGÊNCIAS E LIBERAR LOTE
+  // ============================================================
+  justificarELiberarGuiasAmbulatoriais: fabricaProcedure
     .input(
       z.object({
         contaIds: z.array(z.number().int().positive()).min(1),
@@ -4777,8 +4822,10 @@ export const fabricaFaturamentoRouter = router({
       });
     }),
 
-  // =====================================================  // 19. ESTEIRA AMBULATORIAL: LIBERAR LOTE INTEIRO PARA ENVIO AO CONVÊNIO
-  // =====================================================  liberarLoteAmbulatorialEnvio: fabricaProcedure
+  // ============================================================
+  // 19. ESTEIRA AMBULATORIAL: LIBERAR LOTE INTEIRO PARA ENVIO AO CONVÊNIO
+  // ============================================================
+  liberarLoteAmbulatorialEnvio: fabricaProcedure
     .input(
       z.object({
         hospitalEstabelecimentoId: z.number().positive(),
@@ -4963,8 +5010,10 @@ export const fabricaFaturamentoRouter = router({
       };
     }),
 
-  // =====================================================  // 15. AGENTE DE REUNIÃO MATINAL DA ESTEIRA (MANUAL ASSISTIDA; AUTOMÁTICO INDISPONÍVEL)
-  // =====================================================  obterMinhaReuniaoMatinal: fabricaProcedure
+  // ============================================================
+  // 15. AGENTE DE REUNIÃO MATINAL DA ESTEIRA (MANUAL ASSISTIDA; AUTOMÁTICO INDISPONÍVEL)
+  // ============================================================
+  obterMinhaReuniaoMatinal: fabricaProcedure
     .input(
       z
         .object({
@@ -5038,9 +5087,11 @@ export const fabricaFaturamentoRouter = router({
       });
     }),
 
-  // =====================================================  // 20. SETOR 5 (LIMPEZA / ENVIO): LOTES SADT — RESUMO, UPLOAD ÚNICO PÓS-LIMPEZA,
+  // ============================================================
+  // 20. SETOR 5 (LIMPEZA / ENVIO): LOTES SADT — RESUMO, UPLOAD ÚNICO PÓS-LIMPEZA,
   //     TRATAMENTO DE GUIAS RETIRADAS E ENVIO FINAL UNIFICADO DO LOTE
-  // =====================================================  resumoLotesSadtLimpeza: fabricaProcedure
+  // ============================================================
+  resumoLotesSadtLimpeza: fabricaProcedure
     .input(
       z
         .object({
@@ -6152,12 +6203,14 @@ export const fabricaFaturamentoRouter = router({
     });
   }),
 
-  // =====================================================  // 21. LOTES DE INTERNAÇÃO (MÚLTIPLAS CONTAS POR LOTE — QUANTIDADE LIVRE)
+  // ============================================================
+  // 21. LOTES DE INTERNAÇÃO (MÚLTIPLAS CONTAS POR LOTE — QUANTIDADE LIVRE)
   //     - SETOR 2 (FATURAMENTO): DISTRIBUIÇÃO DE 1 XML DE LOTE PARA MÚLTIPLAS CONTAS
   //     - SETOR 5 (LIMPEZA / ENVIO): RESUMO DE LOTES, AGRUPAMENTO MANUAL,
   //       UPLOAD ÚNICO DO XML LIMPO (VINCULANDO APENAS CONTAS NA LIMPEZA + ALERTA DE GUIAS FORA DA FILA),
   //       TRATAMENTO DE CONTAS RETIRADAS E ENVIO ÚNICO COM PROTOCOLO COMPARTILHADO
-  // =====================================================
+  // ============================================================
+
   importarLoteInternacaoFaturamentoXml: fabricaProcedure
     .input(
       z.object({
@@ -6589,7 +6642,6 @@ export const fabricaFaturamentoRouter = router({
           const valorStr = valorTotalGuia.toFixed(2);
           const updatesConta: Record<string, any> = {
             convenioNome: convenioNomeFinal,
-            numeroGuia: numeroGuiaExtraido,
             numeroLote: numeroLoteFinal,
             senhaAutorizacao: senhaExtraida,
             totalItensXml: procsConta.length,
@@ -6706,6 +6758,8 @@ export const fabricaFaturamentoRouter = router({
         .object({
           hospitalEstabelecimentoId: z.number().optional(),
           convenioId: z.number().optional(),
+          pagina: z.number().int().min(0).max(10000).default(0),
+          tamanhoPagina: z.number().int().min(1).max(MAX_LOTES_RESUMO_INTERNACAO).default(20),
           competenciaFaturamento: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
         })
         .optional()
@@ -6749,7 +6803,37 @@ export const fabricaFaturamentoRouter = router({
         }`;
       }
 
-      const maxContasResumo = MAX_LOTES_RESUMO_INTERNACAO * 50;
+      // Agregação/paginação primeiro: nenhum pool hospitalar é transferido para
+      // montar cards. Linhas de revisão só para a página, <=200 por grupo completo.
+      const numeroLoteNormalizado = sql`CASE WHEN TRIM(COALESCE(fc.numero_lote, '')) = '' OR TRIM(fc.numero_lote) REGEXP '^LOTE-FAB-[0-9]+$' THEN NULL ELSE TRIM(fc.numero_lote) END`;
+      const pagina = input?.pagina ?? 0;
+      const tamanhoPagina = input?.tamanhoPagina ?? 20;
+      const [gruposResult] = await db.execute(sql`
+        SELECT fc.hospital_estabelecimento_id as hospitalEstabelecimentoId,
+          fc.convenio_id as convenioId, ${numeroLoteNormalizado} as numeroLote,
+          COUNT(*) as totalGuias,
+          SUM(COALESCE(fc.valor_faturado_final, fc.valor_faturado_inicial, 0)) as valorTotal
+        FROM fabrica_contas fc WHERE ${whereSql}
+        GROUP BY fc.hospital_estabelecimento_id, fc.convenio_id, ${numeroLoteNormalizado}
+        ORDER BY fc.hospital_estabelecimento_id, fc.convenio_id, numeroLote
+        LIMIT ${tamanhoPagina + 1} OFFSET ${pagina * tamanhoPagina}
+      `);
+      const gruposRaw = extrairLinhasSql(gruposResult);
+      const temProximaPagina = gruposRaw.length > tamanhoPagina;
+      const gruposPagina = gruposRaw.slice(0, tamanhoPagina);
+      if (gruposPagina.some(g => Number(g.totalGuias) > MAX_CONTAS_LOTE_INTERNACAO)) {
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: `Um grupo da página excede ${MAX_CONTAS_LOTE_INTERNACAO} contas. Defina lotes menores com IDs explícitos; nenhum grupo foi truncado.` });
+      }
+      const filtroPagina = gruposPagina.length ? sql`(${sql.join(gruposPagina.map(g => sql`(fc.hospital_estabelecimento_id = ${Number(g.hospitalEstabelecimentoId)} AND fc.convenio_id <=> ${g.convenioId ?? null} AND ${numeroLoteNormalizado} <=> ${g.numeroLote ?? null})`), sql` OR `)})` : sql`FALSE`;
+      const maxContasResumo = tamanhoPagina * MAX_CONTAS_LOTE_INTERNACAO;
+      const [totaisResult] = await db.execute(sql`
+        SELECT /* resumoInternacaoTotais */ COUNT(*) as totalContas,
+          COUNT(DISTINCT fc.arquivo_xml_final_id) as totalArquivos,
+          COUNT(DISTINCT NULLIF(TRIM(fc.protocolo_envio_convenio), '')) as totalProtocolos,
+          COALESCE(SUM(COALESCE(fc.valor_faturado_final, fc.valor_faturado_inicial, 0)), 0) as valorTotal
+        FROM fabrica_contas fc WHERE ${whereSql}
+      `);
+      const totais = extrairLinhasSql(totaisResult)[0] ?? { totalContas: 0, totalArquivos: 0, totalProtocolos: 0, valorTotal: '0.00' };
       const [rowsResult] = await db.execute(sql`
         SELECT
           fc.id,
@@ -6780,12 +6864,15 @@ export const fabricaFaturamentoRouter = router({
         FROM fabrica_contas fc
         LEFT JOIN estabelecimentos e ON e.id = fc.hospital_estabelecimento_id
         LEFT JOIN convenios c ON c.id = fc.convenio_id
-        WHERE ${whereSql}
+        WHERE ${whereSql} AND ${filtroPagina}
         ORDER BY fc.id DESC
         LIMIT ${maxContasResumo + 1}
       `);
 
       const linhasRaw = extrairLinhasSql(rowsResult);
+      if (linhasRaw.length !== gruposPagina.reduce((n, g) => n + Number(g.totalGuias), 0)) {
+        conflitoInternacao("Composição da página mudou durante a leitura. Atualize para obter grupos completos.");
+      }
       if (linhasRaw.length > maxContasResumo) {
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
@@ -6923,7 +7010,6 @@ export const fabricaFaturamentoRouter = router({
           g.todasComArquivoFinal &&
           g.arquivosXmlDistintos.size === 1 &&
           (g.guiasArquivoIntegralEsperado === null ||
-            g.guiasArquivoIntegralEsperado === 0 ||
             g.guiasArquivoIntegralEsperado === g.totalGuias);
         const xmlLimpoReconciliado =
           g.possuiLoteDefinido &&
@@ -6967,10 +7053,11 @@ export const fabricaFaturamentoRouter = router({
       return {
         lotes,
         totalLotes: lotes.length,
-        totalContasInternacaoLimpeza: lotes.reduce((acc, l) => acc + l.totalGuias, 0),
-        totalArquivosXmlDistintos: arquivosGlobais.size,
-        totalProtocolosDistintos: protocolosGlobais.size,
-        valorTotalInternacaoLimpeza: Number(valorTotalGeral.toFixed(2)),
+        paginacao: { pagina, tamanhoPagina, temProximaPagina, totaisEscopoCompleto: true },
+        totalContasInternacaoLimpeza: Number(totais.totalContas),
+        totalArquivosXmlDistintos: Number(totais.totalArquivos),
+        totalProtocolosDistintos: Number(totais.totalProtocolos),
+        valorTotalInternacaoLimpeza: Number(new Decimal(totais.valorTotal).toFixed(2)),
       };
     }),
 
@@ -7036,7 +7123,7 @@ export const fabricaFaturamentoRouter = router({
             numeroLote: String(primeira.numeroLote),
             arquivoXmlFinalId: arquivoId,
           },
-          { exigirElegivelEnvio: false, exigirEvidenciaSnapshot: false },
+          { exigirElegivelEnvio: false, exigirEvidenciaSnapshot: true, exigirAuditoriaIntegral: true },
         );
 
         // Nenhuma guia inelegível (fora de limpeza/enviado ou divergente) pode ser exportada no ZIP
@@ -7256,25 +7343,26 @@ export const fabricaFaturamentoRouter = router({
         const numeroLoteFinal = manifesto.numeroLote;
 
         const idsEsperadosSet = new Set(input.contaIdsEsperadasLimpeza.map(Number));
-        // Lookup estritamente limitado por hospital + convênio + modalidade + setor Limpeza sob lock FOR UPDATE
+        const loteLookup = input.numeroLoteOrigem?.trim() || numeroLoteFinal;
+        const condicoesLimpeza = [
+          eq(fabricaContas.hospitalEstabelecimentoId, hospitalEstabId),
+          eq(fabricaContas.convenioId, convenioIdFinal),
+          inArray(fabricaContas.tipoAtendimento, [...TIPOS_INTERNACAO_LOTE]),
+          eq(fabricaContas.setorAtual, "limpeza_prontuario"),
+        ];
+        if (input.numeroLoteOrigem?.trim() || idsEsperadosSet.size === 0) condicoesLimpeza.push(eq(fabricaContas.numeroLote, loteLookup));
+        if (idsEsperadosSet.size > 0) condicoesLimpeza.push(inArray(fabricaContas.id, [...idsEsperadosSet]));
         const contasEmLimpezaRaw = await db
           .select()
           .from(fabricaContas)
-          .where(
-            and(
-              eq(fabricaContas.hospitalEstabelecimentoId, hospitalEstabId),
-              eq(fabricaContas.convenioId, convenioIdFinal),
-              inArray(fabricaContas.tipoAtendimento, [...TIPOS_INTERNACAO_LOTE]),
-              eq(fabricaContas.setorAtual, "limpeza_prontuario"),
-            )
-          )
+          .where(and(...condicoesLimpeza))
           .limit(MAX_POOL_LOOKUP_INTERNACAO + 1)
           .for("update");
 
         if (contasEmLimpezaRaw.length > MAX_POOL_LOOKUP_INTERNACAO) {
           throw new TRPCError({
             code: "PRECONDITION_FAILED",
-            message: `A fila de Limpeza excede ${MAX_POOL_LOOKUP_INTERNACAO} contas para este convênio. Filtre o lote antes de conciliar.`,
+            message: `O lote selecionado excede ${MAX_POOL_LOOKUP_INTERNACAO} contas. Informe IDs explícitos; nenhuma listagem foi truncada.`,
           });
         }
 
@@ -7651,7 +7739,6 @@ export const fabricaFaturamentoRouter = router({
             statusAuditoriaRegras === "conforme" && totalDivergencias === 0;
           const contaAtualizada = await casContaInternacao(db, conta, {
             convenioNome: convenioNomeFinal,
-            numeroGuia: numeroGuiaExtraido,
             numeroLote: numeroLoteFinal,
             senhaAutorizacao: senhaExtraida,
             setorAtual: "limpeza_prontuario",

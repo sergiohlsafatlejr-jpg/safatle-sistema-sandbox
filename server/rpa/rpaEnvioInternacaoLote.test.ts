@@ -1,6 +1,9 @@
 import { getTableName } from "drizzle-orm";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { manifestoXmlInternacao } from "../fabricaInternacaoLoteIntegridade";
+import { parseXML } from "../parsers";
+import { arquivos, contasConvenioResumo, contasConvenioItens } from "../../drizzle/schema";
 import { hashXmlSadt } from "../fabricaSadtIntegridade";
 import {
   credenciaisPortais,
@@ -19,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   permission: vi.fn(),
   adapter: vi.fn(),
   readFileSync: vi.fn(),
+  protectedRead: vi.fn(),
 }));
 
 vi.mock("node:fs", async (original) => {
@@ -46,6 +50,8 @@ vi.mock("./cofreCredenciais", async (original) => ({
   obterSenhaParaRobo: () => "SYNTHETIC-PASS",
 }));
 
+vi.mock("../fabricaXmlSeguro", () => ({ lerXmlFabricaProtegido: mocks.protectedRead }));
+
 import { executarCicloEnvioXmlRpa } from "./rpaEnvioService";
 
 const dialect = new MySqlDialect();
@@ -62,6 +68,8 @@ const fieldMap: Record<string, string> = {
   status_esteira: "statusEsteira",
   updated_at: "updatedAt",
 };
+
+for (const table of [arquivos, contasConvenioResumo, contasConvenioItens, fabricaContas]) for (const [key, col] of Object.entries(table)) if (col && typeof col === 'object' && 'name' in col) fieldMap[String(col.name)] = key;
 
 function normalized(v: any) {
   return v instanceof Date
@@ -103,6 +111,10 @@ function criarConta(id: number, extra: any = {}) {
     statusAuditoriaRegras: "conforme",
     totalDivergenciasRegras: 0,
     arquivoXmlFinalId: 777,
+    contaConvenioResumoId: 2000 + id,
+    totalItensXml: 1,
+    protocoloEnvioConvenio: null,
+    dataEnvioConvenio: null,
     arquivoXmlFaturamentoId: 777,
     valorFaturadoFinal: "4200.00",
     valorFaturadoInicial: "4200.00",
@@ -112,8 +124,16 @@ function criarConta(id: number, extra: any = {}) {
   };
 }
 
-function criarBanco(contasIniciais: any[], filaExtra: any = {}) {
+async function criarBanco(contasIniciais: any[], filaExtra: any = {}) {
+  const guias = contasIniciais.filter(c=>c.arquivoXmlFinalId===777);
+  const bytes = Buffer.from(`<mensagemTISS><cabecalho><registroANS>417548</registroANS></cabecalho><prestadorParaOperadora><loteGuias><numeroLote>88450</numeroLote><guiasTISS>${guias.map(c=>`<guiaResumoInternacao><cabecalhoGuia><numeroGuiaPrestador>${c.numeroGuia}</numeroGuiaPrestador></cabecalhoGuia><procedimentosExecutados><procedimentoExecutado><procedimento><codigoTabela>22</codigoTabela><codigoProcedimento>10102019</codigoProcedimento></procedimento><quantidadeExecutada>1</quantidadeExecutada><valorUnitario>4200.00</valorUnitario><valorTotal>4200.00</valorTotal></procedimentoExecutado></procedimentosExecutados></guiaResumoInternacao>`).join('')}</guiasTISS></loteGuias></prestadorParaOperadora></mensagemTISS>`);
+  const manifesto = manifestoXmlInternacao(await parseXML(bytes)).manifesto;
+  const evidencia = {versao:1,xmlHash:hashXmlSadt(bytes),arquivoId:777,manifesto,membros:guias.map(c=>({id:c.id,snapshotId:c.contaConvenioResumoId,numeroGuia:c.numeroGuia})).sort((a,b)=>a.id-b.id)};
+  mocks.readFileSync.mockReturnValue(bytes);mocks.protectedRead.mockResolvedValue(bytes);
   let state: Record<string, any[]> = {
+    [getTableName(arquivos)]: [{id:777,estabelecimentoId:3,convenioId:55,tipoArquivo:'xml',direcao:'enviado',status:'processado',s3Key:'synthetic',s3Url:'cofre-xml-fabrica://777',tamanho:bytes.length,totalItens:guias.length,itensProcessados:guias.length}],
+    [getTableName(contasConvenioResumo)]: guias.map(c=>({id:c.contaConvenioResumoId,estabelecimentoId:3,convenioId:55,origem:'XML',arquivoHospitalId:777,numeroConta:c.numeroGuia,numeroLote:'88450',totalItens:1,valorTotal:'4200.00',statusAnalise:'conforme',totalDivergencias:0,detalhesRisco:{internacao:evidencia}})),
+    [getTableName(contasConvenioItens)]: guias.map(c=>({id:3000+c.id,estabelecimentoId:3,convenioId:55,origem:'XML',arquivoId:777,numeroConta:c.numeroGuia,numeroGuia:c.numeroGuia,numeroLote:'88450',quantidade:'1',valorUnitario:'4200.00',valorTotal:'4200.00',codigoItem:'10102019',codigoTabela:'22',statusAnalise:'conforme',divergencias:null})),
     [getTableName(users)]: [{ id: 88, role: "user", name: "Operador Internação" }],
     [getTableName(fabricaContas)]: structuredClone(contasIniciais),
     [getTableName(fabricaHistoricoFluxo)]: [],
@@ -140,8 +160,8 @@ function criarBanco(contasIniciais: any[], filaExtra: any = {}) {
         numeroLote: "88450",
         registroAns: "417548",
         qtdGuias: contasIniciais.length,
-        valorTotal: "8400.00",
-        hashXml: xmlHashReal,
+        valorTotal: String(guias.length * 4200),
+        hashXml: hashXmlSadt(bytes),
         resumoGuiasJson: contasIniciais.map((c) => ({ numeroGuia: c.numeroGuia })),
         caminhoArquivoXml: "lote_ipasgo_88450.xml",
         statusEsteira: "LIBERADO_ENVIO",
@@ -220,7 +240,7 @@ function criarBanco(contasIniciais: any[], filaExtra: any = {}) {
       transaction: async (fn: any) => {
         const snap = structuredClone(st);
         const out = await fn(connection(snap));
-        state = snap;
+        Object.assign(st, snap); state = st;
         return out;
       },
     };
@@ -258,7 +278,7 @@ describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditor
   it("publica atomicamente todas as contas irmãs coerentes de Internação quando arquivo, hash, manifesto e auditoria batem", async () => {
     const c1 = criarConta(1);
     const c2 = criarConta(2);
-    const fake = criarBanco([c1, c2]);
+    const fake = await criarBanco([c1, c2]);
     mocks.getDb.mockResolvedValue(fake.db);
 
     const res = await executarCicloEnvioXmlRpa({
@@ -276,7 +296,7 @@ describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditor
   it("F2: falha fechado antes de acionar adapter quando arquivoId da fila é nulo (não inclui irmã de XML 999)", async () => {
     const c1 = criarConta(1, { arquivoXmlFinalId: 777 });
     const c2OutroXml = criarConta(2, { arquivoXmlFinalId: 999 });
-    const fake = criarBanco([c1, c2OutroXml], { arquivoId: null });
+    const fake = await criarBanco([c1, c2OutroXml], { arquivoId: null });
     mocks.getDb.mockResolvedValue(fake.db);
 
     const res = await executarCicloEnvioXmlRpa({
@@ -294,7 +314,7 @@ describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditor
   it("F2: falha fechado antes de acionar adapter quando há irmã divergente ou ainda em fila", async () => {
     const c1 = criarConta(1, { statusSetor: "concluido", statusAuditoriaRegras: "conforme" });
     const c2Divergente = criarConta(2, { statusSetor: "fila", statusAuditoriaRegras: "divergente", totalDivergenciasRegras: 2 });
-    const fake = criarBanco([c1, c2Divergente]);
+    const fake = await criarBanco([c1, c2Divergente]);
     mocks.getDb.mockResolvedValue(fake.db);
 
     const res = await executarCicloEnvioXmlRpa({
@@ -310,7 +330,7 @@ describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditor
 
   it("F2: falha fechado quando hashXml dos bytes em disco diverge do hash da fila", async () => {
     const c1 = criarConta(1);
-    const fake = criarBanco([c1], { hashXml: "f".repeat(64) });
+    const fake = await criarBanco([c1], { hashXml: "f".repeat(64) });
     mocks.getDb.mockResolvedValue(fake.db);
 
     const res = await executarCicloEnvioXmlRpa({
@@ -330,7 +350,7 @@ describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditor
       setorAtual: "auditoria_interna",
       arquivoXmlFinalId: 999,
     });
-    const fake = criarBanco([c1, c2RetidaOutroSetor], {
+    const fake = await criarBanco([c1, c2RetidaOutroSetor], {
       qtdGuias: 1,
       resumoGuiasJson: [{ numeroGuia: c1.numeroGuia }],
     });
@@ -351,7 +371,7 @@ describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditor
   it("F2: falha fechado quando o manifesto da fila omite irmã ou contém guia fantasma ausente", async () => {
     const c1 = criarConta(1);
     const c2 = criarConta(2);
-    const fake = criarBanco([c1, c2], {
+    const fake = await criarBanco([c1, c2], {
       qtdGuias: 2,
       resumoGuiasJson: [{ numeroGuia: c1.numeroGuia }, { numeroGuia: "GUIA-FANTASMA" }],
     });
@@ -372,7 +392,7 @@ describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditor
     const c1 = criarConta(1);
     const c2 = criarConta(2);
     const c3Sadt = criarConta(3, { tipoAtendimento: "ambulatorio_sadt", numeroGuia: "SADT-G3" });
-    const fake = criarBanco([c1, c2, c3Sadt]);
+    const fake = await criarBanco([c1, c2, c3Sadt]);
     mocks.getDb.mockResolvedValue(fake.db);
 
     const res = await executarCicloEnvioXmlRpa({
@@ -384,5 +404,24 @@ describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditor
     expect(res.protocolados).toBe(0);
     expect(res.erros).toBe(1);
     expect(mocks.adapter).not.toHaveBeenCalled();
+  });
+  it.each(['snapshot-pendente','item-pendente','evidencia-ausente','xml-fantasma','ans-fila','total-fila'])('F2 rejeita %s antes do adapter real de serviço', async kind=> {
+    const fake=await criarBanco([criarConta(1),criarConta(2)]);const st=fake.getState();
+    if(kind==='snapshot-pendente')st[getTableName(contasConvenioResumo)][0].statusAnalise='pendente';
+    if(kind==='item-pendente')st[getTableName(contasConvenioItens)][0].statusAnalise='pendente';
+    if(kind==='evidencia-ausente')st[getTableName(contasConvenioResumo)][0].detalhesRisco=null;
+    if(kind==='ans-fila')st[getTableName(filaEnvioXmlPortal)][0].registroAns='999999';
+    if(kind==='total-fila')st[getTableName(filaEnvioXmlPortal)][0].valorTotal='0.00';
+    if(kind==='xml-fantasma'){const old=mocks.readFileSync();const bytes=Buffer.from(old.toString().replaceAll('INT-G1','GUIA-FANTASMA'));mocks.readFileSync.mockReturnValue(bytes);mocks.protectedRead.mockResolvedValue(bytes);st[getTableName(filaEnvioXmlPortal)][0].hashXml=hashXmlSadt(bytes);st[getTableName(arquivos)][0].tamanho=bytes.length;}
+    mocks.getDb.mockResolvedValue(fake.db);const result=await executarCicloEnvioXmlRpa({modoExecucao:'producao',estabelecimentosAutorizadosIds:[3],usuarioIdExecutor:88});
+    expect(mocks.adapter).not.toHaveBeenCalled();expect(result.protocolados).toBe(0);expect(st[getTableName(fabricaHistoricoFluxo)]).toHaveLength(0);
+  });
+  it('F2 auditoria integral alterada depois do ACK não publica nem permite reenvio',async()=>{
+    const fake=await criarBanco([criarConta(1),criarConta(2)]);mocks.getDb.mockResolvedValue(fake.db);
+    const retorno={estabelecimentoId:3,convenioId:55,loginSucesso:true,resultadosLotes:[{filaId:100,numeroLote:'88450',sucesso:true,status:'PROTOCOLADO',protocolo:'IPASGO-RPA-88450-OK'}]};
+    mocks.adapter.mockImplementation(async()=>{fake.getState()[getTableName(contasConvenioItens)][0].statusAnalise='pendente';return retorno;});
+    const run=()=>executarCicloEnvioXmlRpa({modoExecucao:'producao',estabelecimentosAutorizadosIds:[3],usuarioIdExecutor:88});
+    expect((await run()).protocolados).toBe(0);expect(fake.getState()[getTableName(fabricaContas)].every(c=>c.setorAtual==='limpeza_prontuario')).toBe(true);
+    expect(fake.getState()[getTableName(filaEnvioXmlPortal)][0].statusEsteira).toBe('AGUARDANDO_PORTAL');await run();expect(mocks.adapter).toHaveBeenCalledTimes(1);
   });
 });

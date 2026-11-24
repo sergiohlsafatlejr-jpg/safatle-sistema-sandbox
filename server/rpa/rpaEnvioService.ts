@@ -1,3 +1,6 @@
+import { carregarIntegridadeLoteInternacao, parseValorMonetarioInternacao } from "../fabricaInternacaoLoteIntegridade";
+import { registrosAnsEquivalentes } from "../convenioAnsCatalogo";
+import { hashSadt } from "../fabricaSadtIntegridade";
 import { readFileSync } from "node:fs";
 import { carregarIntegridadeSadt, hashXmlSadt, mesmoConjuntoSadt, atualizarContaSadtCas, affectedSadt } from "../fabricaSadtIntegridade";
 import { exigirAprovacaoExternaParaSaida, revisaoDocumentalExterna, versaoContaExterna, protocoloExternoReal } from "../fabricaAuditoriaExternaAmbulatorial";
@@ -87,15 +90,6 @@ function numeroLoteRealInternacao(numeroLote: unknown): string | null {
   return num && !/^LOTE-FAB-\d+$/i.test(num) ? num : null;
 }
 
-function revisaoLoteInternacaoRpa(contas: readonly any[], hashXml: string): string {
-  return `${hashXml}#` + [...contas]
-    .sort((a, b) => Number(a.id) - Number(b.id))
-    .map((c) => {
-      const upd = c.updatedAt instanceof Date ? c.updatedAt.toISOString() : String(c.updatedAt ?? "");
-      return `${Number(c.id)}:${c.tipoAtendimento}:${c.setorAtual}:${c.statusSetor}:${c.statusAuditoriaRegras ?? ""}:${c.totalDivergenciasRegras ?? ""}:${c.numeroLote ?? ""}:${c.arquivoXmlFinalId ?? ""}:${upd}`;
-    })
-    .join("|");
-}
 export async function executarCicloEnvioXmlRpa(opcoes: {
   loteIds?: number[];
   modoExecucao?: "simulacao" | "producao";
@@ -507,11 +501,27 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
             throw new Error("INTERNACAO_MANIFEST_INVALID");
           }
 
-          await validarSaida(contasInternacao);
+          // Caminho de lote real: os bytes protegidos são parseados, e todas as
+          // contas, irmãs, snapshots/evidências e itens precisam estar auditados.
+          // Repetido na TX de publicação após ACK: a fila não substitui o XML.
+          const lote = await carregarIntegridadeLoteInternacao(tx, executor.id, {
+            hospitalEstabelecimentoId: estabId,
+            convenioId: convId,
+            numeroLote: numLoteInternacao,
+            arquivoXmlFinalId: arquivoIdCandidato,
+            contaIdsEsperadas: idsInternacaoArquivo,
+          }, { exigirElegivelEnvio: true, exigirEvidenciaSnapshot: true });
+          if (lote.xmlHash !== hashCandidato ||
+              !registrosAnsEquivalentes(String(candidato.registroAns ?? ""), lote.manifesto.registroAns) ||
+              parseValorMonetarioInternacao(candidato.valorTotal, "fila.valorTotal", true)!.toFixed(2) !== lote.manifesto.valorTotalLote ||
+              !mesmoConjuntoSadt(guiasManifesto, lote.manifesto.guias.map(g => g.numeroGuia))) {
+            throw new Error("INTERNACAO_REAL_XML_MANIFEST_INVALID");
+          }
+          await validarSaida(lote.contas);
           return {
             modo: "internacao" as const,
-            contas: contasInternacao,
-            revisao: revisaoLoteInternacaoRpa(contasInternacao, hashCandidato),
+            contas: lote.contas,
+            revisao: hashSadt({ revisao: lote.revisao, snapshots: lote.snapshots, itens: lote.itens }),
           };
         }
         await validarSaida(maes);
@@ -736,7 +746,7 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
         await db.transaction(async (tx: any) => {
           const executor = await autorizarGrupo(tx, true);
           const filaAtual = await tx.select().from(filaEnvioXmlPortal).where(and(eq(filaEnvioXmlPortal.id, resLote.filaId), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId))).for("update");
-          if (filaAtual.length !== 1 || filaAtual[0].statusEsteira !== "PROCESSANDO_ROBO" || ["fabricaContaId", "arquivoId", "numeroLote", "hashXml", "caminhoArquivoXml", "qtdGuias"].some(key => filaAtual[0][key] !== (loteOrig as any)[key]) || JSON.stringify(filaAtual[0].resumoGuiasJson) !== JSON.stringify(loteOrig.resumoGuiasJson)) throw new Error("QUEUE_IDENTITY_CHANGED_AFTER_ACK");
+          if (filaAtual.length !== 1 || filaAtual[0].statusEsteira !== "PROCESSANDO_ROBO" || ["fabricaContaId", "arquivoId", "numeroLote", "hashXml", "caminhoArquivoXml", "qtdGuias", "registroAns", "valorTotal"].some(key => filaAtual[0][key] !== (loteOrig as any)[key]) || JSON.stringify(filaAtual[0].resumoGuiasJson) !== JSON.stringify(loteOrig.resumoGuiasJson)) throw new Error("QUEUE_IDENTITY_CHANGED_AFTER_ACK");
           let contasPublicar: any[] = [];
           if (foiProtocoladoCorrelacionado && loteOrig.fabricaContaId) {
             const validado = await validarSadtFila(tx, loteOrig, true);
