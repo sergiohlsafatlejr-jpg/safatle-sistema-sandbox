@@ -2,6 +2,8 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query";
 
 export const FAMILIAS_AMBULATORIAIS = [
   "listarContas", "resumoSetores", "resumoLotesAmbulatoriais", "resumoLotesSadtLimpeza",
+  "resumoLotesAmbulatoriaisLimpeza", "revisaoLoteAmbulatorialLimpeza",
+  "concluirLimpezaLoteAmbulatorial", "registrarEnvioLoteAmbulatorialLimpeza",
 ] as const;
 
 export function caminhoConsulta(key: QueryKey): string {
@@ -23,6 +25,18 @@ export function invalidarOrigemAmbulatorial(qc: QueryClient, hospitais?: readonl
   return qc.invalidateQueries({ predicate: q => pertenceOrigemAmbulatorial(q.queryKey, hospitais) });
 }
 
+/** Cancelamento TanStack é síncrono, mesmo se o transporte não consumir AbortSignal.
+ * Remover depois impede que uma nova sessão adira à Promise/cache anterior.
+ * Não cancela mutações nem acrescenta parâmetros ao contrato RPC.
+ */
+export function descartarOrigemAmbulatorial(qc: QueryClient, somenteLotesLimpeza = false) {
+  const predicate = (q: { queryKey: QueryKey }) => somenteLotesLimpeza
+    ? ["fabricaFaturamento.resumoLotesAmbulatoriaisLimpeza", "fabricaFaturamento.revisaoLoteAmbulatorialLimpeza"].includes(caminhoConsulta(q.queryKey))
+    : pertenceOrigemAmbulatorial(q.queryKey);
+  void qc.cancelQueries({ predicate });
+  qc.removeQueries({ predicate });
+}
+
 /** Epochs por evento, não timestamps, IDs, hashes de dados ou igualdade de comprimento.
  * O cache pode voltar A→B→A entre renders: cada evento ainda avança o contador bigint.
  */
@@ -36,6 +50,10 @@ export function criarEpochsAmbulatoriais(qc: QueryClient) {
   const leituras = new Map<string, string>();
   const sucessos = new Map<string, bigint>();
   const sessaoInicioLeitura = new Map<string, string>();
+  let perfil = "0";
+  const queryScope = () => `${sessao}/${perfil}`;
+  const scopeInicioLeitura = new Map<string, string>();
+  const sucessosNoScope = new Map<string, string>();
   const listeners = new Set<() => void>();
   const unsubscribe = qc.getQueryCache().subscribe(event => {
     if (!["updated", "added", "removed"].includes(event.type)) return;
@@ -43,17 +61,32 @@ export function criarEpochsAmbulatoriais(qc: QueryClient) {
     if (path !== "auth.me" && path !== "fabricaFaturamento.dadosAuxiliares" && !pertenceOrigemAmbulatorial(event.query.queryKey)) return;
     const nova = ++sequencia;
     revisao = nova.toString();
+    let mudouOrigem = false;
     if (path === "auth.me") {
       identidade = event.type === "removed" ? undefined : event.query.state.data;
       const id = idUsuario(identidade);
-      if (usuario !== id) { usuario = id; sessao = revisao; }
+      if (usuario !== id) { usuario = id; sessao = revisao; mudouOrigem = true; }
     }
+    // Perfil/refetch/erro/revogação (inclusive A→B→A) cercam a origem da listagem.
+    if (path === "fabricaFaturamento.dadosAuxiliares") { perfil = revisao; mudouOrigem = true; }
     // Todos os eventos de leitura invalidam consentimentos anteriores, inclusive erro/refetch/ABA.
     leituras.set(event.query.queryHash, revisao);
-    if (event.type === "removed") { sucessos.delete(event.query.queryHash); sessaoInicioLeitura.delete(event.query.queryHash); }
-    if (event.type === "updated" && event.action.type === "fetch") sessaoInicioLeitura.set(event.query.queryHash, sessao);
+    if (event.type === "removed") {
+      sucessos.delete(event.query.queryHash); sessaoInicioLeitura.delete(event.query.queryHash);
+      sucessosNoScope.delete(event.query.queryHash); scopeInicioLeitura.delete(event.query.queryHash);
+    }
+    if (event.type === "updated" && event.action.type === "fetch") {
+      sessaoInicioLeitura.set(event.query.queryHash, sessao);
+      scopeInicioLeitura.set(event.query.queryHash, queryScope());
+      sucessosNoScope.delete(event.query.queryHash);
+    }
     if (event.type === "updated" && event.action.type === "success" && sessaoInicioLeitura.get(event.query.queryHash) === sessao)
       sucessos.set(event.query.queryHash, nova);
+    if (event.type === "updated" && event.action.type === "success" && !event.action.manual
+      && scopeInicioLeitura.get(event.query.queryHash) === queryScope())
+      sucessosNoScope.set(event.query.queryHash, queryScope());
+    // Antes do próximo render/efeito: resposta pendente não pode ganhar origem B.
+    if (mudouOrigem) descartarOrigemAmbulatorial(qc, true);
     listeners.forEach(f => f());
   });
   return {
@@ -63,6 +96,8 @@ export function criarEpochsAmbulatoriais(qc: QueryClient) {
     usuario: () => usuario,
     leitura: (hash: string) => leituras.get(hash) ?? "0",
     frescaNaSessao: (hash: string) => sessao === "0" || (sucessos.get(hash) ?? 0n) > BigInt(sessao),
+    queryScope,
+    frescaNoQueryScope: (hash: string) => sucessosNoScope.get(hash) === queryScope(),
     dispose: unsubscribe,
   };
 }

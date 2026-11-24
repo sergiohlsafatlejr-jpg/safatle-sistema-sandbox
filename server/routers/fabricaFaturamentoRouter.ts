@@ -93,6 +93,8 @@ import {
 } from "../fabricaXmlSeguro";
 import { carregarIntegridadeSadt, manifestoXmlSadt, mesmoConjuntoSadt, gravarEvidenciaSadt, hashSadt, revisaoContaSadt, atualizarContaSadtCas, exigirRetiradaSadt, affectedSadt, codigoTabelaSadt, conflitoSadt, validarPrestadorContextoSadt, snapshotsAdicionaisSadtBloqueados, criarProvaRetiradaSadt, detalhesSnapshotSadt, atualizarMetadadosRetiradaSadtCas, gravarTratamentoRetiradaSadt, hashXmlSadt } from "../fabricaSadtIntegridade";
 import { indexarHonorariosFabricaCanonicos } from "../fabricaContextoMedico";
+import { carregarRevisaoLimpezaAmbulatorial, listarLotesLimpezaAmbulatorial, mutarLoteLimpezaAmbulatorial } from "../fabricaLimpezaAmbulatorial";
+import { identidadeLoteAmbulatorialLimpezaSchema, filtrosLotesAmbulatoriaisLimpezaSchema, concluirLimpezaLoteAmbulatorialSchema, registrarEnvioLoteAmbulatorialLimpezaSchema } from "../../shared/fabricaLimpezaAmbulatorial";
 
 function extrairLinhasSql(res: any): any[] {
   if (!res) return [];
@@ -4430,6 +4432,51 @@ export const fabricaFaturamentoRouter = router({
   // ============================================================
   // 17. ESTEIRA AMBULATORIAL: RESUMO DOS LOTES IMPORTADOS
   // ============================================================
+  resumoLotesAmbulatoriaisLimpeza: fabricaProcedure
+    .input(filtrosLotesAmbulatoriaisLimpezaSchema.optional())
+    .query(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      const hospitais = await resolverEscopoFabrica(usuario, input?.hospitalEstabelecimentoId, "visualizar");
+      const db = await obterDbFabrica();
+      const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitais, "limpeza_prontuario");
+      return listarLotesLimpezaAmbulatorial(db, usuario, escopo.hospitais, input ?? {});
+    }),
+
+  revisaoLoteAmbulatorialLimpeza: fabricaProcedure
+    .input(identidadeLoteAmbulatorialLimpezaSchema)
+    .query(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "visualizar");
+      const db = await obterDbFabrica();
+      return db.transaction(async (tx) => (await carregarRevisaoLimpezaAmbulatorial(tx, usuario, input, "visualizar")).revisao);
+    }),
+
+  concluirLimpezaLoteAmbulatorial: fabricaProcedure
+    .input(concluirLimpezaLoteAmbulatorialSchema)
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+      const db = await obterDbFabrica();
+      return mutarLoteLimpezaAmbulatorial(db, input, { usuario, usuarioNome: ctx.user.name || `Usuário #${usuario.id}` }, false);
+    }),
+
+  registrarEnvioLoteAmbulatorialLimpeza: fabricaProcedure
+    .input(registrarEnvioLoteAmbulatorialLimpezaSchema)
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+      const db = await obterDbFabrica();
+      return mutarLoteLimpezaAmbulatorial(db, input, {
+        usuario, usuarioNome: ctx.user.name || `Usuário #${usuario.id}`,
+        camposCicloEnvio: async (tx, contas, agora) => {
+          const contexto = await carregarContextoCicloConvenios(tx, [input.hospitalEstabelecimentoId]);
+          return new Map(contas.map(conta => [Number(conta.id), avaliarCicloDaContaComContexto({
+            ...conta, dataEnvioConvenio: toMysqlDateTime(agora), setorAtual: "enviado_convenio",
+          }, contexto, agora).camposPersistencia]));
+        },
+      }, true);
+    }),
+
   resumoLotesAmbulatoriais: fabricaProcedure
     .input(
       z
