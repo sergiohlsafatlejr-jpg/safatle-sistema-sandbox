@@ -172,6 +172,8 @@ describe("Issue155: helper realmente conectado aos consumidores (sem render/back
     expect(tela).toContain("modalXmlOpen && podeAcessarSetorVisivelFabrica(acessoFabrica, contaAlvoXml?.setorAtual)");
     expect(tela).toContain("modalErroOpen && podeAcessarSetorVisivelFabrica(acessoFabrica, contaAlvoErro?.setorAtual)");
     expect(tela).toContain("modalEnvioOpen && podeAcessarSetorVisivelFabrica(acessoFabrica, contaAlvoEnvio?.setorAtual)");
-    expect(tela).toContain("podeConsultarSetores ? resumoSetores?.totalGeralContas || 0 : 0");
+    expect(tela).toContain("dadosConsultaPainelTv(resumoConsulta, podeConsultarSetores)");
+    expect(tela).toContain("resumoSetores?.totalGeralContas ?? rotuloResumoIndisponivel");
+    expect(tela).not.toContain("podeConsultarSetores ? resumoSetores?.totalGeralContas || 0 : 0");
   });
 });

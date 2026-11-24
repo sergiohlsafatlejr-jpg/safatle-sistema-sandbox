@@ -48,25 +48,39 @@ export async function ansConvenioAutorizado(db: any, usuarioId: number, conta: a
   if (!ans.length) return null;
   return ans[0];
 }
-/** SQL usa a mesma precedência local/global e rejeita identidades conflitantes. */
+/**
+ * SQL usa a mesma precedência local/global e rejeita identidades conflitantes.
+ * Desempenho: a identidade é resolvida uma única vez por par distinto convênio/hospital
+ * por joins e agregação não correlacionados. Credencial local ativa, mesmo com ANS
+ * vazio/nulo, suprime as globais; nenhum conflito efetivo pode virar IPASGO.
+ */
 export function ipasgoAcima800Sql(alias: string) {
   const c = (name: string) => sql.raw(`${alias}.${name}`);
   return sql`(${c("tipo_atendimento")} IN ('ambulatorio_sadt', 'pronto_socorro')
     AND COALESCE(${c("valor_faturado_final")}, ${c("valor_faturado_inicial")}) > 800
-    AND EXISTS (SELECT 1 FROM convenios ai WHERE ai.id = ${c("convenio_id")}
-      AND (ai.estabelecimentoId IS NULL OR ai.estabelecimentoId = ${c("hospital_estabelecimento_id")})
-      AND (TRIM(LEADING '0' FROM TRIM(ai.registro_ans)) = '417548' OR EXISTS (
-        SELECT 1 FROM credenciais_portais cr WHERE cr.convenioId = ai.id AND cr.ativo <> 'nao'
-        AND (cr.estabelecimentoId IS NULL OR cr.estabelecimentoId = ${c("hospital_estabelecimento_id")})
-        AND TRIM(LEADING '0' FROM TRIM(cr.registroAns)) = '417548'
-        AND (cr.estabelecimentoId = ${c("hospital_estabelecimento_id")} OR NOT EXISTS (
-          SELECT 1 FROM credenciais_portais loc WHERE loc.convenioId = ai.id AND loc.ativo <> 'nao' AND loc.estabelecimentoId = ${c("hospital_estabelecimento_id")}))))
-      AND (ai.registro_ans IS NULL OR TRIM(ai.registro_ans) = '' OR TRIM(LEADING '0' FROM TRIM(ai.registro_ans)) = '417548')
-      AND NOT EXISTS (SELECT 1 FROM credenciais_portais bad WHERE bad.convenioId = ai.id AND bad.ativo <> 'nao'
-        AND (bad.estabelecimentoId IS NULL OR bad.estabelecimentoId = ${c("hospital_estabelecimento_id")})
-        AND (bad.estabelecimentoId = ${c("hospital_estabelecimento_id")} OR NOT EXISTS (
-          SELECT 1 FROM credenciais_portais loc WHERE loc.convenioId = ai.id AND loc.ativo <> 'nao' AND loc.estabelecimentoId = ${c("hospital_estabelecimento_id")}))
-        AND TRIM(COALESCE(bad.registroAns, '')) <> '' AND TRIM(LEADING '0' FROM TRIM(bad.registroAns)) <> '417548')))`;
+    AND ${c("convenio_id")} IS NOT NULL
+    AND (${c("convenio_id")}, ${c("hospital_estabelecimento_id")}) IN (
+      SELECT ipx.convenio_id, ipx.hospital_estabelecimento_id FROM (
+        SELECT DISTINCT ipc.convenio_id, ipc.hospital_estabelecimento_id FROM fabrica_contas ipc
+        WHERE ipc.tipo_atendimento IN ('ambulatorio_sadt', 'pronto_socorro')
+          AND COALESCE(ipc.valor_faturado_final, ipc.valor_faturado_inicial) > 800
+          AND ipc.convenio_id IS NOT NULL
+      ) ipx
+      INNER JOIN convenios ai ON ai.id = ipx.convenio_id
+        AND (ai.estabelecimentoId IS NULL OR ai.estabelecimentoId = ipx.hospital_estabelecimento_id)
+      LEFT JOIN (
+        SELECT convenioId, estabelecimentoId, COUNT(*) AS quantidade FROM credenciais_portais
+        WHERE ativo <> 'nao' AND estabelecimentoId IS NOT NULL GROUP BY convenioId, estabelecimentoId
+      ) loc ON loc.convenioId = ai.id AND loc.estabelecimentoId = ipx.hospital_estabelecimento_id
+      LEFT JOIN credenciais_portais cr ON cr.convenioId = ai.id AND cr.ativo <> 'nao'
+        AND (cr.estabelecimentoId = ipx.hospital_estabelecimento_id
+          OR (cr.estabelecimentoId IS NULL AND loc.quantidade IS NULL))
+      WHERE (ai.registro_ans IS NULL OR TRIM(ai.registro_ans) = '' OR TRIM(LEADING '0' FROM TRIM(ai.registro_ans)) = '417548')
+      GROUP BY ipx.convenio_id, ipx.hospital_estabelecimento_id
+      HAVING MAX(CASE WHEN TRIM(LEADING '0' FROM TRIM(ai.registro_ans)) = '417548'
+          OR TRIM(LEADING '0' FROM TRIM(cr.registroAns)) = '417548' THEN 1 ELSE 0 END) = 1
+        AND MAX(CASE WHEN TRIM(COALESCE(cr.registroAns, '')) <> ''
+          AND TRIM(LEADING '0' FROM TRIM(cr.registroAns)) <> '417548' THEN 1 ELSE 0 END) = 0))`;
 }
 function stable(value: any): any {
   if (value instanceof Date) return value.toISOString();
