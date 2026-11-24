@@ -210,6 +210,7 @@ function formatDateStr(d: string | Date | null | undefined) {
 }
 
 export default function FabricaFaturamento() {
+  const utils = typeof trpc.useUtils === "function" ? trpc.useUtils() : null;
   const { user } = useAuth();
   const utils = typeof trpc.useUtils === "function" ? trpc.useUtils() : null;
   const invalidarCachesPermissoesEquipe = () => {
@@ -561,6 +562,7 @@ export default function FabricaFaturamento() {
     if (podeConsultarSetores) {
       refetchResumo();
       refetchMeuDesempenho();
+      utils?.fabricaFaturamento?.resumoLotesSadtLimpeza?.invalidate?.();
     }
     if (podeListarContas) refetchContas();
     if (podeVerRelatorios && escopoTv) refetchRelatorios();
@@ -2740,7 +2742,11 @@ export default function FabricaFaturamento() {
                     <TableBody>
                       {contasLista.map((conta: any) => {
                         const setorInfo = SETORES_CONFIG.find(
-                          (s) => s.id === conta.setorAtual
+                          (s) =>
+                            s.id ===
+                            (conta.setorAtual === "recursos" || conta.setorAtual === "finalizado"
+                              ? "enviado_convenio"
+                              : conta.setorAtual)
                         );
                         const isChecked = selecionadas.includes(conta.id);
                         const alertaPrazo = calcularAlertasPrazoContaFabrica(conta);
@@ -2967,7 +2973,9 @@ export default function FabricaFaturamento() {
                                   variant="outline"
                                   className={setorInfo?.corBadge || ""}
                                 >
-                                  {setorInfo?.curto || conta.setorAtual}
+                                  {conta.setorAtual === "finalizado"
+                                    ? "Finalizado"
+                                    : setorInfo?.curto || conta.setorAtual}
                                 </Badge>
                                 {!alertaPrazo.guiaEntregueConvenio && (
                                   <div>
@@ -3528,7 +3536,8 @@ export default function FabricaFaturamento() {
                                     </Button>
                                   )}
                                 {(conta.setorAtual === "enviado_convenio" ||
-                                  conta.setorAtual === "recursos") && (
+                                  conta.setorAtual === "recursos" ||
+                                  conta.setorAtual === "finalizado") && (
                                   <>
                                     {conta.numeroGuia && (conta.arquivoXmlFinalId || conta.arquivoXmlFaturamentoId) && (
                                       <Button

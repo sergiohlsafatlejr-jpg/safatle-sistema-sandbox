@@ -32,10 +32,14 @@ export function podeAcessarSetorFabrica(
   return setoresConsultaDoPerfil(permitidos).some((autorizado) => autorizado === setor);
 }
 
-/** Selecionar um estado compartilhado mantém apenas esse grupo, nunca os outros setores. */
+/**
+ * Selecionar uma etapa lista apenas as contas daquela etapa, mantendo
+ * Limpeza isolada de Enviado/Recursos. O compartilhamento de acesso do perfil
+ * permanece em `setoresConsultaDoPerfil`.
+ */
 export function grupoConsultaSetorFabrica(setor: SetorConsultaFabrica): SetorConsultaFabrica[] {
-  if (setor === "limpeza_prontuario" || setor === "recursos" || setor === "enviado_convenio") {
-    return ["limpeza_prontuario", "enviado_convenio", "recursos"];
+  if (setor === "enviado_convenio" || setor === "recursos") {
+    return ["enviado_convenio", "recursos", "finalizado"];
   }
   return [setor];
 }

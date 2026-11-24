@@ -1802,36 +1802,43 @@ export const fabricaFaturamentoRouter = router({
         const setor = String(r.setor);
         const tc = Number(r.totalContas) || 0;
         const dev = Number(r.devolvidasErro) || 0;
+        const emAnd = Number(r.emAndamento) || 0;
+        const emFila = Number(r.emFila) || 0;
+        const ipasgo800 = Number(r.ipasgoAcima800) || 0;
         const vt = Number(r.valorTotal) || 0;
-        mapa[setor] = {
-          totalContas: tc,
-          devolvidasErro: dev,
-          emAndamento: Number(r.emAndamento) || 0,
-          emFila: Number(r.emFila) || 0,
-          ipasgoAcima800: Number(r.ipasgoAcima800) || 0,
-          valorTotal: vt,
-          mediaHorasNoSetor: Math.round(Number(r.mediaHorasNoSetor) || 0),
-        };
-        if (setor === "recursos" || setor === "finalizado") {
+        const mediaHoras = Math.round(Number(r.mediaHorasNoSetor) || 0);
+        if (setor === "enviado_convenio") {
           mapa.enviado_convenio = {
             totalContas: (mapa.enviado_convenio?.totalContas || 0) + tc,
             devolvidasErro: (mapa.enviado_convenio?.devolvidasErro || 0) + dev,
-            emAndamento: (mapa.enviado_convenio?.emAndamento || 0) + (Number(r.emAndamento) || 0),
-            emFila: (mapa.enviado_convenio?.emFila || 0) + (Number(r.emFila) || 0),
-            ipasgoAcima800: (mapa.enviado_convenio?.ipasgoAcima800 || 0) + (Number(r.ipasgoAcima800) || 0),
+            emAndamento: (mapa.enviado_convenio?.emAndamento || 0) + emAnd,
+            emFila: (mapa.enviado_convenio?.emFila || 0) + emFila,
+            ipasgoAcima800: (mapa.enviado_convenio?.ipasgoAcima800 || 0) + ipasgo800,
             valorTotal: (mapa.enviado_convenio?.valorTotal || 0) + vt,
-            mediaHorasNoSetor: Math.max(mapa.enviado_convenio?.mediaHorasNoSetor || 0, Math.round(Number(r.mediaHorasNoSetor) || 0)),
+            mediaHorasNoSetor: Math.max(mapa.enviado_convenio?.mediaHorasNoSetor || 0, mediaHoras),
           };
+        } else {
+          mapa[setor] = {
+            totalContas: tc,
+            devolvidasErro: dev,
+            emAndamento: emAnd,
+            emFila: emFila,
+            ipasgoAcima800: ipasgo800,
+            valorTotal: vt,
+            mediaHorasNoSetor: mediaHoras,
+          };
+          if (setor === "recursos" || setor === "finalizado") {
+            mapa.enviado_convenio = {
+              totalContas: (mapa.enviado_convenio?.totalContas || 0) + tc,
+              devolvidasErro: (mapa.enviado_convenio?.devolvidasErro || 0) + dev,
+              emAndamento: (mapa.enviado_convenio?.emAndamento || 0) + emAnd,
+              emFila: (mapa.enviado_convenio?.emFila || 0) + emFila,
+              ipasgoAcima800: (mapa.enviado_convenio?.ipasgoAcima800 || 0) + ipasgo800,
+              valorTotal: (mapa.enviado_convenio?.valorTotal || 0) + vt,
+              mediaHorasNoSetor: Math.max(mapa.enviado_convenio?.mediaHorasNoSetor || 0, mediaHoras),
+            };
+          }
         }
-        if (false) mapa[setor] = {
-          totalContas: tc,
-          devolvidasErro: dev,
-          emAndamento: Number(r.emAndamento) || 0,
-          emFila: Number(r.emFila) || 0,
-          ipasgoAcima800: Number(r.ipasgoAcima800) || 0,
-          valorTotal: vt,
-          mediaHorasNoSetor: Math.round(Number(r.mediaHorasNoSetor) || 0),
-        };
         totalGeralContas += tc;
         totalGeralValor += vt;
         totalRetrabalhosAtivos += dev;

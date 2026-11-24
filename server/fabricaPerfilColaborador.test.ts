@@ -250,10 +250,16 @@ describe("Issue #155: escopo de leitura igual ao perfil das guardas", () => {
       .resolves.toBeUndefined();
   });
 
-  it("filtro compartilhado restringe o grupo sem incluir setores anteriores", async () => {
+  it("filtro de etapa isola Limpeza de Enviado/Recursos sem incluir setores anteriores", async () => {
     const db = dbComPerfil(observacaoPerfil({ setoresPermitidos: ["faturamento", "recursos"] }));
+    await expect(resolverEscopoLeituraFabrica(db, usuarioOperador, [101], "limpeza_prontuario"))
+      .resolves.toEqual({ setores: ["limpeza_prontuario"], hospitais: [101] });
     await expect(resolverEscopoLeituraFabrica(db, usuarioOperador, [101], "enviado_convenio"))
-      .resolves.toEqual({ setores: ["recursos", "limpeza_prontuario", "enviado_convenio"], hospitais: [101] });
+      .resolves.toEqual({ setores: ["recursos", "enviado_convenio", "finalizado"], hospitais: [101] });
+    await expect(resolverEscopoLeituraFabrica(db, usuarioOperador, [101], "recursos"))
+      .resolves.toEqual({ setores: ["recursos", "enviado_convenio", "finalizado"], hospitais: [101] });
+    await expect(resolverEscopoLeituraFabrica(db, usuarioOperador, [101], "finalizado"))
+      .resolves.toEqual({ setores: ["finalizado"], hospitais: [101] });
   });
 
   it("admin mantém os oito estados sem consultar o perfil", async () => {
