@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   getArquivoById: vi.fn(),
   verificarPermissaoEstabelecimento: vi.fn(),
   consultarAcoesPublicasLoteXmlPorArquivos: vi.fn(),
+  resolverEscopoRetomadaLoteXmlPorArquivo: vi.fn(),
   assertInternalProcessingReady: vi.fn(),
   dispatchInternalFileProcessing: vi.fn(),
 }));
@@ -57,66 +58,99 @@ vi.mock("./services/comparadorPadroes", () => ({
   executarComparacaoESalvar: mocks.executarComparacaoESalvar,
 }));
 
-import { mapearAcaoPublicaLoteXml } from "./xmlImportacaoLoteService";
+import {
+  consultarAcoesPublicasLoteXmlPorArquivos,
+  mapearAcaoPublicaLoteXml,
+} from "./xmlImportacaoLoteService";
 import {
   dispararProcessamentoLoteXml,
   drenarFilaLotesXmlImportacao,
   initializeXmlImportacaoLoteWorker,
   shutdownXmlImportacaoLoteWorker,
   xmlDispatchEnabled,
+  type EscopoProcessamentoLoteXml,
 } from "./xmlImportacaoLoteWorker";
 import { xmlImportacaoLoteUploadRouter } from "./xmlImportacaoLoteUpload";
 
-function makeBatchPool(xml: Buffer, totalContasResumo: number) {
-  const sha = createHash("sha256").update(xml).digest("hex");
-  const batch: any = {
-    loteId: 401,
-    estabelecimentoId: 3,
-    convenioId: 7,
-    estado: "enfileirado",
-    erroCodigo: null,
-    tentativas: 0,
-    claimToken: null,
-    itens: [
-      {
-        id: 1,
-        arquivoId: 501,
-        storageKey: "k-501",
-        sha256: sha,
-        tamanhoBytes: xml.length,
-        tipo: "indefinido",
-        estado: "recebido",
-        status: "pendente",
-      },
-    ],
-  };
+type FakeBatch = {
+  loteId: number;
+  estabelecimentoId: number;
+  convenioId: number;
+  estado: string;
+  fase: string;
+  erroCodigo: string | null;
+  tentativas: number;
+  claimToken: string | null;
+  claimedBy: string | null;
+  leaseAtivo: number;
+  itens: Array<{
+    id: number;
+    arquivoId: number;
+    storageKey: string;
+    sha256: string;
+    tamanhoBytes: number;
+    tipo: string;
+    estado: string;
+    status: string;
+  }>;
+};
 
-  const contasResumo = Array.from({ length: totalContasResumo }, (_, idx) => ({
-    numeroConta: `CONTA-${idx + 1}`,
-    arquivoHospitalId: 501,
-    convenioId: 7,
-    numeroLote: "LOTE-401",
-    competencia: "2026/11",
-  }));
-
-  const query = vi.fn(async (sql: string) => {
+function makeMultiBatchPool(batches: FakeBatch[], totalContasResumoPorLote: Record<number, number> = {}) {
+  const query = vi.fn(async (sql: string, params: unknown[] = []) => {
     if (sql.includes("FROM xml_importacao_lotes") && sql.includes("FOR UPDATE")) {
+      const hasEstab = sql.includes("AND estabelecimento_id=?");
+      const hasId = sql.includes("AND id=?");
+      const filterEstab = hasEstab ? Number(params[0]) : undefined;
+      const filterId = hasId ? Number(params[hasEstab ? 1 : 0]) : undefined;
+      const found = batches.find(
+        (b) =>
+          b.estado === "enfileirado" &&
+          !b.erroCodigo &&
+          (filterEstab === undefined || b.estabelecimentoId === filterEstab) &&
+          (filterId === undefined || b.loteId === filterId)
+      );
       return [
-        batch.estado === "enfileirado" && !batch.erroCodigo
+        found
           ? [
               {
-                id: batch.loteId,
-                estabelecimento_id: batch.estabelecimentoId,
-                convenio_id: batch.convenioId,
-                tentativas: batch.tentativas,
+                id: found.loteId,
+                estabelecimento_id: found.estabelecimentoId,
+                convenio_id: found.convenioId,
+                tentativas: found.tentativas,
               },
             ]
           : [],
       ];
     }
+    if (sql.includes("FROM xml_importacao_itens i") && sql.includes("INNER JOIN xml_importacao_lotes l")) {
+      const estabId = Number(params[0]);
+      const arqIds = params.slice(1).map(Number);
+      const rows: any[] = [];
+      for (const b of batches) {
+        if (b.estabelecimentoId !== estabId) continue;
+        for (const it of b.itens) {
+          if (arqIds.includes(it.arquivoId)) {
+            rows.push({
+              arquivo_id: it.arquivoId,
+              lote_id: b.loteId,
+              estabelecimento_id: b.estabelecimentoId,
+              estado: b.estado,
+              fase: b.fase,
+              erro_codigo: b.erroCodigo,
+              claim_token: b.claimToken,
+              claimed_by: b.claimedBy,
+              lease_ativo: b.leaseAtivo,
+            });
+          }
+        }
+      }
+      return [rows];
+    }
     if (sql.includes("FROM xml_importacao_itens WHERE lote_id=?")) {
+      const lid = Number(params[0]);
+      const b = batches.find((x) => x.loteId === lid);
       return [
-        batch.itens.map((it: any) => ({
+        (b?.itens ?? []).map((it) => ({
           id: it.id,
           arquivo_id: it.arquivoId,
           storage_key: it.storageKey,
@@ -128,18 +162,42 @@ function makeBatchPool(xml: Buffer, totalContasResumo: number) {
       ];
     }
     if (sql.includes("FROM xml_importacao_lotes") && sql.includes("erro_codigo=?")) {
-      return [batch.erroCodigo === "LOTE_FASE_INCONCLUSIVA" ? [{ id: batch.loteId }] : []];
+      const lid = Number(params[0]);
+      const b = batches.find((x) => x.loteId === lid);
+      return [b && b.erroCodigo === params[4] ? [{ id: b.loteId }] : []];
     }
     if (sql.includes("FROM xml_importacao_lotes") && sql.includes("claim_token=?")) {
-      return [batch.estado === "processando" ? [{ id: batch.loteId }] : []];
+      const lid = Number(params[0]);
+      const b = batches.find((x) => x.loteId === lid);
+      return [b && b.estado === "processando" ? [{ id: b.loteId }] : []];
     }
     if (sql.includes("FROM xml_importacao_lotes") && sql.includes("erro_codigo IN")) {
-      return [
-        batch.estado === "processando" &&
-        ["LOTE_FASE_INCONCLUSIVA", "LOTE_PUBLICACAO_ACK_INCERTO"].includes(batch.erroCodigo)
-          ? [{ id: batch.loteId, erro_codigo: batch.erroCodigo }]
-          : [],
-      ];
+      const hasEstab = sql.includes("AND estabelecimento_id=?");
+      const hasId = sql.includes("AND id=?");
+      const filterEstab = hasEstab ? Number(params[0]) : undefined;
+      const filterId = hasId ? Number(params[hasEstab ? 1 : 0]) : undefined;
+      const q = batches.find(
+        (b) =>
+          b.estado === "processando" &&
+          ["LOTE_FASE_INCONCLUSIVA", "LOTE_PUBLICACAO_ACK_INCERTO"].includes(String(b.erroCodigo)) &&
+          (filterEstab === undefined || b.estabelecimentoId === filterEstab) &&
+          (filterId === undefined || b.loteId === filterId)
+      );
+      return [q ? [{ id: q.loteId, erro_codigo: q.erroCodigo }] : []];
+    }
+    if (sql.includes("FROM xml_importacao_lotes") && sql.includes("LIMIT 1")) {
+      const hasEstab = sql.includes("AND estabelecimento_id=?");
+      const hasId = sql.includes("AND id=?");
+      const filterEstab = hasEstab ? Number(params[0]) : undefined;
+      const filterId = hasId ? Number(params[hasEstab ? 1 : 0]) : undefined;
+      const pend = batches.find(
+        (b) =>
+          b.estado === "enfileirado" &&
+          !b.erroCodigo &&
+          (filterEstab === undefined || b.estabelecimentoId === filterEstab) &&
+          (filterId === undefined || b.loteId === filterId)
+      );
+      return [pend ? [{ id: pend.loteId }] : []];
     }
     if (sql.includes("COUNT(*) total")) {
       return [
@@ -155,32 +213,60 @@ function makeBatchPool(xml: Buffer, totalContasResumo: number) {
       ];
     }
     if (sql.includes("FROM contas_convenio_resumo")) {
-      return [contasResumo];
+      const estabId = Number(params[0]);
+      const b = batches.find((x) => x.estabelecimentoId === estabId);
+      const total = (b ? totalContasResumoPorLote[b.loteId] : 0) ?? 0;
+      return [
+        Array.from({ length: total }, (_, idx) => ({
+          numeroConta: `CONTA-${idx + 1}`,
+          arquivoHospitalId: b?.itens[0]?.arquivoId ?? 501,
+          convenioId: b?.convenioId ?? 7,
+          numeroLote: `LOTE-${b?.loteId ?? 401}`,
+          competencia: "2026/11",
+        })),
+      ];
     }
     return [[]];
   });
 
   const execute = vi.fn(async (sql: string, params: unknown[] = []) => {
     if (sql.includes("SET estado='processando', claim_token=?")) {
-      batch.estado = "processando";
-      batch.claimToken = params[0];
-      batch.tentativas += 1;
+      const lid = Number(params[3]);
+      const estab = Number(params[4]);
+      const b = batches.find((x) => x.loteId === lid && x.estabelecimentoId === estab);
+      if (!b) return [{ affectedRows: 0 }];
+      b.estado = "processando";
+      b.claimToken = String(params[0]);
+      b.claimedBy = String(params[1]);
+      b.leaseAtivo = 1;
+      b.tentativas += 1;
       return [{ affectedRows: 1 }];
     }
     if (sql.includes("SET erro_codigo=?, erro_resumo=?")) {
-      batch.erroCodigo = params[0];
+      const lid = Number(params[2]);
+      const b = batches.find((x) => x.loteId === lid);
+      if (!b) return [{ affectedRows: 0 }];
+      b.erroCodigo = String(params[0]);
       return [{ affectedRows: 1 }];
     }
+    if (sql.includes("SET fase=?, heartbeat_em=NOW()")) {
+      const lid = Number(params[2]);
+      const b = batches.find((x) => x.loteId === lid);
+      if (b) b.fase = String(params[0]);
+      return [{ affectedRows: b ? 1 : 0 }];
+    }
     if (sql.includes("SET estado=?, fase='finalizar'")) {
-      batch.estado = params[0];
-      batch.erroCodigo = null;
-      batch.claimToken = null;
+      const lid = Number(params[5]);
+      const b = batches.find((x) => x.loteId === lid) ?? batches[0];
+      if (b) {
+        b.estado = String(params[0]);
+        b.fase = "finalizar";
+        b.erroCodigo = null;
+        b.claimToken = null;
+      }
       return [{ affectedRows: 1 }];
     }
     if (sql.includes("UPDATE arquivos a")) {
-      if (sql.includes("SET a.status=?, a.progresso=100")) {
-        batch.itens[0].status = params[1];
-      }
       return [{ affectedRows: 1 }];
     }
     return [{ affectedRows: 1 }];
@@ -196,15 +282,44 @@ function makeBatchPool(xml: Buffer, totalContasResumo: number) {
   };
 
   return {
-    batch,
+    batches,
     getConnection: vi.fn(async () => connection),
     query,
     execute,
   };
 }
 
+function makeBatch(xml: Buffer, overrides: Partial<FakeBatch> = {}): FakeBatch {
+  const sha = createHash("sha256").update(xml).digest("hex");
+  return {
+    loteId: 401,
+    estabelecimentoId: 3,
+    convenioId: 7,
+    estado: "enfileirado",
+    fase: "classificar",
+    erroCodigo: null,
+    tentativas: 0,
+    claimToken: null,
+    claimedBy: null,
+    leaseAtivo: 0,
+    itens: [
+      {
+        id: 1,
+        arquivoId: 501,
+        storageKey: "k-501",
+        sha256: sha,
+        tamanhoBytes: xml.length,
+        tipo: "indefinido",
+        estado: "recebido",
+        status: "pendente",
+      },
+    ],
+    ...overrides,
+  };
+}
+
 function buildIsolatedArquivosRouter(workerDep: {
-  dispararProcessamentoLoteXml: () => void;
+  dispararProcessamentoLoteXml: (escopo?: EscopoProcessamentoLoteXml) => void;
   xmlDispatchEnabled: () => boolean;
 }) {
   const source = readFileSync(new URL("./routers.ts", import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -267,13 +382,18 @@ function buildIsolatedArquivosRouter(workerDep: {
     nanoid: () => "synthetic-id",
     require: (id: string) => {
       if (id === "./xmlImportacaoLoteWorker") return workerDep;
+      if (id === "./xmlImportacaoLoteService") {
+        return {
+          resolverEscopoRetomadaLoteXmlPorArquivo: mocks.resolverEscopoRetomadaLoteXmlPorArquivo,
+        };
+      }
       throw new Error(`Unexpected require: ${id}`);
     },
   };
   return new Function(...Object.keys(deps), js)(...Object.values(deps));
 }
 
-describe("XML importação em lote — despacho padrão, orçamento pós-lote e retomada de fila", () => {
+describe("PR #231 — opt-in estrito, isolamento de escopo na retomada e distinção de worker vivo", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.unstubAllEnvs();
@@ -293,36 +413,278 @@ describe("XML importação em lote — despacho padrão, orçamento pós-lote e 
     vi.restoreAllMocks();
   });
 
-  it("habilita despacho HTTP por padrão quando variável não está definida e respeita opt-out explícito", async () => {
+  it("F1 (P1): despacho HTTP é estritamente opt-in (=== 'true'); ausência, vazio, FALSE, 0, 1 e TRUE permanecem bloqueados", async () => {
     const secret = "b".repeat(64);
     vi.stubEnv("INTERNAL_PROCESSING_SECRET_KEY", secret);
     vi.stubEnv("PORT", "4321");
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ success: true }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
-
-    expect(xmlDispatchEnabled()).toBe(true);
-    dispararProcessamentoLoteXml();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(fetchMock).toHaveBeenCalledOnce();
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://localhost:4321/api/internal/xml-importacoes/processar");
-
-    fetchMock.mockClear();
-    vi.stubEnv("XML_IMPORTACAO_HTTP_DISPATCH_ENABLED", "false");
-    expect(xmlDispatchEnabled()).toBe(false);
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    dispararProcessamentoLoteXml();
+
+    for (const val of [undefined, "", "false", "FALSE", "0", "1", "TRUE", "yes"]) {
+      if (val === undefined) {
+        delete process.env.XML_IMPORTACAO_HTTP_DISPATCH_ENABLED;
+      } else {
+        vi.stubEnv("XML_IMPORTACAO_HTTP_DISPATCH_ENABLED", val);
+      }
+      expect(xmlDispatchEnabled()).toBe(false);
+      dispararProcessamentoLoteXml({ estabelecimentoId: 3, loteId: 401 });
+    }
     await new Promise((r) => setTimeout(r, 20));
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("despacho HTTP desativado"));
+    expect(warnSpy).toHaveBeenCalled();
+
+    vi.stubEnv("XML_IMPORTACAO_HTTP_DISPATCH_ENABLED", "true");
+    expect(xmlDispatchEnabled()).toBe(true);
+    dispararProcessamentoLoteXml({ estabelecimentoId: 3, loteId: 401 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({
+      secret,
+      escopo: { estabelecimentoId: 3, loteId: 401 },
+    });
+  });
+
+  it("F2 (P1): retomada autorizada no estabelecimento A propaga escopo e JAMAIS drena lote pendente do estabelecimento B", async () => {
+    const xml = Buffer.from("<mensagemTISS><guia>1</guia></mensagemTISS>");
+    const loteB = makeBatch(xml, {
+      loteId: 99,
+      estabelecimentoId: 9,
+      convenioId: 11,
+      itens: [
+        {
+          id: 991,
+          arquivoId: 9901,
+          storageKey: "k-9901",
+          sha256: createHash("sha256").update(xml).digest("hex"),
+          tamanhoBytes: xml.length,
+          tipo: "indefinido",
+          estado: "recebido",
+          status: "pendente",
+        },
+      ],
+    });
+    const loteA = makeBatch(xml, { loteId: 401, estabelecimentoId: 3, convenioId: 7 });
+    // Lote B vem ANTES na fila; drenagem com escopo A deve ignorar B e processar apenas A
+    const pool = makeMultiBatchPool([loteB, loteA]);
+    mocks.getRawPool.mockResolvedValue(pool);
+    mocks.lerXmlImportacaoProtegido.mockResolvedValue(xml);
+
+    const res = await drenarFilaLotesXmlImportacao({
+      maxDurationMs: 5_000,
+      escopo: { estabelecimentoId: 3, loteId: 401 },
+    });
+
+    expect(res).toEqual({
+      processados: 1,
+      pendenteContinuacao: false,
+      estado: "concluido",
+      categoria: null,
+    });
+    expect(loteA.estado).toBe("concluido");
+    // Prova negativa: lote B (estabelecimento 9) permanece intocado
+    expect(loteB.estado).toBe("enfileirado");
+    expect(loteB.tentativas).toBe(0);
+    expect(loteB.claimToken).toBeNull();
+  });
+
+  it("F2 (P1): retomarFilaLoteXml repassa estabelecimentoId + loteId exatos e rejeita escopo inválido na rota interna", async () => {
+    const disparar = vi.fn();
+    let enabled = true;
+    const isolated = buildIsolatedArquivosRouter({
+      dispararProcessamentoLoteXml: disparar,
+      xmlDispatchEnabled: () => enabled,
+    });
+    const call = () =>
+      isolated.createCaller({
+        user: { id: 10, role: "user", name: "Operador A" },
+      });
+
+    mocks.getArquivoById.mockResolvedValue({
+      id: 700,
+      nome: "lote_xml_1.xml",
+      tipoArquivo: "xml",
+      direcao: "enviado",
+      estabelecimentoId: 3,
+      convenioId: 7,
+      s3Key: "xml-importacao-protegido",
+      s3Url: "",
+      status: "pendente",
+    });
+
+    // 1. Lote enfileirado -> dispara worker EXCLUSIVAMENTE com { estabelecimentoId: 3, loteId: 401 }
+    mocks.resolverEscopoRetomadaLoteXmlPorArquivo.mockResolvedValue({
+      loteId: 401,
+      estabelecimentoId: 3,
+      acao: "retomar_fila_disponivel",
+    });
+    await expect(call().arquivos.retomarFilaLoteXml({ id: 700 })).resolves.toMatchObject({
+      success: true,
+      dispatched: true,
+    });
+    expect(disparar).toHaveBeenCalledOnce();
+    expect(disparar).toHaveBeenCalledWith({ estabelecimentoId: 3, loteId: 401 });
+
+    // 2. Lote em quarentena -> bloqueado com PRECONDITION_FAILED
+    disparar.mockClear();
+    mocks.resolverEscopoRetomadaLoteXmlPorArquivo.mockResolvedValue({
+      loteId: 401,
+      estabelecimentoId: 3,
+      acao: "reconciliacao_manual_necessaria",
+    });
+    await expect(call().arquivos.retomarFilaLoteXml({ id: 700 })).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+    });
+    expect(disparar).not.toHaveBeenCalled();
+
+    // 3. Lote já em andamento (worker vivo) -> idempotente sem novo disparo
+    mocks.resolverEscopoRetomadaLoteXmlPorArquivo.mockResolvedValue({
+      loteId: 401,
+      estabelecimentoId: 3,
+      acao: "processamento_em_andamento",
+    });
+    await expect(call().arquivos.retomarFilaLoteXml({ id: 700 })).resolves.toMatchObject({
+      success: true,
+      dispatched: false,
+    });
+    expect(disparar).not.toHaveBeenCalled();
+
+    // 4. Despacho desativado (opt-in não ativado) -> PRECONDITION_FAILED
+    enabled = false;
+    mocks.resolverEscopoRetomadaLoteXmlPorArquivo.mockResolvedValue({
+      loteId: 401,
+      estabelecimentoId: 3,
+      acao: "retomar_fila_disponivel",
+    });
+    await expect(call().arquivos.retomarFilaLoteXml({ id: 700 })).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+    });
+    expect(disparar).not.toHaveBeenCalled();
+  });
+
+  it("F2 (P1): rota interna propaga escopo validado ao worker e rejeita escopo malformado com 400 (fail-closed)", async () => {
+    const secret = "c".repeat(64);
+    vi.stubEnv("INTERNAL_PROCESSING_SECRET_KEY", secret);
+    const app = express();
+    app.use(xmlImportacaoLoteUploadRouter);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const current = app.listen(0, "127.0.0.1", () => resolve(current));
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("no port");
+    const url = `http://127.0.0.1:${addr.port}`;
+    const xml = Buffer.from("<mensagemTISS><guia>1</guia></mensagemTISS>");
+    const loteB = makeBatch(xml, { loteId: 99, estabelecimentoId: 9 });
+    const loteA = makeBatch(xml, { loteId: 401, estabelecimentoId: 3 });
+    const pool = makeMultiBatchPool([loteB, loteA]);
+    mocks.getRawPool.mockResolvedValue(pool);
+    mocks.lerXmlImportacaoProtegido.mockResolvedValue(xml);
+
+    try {
+      const bad = await fetch(`${url}/api/internal/xml-importacoes/processar`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ secret, escopo: { estabelecimentoId: -1 } }),
+      });
+      expect(bad.status).toBe(400);
+      expect(loteB.estado).toBe("enfileirado");
+
+      const ok = await fetch(`${url}/api/internal/xml-importacoes/processar`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ secret, escopo: { estabelecimentoId: 3, loteId: 401 } }),
+      });
+      expect(ok.status).toBe(200);
+      await expect(ok.json()).resolves.toEqual({
+        success: true,
+        processados: 1,
+        pendenteContinuacao: false,
+        estado: "concluido",
+        categoria: null,
+      });
+      expect(loteA.estado).toBe("concluido");
+      expect(loteB.estado).toBe("enfileirado");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("F3 (P2): barreira ativa de worker vivo aparece como processamento_em_andamento; após interrupção ou lease expirado vira reconciliacao_manual_necessaria", async () => {
+    const xml = Buffer.from("<mensagemTISS><guia>1</guia></mensagemTISS>");
+    const lote = makeBatch(xml, { loteId: 401, estabelecimentoId: 3 });
+    const pool = makeMultiBatchPool([lote]);
+    mocks.getRawPool.mockResolvedValue(pool);
+    mocks.lerXmlImportacaoProtegido.mockResolvedValue(xml);
+
+    let acaoDuranteExecucaoSaudavel: string | undefined;
+    mocks.processarArquivoHospitalarDeLote.mockImplementation(async () => {
+      // Barreira LOTE_FASE_INCONCLUSIVA já está gravada no banco, mas o worker está vivo e com lease ativo!
+      expect(lote.erroCodigo).toBe("LOTE_FASE_INCONCLUSIVA");
+      const acoes = await consultarAcoesPublicasLoteXmlPorArquivos({
+        arquivoIds: [501],
+        estabelecimentoId: 3,
+      });
+      acaoDuranteExecucaoSaudavel = acoes.get(501);
+      return { totalItens: 5 };
+    });
+
+    const res = await drenarFilaLotesXmlImportacao({
+      maxDurationMs: 5_000,
+      escopo: { estabelecimentoId: 3, loteId: 401 },
+    });
+    expect(res.estado).toBe("concluido");
+    expect(acaoDuranteExecucaoSaudavel).toBe("processamento_em_andamento");
+
+    // Agora simula interrupção real (worker saiu sem finalizar, claim não está mais ativo neste processo)
+    lote.estado = "processando";
+    lote.erroCodigo = "LOTE_FASE_INCONCLUSIVA";
+    lote.claimedBy = `portal-${process.pid}`;
+    lote.claimToken = "token-interrompido";
+    lote.leaseAtivo = 1;
+    const acoesAposInterrupcao = await consultarAcoesPublicasLoteXmlPorArquivos({
+      arquivoIds: [501],
+      estabelecimentoId: 3,
+    });
+    expect(acoesAposInterrupcao.get(501)).toBe("reconciliacao_manual_necessaria");
+
+    // Lease expirado em outro processo -> reconciliacao_manual_necessaria
+    lote.claimedBy = "portal-outro-pid";
+    lote.leaseAtivo = 0;
+    const acoesLeaseExpirado = await consultarAcoesPublicasLoteXmlPorArquivos({
+      arquivoIds: [501],
+      estabelecimentoId: 3,
+    });
+    expect(acoesLeaseExpirado.get(501)).toBe("reconciliacao_manual_necessaria");
+
+    // ACK incerto no finalize -> SEMPRE reconciliacao_manual_necessaria mesmo com lease_ativo=1
+    expect(
+      mapearAcaoPublicaLoteXml({
+        estado: "processando",
+        fase: "finalizar",
+        erro_codigo: "LOTE_PUBLICACAO_ACK_INCERTO",
+        lease_ativo: 1,
+        worker_ativo: true,
+      })
+    ).toBe("reconciliacao_manual_necessaria");
+
+    // Fallback conservador (sem lease_ativo informado) -> reconciliacao_manual_necessaria
+    expect(
+      mapearAcaoPublicaLoteXml({
+        estado: "processando",
+        fase: "processar_hospitalares",
+        erro_codigo: "LOTE_FASE_INCONCLUSIVA",
+      })
+    ).toBe("reconciliacao_manual_necessaria");
   });
 
   it("encerra comparação auxiliar antes da margem de finalize para evitar quarentena em lotes grandes", async () => {
     const xml = Buffer.from("<mensagemTISS><guia>1</guia></mensagemTISS>");
-    const pool = makeBatchPool(xml, 6);
+    const lote = makeBatch(xml, { loteId: 401, estabelecimentoId: 3 });
+    const pool = makeMultiBatchPool([lote], { 401: 6 });
     mocks.getRawPool.mockResolvedValue(pool);
     mocks.lerXmlImportacaoProtegido.mockResolvedValue(xml);
 
-    // Simula cada comparação respeitando o AbortSignal cooperativo da janela da conta (como comparadorPadroes real)
     mocks.executarComparacaoESalvar.mockImplementation(
       async (_num: string, _estab: number, opcoes?: { signal?: AbortSignal }) => {
         await new Promise<void>((resolve, reject) => {
@@ -352,8 +714,8 @@ describe("XML importação em lote — despacho padrão, orçamento pós-lote e 
       estado: "concluido",
       categoria: null,
     });
-    expect(pool.batch.estado).toBe("concluido");
-    expect(pool.batch.erroCodigo).toBeNull();
+    expect(lote.estado).toBe("concluido");
+    expect(lote.erroCodigo).toBeNull();
     expect(mocks.executarComparacaoESalvar.mock.calls.length).toBeLessThan(6);
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining("comparacao pos-lote encerrada"),
@@ -361,107 +723,9 @@ describe("XML importação em lote — despacho padrão, orçamento pós-lote e 
     );
   });
 
-  it("mapeia ações públicas distintas para enfileirado, quarentena e processamento ativo", () => {
-    expect(
-      mapearAcaoPublicaLoteXml({
-        estado: "enfileirado",
-        fase: "classificar",
-        erro_codigo: null,
-      })
-    ).toBe("retomar_fila_disponivel");
-
-    expect(
-      mapearAcaoPublicaLoteXml({
-        estado: "processando",
-        fase: "processar_hospitalares",
-        erro_codigo: "LOTE_FASE_INCONCLUSIVA",
-      })
-    ).toBe("reconciliacao_manual_necessaria");
-
-    expect(
-      mapearAcaoPublicaLoteXml({
-        estado: "processando",
-        fase: "finalizar",
-        erro_codigo: "LOTE_PUBLICACAO_ACK_INCERTO",
-      })
-    ).toBe("reconciliacao_manual_necessaria");
-
-    expect(
-      mapearAcaoPublicaLoteXml({
-        estado: "processando",
-        fase: "classificar",
-        erro_codigo: null,
-      })
-    ).toBe("processamento_em_andamento");
-  });
-
-  it("retomarFilaLoteXml aciona worker para lote enfileirado e bloqueia lote em quarentena ou com despacho desativado", async () => {
-    const disparar = vi.fn();
-    let enabled = true;
-    const isolated = buildIsolatedArquivosRouter({
-      dispararProcessamentoLoteXml: disparar,
-      xmlDispatchEnabled: () => enabled,
-    });
-    const call = () =>
-      isolated.createCaller({
-        user: { id: 10, role: "admin", name: "Admin" },
-      });
-
-    mocks.getArquivoById.mockResolvedValue({
-      id: 700,
-      nome: "lote_xml_1.xml",
-      tipoArquivo: "xml",
-      direcao: "enviado",
-      estabelecimentoId: 3,
-      convenioId: 7,
-      s3Key: "xml-importacao-protegido",
-      s3Url: "",
-      status: "pendente",
-    });
-
-    // 1. Lote enfileirado -> dispara worker
-    mocks.consultarAcoesPublicasLoteXmlPorArquivos.mockResolvedValue(
-      new Map([[700, "retomar_fila_disponivel"]])
-    );
-    await expect(call().arquivos.retomarFilaLoteXml({ id: 700 })).resolves.toMatchObject({
-      success: true,
-      dispatched: true,
-    });
-    expect(disparar).toHaveBeenCalledOnce();
-
-    // 2. Lote em quarentena -> bloqueado com PRECONDITION_FAILED
-    disparar.mockClear();
-    mocks.consultarAcoesPublicasLoteXmlPorArquivos.mockResolvedValue(
-      new Map([[700, "reconciliacao_manual_necessaria"]])
-    );
-    await expect(call().arquivos.retomarFilaLoteXml({ id: 700 })).rejects.toMatchObject({
-      code: "PRECONDITION_FAILED",
-    });
-    expect(disparar).not.toHaveBeenCalled();
-
-    // 3. Lote já em andamento -> idempotente sem novo disparo
-    mocks.consultarAcoesPublicasLoteXmlPorArquivos.mockResolvedValue(
-      new Map([[700, "processamento_em_andamento"]])
-    );
-    await expect(call().arquivos.retomarFilaLoteXml({ id: 700 })).resolves.toMatchObject({
-      success: true,
-      dispatched: false,
-    });
-    expect(disparar).not.toHaveBeenCalled();
-
-    // 4. Despacho desativado explicitamente -> PRECONDITION_FAILED
-    enabled = false;
-    mocks.consultarAcoesPublicasLoteXmlPorArquivos.mockResolvedValue(
-      new Map([[700, "retomar_fila_disponivel"]])
-    );
-    await expect(call().arquivos.retomarFilaLoteXml({ id: 700 })).rejects.toMatchObject({
-      code: "PRECONDITION_FAILED",
-    });
-    expect(disparar).not.toHaveBeenCalled();
-  });
-
-  it("tela Arquivos exibe estados distintos de fila/quarentena e botão Processar fila protegido por origem manual", () => {
+  it("tela Arquivos mantém polling enquanto processamento_em_andamento e exibe estados distintos", () => {
     const ui = readFileSync(new URL("../client/src/pages/Arquivos.tsx", import.meta.url), "utf8");
+    expect(ui).toContain('a.loteAcao === "processamento_em_andamento"');
     expect(ui).toContain("Reconciliação necessária");
     expect(ui).toContain("Na fila do lote");
     expect(ui).toContain("Processar fila");
@@ -473,38 +737,70 @@ describe("XML importação em lote — despacho padrão, orçamento pós-lote e 
     expect(ui).not.toContain("arquivo.s3Url");
   });
 
-  it("rota interna dispara continuação apenas quando estado é concluido com pendenteContinuacao", async () => {
-    const secret = "c".repeat(64);
+  it("F2 (P1) concorrência e continuação: drenagem ocupada em A não drena B e reencaminha somente escopo enfileirado", async () => {
+    const secret = "d".repeat(64);
     vi.stubEnv("INTERNAL_PROCESSING_SECRET_KEY", secret);
-    const app = express();
-    app.use(xmlImportacaoLoteUploadRouter);
-    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
-      const current = app.listen(0, "127.0.0.1", () => resolve(current));
-    });
-    const addr = server.address();
-    if (!addr || typeof addr === "string") throw new Error("no port");
-    const url = `http://127.0.0.1:${addr.port}`;
+    vi.stubEnv("XML_IMPORTACAO_HTTP_DISPATCH_ENABLED", "true");
+    vi.stubEnv("PORT", "4322");
+
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ success: true }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
     const xml = Buffer.from("<mensagemTISS><guia>1</guia></mensagemTISS>");
-    const pool = makeBatchPool(xml, 0);
+    const loteA = makeBatch(xml, { loteId: 401, estabelecimentoId: 3 });
+    const loteB = makeBatch(xml, { loteId: 99, estabelecimentoId: 9 });
+    const pool = makeMultiBatchPool([loteA, loteB]);
     mocks.getRawPool.mockResolvedValue(pool);
     mocks.lerXmlImportacaoProtegido.mockResolvedValue(xml);
 
-    try {
-      const res = await fetch(`${url}/api/internal/xml-importacoes/processar`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ secret }),
-      });
-      expect(res.status).toBe(200);
-      await expect(res.json()).resolves.toEqual({
-        success: true,
-        processados: 1,
-        pendenteContinuacao: false,
-        estado: "concluido",
-        categoria: null,
-      });
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+    let liberarA!: () => void;
+    const esperaA = new Promise<void>((resolve) => {
+      liberarA = resolve;
+    });
+    mocks.processarArquivoHospitalarDeLote.mockImplementation(async () => {
+      await esperaA;
+      return { totalItens: 3 };
+    });
+
+    const pDrainA = drenarFilaLotesXmlImportacao({
+      maxDurationMs: 5_000,
+      escopo: { estabelecimentoId: 3, loteId: 401 },
+    });
+    // Aguarda drain A entrar em processarArquivoHospitalarDeLote
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Chamada concorrente com escopo B retorna ocupado e enfileira SOMENTE escopo B (nunca global)
+    const resConcorrente = await drenarFilaLotesXmlImportacao({
+      maxDurationMs: 5_000,
+      escopo: { estabelecimentoId: 9, loteId: 99 },
+    });
+    expect(resConcorrente).toEqual({
+      processados: 0,
+      pendenteContinuacao: false,
+      estado: "ocupado",
+      categoria: null,
+    });
+
+    liberarA();
+    const resA = await pDrainA;
+    expect(resA.estado).toBe("concluido");
+    expect(loteA.estado).toBe("concluido");
+    // Drain A jamais tocou em lote B
+    expect(loteB.estado).toBe("enfileirado");
+
+    // Após finalizar A, disparou despacho HTTP APENAS com escopo B explícito (sem ampliar para global)
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({
+      secret,
+      escopo: { estabelecimentoId: 9, loteId: 99 },
+    });
+  });
+
+  it("F2 (P1) continuação na rota interna preserva o escopo validado", () => {
+    const uploadSrc = readFileSync(new URL("./xmlImportacaoLoteUpload.ts", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    expect(uploadSrc).toContain("dispararProcessamentoLoteXml(escopo)");
+    expect(uploadSrc).toContain("dispararProcessamentoLoteXml({\n            estabelecimentoId,\n            loteId: reservation.lote.id,\n          })");
   });
 });

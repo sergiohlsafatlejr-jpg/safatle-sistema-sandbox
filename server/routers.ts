@@ -1441,11 +1441,14 @@ export const appRouter = router({
             message: "Estabelecimento do arquivo inválido para retomada do lote.",
           });
         }
-        const acoesLote = await consultarAcoesPublicasLoteXmlPorArquivos({
-          arquivoIds: [arquivo.id],
+        const { resolverEscopoRetomadaLoteXmlPorArquivo } = await import(
+          "./xmlImportacaoLoteService"
+        );
+        const escopoRetomada = await resolverEscopoRetomadaLoteXmlPorArquivo({
+          arquivoId: arquivo.id,
           estabelecimentoId: estabelecimentoArquivoId,
         });
-        const acao = acoesLote.get(arquivo.id) ?? "sem_acao_manual";
+        const acao = escopoRetomada?.acao ?? "sem_acao_manual";
         if (acao === "reconciliacao_manual_necessaria") {
           throw new TRPCError({
             code: "PRECONDITION_FAILED",
@@ -1465,7 +1468,7 @@ export const appRouter = router({
             message: "Este lote teve erro de armazenamento e precisa ser reenviado integralmente.",
           });
         }
-        if (acao !== "retomar_fila_disponivel") {
+        if (acao !== "retomar_fila_disponivel" || !escopoRetomada) {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: "Este lote XML não está pendente na fila para processamento.",
@@ -1478,10 +1481,13 @@ export const appRouter = router({
         if (!xmlDispatchEnabled()) {
           throw new TRPCError({
             code: "PRECONDITION_FAILED",
-            message: "O despacho HTTP de lotes XML está desativado neste ambiente (XML_IMPORTACAO_HTTP_DISPATCH_ENABLED=false).",
+            message: "O despacho HTTP de lotes XML está desativado neste ambiente (requer ativação explícita via XML_IMPORTACAO_HTTP_DISPATCH_ENABLED=true).",
           });
         }
-        dispararProcessamentoLoteXml();
+        dispararProcessamentoLoteXml({
+          estabelecimentoId: escopoRetomada.estabelecimentoId,
+          loteId: escopoRetomada.loteId,
+        });
         return {
           success: true,
           dispatched: true,

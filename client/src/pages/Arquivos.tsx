@@ -87,6 +87,7 @@ export default function Arquivos() {
       const data = query.state.data;
       const hasProcessing = data?.some(
         (a: any) =>
+          a.loteAcao === "processamento_em_andamento" ||
           (a.status === "processando" && a.loteAcao !== "reconciliacao_manual_necessaria") ||
           (a.status === "pendente" &&
             a.loteAcao !== "reconciliacao_manual_necessaria" &&

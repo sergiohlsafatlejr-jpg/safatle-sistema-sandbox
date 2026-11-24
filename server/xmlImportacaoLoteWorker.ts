@@ -1,4 +1,10 @@
-import { assertConsumidorXmlAtivo, type ControleConsumidorXml } from "./xmlImportacaoLoteControle";
+import {
+  assertConsumidorXmlAtivo,
+  encerrarExecucaoLoteXmlAtiva,
+  limparExecucoesLoteXmlAtivas,
+  registrarExecucaoLoteXmlAtiva,
+  type ControleConsumidorXml,
+} from "./xmlImportacaoLoteControle";
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { getRawPool } from "./db";
@@ -34,10 +40,67 @@ const LEASE_SECONDS = 5 * 60;
 const MAX_TENTATIVAS_LOTE = 3;
 const MAX_HTTP_DRAIN_MS = 120_000;
 const MAX_BATCH_XML_CACHE_BYTES = 24 * 1024 * 1024;
+export type EscopoProcessamentoLoteXml = {
+  estabelecimentoId: number;
+  loteId?: number;
+};
+
+const MAX_PENDING_SCOPED_DISPATCHES = 50;
 let processing = false;
-let rerunRequested = false;
+let rerunRequestedGlobal = false;
+const pendingScopedDispatches = new Map<string, EscopoProcessamentoLoteXml>();
 let workerAbortController: AbortController | null = null;
 const activeDrains = new Set<AbortController>();
+
+export function normalizarEscopoProcessamentoLoteXml(
+  escopo?: EscopoProcessamentoLoteXml | null
+): EscopoProcessamentoLoteXml | undefined {
+  if (escopo === undefined || escopo === null) return undefined;
+  const estabelecimentoId = Number(escopo.estabelecimentoId);
+  if (!Number.isSafeInteger(estabelecimentoId) || estabelecimentoId <= 0) {
+    throw new Error("XML_IMPORTACAO_SCOPE_INVALID");
+  }
+  if (escopo.loteId !== undefined) {
+    const loteId = Number(escopo.loteId);
+    if (!Number.isSafeInteger(loteId) || loteId <= 0) {
+      throw new Error("XML_IMPORTACAO_SCOPE_INVALID");
+    }
+    return { estabelecimentoId, loteId };
+  }
+  return { estabelecimentoId };
+}
+
+function chaveEscopoLoteXml(escopo: EscopoProcessamentoLoteXml): string {
+  return `${escopo.estabelecimentoId}:${escopo.loteId ?? "*"}`;
+}
+
+function enfileirarEscopoPendente(escopo?: EscopoProcessamentoLoteXml): void {
+  if (!escopo) {
+    rerunRequestedGlobal = true;
+    return;
+  }
+  const key = chaveEscopoLoteXml(escopo);
+  if (!pendingScopedDispatches.has(key) && pendingScopedDispatches.size < MAX_PENDING_SCOPED_DISPATCHES) {
+    pendingScopedDispatches.set(key, escopo);
+  }
+}
+
+function filtroEscopoLoteSql(escopo?: EscopoProcessamentoLoteXml): {
+  clause: string;
+  params: number[];
+} {
+  if (!escopo) return { clause: "", params: [] };
+  if (escopo.loteId !== undefined) {
+    return {
+      clause: " AND estabelecimento_id=? AND id=?",
+      params: [escopo.estabelecimentoId, escopo.loteId],
+    };
+  }
+  return {
+    clause: " AND estabelecimento_id=?",
+    params: [escopo.estabelecimentoId],
+  };
+}
 const MAX_CLAIM_FAILURES = 3;
 // Chunks cooperativos menores que o lease, sem timer de heartbeat/polling.
 const MAX_ACCOUNT_MS = 60_000;
@@ -81,7 +144,7 @@ function limitarPublicacao(controle: { signal?: AbortSignal; deadlineAtMs?: numb
 }
 
 export function xmlDispatchEnabled(): boolean {
-  return process.env.XML_IMPORTACAO_HTTP_DISPATCH_ENABLED !== "false";
+  return process.env.XML_IMPORTACAO_HTTP_DISPATCH_ENABLED === "true";
 }
 
 function numberId(value: unknown): number {
@@ -103,8 +166,14 @@ function validarManifestoDoItem(
   }
 }
 
-async function claimNext(signal?: AbortSignal, deadlineAtMs?: number): Promise<LoteClaim | null> {
+async function claimNext(
+  signal?: AbortSignal,
+  deadlineAtMs?: number,
+  escopo?: EscopoProcessamentoLoteXml
+): Promise<LoteClaim | null> {
   const controle = { signal, deadlineAtMs };
+  const escopoValidado = normalizarEscopoProcessamentoLoteXml(escopo);
+  const filtroEscopo = filtroEscopoLoteSql(escopoValidado);
   assertConsumidorXmlAtivo(controle);
   const pool = await getRawPool();
   assertConsumidorXmlAtivo(controle);
@@ -114,17 +183,19 @@ async function claimNext(signal?: AbortSignal, deadlineAtMs?: number): Promise<L
     assertConsumidorXmlAtivo(controle);
     await connection.beginTransaction();
     assertConsumidorXmlAtivo(controle);
-    const [rows] = await connection.query<SqlRow[]>(
+    const selectSql =
       `SELECT id,estabelecimento_id,convenio_id,tentativas
        FROM xml_importacao_lotes
        WHERE (
          (estado='enfileirado' AND (proxima_tentativa_em IS NULL OR proxima_tentativa_em <= NOW()))
          OR (estado='processando' AND lease_expires_at < NOW())
        )
-       AND (erro_codigo IS NULL OR erro_codigo NOT IN ('LOTE_FASE_INCONCLUSIVA','LOTE_PUBLICACAO_ACK_INCERTO'))
+       AND (erro_codigo IS NULL OR erro_codigo NOT IN ('LOTE_FASE_INCONCLUSIVA','LOTE_PUBLICACAO_ACK_INCERTO'))${filtroEscopo.clause}
        ORDER BY COALESCE(proxima_tentativa_em, created_at), id
-       LIMIT 1 FOR UPDATE`
-    );
+       LIMIT 1 FOR UPDATE`;
+    const [rows] = filtroEscopo.params.length > 0
+      ? await connection.query<SqlRow[]>(selectSql, filtroEscopo.params)
+      : await connection.query<SqlRow[]>(selectSql);
     assertConsumidorXmlAtivo(controle);
     const row = rows[0];
     if (!row) {
@@ -137,19 +208,26 @@ async function claimNext(signal?: AbortSignal, deadlineAtMs?: number): Promise<L
     const convenioId = numberId(row.convenio_id);
     if (!loteId || !estabelecimentoId || !convenioId)
       throw new Error("XML_IMPORTACAO_CLAIM_INVALID");
+    if (
+      escopoValidado &&
+      (estabelecimentoId !== escopoValidado.estabelecimentoId ||
+        (escopoValidado.loteId !== undefined && loteId !== escopoValidado.loteId))
+    ) {
+      throw new Error("XML_IMPORTACAO_SCOPE_MISMATCH");
+    }
     const tentativasAnteriores = Number(row.tentativas ?? 0);
     const claimToken = randomUUID().replace(/-/g, "");
     const [claimResult] = await connection.execute(
       `UPDATE xml_importacao_lotes
        SET estado='processando', claim_token=?, claimed_by=?, lease_expires_at=DATE_ADD(NOW(), INTERVAL ? SECOND), heartbeat_em=NOW(),
            iniciado_em=COALESCE(iniciado_em,NOW()), tentativas=tentativas+1, updated_at=NOW()
-       WHERE id=?
+       WHERE id=? AND estabelecimento_id=?
          AND (
            (estado='enfileirado' AND (proxima_tentativa_em IS NULL OR proxima_tentativa_em <= NOW()))
            OR (estado='processando' AND lease_expires_at < NOW())
          )
          AND (erro_codigo IS NULL OR erro_codigo NOT IN ('LOTE_FASE_INCONCLUSIVA','LOTE_PUBLICACAO_ACK_INCERTO'))`,
-      [claimToken, `portal-${process.pid}`, LEASE_SECONDS, loteId]
+      [claimToken, `portal-${process.pid}`, LEASE_SECONDS, loteId, estabelecimentoId]
     );
     if (
       Number((claimResult as { affectedRows?: number }).affectedRows ?? 0) !== 1
@@ -238,14 +316,19 @@ async function persistirBarreiraPublicacao(
   }
 }
 
-async function existeLoteXmlQuarentenado(): Promise<boolean> {
+async function existeLoteXmlQuarentenado(
+  escopo?: EscopoProcessamentoLoteXml
+): Promise<boolean> {
   const pool = await getRawPool();
   if (!pool) throw new Error("XML_IMPORTACAO_DATABASE_UNAVAILABLE");
-  const [rows] = await pool.query<SqlRow[]>(
+  const filtro = filtroEscopoLoteSql(escopo);
+  const querySql =
     `SELECT id, erro_codigo FROM xml_importacao_lotes
-     WHERE estado='processando' AND erro_codigo IN ('LOTE_FASE_INCONCLUSIVA','LOTE_PUBLICACAO_ACK_INCERTO')
-     LIMIT 1`
-  );
+     WHERE estado='processando' AND erro_codigo IN ('LOTE_FASE_INCONCLUSIVA','LOTE_PUBLICACAO_ACK_INCERTO')${filtro.clause}
+     LIMIT 1`;
+  const [rows] = filtro.params.length > 0
+    ? await pool.query<SqlRow[]>(querySql, filtro.params)
+    : await pool.query<SqlRow[]>(querySql);
   return rows.length > 0;
 }
 
@@ -746,6 +829,9 @@ async function analisarContasMaterializadasDoLote(
 
 async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: number, reservaFinalizeMs: number = COMPARACAO_RESERVA_FINALIZE_MS): Promise<void> {
   const controle = { signal, deadlineAtMs };
+  registrarExecucaoLoteXmlAtiva(lote.loteId, lote.claimToken);
+  const xmlCache = new Map<number, Buffer>();
+  try {
   assertConsumidorXmlAtivo(controle);
   const pool = await getRawPool();
   assertConsumidorXmlAtivo(controle);
@@ -753,7 +839,6 @@ async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: nu
   await persistirBarreiraPublicacao(lote, controle);
   assertConsumidorXmlAtivo(controle);
   const connection = await pool.getConnection();
-  const xmlCache = new Map<number, Buffer>();
   let cachedBytes = 0;
   const lerXmlItem = async (
     item: LoteClaim["itens"][number]
@@ -1110,23 +1195,32 @@ async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: nu
     await finalize(lote, controle);
     assertConsumidorXmlAtivo(controle);
   } finally {
+    encerrarExecucaoLoteXmlAtiva(lote.loteId, lote.claimToken);
     xmlCache.clear();
     connection.release();
   }
+  } finally {
+    encerrarExecucaoLoteXmlAtiva(lote.loteId, lote.claimToken);
+  }
 }
 
-async function existeLotePendenteXml(): Promise<boolean> {
+async function existeLotePendenteXml(
+  escopo?: EscopoProcessamentoLoteXml
+): Promise<boolean> {
   const pool = await getRawPool();
   if (!pool) return false;
-  const [rows] = await pool.query<SqlRow[]>(
+  const filtro = filtroEscopoLoteSql(escopo);
+  const querySql =
     `SELECT id FROM xml_importacao_lotes
      WHERE (
        (estado='enfileirado' AND (proxima_tentativa_em IS NULL OR proxima_tentativa_em <= NOW()))
        OR (estado='processando' AND lease_expires_at < NOW())
      )
-     AND (erro_codigo IS NULL OR erro_codigo NOT IN ('LOTE_FASE_INCONCLUSIVA','LOTE_PUBLICACAO_ACK_INCERTO'))
-     LIMIT 1`
-  );
+     AND (erro_codigo IS NULL OR erro_codigo NOT IN ('LOTE_FASE_INCONCLUSIVA','LOTE_PUBLICACAO_ACK_INCERTO'))${filtro.clause}
+     LIMIT 1`;
+  const [rows] = filtro.params.length > 0
+    ? await pool.query<SqlRow[]>(querySql, filtro.params)
+    : await pool.query<SqlRow[]>(querySql);
   return rows.length > 0;
 }
 
@@ -1137,16 +1231,19 @@ export type ResultadoDrenagemXml = {
   categoria: "LOTE_PUBLICACAO_ACK_INCERTO" | "LOTE_FASE_INCONCLUSIVA" | "LOTE_BARREIRA_NAO_CONFIRMADA" | "LOTE_PROCESSAMENTO_CANCELADO" | "LOTE_LEASE_PERDIDO" | "LOTE_AQUISICAO_FALHOU" | null;
 };
 
-/** Drena os lotes XML prontos na fila, respeitando orçamento HTTP, sinal de cancelamento e backoff de falha. */
+/** Drena os lotes XML prontos no escopo validado, respeitando orçamento HTTP, sinal de cancelamento e backoff de falha. */
 export async function drenarFilaLotesXmlImportacao(options?: {
   maxDurationMs?: number;
   signal?: AbortSignal;
+  escopo?: EscopoProcessamentoLoteXml;
 }): Promise<ResultadoDrenagemXml> {
+  const escopo = normalizarEscopoProcessamentoLoteXml(options?.escopo);
   if (options?.signal?.aborted) {
     return { processados: 0, pendenteContinuacao: false, estado: "interrompido", categoria: "LOTE_PROCESSAMENTO_CANCELADO" };
   }
   if (processing) {
-    rerunRequested = true;
+    // Nunca escalar uma chamada com escopo para drenagem global.
+    enfileirarEscopoPendente(escopo);
     return { processados: 0, pendenteContinuacao: false, estado: "ocupado", categoria: null };
   }
   processing = true;
@@ -1154,6 +1251,8 @@ export async function drenarFilaLotesXmlImportacao(options?: {
   let pendenteContinuacao = false;
   let estado: ResultadoDrenagemXml["estado"] = "concluido";
   let categoria: ResultadoDrenagemXml["categoria"] = null;
+  let proximoEscopoPendente: EscopoProcessamentoLoteXml | undefined;
+  let deveReexecutarGlobal = false;
   const startedAt = Date.now();
   const requestedMs = options?.maxDurationMs ?? MAX_HTTP_DRAIN_MS;
   const maxDurationMs =
@@ -1190,13 +1289,15 @@ export async function drenarFilaLotesXmlImportacao(options?: {
         controle.deadlineAtMs - Date.now() < minRemainingNextBatchMs
       ) {
         pendenteContinuacao =
-          !signal.aborted && (await existeLotePendenteXml().catch(() => false));
+          !signal.aborted && (await existeLotePendenteXml(escopo).catch(() => false));
         break;
       }
-      rerunRequested = false;
+      if (!escopo) {
+        rerunRequestedGlobal = false;
+      }
       let lote: LoteClaim | null = null;
       try {
-        lote = await claimNext(signal, controle.deadlineAtMs);
+        lote = await claimNext(signal, controle.deadlineAtMs, escopo);
         assertConsumidorXmlAtivo(controle);
         // A aquisição se recuperou dentro desta drenagem. Nenhum writer havia
         // sido iniciado na falha anterior; não conservar esse diagnóstico
@@ -1206,13 +1307,13 @@ export async function drenarFilaLotesXmlImportacao(options?: {
           categoria = null;
         }
         if (!lote) {
-          if (await existeLoteXmlQuarentenado()) {
+          if (await existeLoteXmlQuarentenado(escopo)) {
             estado = "quarentena";
             categoria = "LOTE_FASE_INCONCLUSIVA";
             break;
           }
           assertConsumidorXmlAtivo(controle);
-          if (rerunRequested && tentativasSemExito < 2) {
+          if (!escopo && rerunRequestedGlobal && tentativasSemExito < 2) {
             tentativasSemExito++;
             continue;
           }
@@ -1279,33 +1380,55 @@ export async function drenarFilaLotesXmlImportacao(options?: {
       }
       if (maxDurationMs > 0 && Date.now() - startedAt >= maxDurationMs) {
         pendenteContinuacao =
-          !signal.aborted && (await existeLotePendenteXml().catch(() => false));
+          !signal.aborted && (await existeLotePendenteXml(escopo).catch(() => false));
         if (pendenteContinuacao) break;
       }
     }
   } finally {
     activeDrains.delete(controller);
     processing = false;
+    if (!workerAbortController?.signal.aborted) {
+      const nextEntry = pendingScopedDispatches.entries().next();
+      if (!nextEntry.done) {
+        const [k, v] = nextEntry.value;
+        pendingScopedDispatches.delete(k);
+        proximoEscopoPendente = v;
+      } else if (rerunRequestedGlobal) {
+        rerunRequestedGlobal = false;
+        deveReexecutarGlobal = true;
+      }
+    }
   }
-  rerunRequested = false;
+  if (!workerAbortController?.signal.aborted && xmlDispatchEnabled()) {
+    if (proximoEscopoPendente) {
+      dispararProcessamentoLoteXml(proximoEscopoPendente);
+    } else if (deveReexecutarGlobal) {
+      dispararProcessamentoLoteXml();
+    }
+  }
   return { processados, pendenteContinuacao, estado, categoria };
 }
 
 /** Drena a fila de lotes XML disponíveis; mantém assinatura compatível com chamadas diretas. */
-export async function processarProximoLoteXmlImportacao(): Promise<void> {
-  await drenarFilaLotesXmlImportacao();
+export async function processarProximoLoteXmlImportacao(
+  escopo?: EscopoProcessamentoLoteXml
+): Promise<void> {
+  await drenarFilaLotesXmlImportacao(escopo ? { escopo } : undefined);
 }
 
-/** Despacho HTTP interno (ativo por padrão; desativável via XML_IMPORTACAO_HTTP_DISPATCH_ENABLED=false). Nunca abre fallback direto sem segredo. */
-export function dispararProcessamentoLoteXml(): void {
+/** Despacho HTTP interno (opt-in estrito via XML_IMPORTACAO_HTTP_DISPATCH_ENABLED=true). Nunca abre fallback direto sem segredo nem amplia escopo. */
+export function dispararProcessamentoLoteXml(
+  escopo?: EscopoProcessamentoLoteXml
+): void {
   if (workerAbortController?.signal.aborted) return;
+  const escopoValidado = normalizarEscopoProcessamentoLoteXml(escopo);
   if (!xmlDispatchEnabled()) {
-    console.warn("[xml-importacao] despacho HTTP desativado por configuracao (XML_IMPORTACAO_HTTP_DISPATCH_ENABLED=false)");
+    console.warn("[xml-importacao] despacho HTTP desativado por configuracao (requer XML_IMPORTACAO_HTTP_DISPATCH_ENABLED=true)");
     return;
   }
   if (!workerAbortController) initializeXmlImportacaoLoteWorker();
   if (processing) {
-    rerunRequested = true;
+    enfileirarEscopoPendente(escopoValidado);
     return;
   }
   let secret: string;
@@ -1322,12 +1445,13 @@ export function dispararProcessamentoLoteXml(): void {
         AbortSignal.timeout(MAX_HTTP_DRAIN_MS),
       ])
     : AbortSignal.timeout(MAX_HTTP_DRAIN_MS);
+  const payload = escopoValidado ? { secret, escopo: escopoValidado } : { secret };
   void fetch(
     `http://localhost:${port}/api/internal/xml-importacoes/processar`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ secret }),
+      body: JSON.stringify(payload),
       signal,
     }
   )
@@ -1355,5 +1479,8 @@ export function initializeXmlImportacaoLoteWorker(): void {
 export function shutdownXmlImportacaoLoteWorker(): void {
   workerAbortController?.abort();
   for (const controller of activeDrains) controller.abort();
+  pendingScopedDispatches.clear();
+  rerunRequestedGlobal = false;
+  limparExecucoesLoteXmlAtivas();
   // Mantém estado encerrado até uma inicialização explícita, sem reabrir despacho.
 }
