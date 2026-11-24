@@ -1652,7 +1652,7 @@ export const fabricaFaturamentoRouter = router({
       if (input.convenioId !== undefined) {
         updates.convenioId = input.convenioId;
         if (input.convenioId) {
-          const convenio = await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, hospitalDestino, "editar", { permitirSomenteEsteira: true });
+          const convenio = await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, hospitalDestino, "editar", undefined, { permitirSomenteEsteira: true });
           updates.convenioNome = convenio.nome || null;
         } else updates.convenioNome = null;
       }
@@ -3069,7 +3069,7 @@ export const fabricaFaturamentoRouter = router({
         if (matches.length !== 1) continue;
         const resumo = matches[0];
         if (Number(resumo.estabelecimentoId) !== hospId) continue;
-        if (resumo.convenioId) await exigirConvenioDoEstabelecimento(usuario.id, Number(resumo.convenioId), hospId, "editar", { permitirSomenteEsteira: true });
+        if (resumo.convenioId) await exigirConvenioDoEstabelecimento(usuario.id, Number(resumo.convenioId), hospId, "editar", undefined, { permitirSomenteEsteira: true });
         await db.update(fabricaContas).set({ ...(ehTipoAmbulatorialPS(conta.tipo_atendimento) ? { auditorExternoNome: null } : {}), contaConvenioResumoId: Number(resumo.id), numeroGuia: resumo.numeroConta || conta.numero_guia,
           numeroLote: resumo.numeroLote || conta.numero_lote,
           arquivoXmlFaturamentoId: resumo.arquivoHospitalId ? Number(resumo.arquivoHospitalId) : conta.arquivo_xml_faturamento_id,
