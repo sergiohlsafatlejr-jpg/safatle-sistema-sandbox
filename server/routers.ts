@@ -2341,12 +2341,13 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
-        await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
+        const autorizado = await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
         await db.updateRecursoGlosa(
           input.id,
           ctx.user.id,
           input.data,
-          input.descricao
+          input.descricao,
+          { estabelecimentoId: autorizado.estabelecimentoId, convenioId: autorizado.convenioId },
         );
         return { success: true };
       }),
@@ -2409,7 +2410,7 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
-        await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
+        const autorizado = await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
         await db.updateRecursoGlosa(
           input.id,
           ctx.user.id,
@@ -2418,13 +2419,8 @@ export const appRouter = router({
             dataEnvioRecurso: new Date(),
             protocoloRecurso: input.protocoloRecurso,
           },
-          "Recurso enviado ao convênio"
-        );
-
-        // Atualizar status dos procedimentos vinculados ao recurso para "enviado"
-        await db.atualizarStatusProcedimentosPorRecurso(
-          input.id,
-          "recurso_enviado"
+          "Recurso enviado ao convênio",
+          { estabelecimentoId: autorizado.estabelecimentoId, convenioId: autorizado.convenioId },
         );
 
         return { success: true };
@@ -2440,7 +2436,7 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
-        await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
+        const autorizado = await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
         await db.updateRecursoGlosa(
           input.id,
           ctx.user.id,
@@ -2450,7 +2446,8 @@ export const appRouter = router({
             respostaConvenio: input.respostaConvenio,
             valorRecuperado: input.valorRecuperado,
           },
-          `Resposta do convênio: ${input.status}`
+          `Resposta do convênio: ${input.status}`,
+          { estabelecimentoId: autorizado.estabelecimentoId, convenioId: autorizado.convenioId },
         );
 
         // Registrar no histórico de contestações para aprendizado da IA
@@ -2477,17 +2474,6 @@ export const appRouter = router({
                   ? "parcial"
                   : "nao",
           });
-
-          // Atualizar status dos procedimentos vinculados ao recurso
-          const novoStatusProcedimento =
-            input.status === "deferido" || input.status === "deferido_parcial"
-            ? "recurso_deferido"
-            : "recurso_indeferido";
-
-          await db.atualizarStatusProcedimentosPorRecurso(
-            input.id,
-            novoStatusProcedimento
-          );
         }
 
         return { success: true };
@@ -2497,14 +2483,15 @@ export const appRouter = router({
     atualizarPagamentoItem: protectedProcedure
       .input(pagamentoRecursoManualSchema)
       .mutation(async ({ input, ctx }) => {
-        await exigirAcessoRecurso(ctx.user.id, input.recursoId, "editar");
+        const autorizado = await exigirAcessoRecurso(ctx.user.id, input.recursoId, "editar");
         const updateData = dadosPagamentoManual(input);
 
         await db.updateRecursoGlosa(
           input.recursoId,
           ctx.user.id,
           updateData,
-          "Atualização de pagamento do recurso"
+          "Atualização de pagamento do recurso",
+          { estabelecimentoId: autorizado.estabelecimentoId, convenioId: autorizado.convenioId },
         );
 
         // Recalcular o total do lote após atualização do item

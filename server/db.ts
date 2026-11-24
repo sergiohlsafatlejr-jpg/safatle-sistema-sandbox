@@ -2142,41 +2142,139 @@ export async function updateRecursoGlosa(
   id: number,
   userId: number,
   data: Partial<InsertRecursoGlosa>,
-  descricaoAlteracao?: string
+  descricaoAlteracao: string | undefined,
+  escopoAutorizado: { estabelecimentoId: number | null; convenioId: number },
+  connection?: NonNullable<Awaited<ReturnType<typeof getDb>>>,
 ) {
-  const db = await getDb();
+  const db = connection ?? await getDb();
   if (!db) throw new Error("Database not available");
-
-  // Buscar status anterior
-  const [recursoAtual] = await db
-    .select()
-    .from(recursosGlosa)
-    .where(eq(recursosGlosa.id, id))
-    .limit(1);
-
-  if (!recursoAtual) throw new Error("Recurso não encontrado");
-
-  // Atualizar recurso
-  await db.update(recursosGlosa).set(data).where(eq(recursosGlosa.id, id));
-
-  // Registrar histórico se status mudou
-  if (data.status && data.status !== recursoAtual.status) {
-    await db.insert(historicoRecursos).values({
-      recursoId: id,
-      userId,
-      tipo: "status_alterado",
-      statusAnterior: recursoAtual.status,
-      statusNovo: data.status,
-      descricao: descricaoAlteracao || `Status alterado de ${recursoAtual.status} para ${data.status}`,
-    });
-  } else if (descricaoAlteracao) {
-    await db.insert(historicoRecursos).values({
-      recursoId: id,
-      userId,
-      tipo: "edicao",
-      descricao: descricaoAlteracao,
-    });
+  if (!escopoAutorizado || !Number.isSafeInteger(escopoAutorizado.estabelecimentoId) ||
+      Number(escopoAutorizado.estabelecimentoId) <= 0 || !Number.isSafeInteger(escopoAutorizado.convenioId) || escopoAutorizado.convenioId <= 0) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Escopo autorizado do recurso não confirmado" });
   }
+  // O writer genérico não reatribui identidade, hospital, convênio, criador ou lote.
+  const editaveis = new Set([
+    "codigoProcedimento", "descricaoProcedimento", "guiaNumero", "pacienteNome",
+    "valorCobrado", "valorGlosado", "valorRecuperado", "motivoGlosaConvenio",
+    "justificativaRecurso", "prioridade", "status", "dataGlosa", "dataEnvioRecurso",
+    "dataPrazoResposta", "dataResposta", "protocoloRecurso", "respostaConvenio",
+    "valorRecebido", "dataPagamento", "observacoesPagamento",
+  ]);
+  const patch = Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined)) as Partial<InsertRecursoGlosa>;
+  if (Object.keys(patch).some(key => !editaveis.has(key))) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Identidade e vínculo de lote não podem ser alterados por edição genérica" });
+  }
+  for (const key of ["valorCobrado", "valorGlosado", "valorRecuperado", "valorRecebido"] as const) {
+    const value = patch[key];
+    if (value == null) continue;
+    if (typeof value !== "string" || !/^\d{1,8}(?:\.\d{1,2})?$/.test(value.trim())) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Valor monetário inválido no recurso" });
+    }
+    patch[key] = new Decimal(value.trim()).toFixed(2);
+  }
+  // Timestamp MySQL é persistido em segundos; não exigir milissegundos que o schema não armazena.
+  const igual = (a: unknown, b: unknown) => a instanceof Date && b instanceof Date
+    ? Math.floor(a.getTime() / 1000) === Math.floor(b.getTime() / 1000) : a === b;
+  return db.transaction(async tx => {
+    const [atual] = await tx.select().from(recursosGlosa).where(eq(recursosGlosa.id, id)).limit(1).for("update");
+    if (!atual) throw new TRPCError({ code: "NOT_FOUND", message: "Recurso não encontrado" });
+    if (atual.estabelecimentoId !== escopoAutorizado.estabelecimentoId || atual.convenioId !== escopoAutorizado.convenioId) {
+      throw new TRPCError({ code: "FORBIDDEN", message: "Escopo do recurso mudou; revise a autorização" });
+    }
+    if (atual.status === "cancelado") {
+      throw new TRPCError({ code: "CONFLICT", message: "Recurso cancelado é terminal; não pode ser retomado ou editado" });
+    }
+    const transicoes: Record<string, readonly string[]> = {
+      rascunho: ["pendente_envio", "enviado", "cancelado"],
+      pendente_envio: ["rascunho", "enviado", "cancelado"],
+      enviado: ["em_analise", "deferido", "deferido_parcial", "indeferido"],
+      em_analise: ["deferido", "deferido_parcial", "indeferido"],
+      deferido: [], deferido_parcial: [], indeferido: [],
+    };
+    const novoStatus = patch.status ?? atual.status;
+    if (!(atual.status in transicoes) || (novoStatus !== atual.status && !transicoes[atual.status].includes(novoStatus))) {
+      throw new TRPCError({ code: "CONFLICT", message: "Transição de recurso não permitida a partir do estado atual" });
+    }
+    if (atual.loteId !== null && novoStatus !== atual.status) {
+      throw new TRPCError({ code: "CONFLICT", message: "Recurso em lote deve usar o fluxo de confirmação do lote" });
+    }
+    const inicial = atual.status === "rascunho" || atual.status === "pendente_envio";
+    if (inicial && (atual.dataEnvioRecurso !== null || atual.valorRecebido !== null || atual.valorRecuperado !== null || atual.dataResposta !== null || atual.dataPagamento !== null || (atual.protocoloRecurso ?? "").trim() !== "")) {
+      throw new TRPCError({ code: "CONFLICT", message: "Recurso inicial contém evidência de envio/resposta/pagamento; revise antes de operar" });
+    }
+    if (inicial && ["pendente_envio", "enviado"].includes(novoStatus) && !(patch.justificativaRecurso ?? atual.justificativaRecurso).trim()) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Preparação/envio exige defesa explícita salva" });
+    }
+    if (inicial && novoStatus === "enviado" && !(patch.dataEnvioRecurso instanceof Date && Number.isFinite(patch.dataEnvioRecurso.getTime()))) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Envio exige data explícita válida" });
+    }
+    if (inicial && (patch.valorRecebido != null || patch.valorRecuperado != null || patch.dataPagamento != null || patch.dataResposta != null || patch.respostaConvenio != null || (novoStatus !== "enviado" && (patch.dataEnvioRecurso != null || patch.protocoloRecurso != null)))) {
+      throw new TRPCError({ code: "CONFLICT", message: "Envio/resposta/pagamento incompatível com recurso inicial" });
+    }
+    const testemunhar = async () => {
+      // Não filtrar hospital: uma referência irmã em outro tenant também é conflito.
+      // LIMIT limita somente o retorno, não promete custo físico constante.
+      const [rows] = await tx.execute(sql`
+        SELECT id, estabelecimentoId, convenio_id, numero_guia, codigo_item, recurso_status
+        FROM demonstrativo WHERE recurso_id = ${id} LIMIT 2 FOR UPDATE
+      `);
+      if (!Array.isArray(rows) || rows.length > 1) throw new TRPCError({ code: "CONFLICT", message: "Vínculo de recurso não é exclusivo" });
+      const refs = rows as Array<Record<string, unknown>>;
+      if (refs.some(ref => Number(ref.estabelecimentoId) !== atual.estabelecimentoId || Number(ref.convenio_id) !== atual.convenioId || ref.numero_guia !== atual.guiaNumero || ref.codigo_item !== atual.codigoProcedimento)) {
+        throw new TRPCError({ code: "CONFLICT", message: "Vínculo de demonstrativo fora do escopo ou identidade" });
+      }
+      if (refs.length && ((patch.guiaNumero !== undefined && patch.guiaNumero !== atual.guiaNumero) || (patch.codigoProcedimento !== undefined && patch.codigoProcedimento !== atual.codigoProcedimento))) {
+        throw new TRPCError({ code: "CONFLICT", message: "Identidade vinculada não pode ser reescrita" });
+      }
+      if (inicial && refs.some(ref => ref.recurso_status !== "sem_recurso" && ref.recurso_status !== "recurso_criado" && ref.recurso_status !== null && !(novoStatus === "enviado" && ref.recurso_status === "recurso_enviado"))) {
+        throw new TRPCError({ code: "CONFLICT", message: "Demonstrativo vinculado não está em estado inicial compatível" });
+      }
+      return refs;
+    };
+    const refsAntes = await testemunhar();
+    if (inicial && refsAntes.some(ref => ref.recurso_status === "recurso_enviado")) throw new TRPCError({ code: "CONFLICT", message: "Demonstrativo já enviado; revisão do vínculo necessária" });
+    const alterado = Object.entries(patch).some(([key, value]) => !igual(value, atual[key as keyof typeof atual]));
+    if (alterado) {
+      const resultado = await tx.update(recursosGlosa).set(patch).where(and(
+        eq(recursosGlosa.id, id), eq(recursosGlosa.estabelecimentoId, escopoAutorizado.estabelecimentoId!),
+        eq(recursosGlosa.convenioId, escopoAutorizado.convenioId), eq(recursosGlosa.status, atual.status),
+        sql`${recursosGlosa.loteId} <=> ${atual.loteId}`,
+        sql`${recursosGlosa.dataEnvioRecurso} <=> ${atual.dataEnvioRecurso}`,
+        sql`${recursosGlosa.protocoloRecurso} <=> ${atual.protocoloRecurso}`,
+        sql`${recursosGlosa.valorRecebido} <=> ${atual.valorRecebido}`,
+        sql`${recursosGlosa.valorRecuperado} <=> ${atual.valorRecuperado}`,
+      ));
+      if (!Array.isArray(resultado) || resultado[0]?.affectedRows !== 1) throw new Error("Escrita do recurso não confirmada por CAS");
+      const [confirmado] = await tx.select().from(recursosGlosa).where(eq(recursosGlosa.id, id)).limit(1).for("update");
+      if (!confirmado || Object.entries(atual).some(([key, value]) => key !== "updatedAt" && !igual(confirmado[key as keyof typeof confirmado], key in patch ? patch[key as keyof typeof patch] : value))) {
+        throw new Error("Readback do recurso não confirma a escrita e suas precondições");
+      }
+    }
+    const refsDepois = await testemunhar();
+    if (JSON.stringify(refsAntes) !== JSON.stringify(refsDepois)) throw new Error("Vínculo concorrente do recurso mudou durante a atualização");
+    // A propagação do estado acontece sob o mesmo lock/TX, nunca em writer id-only posterior.
+    const statusProcedimento = novoStatus === "enviado" ? "recurso_enviado" :
+      novoStatus === "deferido" || novoStatus === "deferido_parcial" ? "recurso_deferido" :
+      novoStatus === "indeferido" ? "recurso_indeferido" : undefined;
+    if (novoStatus !== atual.status && statusProcedimento && refsDepois.length === 1) {
+      const [header] = await tx.execute(sql`
+        UPDATE demonstrativo SET recurso_status = ${statusProcedimento}
+        WHERE id = ${refsDepois[0].id} AND recurso_id = ${id}
+          AND estabelecimentoId = ${atual.estabelecimentoId} AND convenio_id = ${atual.convenioId}
+          AND recurso_status <=> ${refsDepois[0].recurso_status}
+      `);
+      if (!header || Array.isArray(header) || (header as { affectedRows?: unknown }).affectedRows !== 1) throw new Error("Propagação do recurso não confirmada");
+      const confirmado = await testemunhar();
+      if (confirmado.length !== 1 || confirmado[0].id !== refsDepois[0].id || confirmado[0].recurso_status !== statusProcedimento) throw new Error("Readback da propagação falhou");
+    }
+    if (novoStatus !== atual.status || descricaoAlteracao) {
+      await tx.insert(historicoRecursos).values({ recursoId: id, userId,
+        tipo: novoStatus !== atual.status ? "status_alterado" : "edicao",
+        ...(novoStatus !== atual.status ? { statusAnterior: atual.status, statusNovo: novoStatus } : {}),
+        descricao: descricaoAlteracao || `Status alterado de ${atual.status} para ${novoStatus}`,
+      });
+    }
+  });
 }
 
 export async function getRecursosGlosa(
