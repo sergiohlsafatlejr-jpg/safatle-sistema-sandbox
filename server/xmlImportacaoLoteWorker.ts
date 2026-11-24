@@ -41,6 +41,8 @@ const activeDrains = new Set<AbortController>();
 const MAX_CLAIM_FAILURES = 3;
 // Chunks cooperativos menores que o lease, sem timer de heartbeat/polling.
 const MAX_ACCOUNT_MS = 60_000;
+const COMPARACAO_RESERVA_FINALIZE_MS = 20_000;
+const MIN_REMAINING_NEXT_BATCH_MS = 45_000;
 
 function assertNotCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new Error("LOTE_PROCESSAMENTO_CANCELADO");
@@ -78,8 +80,8 @@ function limitarPublicacao(controle: { signal?: AbortSignal; deadlineAtMs?: numb
   };
 }
 
-function xmlDispatchEnabled(): boolean {
-  return process.env.XML_IMPORTACAO_HTTP_DISPATCH_ENABLED === "true";
+export function xmlDispatchEnabled(): boolean {
+  return process.env.XML_IMPORTACAO_HTTP_DISPATCH_ENABLED !== "false";
 }
 
 function numberId(value: unknown): number {
@@ -623,7 +625,8 @@ async function analisarContasMaterializadasDoLote(
   lote: LoteClaim,
   arquivoHospitalIds: readonly number[],
   signal?: AbortSignal,
-  deadlineAtMs?: number
+  deadlineAtMs?: number,
+  reservaFinalizeMs: number = COMPARACAO_RESERVA_FINALIZE_MS
 ) {
   const controle = { signal, deadlineAtMs };
   assertConsumidorXmlAtivo(controle);
@@ -641,9 +644,22 @@ async function analisarContasMaterializadasDoLote(
     assertConsumidorXmlAtivo(controle);
     if (!rows.length) return;
 
+    const limiteComparacaoMs =
+      deadlineAtMs !== undefined && Number.isFinite(deadlineAtMs)
+        ? deadlineAtMs - Math.max(0, reservaFinalizeMs)
+        : Infinity;
     const servicoContexto = criarServicoContaContextoMedicoParaUsuario(0);
     for (let idx = 0; idx < rows.length; idx++) {
       assertConsumidorXmlAtivo(controle);
+      const restanteComparacaoMs = limiteComparacaoMs - Date.now();
+      if (restanteComparacaoMs <= 0) {
+        console.warn("[xml-importacao] comparacao pos-lote encerrada por orcamento antes do finalize", {
+          loteId: lote.loteId,
+          analisadas: idx,
+          totalContas: rows.length,
+        });
+        break;
+      }
       await touch(connection, lote, "finalizar");
       assertConsumidorXmlAtivo(controle);
       await verificarLeaseAtivo(connection, lote);
@@ -664,10 +680,11 @@ async function analisarContasMaterializadasDoLote(
       };
 
       try {
-        const accountDeadline = Math.min(deadlineAtMs ?? Infinity, Date.now() + MAX_ACCOUNT_MS);
+        const janelaContaMs = Math.max(1, Math.min(MAX_ACCOUNT_MS, restanteComparacaoMs));
+        const accountDeadline = Math.min(limiteComparacaoMs, Date.now() + janelaContaMs);
         const accountSignal = signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(MAX_ACCOUNT_MS)])
-          : AbortSignal.timeout(MAX_ACCOUNT_MS);
+          ? AbortSignal.any([signal, AbortSignal.timeout(janelaContaMs)])
+          : AbortSignal.timeout(janelaContaMs);
         const accountControle = { signal: accountSignal, deadlineAtMs: accountDeadline };
         const contextoMedico = await aguardarOperacao(
           servicoContexto.consultar({ scope }),
@@ -694,10 +711,20 @@ async function analisarContasMaterializadasDoLote(
         if (
           err instanceof Error &&
           (err.message === "LOTE_LEASE_PERDIDO" ||
-            err.message === "LOTE_PUBLICACAO_ACK_INCERTO" ||
-            err.message === "LOTE_PROCESSAMENTO_CANCELADO")
+            err.message === "LOTE_PUBLICACAO_ACK_INCERTO")
         ) {
           throw err;
+        }
+        if (err instanceof Error && err.message === "LOTE_PROCESSAMENTO_CANCELADO") {
+          if (limiteComparacaoMs - Date.now() <= 0) {
+            console.warn("[xml-importacao] comparacao pos-lote encerrada por limite da janela antes do finalize", {
+              loteId: lote.loteId,
+              analisadas: idx,
+              totalContas: rows.length,
+            });
+            break;
+          }
+          continue;
         }
         // Falha pontual em uma conta não interrompe o lote enquanto a propriedade estiver ativa.
       }
@@ -717,7 +744,7 @@ async function analisarContasMaterializadasDoLote(
   }
 }
 
-async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: number): Promise<void> {
+async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: number, reservaFinalizeMs: number = COMPARACAO_RESERVA_FINALIZE_MS): Promise<void> {
   const controle = { signal, deadlineAtMs };
   assertConsumidorXmlAtivo(controle);
   const pool = await getRawPool();
@@ -1074,7 +1101,8 @@ async function executar(lote: LoteClaim, signal?: AbortSignal, deadlineAtMs?: nu
       lote,
       arquivoHospitalIdsPermitidos,
       signal,
-      deadlineAtMs
+      deadlineAtMs,
+      reservaFinalizeMs
     );
     assertConsumidorXmlAtivo(controle);
     await touch(connection, lote, "finalizar");
@@ -1141,6 +1169,8 @@ export async function drenarFilaLotesXmlImportacao(options?: {
     ...(workerAbortController ? [workerAbortController.signal] : []),
   ]);
   const controle = { signal, deadlineAtMs: startedAt + maxDurationMs };
+  const reservaFinalizeMs = Math.min(COMPARACAO_RESERVA_FINALIZE_MS, Math.floor(maxDurationMs * 0.2));
+  const minRemainingNextBatchMs = Math.min(MIN_REMAINING_NEXT_BATCH_MS, Math.floor(maxDurationMs * 0.4));
   const lotesFalhosNestaDrenagem = new Set<number>();
   let tentativasSemExito = 0;
   try {
@@ -1152,6 +1182,15 @@ export async function drenarFilaLotesXmlImportacao(options?: {
         estado = "interrompido";
         categoria = "LOTE_PROCESSAMENTO_CANCELADO";
         pendenteContinuacao = false;
+        break;
+      }
+      if (
+        processados > 0 &&
+        maxDurationMs > 0 &&
+        controle.deadlineAtMs - Date.now() < minRemainingNextBatchMs
+      ) {
+        pendenteContinuacao =
+          !signal.aborted && (await existeLotePendenteXml().catch(() => false));
         break;
       }
       rerunRequested = false;
@@ -1189,7 +1228,7 @@ export async function drenarFilaLotesXmlImportacao(options?: {
           pendenteContinuacao = false;
           break;
         }
-        await executar(lote, signal, startedAt + maxDurationMs);
+        await executar(lote, signal, startedAt + maxDurationMs, reservaFinalizeMs);
         assertConsumidorXmlAtivo(controle);
         processados++;
         tentativasSemExito = 0;
@@ -1257,9 +1296,13 @@ export async function processarProximoLoteXmlImportacao(): Promise<void> {
   await drenarFilaLotesXmlImportacao();
 }
 
-/** Despacho HTTP opt-in; configuração/HTTP inválidos nunca abrem fallback direto. */
+/** Despacho HTTP interno (ativo por padrão; desativável via XML_IMPORTACAO_HTTP_DISPATCH_ENABLED=false). Nunca abre fallback direto sem segredo. */
 export function dispararProcessamentoLoteXml(): void {
-  if (!xmlDispatchEnabled() || workerAbortController?.signal.aborted) return;
+  if (workerAbortController?.signal.aborted) return;
+  if (!xmlDispatchEnabled()) {
+    console.warn("[xml-importacao] despacho HTTP desativado por configuracao (XML_IMPORTACAO_HTTP_DISPATCH_ENABLED=false)");
+    return;
+  }
   if (!workerAbortController) initializeXmlImportacaoLoteWorker();
   if (processing) {
     rerunRequested = true;
@@ -1269,6 +1312,7 @@ export function dispararProcessamentoLoteXml(): void {
   try {
     secret = resolveInternalProcessingSecret();
   } catch {
+    console.warn("[xml-importacao] despacho HTTP nao iniciado: segredo interno nao configurado");
     return;
   }
   const port = process.env.PORT || "3000";
@@ -1288,9 +1332,18 @@ export function dispararProcessamentoLoteXml(): void {
     }
   )
     .then(async res => {
+      if (!res.ok) {
+        console.warn("[xml-importacao] despacho HTTP retornou status nao ok", { status: res.status });
+      }
       await res.body?.cancel().catch(() => undefined);
     })
-    .catch(() => undefined);
+    .catch(err => {
+      if (!workerAbortController?.signal.aborted) {
+        console.warn("[xml-importacao] falha ao acionar despacho HTTP interno", {
+          errorName: err instanceof Error ? err.name : "UnknownError",
+        });
+      }
+    });
 }
 
 /** Lifecycle passivo: não instala polling, cron ou retomada automática no boot. */

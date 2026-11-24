@@ -48,6 +48,8 @@ export type XmlImportacaoItemFalho = {
  */
 export type XmlImportacaoLoteAcaoPublica =
   | "reenvio_completo_necessario"
+  | "retomar_fila_disponivel"
+  | "reconciliacao_manual_necessaria"
   | "processamento_em_andamento"
   | "sem_acao_manual";
 
@@ -64,7 +66,17 @@ export function mapearAcaoPublicaLoteXml(
   ) {
     return "reenvio_completo_necessario";
   }
-  if (estado === "enfileirado" || estado === "processando") {
+  if (
+    estado === "processando" &&
+    (erroCodigo === "LOTE_FASE_INCONCLUSIVA" ||
+      erroCodigo === "LOTE_PUBLICACAO_ACK_INCERTO")
+  ) {
+    return "reconciliacao_manual_necessaria";
+  }
+  if (estado === "enfileirado") {
+    return "retomar_fila_disponivel";
+  }
+  if (estado === "processando") {
     return "processamento_em_andamento";
   }
   return "sem_acao_manual";

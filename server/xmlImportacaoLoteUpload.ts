@@ -261,6 +261,12 @@ router.post(
         arquivos,
       });
       if (reservation.reutilizado) {
+        if (reservation.lote.estado === "enfileirado") {
+          const { dispararProcessamentoLoteXml } = await import(
+            "./xmlImportacaoLoteWorker"
+          );
+          dispararProcessamentoLoteXml();
+        }
         res.status(202).json({ lote: reservation.lote, idempotencyKey });
         return;
       }
@@ -354,7 +360,7 @@ router.post(
     };
     res.on("close", onClose);
     try {
-      const { drenarFilaLotesXmlImportacao } = await import(
+      const { dispararProcessamentoLoteXml, drenarFilaLotesXmlImportacao } = await import(
         "./xmlImportacaoLoteWorker"
       );
       const result = await drenarFilaLotesXmlImportacao({
@@ -363,6 +369,13 @@ router.post(
       });
       if (!res.writableEnded) {
         res.json({ success: result.estado === "concluido" || result.estado === "ocupado", ...result });
+      }
+      if (
+        result.estado === "concluido" &&
+        result.pendenteContinuacao &&
+        !abortController.signal.aborted
+      ) {
+        dispararProcessamentoLoteXml();
       }
     } catch {
       if (!res.headersSent) {
