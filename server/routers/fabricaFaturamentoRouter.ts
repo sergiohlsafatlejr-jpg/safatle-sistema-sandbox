@@ -548,7 +548,7 @@ async function autorizarContasAmbulatoriais(db: any, usuario: UsuarioHospital, c
   for (const chave of new Set(contas.map(c => `${c.hospitalEstabelecimentoId}:${c.convenioId}`))) {
     const [hospitalId, convenioId] = chave.split(":").map(Number);
     if (!convenioId) throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione o convênio canônico da guia." });
-    await exigirConvenioDoEstabelecimento(usuario.id, convenioId, hospitalId, "editar", db);
+    await exigirConvenioDoEstabelecimento(usuario.id, convenioId, hospitalId, "editar", db, { permitirSomenteEsteira: true });
   }
 }
 
@@ -1652,7 +1652,7 @@ export const fabricaFaturamentoRouter = router({
       if (input.convenioId !== undefined) {
         updates.convenioId = input.convenioId;
         if (input.convenioId) {
-          const convenio = await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, hospitalDestino, "editar");
+          const convenio = await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, hospitalDestino, "editar", { permitirSomenteEsteira: true });
           updates.convenioNome = convenio.nome || null;
         } else updates.convenioNome = null;
       }
@@ -3069,7 +3069,7 @@ export const fabricaFaturamentoRouter = router({
         if (matches.length !== 1) continue;
         const resumo = matches[0];
         if (Number(resumo.estabelecimentoId) !== hospId) continue;
-        if (resumo.convenioId) await exigirConvenioDoEstabelecimento(usuario.id, Number(resumo.convenioId), hospId, "editar");
+        if (resumo.convenioId) await exigirConvenioDoEstabelecimento(usuario.id, Number(resumo.convenioId), hospId, "editar", { permitirSomenteEsteira: true });
         await db.update(fabricaContas).set({ ...(ehTipoAmbulatorialPS(conta.tipo_atendimento) ? { auditorExternoNome: null } : {}), contaConvenioResumoId: Number(resumo.id), numeroGuia: resumo.numeroConta || conta.numero_guia,
           numeroLote: resumo.numeroLote || conta.numero_lote,
           arquivoXmlFaturamentoId: resumo.arquivoHospitalId ? Number(resumo.arquivoHospitalId) : conta.arquivo_xml_faturamento_id,
@@ -4296,7 +4296,7 @@ export const fabricaFaturamentoRouter = router({
 
         // Um ID explícito nunca pode ser substituído por outro cadastro equivalente.
         if (input.convenioId) {
-          await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, hospitalEstabId, "editar", db);
+          await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, hospitalEstabId, "editar", db, { permitirSomenteEsteira: true });
         }
         const registrosAnsDistintos: string[] = [];
         // registrosANS inclui a identidade explícita de guias sem procedimentos.
@@ -5779,8 +5779,7 @@ export const fabricaFaturamentoRouter = router({
             input.convenioId,
             hospitalEstabId,
             "editar",
-            db
-          );
+            db, { permitirSomenteEsteira: true });
         }
 
         const registrosAnsDistintos: string[] = [];
@@ -6620,7 +6619,7 @@ export const fabricaFaturamentoRouter = router({
     await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
     const dbOuter = await obterDbFabrica();
     return dbOuter.transaction(async (db: any) => {
-      await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, input.hospitalEstabelecimentoId, "editar", db);
+      await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, input.hospitalEstabelecimentoId, "editar", db, { permitirSomenteEsteira: true });
       const lote = await carregarIntegridadeSadt(db, input, { exigirEvidencia: false });
       await autorizarContasAmbulatoriais(db, usuario, lote.contas);
       return { revisaoEsperada: lote.revisao, contaIds: lote.contas.map((c: any) => Number(c.id)) };
@@ -6644,7 +6643,7 @@ export const fabricaFaturamentoRouter = router({
     await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
     const dbOuter = await obterDbFabrica();
     return dbOuter.transaction(async (db: any) => {
-      await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, input.hospitalEstabelecimentoId, "editar", db);
+      await exigirConvenioDoEstabelecimento(usuario.id, input.convenioId, input.hospitalEstabelecimentoId, "editar", db, { permitirSomenteEsteira: true });
       const lote = await carregarIntegridadeSadt(db, input);
       await autorizarContasAmbulatoriais(db, usuario, lote.contas);
       if (!mesmoConjuntoSadt(input.contaIds, lote.contas.map((c: any) => Number(c.id))) || input.revisaoEsperada !== lote.revisao) conflitoSadt();
