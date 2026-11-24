@@ -12,6 +12,11 @@ import PainelLotesSadtLimpeza, {
   type AcaoLinhaSadtLimpeza,
   type FiltroLoteSadtLimpezaAtivo,
 } from "@/components/faturamento/PainelLotesSadtLimpeza";
+import PainelLotesInternacaoLimpeza, {
+  type AcaoLinhaInternacaoLimpeza,
+  type FiltroLoteInternacaoLimpezaAtivo,
+} from "@/components/faturamento/PainelLotesInternacaoLimpeza";
+import ModalLoteInternacaoFaturamento from "@/components/faturamento/ModalLoteInternacaoFaturamento";
 
 import {
   criarEscopoPainelTv,
@@ -362,6 +367,11 @@ export default function FabricaFaturamento() {
     useState<FiltroLoteSadtLimpezaAtivo | null>(null);
   const [acaoLinhaSadtLimpeza, setAcaoLinhaSadtLimpeza] =
     useState<AcaoLinhaSadtLimpeza | null>(null);
+  const [filtroLoteInternacaoLimpeza, setFiltroLoteInternacaoLimpeza] =
+    useState<FiltroLoteInternacaoLimpezaAtivo | null>(null);
+  const [acaoLinhaInternacaoLimpeza, setAcaoLinhaInternacaoLimpeza] =
+    useState<AcaoLinhaInternacaoLimpeza | null>(null);
+  const [modalLoteInternacaoFatOpen, setModalLoteInternacaoFatOpen] = useState(false);
 
   // Filtros e Estado dos Relatórios SAFATLE
   const [competenciaRelatorio, setCompetenciaRelatorio] = useState<string>(
@@ -413,6 +423,7 @@ export default function FabricaFaturamento() {
 
   useEffect(() => {
     setFiltroLoteSadtLimpeza(null);
+    setFiltroLoteInternacaoLimpeza(null);
   }, [setorSelecionado, hospitalFiltro, convenioFiltro, competenciaEsteiraFiltro]);
 
   // Sugestões de autocompletar pacientes recorrentes na Recepção
@@ -468,6 +479,16 @@ export default function FabricaFaturamento() {
           apenasSemLote: !filtroLoteSadtLimpeza.possuiLoteDefinido ? true : undefined,
           arquivoXmlFinalId: filtroLoteSadtLimpeza.arquivoXmlFinalId ?? undefined,
           apenasSemArquivoXmlFinal: !filtroLoteSadtLimpeza.arquivoXmlFinalId
+            ? true
+            : undefined,
+        }
+      : {}),
+    ...(setorSelecionado === "limpeza_prontuario" && filtroLoteInternacaoLimpeza
+      ? {
+          hospitalEstabelecimentoId: filtroLoteInternacaoLimpeza.hospitalEstabelecimentoId,
+          convenioId: filtroLoteInternacaoLimpeza.convenioId ?? undefined,
+          numeroLote: filtroLoteInternacaoLimpeza.numeroLote ?? undefined,
+          apenasSemLoteFechadoInternacao: !filtroLoteInternacaoLimpeza.possuiLoteDefinido
             ? true
             : undefined,
         }
@@ -2065,23 +2086,35 @@ export default function FabricaFaturamento() {
                     )}
 
                   {(setorSelecionado === "faturamento" || setorSelecionado === "recepcao") && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        vincularLoteMutation.mutate({
-                          hospitalEstabelecimentoId:
-                            hospitalFiltro !== "todos" ? Number(hospitalFiltro) : undefined,
-                        })
-                      }
-                      disabled={vincularLoteMutation.isPending}
-                      className="gap-1.5 border-blue-300 text-blue-700 hover:bg-blue-50"
-                    >
-                      <Link2 className="h-4 w-4" />
-                      {vincularLoteMutation.isPending
-                        ? "Sincronizando..."
-                        : "Vincular Automático c/ Lotes XML"}
-                    </Button>
+                    <>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setModalLoteInternacaoFatOpen(true)}
+                        className="gap-1.5 border-emerald-300 text-emerald-800 bg-emerald-50/70 hover:bg-emerald-100"
+                        title="Suba 1 único XML contendo várias contas de internação para distribuir automaticamente cada conta na fila do Faturamento"
+                      >
+                        <Layers className="h-4 w-4" />
+                        Importar XML de Lote (Internação)
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          vincularLoteMutation.mutate({
+                            hospitalEstabelecimentoId:
+                              hospitalFiltro !== "todos" ? Number(hospitalFiltro) : undefined,
+                          })
+                        }
+                        disabled={vincularLoteMutation.isPending}
+                        className="gap-1.5 border-blue-300 text-blue-700 hover:bg-blue-50"
+                      >
+                        <Link2 className="h-4 w-4" />
+                        {vincularLoteMutation.isPending
+                          ? "Sincronizando..."
+                          : "Vincular Automático c/ Lotes XML"}
+                      </Button>
+                    </>
                   )}
 
                   {podeRecepcionar && (
@@ -2495,25 +2528,52 @@ export default function FabricaFaturamento() {
               </div>
 
               {setorSelecionado === "limpeza_prontuario" && (
-                <PainelLotesSadtLimpeza
-                  hospitais={hospitais}
-                  convenios={listaConvenios}
-                  hospitalFiltro={hospitalFiltro}
-                  convenioFiltro={convenioFiltro}
-                  competenciaFiltro={competenciaEsteiraFiltro}
-                  filtroLoteAtivo={filtroLoteSadtLimpeza}
-                  onChangeFiltroLote={setFiltroLoteSadtLimpeza}
-                  onRecarregarEsteira={recarregarTudo}
-                  acaoExternaLinha={acaoLinhaSadtLimpeza}
-                  onLimparAcaoExternaLinha={() => setAcaoLinhaSadtLimpeza(null)}
-                  onAbrirUploadIndividualFallback={(contaIndividual) => {
-                    setContaAlvoXml(contaIndividual);
-                    setEtapaXml("limpeza_final");
-                    setArquivoXmlFile(null);
-                    setArquivoXmlHonorariosFile(null);
-                    setModalXmlOpen(true);
-                  }}
-                />
+                <>
+                  <PainelLotesInternacaoLimpeza
+                    hospitais={hospitais}
+                    convenios={listaConvenios}
+                    hospitalFiltro={hospitalFiltro}
+                    convenioFiltro={convenioFiltro}
+                    competenciaFiltro={competenciaEsteiraFiltro}
+                    filtroLoteAtivo={filtroLoteInternacaoLimpeza}
+                    onChangeFiltroLote={(filtro) => {
+                      setFiltroLoteInternacaoLimpeza(filtro);
+                      if (filtro) setFiltroLoteSadtLimpeza(null);
+                    }}
+                    onRecarregarEsteira={recarregarTudo}
+                    acaoExternaLinha={acaoLinhaInternacaoLimpeza}
+                    onLimparAcaoExternaLinha={() => setAcaoLinhaInternacaoLimpeza(null)}
+                    onAbrirUploadIndividualFallback={(contaIndividual) => {
+                      setContaAlvoXml(contaIndividual);
+                      setEtapaXml("limpeza_final");
+                      setArquivoXmlFile(null);
+                      setArquivoXmlHonorariosFile(null);
+                      setModalXmlOpen(true);
+                    }}
+                  />
+                  <PainelLotesSadtLimpeza
+                    hospitais={hospitais}
+                    convenios={listaConvenios}
+                    hospitalFiltro={hospitalFiltro}
+                    convenioFiltro={convenioFiltro}
+                    competenciaFiltro={competenciaEsteiraFiltro}
+                    filtroLoteAtivo={filtroLoteSadtLimpeza}
+                    onChangeFiltroLote={(filtro) => {
+                      setFiltroLoteSadtLimpeza(filtro);
+                      if (filtro) setFiltroLoteInternacaoLimpeza(null);
+                    }}
+                    onRecarregarEsteira={recarregarTudo}
+                    acaoExternaLinha={acaoLinhaSadtLimpeza}
+                    onLimparAcaoExternaLinha={() => setAcaoLinhaSadtLimpeza(null)}
+                    onAbrirUploadIndividualFallback={(contaIndividual) => {
+                      setContaAlvoXml(contaIndividual);
+                      setEtapaXml("limpeza_final");
+                      setArquivoXmlFile(null);
+                      setArquivoXmlHonorariosFile(null);
+                      setModalXmlOpen(true);
+                    }}
+                  />
+                </>
               )}
 
               {/* Barra de Ações em Lote quando há contas selecionadas */}
@@ -2594,6 +2654,81 @@ export default function FabricaFaturamento() {
                         <ArrowRight className="h-4 w-4 mr-1.5" />
                         Enviar p/ Limpeza de Prontuários
                       </Button>
+                    )}
+                    {setorSelecionado === "faturamento" && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setModalLoteInternacaoFatOpen(true)}
+                        className="border-emerald-300 text-emerald-800 bg-emerald-50 hover:bg-emerald-100"
+                      >
+                        <Layers className="h-4 w-4 mr-1.5" />
+                        Importar XML de Lote p/ Selecionadas ({selecionadas.length})
+                      </Button>
+                    )}
+                    {setorSelecionado === "limpeza_prontuario" && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            const primeira = contasLista.find((c: any) =>
+                              selecionadas.includes(c.id)
+                            );
+                            setAcaoLinhaInternacaoLimpeza({
+                              nonce: Date.now(),
+                              tipo: "agrupar_lote",
+                              conta: primeira,
+                              contaIdsSelecionadas: selecionadas,
+                            });
+                          }}
+                          className="bg-background"
+                        >
+                          <Layers className="h-4 w-4 mr-1.5" />
+                          Agrupar em Lote (#)
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            const primeira = contasLista.find((c: any) =>
+                              selecionadas.includes(c.id)
+                            );
+                            if (primeira) {
+                              setAcaoLinhaInternacaoLimpeza({
+                                nonce: Date.now(),
+                                tipo: "upload_xml_limpo",
+                                conta: primeira,
+                                contaIdsSelecionadas: selecionadas,
+                              });
+                            }
+                          }}
+                          className="border-emerald-300 text-emerald-800 bg-emerald-50 hover:bg-emerald-100"
+                        >
+                          <Upload className="h-4 w-4 mr-1.5" />
+                          XML Limpo do Lote ({selecionadas.length})
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={() => {
+                            const primeira = contasLista.find((c: any) =>
+                              selecionadas.includes(c.id)
+                            );
+                            if (primeira) {
+                              setAcaoLinhaInternacaoLimpeza({
+                                nonce: Date.now(),
+                                tipo: "enviar_lote",
+                                conta: primeira,
+                                contaIdsSelecionadas: selecionadas,
+                              });
+                            }
+                          }}
+                          className="bg-cyan-600 hover:bg-cyan-700 text-white"
+                        >
+                          <Send className="h-4 w-4 mr-1.5" />
+                          Enviar Lote ao Convênio ({selecionadas.length})
+                        </Button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -3387,6 +3522,22 @@ export default function FabricaFaturamento() {
                                     <Button
                                       size="sm"
                                       variant="outline"
+                                      onClick={() =>
+                                        setAcaoLinhaInternacaoLimpeza({
+                                          nonce: Date.now(),
+                                          tipo: "upload_xml_limpo",
+                                          conta,
+                                        })
+                                      }
+                                      className="h-8 gap-1 text-xs border-emerald-200 text-emerald-800 hover:bg-emerald-50"
+                                      title="Importar 1 único arquivo XML de Lote de Internação para conciliar as contas deste lote na Limpeza (ou usar upload individual)"
+                                    >
+                                      <Layers className="h-3.5 w-3.5" />
+                                      XML Limpo (Lote)
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
                                       onClick={() => {
                                         setContaAlvoXml(conta);
                                         setEtapaXml("limpeza_final");
@@ -3395,22 +3546,25 @@ export default function FabricaFaturamento() {
                                         setModalXmlOpen(true);
                                       }}
                                       className="h-8 gap-1 text-xs"
+                                      title="Atualizar XML apenas desta conta isolada (+ Honorários)"
                                     >
                                       <Upload className="h-3.5 w-3.5" />
-                                      Atualizar XML Limpo
+                                      XML (1 Conta)
                                     </Button>
                                     <Button
                                       size="sm"
-                                      onClick={() => {
-                                        setContaAlvoEnvio(conta);
-                                        setProtocoloEnvio("");
-                                        setMetodoEnvio("rpa_portal");
-                                        setModalEnvioOpen(true);
-                                      }}
+                                      onClick={() =>
+                                        setAcaoLinhaInternacaoLimpeza({
+                                          nonce: Date.now(),
+                                          tipo: "enviar_lote",
+                                          conta,
+                                        })
+                                      }
                                       className="h-8 gap-1 text-xs bg-cyan-600 hover:bg-cyan-700"
+                                      title="Enviar todas as contas deste Lote de Internação juntas com um único protocolo"
                                     >
                                       <Send className="h-3.5 w-3.5" />
-                                      Enviar XML ao Convênio
+                                      Enviar Lote
                                     </Button>
                                   </>
                                 )}
@@ -5055,6 +5209,17 @@ export default function FabricaFaturamento() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ModalLoteInternacaoFaturamento
+        open={modalLoteInternacaoFatOpen}
+        onOpenChange={setModalLoteInternacaoFatOpen}
+        hospitais={hospitais}
+        convenios={listaConvenios}
+        hospitalFiltro={hospitalFiltro}
+        convenioFiltro={convenioFiltro}
+        contaIdsSelecionadas={setorSelecionado === "faturamento" ? selecionadas : []}
+        onRecarregarEsteira={recarregarTudo}
+      />
     </DashboardLayout>
   );
 }

@@ -76,6 +76,26 @@ function affectedRowsOf(res: any): number {
  * Exige escopo hospitalar explícito, claim atômico por lote (LIBERADO_ENVIO -> PROCESSANDO_ROBO),
  * credencial proprietária do hospital e URL HTTPS aprovada por convênio.
  */
+const TIPOS_LOTE_INTERNACAO_RPA = ["internacao", "cirurgico", "hospital_dia"] as const;
+
+function ehTipoLoteInternacaoRpa(tipo: unknown): boolean {
+  return (TIPOS_LOTE_INTERNACAO_RPA as readonly string[]).includes(String(tipo || ""));
+}
+
+function numeroLoteRealInternacao(numeroLote: unknown): string | null {
+  const num = String(numeroLote || "").trim();
+  return num && !/^LOTE-FAB-\d+$/i.test(num) ? num : null;
+}
+
+function revisaoLoteInternacaoRpa(contas: readonly any[]): string {
+  return [...contas]
+    .sort((a, b) => Number(a.id) - Number(b.id))
+    .map((c) => {
+      const upd = c.updatedAt instanceof Date ? c.updatedAt.toISOString() : String(c.updatedAt ?? "");
+      return `${Number(c.id)}:${c.tipoAtendimento}:${c.setorAtual}:${c.numeroLote ?? ""}:${c.arquivoXmlFinalId ?? ""}:${upd}`;
+    })
+    .join("|");
+}
 export async function executarCicloEnvioXmlRpa(opcoes: {
   loteIds?: number[];
   modoExecucao?: "simulacao" | "producao";
@@ -347,8 +367,9 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       continue;
     }
 
-    // Pré-validação SADT ANTES do adapter/claim; não converte mãe legada em lote SADT.
+    // Pré-validação SADT/Internação ANTES do adapter/claim; nunca mistura mãe de Internação com irmãs SADT.
     const revisoesSadt = new Map<number, string>();
+    const revisoesInternacao = new Map<number, string>();
     const revisoesExternas = new Map<number, Map<number, string>>();
     const validarSadtFila = async (tx: any, candidato: any, revalidar = false) => {
       const executor = await autorizarGrupo(tx, true);
@@ -371,6 +392,27 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
         if (!revalidar) revisoesExternas.set(candidato.id, revisoes);
       };
       if (mae.tipoAtendimento !== "ambulatorio_sadt") {
+        const numLoteInternacao = ehTipoLoteInternacaoRpa(mae.tipoAtendimento) && mae.setorAtual === "limpeza_prontuario"
+          ? numeroLoteRealInternacao(candidato.numeroLote)
+          : null;
+        if (numLoteInternacao) {
+          const condicoesIrmas = [
+            eq(fabricaContas.hospitalEstabelecimentoId, estabId),
+            eq(fabricaContas.convenioId, convId),
+            inArray(fabricaContas.tipoAtendimento, [...TIPOS_LOTE_INTERNACAO_RPA]),
+            eq(fabricaContas.setorAtual, "limpeza_prontuario"),
+            eq(fabricaContas.numeroLote, numLoteInternacao),
+          ];
+          if (candidato.arquivoId != null) {
+            condicoesIrmas.push(eq(fabricaContas.arquivoXmlFinalId, Number(candidato.arquivoId)));
+          }
+          const irmas = await tx.select().from(fabricaContas).where(and(...condicoesIrmas)).for("update");
+          const porId = new Map<number, any>([[Number(mae.id), mae]]);
+          for (const irma of irmas || []) porId.set(Number(irma.id), irma);
+          const contasInternacao = [...porId.values()];
+          await validarSaida(contasInternacao);
+          return { modo: "internacao" as const, contas: contasInternacao, revisao: revisaoLoteInternacaoRpa(contasInternacao) };
+        }
         await validarSaida(maes);
         return null; // Sem replicação para mãe de outro tipo; hospitalar sem gate XML/ANS.
       }
@@ -380,7 +422,7 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       const manifestoFila = candidato.resumoGuiasJson;
       if (!Array.isArray(manifestoFila) || !mesmoConjuntoSadt(manifestoFila.map((g: any) => String(g.numeroGuia)), lote.manifesto.guias.map(g => g.numeroGuia)) || Number(candidato.qtdGuias) !== lote.contas.length || candidato.hashXml !== lote.evidencia.xmlHash || hashXmlSadt(readFileSync(validarCaminhoContidoXmlRpa(process.cwd(), candidato.caminhoArquivoXml))) !== lote.evidencia.xmlHash) throw new Error("SADT_MANIFEST_INVALID");
       await validarSaida(lote.contas);
-      return lote;
+      return { modo: "sadt" as const, contas: lote.contas, revisao: lote.revisao };
     };
     // Claim atômico lote a lote: somente lotes que ainda estão em LIBERADO_ENVIO entram na sessão
     const listaLotesReivindicados: typeof listaLotesCandidatos = [];
@@ -409,7 +451,8 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       if (candidato.fabricaContaId) {
         try {
           const validado = await db.transaction((tx: any) => validarSadtFila(tx, candidato));
-          if (validado) revisoesSadt.set(candidato.id, validado.revisao);
+          if (validado?.modo === "sadt") revisoesSadt.set(candidato.id, validado.revisao);
+          else if (validado?.modo === "internacao") revisoesInternacao.set(candidato.id, validado.revisao);
         } catch {
           await db.update(filaEnvioXmlPortal).set({ statusEsteira: "ERRO_ROBO", mensagemPortal: "Pré-validação de autorização/identidade/arquivo/snapshot/manifesto/aprovação externa falhou. Nenhuma transmissão iniciada; reconcilie o lote autorizado." }).where(and(eq(filaEnvioXmlPortal.id, candidato.id), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId), eq(filaEnvioXmlPortal.statusEsteira, "LIBERADO_ENVIO")));
           erros++; totalLotesProcessados++; continue;
@@ -597,7 +640,8 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
           if (foiProtocoladoCorrelacionado && loteOrig.fabricaContaId) {
             const validado = await validarSadtFila(tx, loteOrig, true);
             if (validado) {
-              if (revisoesSadt.get(loteOrig.id) !== validado.revisao) throw new Error("SADT_REVISION_CHANGED_AFTER_ACK");
+              if (validado.modo === "sadt" && revisoesSadt.get(loteOrig.id) !== validado.revisao) throw new Error("SADT_REVISION_CHANGED_AFTER_ACK");
+              if (validado.modo === "internacao" && revisoesInternacao.get(loteOrig.id) !== validado.revisao) throw new Error("INTERNACAO_REVISION_CHANGED_AFTER_ACK");
               contasPublicar = validado.contas;
             } else {
               const maes = await tx.select().from(fabricaContas).where(and(eq(fabricaContas.id, Number(loteOrig.fabricaContaId)), eq(fabricaContas.hospitalEstabelecimentoId, estabId), eq(fabricaContas.convenioId, convId))).for("update");
