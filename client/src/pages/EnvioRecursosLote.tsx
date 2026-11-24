@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearch } from "wouter";
 import { trpc } from "@/lib/trpc";
 import DashboardLayout from "@/components/DashboardLayout";
 import { useAuth } from "@/_core/hooks/useAuth";
@@ -31,6 +32,7 @@ import {
 } from "lucide-react";
 import { formatDateBR } from "@/lib/dateUtils";
 import { EsteiraRecursoGlosaNav } from "@/components/recurso-glosa/EsteiraRecursoGlosaNav";
+import { lerParametrosIniciaisLotesUrl } from "@/lib/enviarDemonstrativoParaLotesUi";
 import {
   agruparItensLotePorGuia,
   chaveRecursoLote,
@@ -51,6 +53,10 @@ export default function EnvioRecursosLote() {
   const { user } = useAuth();
   const { estabelecimentoAtual } = useEstabelecimento();
   const utils = trpc.useUtils();
+  const search = useSearch();
+  const parametrosUrl = useMemo(() => lerParametrosIniciaisLotesUrl(search), [search]);
+  const convenioInicialPendenteRef = useRef<number | null>(parametrosUrl.convenioId);
+  const estabelecimentoAnteriorRef = useRef<number | undefined>(estabelecimentoAtual?.id);
   
   const [convenioExpandido, setConvenioExpandido] = useState<number | null>(null);
   const [recursosSelecionados, setRecursosSelecionados] = useState<Set<string>>(new Set());
@@ -65,7 +71,7 @@ export default function EnvioRecursosLote() {
   const [dataInicioConta, setDataInicioConta] = useState("");
   const [dataFimConta, setDataFimConta] = useState("");
   const [modoGuiaUnica, setModoGuiaUnica] = useState(false);
-  const [filtroDataPagamento, setFiltroDataPagamento] = useState<string>("");
+  const [filtroDataPagamento, setFiltroDataPagamento] = useState<string>(() => parametrosUrl.dataPagamento);
 
   // Buscar datas de pagamento disponíveis para o filtro
   const { data: datasPagamento } = trpc.recursos.datasPagamentoDisponiveis.useQuery({
@@ -118,12 +124,34 @@ export default function EnvioRecursosLote() {
     setValorSelecionadoNoDialogo(0);
   };
 
+  // Sincroniza filtros pré-selecionados vindos da Etapa 2A via query string.
+  useEffect(() => {
+    convenioInicialPendenteRef.current = parametrosUrl.convenioId;
+    setFiltroDataPagamento(parametrosUrl.dataPagamento);
+  }, [parametrosUrl]);
+
   // Uma seleção não é válida fora da unidade, convênio ou filtro em que foi feita.
   useEffect(() => {
+    if (
+      estabelecimentoAnteriorRef.current !== undefined &&
+      estabelecimentoAnteriorRef.current !== estabelecimentoAtual?.id
+    ) {
+      convenioInicialPendenteRef.current = null;
+    }
+    estabelecimentoAnteriorRef.current = estabelecimentoAtual?.id;
     setConvenioExpandido(null);
     setBusca("");
     limparSelecaoDoEscopo();
   }, [estabelecimentoAtual?.id, filtroDataPagamento]);
+
+  useEffect(() => {
+    const alvoConvenio = convenioInicialPendenteRef.current;
+    if (alvoConvenio === null || !recursosAgrupados?.length) return;
+    if (recursosAgrupados.some(grupo => grupo.convenioId === alvoConvenio)) {
+      convenioInicialPendenteRef.current = null;
+      setConvenioExpandido(alvoConvenio);
+    }
+  }, [recursosAgrupados]);
 
   // Mutation para criar lote
   const criarLoteMutation = trpc.recursos.criarLote.useMutation();
@@ -336,6 +364,12 @@ export default function EnvioRecursosLote() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="todas">Todas as datas</SelectItem>
+              {filtroDataPagamento &&
+                !datasPagamento?.some((dp: any) => dp.dataPagamento === filtroDataPagamento) && (
+                  <SelectItem value={filtroDataPagamento}>
+                    {new Date(filtroDataPagamento + 'T12:00:00').toLocaleDateString('pt-BR')}
+                  </SelectItem>
+                )}
               {datasPagamento?.map((dp: any) => (
                 <SelectItem key={dp.dataPagamento} value={dp.dataPagamento}>
                   {new Date(dp.dataPagamento + 'T12:00:00').toLocaleDateString('pt-BR')} ({dp.qtd})
