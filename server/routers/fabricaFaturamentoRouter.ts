@@ -77,6 +77,7 @@ import { popularDeXmlTissArquivoRestrito } from "../faturamentoUnificadoService"
 import { logger } from "../_core/logger";
 import {
   TODOS_SETORES_OPERACIONAIS,
+  indexarUltimosPerfisColaborador,
   parsePerfilObservacao,
   perfilEstaAtivoNaEsteira,
   obterPerfilPersonalizadoColaborador,
@@ -86,7 +87,7 @@ import {
   type PerfilColaboradorFabrica,
   type SetorOperacionalFabrica,
 } from "../fabricaPerfilColaborador";
-import type { SetorConsultaFabrica } from "../../shared/fabricaSetores";
+import { setoresConsultaDoPerfil, type SetorConsultaFabrica } from "../../shared/fabricaSetores";
 import {
   criarArquivoXmlFabricaProtegido,
   confirmarArquivoXmlFabrica,
@@ -869,11 +870,24 @@ async function exigirColaboradorNoEscopo(
   colaboradorId: number,
   hospitalIds: readonly number[],
   connection?: Parameters<typeof verificarPermissaoEstabelecimento>[3],
+  setoresRequeridos?: readonly string[],
 ): Promise<void> {
-  for (const hospitalId of [...new Set(hospitalIds)]) {
-    const autorizado = connection === undefined
-      ? await verificarPermissaoEstabelecimento(colaboradorId, hospitalId, "visualizar")
-      : await verificarPermissaoEstabelecimento(colaboradorId, hospitalId, "visualizar", connection);
+  const hospitaisUnicos = [...new Set(hospitalIds)];
+  if (hospitaisUnicos.length === 0) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Hospital de origem obrigatório para validar o colaborador destinatário.",
+    });
+  }
+
+  for (const hospitalId of hospitaisUnicos) {
+    const autorizado = await verificarPermissaoEstabelecimento(
+      colaboradorId,
+      hospitalId,
+      "visualizar",
+      connection,
+      { permitirSomenteEsteira: true },
+    );
     if (!autorizado) {
       throw new TRPCError({
         code: "FORBIDDEN",
@@ -882,32 +896,88 @@ async function exigirColaboradorNoEscopo(
     }
   }
 
+  let resPerfil: unknown;
   try {
     const executor =
       connection && typeof (connection as any).execute === "function"
         ? (connection as any)
         : await obterDbFabrica();
-    const resPerfil = await executor.execute(
+    resPerfil = await executor.execute(
       sql`SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas
           WHERE competencia = 'PERFIL' AND usuario_id = ${colaboradorId}
           ORDER BY id DESC LIMIT 1`,
     );
-    const rows = extrairLinhasSql(resPerfil);
-    if (rows.length > 0 && typeof rows[0]?.observacao === "string") {
-      const parsed = parsePerfilObservacao(
-        rows[0].observacao,
-        colaboradorId,
-        rows[0].usuario_nome || `Usuário #${colaboradorId}`,
-      );
-      if (!perfilEstaAtivoNaEsteira(parsed)) {
+  } catch (err) {
+    if (err instanceof TRPCError) throw err;
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "Não foi possível validar o perfil do colaborador destinatário na Esteira.",
+    });
+  }
+
+  if (!Array.isArray(resPerfil) || !Array.isArray(resPerfil[0])) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "Não foi possível validar o perfil do colaborador destinatário na Esteira.",
+    });
+  }
+
+  const rows = resPerfil[0] as any[];
+  if (rows.length === 0) {
+    // Política de transição legada documentada: colaborador sem nenhuma linha PERFIL
+    // ainda opera com permissão hospitalar já validada acima; qualquer linha existente
+    // (ativa, removida ou corrompida) governa integralmente com fail-closed.
+    return;
+  }
+
+  const latest = rows[0];
+  if (!latest || typeof latest.observacao !== "string" || !latest.observacao.trim()) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "O perfil mais recente do colaborador destinatário está inválido ou corrompido.",
+    });
+  }
+
+  const parsed = parsePerfilObservacao(
+    latest.observacao,
+    colaboradorId,
+    typeof latest.usuario_nome === "string" && latest.usuario_nome.trim()
+      ? latest.usuario_nome.trim()
+      : `Usuário #${colaboradorId}`,
+  );
+
+  if (!perfilEstaAtivoNaEsteira(parsed)) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Este usuário não está ativo na Esteira de Faturamento.",
+    });
+  }
+
+  if (
+    parsed.hospitaisPermitidos.length > 0 &&
+    hospitaisUnicos.some((hid) => !parsed.hospitaisPermitidos.includes(hid))
+  ) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "O perfil do colaborador destinatário não está habilitado para operar contas deste hospital.",
+    });
+  }
+
+  if (setoresRequeridos && setoresRequeridos.length > 0) {
+    const setoresExpandidos = new Set<string>(setoresConsultaDoPerfil(parsed.setoresPermitidos));
+    const setoresAlvo = [...new Set(setoresRequeridos.filter(Boolean))];
+    for (const setorConta of setoresAlvo) {
+      const requeridos =
+        setorConta === "enviado_convenio"
+          ? ["recursos", "limpeza_prontuario"]
+          : [setorConta];
+      if (!requeridos.some((s) => setoresExpandidos.has(s))) {
         throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Este usuário não está ativo na Esteira de Faturamento.",
+          code: "FORBIDDEN",
+          message: "O perfil do colaborador destinatário não possui acesso ao setor da conta.",
         });
       }
     }
-  } catch (err) {
-    if (err instanceof TRPCError && err.code === "BAD_REQUEST") throw err;
   }
 }
 
@@ -926,16 +996,17 @@ async function sincronizarPermissoesColaboradorEsteira(params: {
   );
   if (hospitaisParaLiberar.length === 0) {
     const [todosHospRes] = await db.execute(
-      sql`SELECT id FROM estabelecimentos WHERE ativo = 'sim' AND id != ${ESTABELECIMENTO_CENTRAL_SAFATLE}`
+      sql`SELECT id FROM estabelecimentos WHERE ativo = 'sim' AND id != ${ESTABELECIMENTO_CENTRAL_SAFATLE} ORDER BY id LIMIT 1000`
     );
     hospitaisParaLiberar = extrairLinhasSql(todosHospRes)
       .map((r: any) => Number(r.id))
       .filter((id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE);
   }
 
-  // 1. Central SAFATLE: sempre visível no seletor (somenteEsteira = 'nao') com acesso aos módulos da Esteira.
+  // 1. Central SAFATLE: sempre visível no seletor (somenteEsteira = 'nao') com acesso à Esteira,
+  // sem escalar acessoFaturamentoExterno automaticamente.
   const [existCentralRes] = await db.execute(
-    sql`SELECT id FROM permissoesEstabelecimento WHERE userId = ${targetUserId} AND estabelecimentoId = ${ESTABELECIMENTO_CENTRAL_SAFATLE} LIMIT 1`
+    sql`SELECT id FROM permissoesEstabelecimento WHERE userId = ${targetUserId} AND estabelecimentoId = ${ESTABELECIMENTO_CENTRAL_SAFATLE} LIMIT 1 FOR UPDATE`
   );
   if (extrairLinhasSql(existCentralRes).length > 0) {
     await db.execute(sql`
@@ -944,7 +1015,6 @@ async function sincronizarPermissoesColaboradorEsteira(params: {
           podeEditar = 'sim',
           acessoFaturamento = 'sim',
           acessoContaConvenio = 'sim',
-          acessoFaturamentoExterno = 'sim',
           somenteEsteira = 'nao'
       WHERE userId = ${targetUserId} AND estabelecimentoId = ${ESTABELECIMENTO_CENTRAL_SAFATLE}
     `);
@@ -955,29 +1025,57 @@ async function sincronizarPermissoesColaboradorEsteira(params: {
         acessoDashboard, acessoFaturamento, acessoContaConvenio, acessoFaturamentoExterno
       ) VALUES (
         ${targetUserId}, ${ESTABELECIMENTO_CENTRAL_SAFATLE}, 'faturista', 'sim', 'sim', 'nao',
-        'nao', 'sim', 'sim', 'sim'
+        'nao', 'sim', 'sim', 'nao'
       )
     `);
   }
 
-  // 2. Hospitais operados via Esteira: quando somenteViaSafatle = true, ocultos do seletor de estabelecimentos.
+  // 2. Hospitais operados via Esteira:
+  //    - Vínculo direto preexistente de portal (somenteEsteira = 'nao') JAMAIS é reclassificado
+  //      para 'somenteEsteira = sim', garantindo que redução de escopo ou remoção da Esteira
+  //      nunca apague acessos diretos configurados no portal.
+  //    - Vínculos novos/originários somente-Esteira ('sim') nunca recebem acessoFaturamentoExterno
+  //      nem acessoDashboard, restringindo sua atuação estritamente ao canal da Esteira.
   const flagSomenteEsteira = somenteViaSafatle ? "sim" : "nao";
   const grupoPadraoHospital = somenteViaSafatle ? "visualizador" : "faturista";
+  const acessoContaConvenioHospital = somenteViaSafatle ? "nao" : "sim";
+
   for (const estabId of hospitaisParaLiberar) {
     const [existRes] = await db.execute(
-      sql`SELECT id FROM permissoesEstabelecimento WHERE userId = ${targetUserId} AND estabelecimentoId = ${estabId} LIMIT 1`
+      sql`SELECT id, somenteEsteira FROM permissoesEstabelecimento WHERE userId = ${targetUserId} AND estabelecimentoId = ${estabId} LIMIT 1 FOR UPDATE`
     );
-    if (extrairLinhasSql(existRes).length > 0) {
-      await db.execute(sql`
-        UPDATE permissoesEstabelecimento
-        SET podeVisualizar = 'sim',
-            podeEditar = 'sim',
-            acessoFaturamento = 'sim',
-            acessoContaConvenio = 'sim',
-            acessoFaturamentoExterno = 'sim',
-            somenteEsteira = ${flagSomenteEsteira}
-        WHERE userId = ${targetUserId} AND estabelecimentoId = ${estabId}
-      `);
+    const existentes = extrairLinhasSql(existRes);
+    if (existentes.length > 0) {
+      const existente = existentes[0];
+      const jaEhPortalDireto = String(existente.somenteEsteira ?? "nao") !== "sim";
+      if (jaEhPortalDireto) {
+        // Preserva proveniência de portal direto (somenteEsteira = 'nao') e módulos de portal intactos.
+        await db.execute(sql`
+          UPDATE permissoesEstabelecimento
+          SET podeVisualizar = 'sim',
+              podeEditar = 'sim',
+              acessoFaturamento = 'sim'
+          WHERE id = ${existente.id}
+            AND userId = ${targetUserId}
+            AND estabelecimentoId = ${estabId}
+            AND somenteEsteira = 'nao'
+        `);
+      } else {
+        // Vínculo já originário da Esteira (somenteEsteira = 'sim'): mantém segregação de portal.
+        await db.execute(sql`
+          UPDATE permissoesEstabelecimento
+          SET podeVisualizar = 'sim',
+              podeEditar = 'sim',
+              acessoFaturamento = 'sim',
+              acessoContaConvenio = ${acessoContaConvenioHospital},
+              acessoFaturamentoExterno = 'nao',
+              somenteEsteira = ${flagSomenteEsteira}
+          WHERE id = ${existente.id}
+            AND userId = ${targetUserId}
+            AND estabelecimentoId = ${estabId}
+            AND somenteEsteira = 'sim'
+        `);
+      }
     } else {
       await db.execute(sql`
         INSERT INTO permissoesEstabelecimento (
@@ -985,13 +1083,14 @@ async function sincronizarPermissoesColaboradorEsteira(params: {
           acessoDashboard, acessoFaturamento, acessoContaConvenio, acessoFaturamentoExterno
         ) VALUES (
           ${targetUserId}, ${estabId}, ${grupoPadraoHospital}, 'sim', 'sim', ${flagSomenteEsteira},
-          'nao', 'sim', 'sim', 'sim'
+          'nao', 'sim', ${acessoContaConvenioHospital}, 'nao'
         )
       `);
     }
   }
 
-  // 3. Se o gestor restringiu a hospitais específicos, limpar vínculos somenteEsteira de hospitais que saíram do escopo.
+  // 3. Se o gestor restringiu a hospitais específicos, limpar APENAS vínculos comprovadamente
+  //    somenteEsteira = 'sim' de hospitais que saíram do escopo.
   if (hospitaisSelecionados.length > 0) {
     const idsMantidos = hospitaisParaLiberar;
     if (idsMantidos.length > 0) {
@@ -1136,7 +1235,7 @@ export const fabricaFaturamentoRouter = router({
         WHERE c.ativo = 'sim' AND (c.estabelecimentoId IS NULL OR ${conveniosScope}) ORDER BY c.nome`),
       db.execute(colaboradoresQuery),
       db.execute(sql`SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas
-        WHERE competencia = 'PERFIL' ORDER BY id DESC`),
+        WHERE competencia = 'PERFIL' ORDER BY id DESC LIMIT 5000`),
       db.execute(sql`SELECT responsavel_atual_id as usuarioId, setor_atual as setorAtual, COUNT(*) as totalAtivas
         FROM fabrica_contas fc
         WHERE fc.responsavel_atual_id IS NOT NULL
@@ -1181,22 +1280,7 @@ export const fabricaFaturamentoRouter = router({
     const perfisRows = (perfisResult as any)[0] || [];
     const cargaRows = (cargaAtivaResult as any)[0] || [];
 
-    const mapaPerfisSalvos = new Map<number, PerfilColaboradorFabrica>();
-    for (const row of perfisRows) {
-      const uId = Number(row.usuario_id);
-      if (!uId || mapaPerfisSalvos.has(uId)) continue;
-      try {
-        mapaPerfisSalvos.set(uId, parsePerfilObservacao(row.observacao, uId, row.usuario_nome || `Usuário #${uId}`));
-      } catch {
-        // Uma configuração corrupta não concede setor nem derruba os auxiliares de outros usuários.
-        // A guarda operacional continua recusando a linha inválida no servidor.
-        mapaPerfisSalvos.set(uId, {
-          usuarioId: uId, usuarioNome: row.usuario_nome || `Usuário #${uId}`,
-          cargoSetor: "Perfil com revisão pendente", setoresPermitidos: [], hospitaisPermitidos: [],
-          verRelatoriosGerenciais: false, isGestorFabrica: false,
-        });
-      }
-    }
+    const mapaPerfisSalvos = indexarUltimosPerfisColaborador(perfisRows);
 
     const mapaCarga = new Map<number, number>();
     for (const r of cargaRows) {
@@ -1321,7 +1405,7 @@ export const fabricaFaturamentoRouter = router({
       }
       let faturistaNome: string | null = null;
       if (input.faturistaId) {
-        await exigirColaboradorNoEscopo(input.faturistaId, [input.hospitalEstabelecimentoId]);
+        await exigirColaboradorNoEscopo(input.faturistaId, [input.hospitalEstabelecimentoId], db, [input.encaminharDiretoFaturamento ? "faturamento" : "recepcao"]);
         const [fat] = await db.select({ name: users.name }).from(users).where(eq(users.id, input.faturistaId)).limit(1);
         if (!fat) throw new TRPCError({ code: "NOT_FOUND", message: "Colaborador não encontrado." });
         faturistaNome = fat.name || `Usuário #${input.faturistaId}`;
@@ -2069,7 +2153,7 @@ export const fabricaFaturamentoRouter = router({
       await exigirSetoresLoteColaborador(db, usuario, contas);
 
       const targetUserId = input.responsavelId || usuario.id;
-      await exigirColaboradorNoEscopo(targetUserId, contas.map((conta) => conta.hospitalEstabelecimentoId));
+      await exigirColaboradorNoEscopo(targetUserId, contas.map((conta) => conta.hospitalEstabelecimentoId), db, contas.map((conta) => String(conta.setorAtual)));
       let targetUserName = ctx.user.name || `Usuário #${usuario.id}`;
       if (targetUserId !== usuario.id) {
         const [responsavel] = await db.select({ name: users.name }).from(users).where(eq(users.id, targetUserId)).limit(1);
@@ -2114,7 +2198,7 @@ export const fabricaFaturamentoRouter = router({
       if (contas.length !== contaIds.length) throw new TRPCError({ code: "NOT_FOUND", message: "Uma ou mais contas não foram encontradas." });
       for (const hospitalId of new Set(contas.map((c: any) => Number(c.hospitalEstabelecimentoId)))) await exigirHospitalProprietario(usuario, hospitalId, "editar", db);
       await exigirSetoresLoteColaborador(db, usuario, contas);
-      if (input.responsavelDestinoId) await exigirColaboradorNoEscopo(input.responsavelDestinoId, contas.map((conta) => conta.hospitalEstabelecimentoId), db);
+      if (input.responsavelDestinoId) await exigirColaboradorNoEscopo(input.responsavelDestinoId, contas.map((conta) => conta.hospitalEstabelecimentoId), db, [input.setorDestino]);
 
       const usuarioNome = ctx.user.name || `Usuário #${usuario.id}`;
       let respDestinoNome: string | null = null;
@@ -3434,7 +3518,7 @@ export const fabricaFaturamentoRouter = router({
       const db = await obterDbFabrica();
       let usuarioNome: string | null = null;
       if (input.usuarioId) {
-        if (input.hospitalEstabelecimentoId) await exigirColaboradorNoEscopo(input.usuarioId, [input.hospitalEstabelecimentoId]);
+        if (input.hospitalEstabelecimentoId) await exigirColaboradorNoEscopo(input.usuarioId, [input.hospitalEstabelecimentoId], db, [input.setor]);
         const [colaborador] = await db.select({ name: users.name }).from(users).where(eq(users.id, input.usuarioId)).limit(1);
         if (!colaborador) throw new TRPCError({ code: "NOT_FOUND", message: "Colaborador não encontrado." });
         usuarioNome = colaborador.name || `Usuário #${input.usuarioId}`;
@@ -3627,7 +3711,9 @@ export const fabricaFaturamentoRouter = router({
       if (input.responsavelId) {
         await exigirColaboradorNoEscopo(
           input.responsavelId,
-          contas.map((c) => c.hospitalEstabelecimentoId)
+          contas.map((c) => c.hospitalEstabelecimentoId),
+          db,
+          contas.map((c) => String(c.setorAtual)),
         );
         const [colab] = await db
           .select({ name: users.name })
@@ -3735,6 +3821,12 @@ export const fabricaFaturamentoRouter = router({
       if (!colab) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Colaborador não encontrado." });
       }
+      if (colab.role === "admin" && usuario.role !== "admin") {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Apenas administradores globais podem alterar o perfil de outro administrador.",
+        });
+      }
       const nomeColab = colab.name || `Usuário #${targetUserId}`;
       const hospitaisSelecionados = [...new Set(input.hospitaisPermitidos.filter((id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE))];
       const payloadJson = JSON.stringify({
@@ -3747,26 +3839,30 @@ export const fabricaFaturamentoRouter = router({
         auditoria: { alteradoPor: usuario.id, alteradoEm: new Date().toISOString() },
       });
 
-      // Append-only: o leitor seleciona a revisão mais recente; histórico e autor permanecem preservados.
-      await db.insert(fabricaMetas).values({
-        competencia: "PERFIL",
-        setor: input.setoresPermitidos[0] || "faturamento",
-        usuarioId: targetUserId,
-        usuarioNome: nomeColab,
-        hospitalEstabelecimentoId: null,
-        metaQuantidadeContas: 0,
-        metaValorFaturado: "0.00",
-        metaSlaHoras: 48,
-        observacao: payloadJson,
-      });
+      const executarPersistenciaPerfil = async (tx: any) => {
+        // Append-only: o leitor seleciona a revisão mais recente; histórico e autor permanecem preservados.
+        await tx.insert(fabricaMetas).values({
+          competencia: "PERFIL",
+          setor: input.setoresPermitidos[0] || "faturamento",
+          usuarioId: targetUserId,
+          usuarioNome: nomeColab,
+          hospitalEstabelecimentoId: null,
+          metaQuantidadeContas: 0,
+          metaValorFaturado: "0.00",
+          metaSlaHoras: 48,
+          observacao: payloadJson,
+        });
 
-      await sincronizarPermissoesColaboradorEsteira({
-        db,
-        targetUserId,
-        hospitaisSelecionados,
-        somenteViaSafatle: input.somenteViaSafatle,
-        isAdminTarget: colab.role === "admin",
-      });
+        await sincronizarPermissoesColaboradorEsteira({
+          db: tx,
+          targetUserId,
+          hospitaisSelecionados,
+          somenteViaSafatle: input.somenteViaSafatle,
+          isAdminTarget: colab.role === "admin",
+        });
+      };
+
+      await db.transaction(executarPersistenciaPerfil);
 
       return {
         sucesso: true,
@@ -3808,9 +3904,26 @@ export const fabricaFaturamentoRouter = router({
       if (!colab) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Colaborador não encontrado." });
       }
-      const nomeColab = colab.name || `Usuário #${input.colaboradorId}`;
+      if (colab.role === "admin") {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Administradores globais não podem ser removidos da Esteira por esta operação.",
+        });
+      }
+      if (colab.id === usuario.id) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Não é permitido remover o próprio usuário da Esteira. Solicite a outro gestor ou administrador.",
+        });
+      }
 
-      // 1. Append-only: grava revisão de remoção da Esteira com setores vazios e ativo = false
+      // Autorização integral PRÉ-ESCRITA: se o gestor não puder editar hospitais ao devolver contas,
+      // aborta antes de abrir a transação e antes de gravar qualquer revisão de perfil.
+      const hospitalIdsEscopo = input.devolverContasParaFila
+        ? await resolverEscopoFabrica(usuario, null, "editar")
+        : [];
+
+      const nomeColab = colab.name || `Usuário #${input.colaboradorId}`;
       const payloadJson = JSON.stringify({
         cargoSetor: "Removido da Esteira",
         setoresPermitidos: [],
@@ -3826,108 +3939,195 @@ export const fabricaFaturamentoRouter = router({
         },
       });
 
-      await db.insert(fabricaMetas).values({
-        competencia: "PERFIL",
-        setor: "faturamento",
-        usuarioId: input.colaboradorId,
-        usuarioNome: nomeColab,
-        hospitalEstabelecimentoId: null,
-        metaQuantidadeContas: 0,
-        metaValorFaturado: "0.00",
-        metaSlaHoras: 48,
-        observacao: payloadJson,
-      });
+      const nowStr = toMysqlDateTime();
+      const gestorNome = ctx.user.name || `Usuário #${usuario.id}`;
 
-      // 2. Devolver contas em andamento atribuídas a este colaborador para a fila geral do setor
-      let contasDevolvidasFila = 0;
-      if (input.devolverContasParaFila) {
-        const hospitalIdsEscopo = await resolverEscopoFabrica(usuario, null, "editar");
-        const contasAtribuidasRes = await db.execute(sql`
-          SELECT id, hospital_estabelecimento_id as hospitalEstabelecimentoId,
-                 setor_atual as setorAtual, status_setor as statusSetor
-          FROM fabrica_contas
-          WHERE responsavel_atual_id = ${input.colaboradorId}
-            AND setor_atual NOT IN ('enviado_convenio', 'finalizado')
-            AND ${filtroHospitaisSql("hospital_estabelecimento_id", hospitalIdsEscopo)}
-        `);
-        const contasAtribuidas = extrairLinhasSql(contasAtribuidasRes);
-        const nowStr = toMysqlDateTime();
-        const gestorNome = ctx.user.name || `Usuário #${usuario.id}`;
+      const { contasDevolvidasFila, permissoesEsteiraLimpas, hospitaisPortalMantidos } =
+        await db.transaction(async (tx: any) => {
+          // 1. Serializa no histórico de perfil do usuário e grava revisão append-only ativo = false
+          await tx.execute(sql`
+            SELECT id FROM fabrica_metas
+            WHERE competencia = 'PERFIL' AND usuario_id = ${input.colaboradorId}
+            ORDER BY id DESC LIMIT 1 FOR UPDATE
+          `);
 
-        for (const conta of contasAtribuidas) {
-          const contaId = Number(conta.id);
-          const hospitalId = Number(conta.hospitalEstabelecimentoId);
-          const setorAtual = String(conta.setorAtual || "faturamento");
-          const novoStatus = conta.statusSetor === "devolvido_erro" ? "devolvido_erro" : "fila";
-
-          await db
-            .update(fabricaContas)
-            .set({
-              responsavelAtualId: null,
-              responsavelAtualNome: null,
-              statusSetor: novoStatus as any,
-            })
-            .where(
-              and(
-                eq(fabricaContas.id, contaId),
-                eq(fabricaContas.hospitalEstabelecimentoId, hospitalId)
-              )
-            );
-
-          await db.insert(fabricaHistoricoFluxo).values({
-            fabricaContaId: contaId,
-            hospitalEstabelecimentoId: hospitalId,
-            setorOrigem: setorAtual as any,
-            setorDestino: setorAtual as any,
-            acao: "assumido",
-            usuarioId: usuario.id,
-            usuarioNome: gestorNome,
-            dataEntradaSetor: nowStr,
-            dataSaidaSetor: nowStr,
-            duracaoSegundos: 0,
-            observacao: `Conta devolvida à Fila Geral após remoção de ${nomeColab} da Esteira.`,
+          await tx.insert(fabricaMetas).values({
+            competencia: "PERFIL",
+            setor: "faturamento",
+            usuarioId: input.colaboradorId,
+            usuarioNome: nomeColab,
+            hospitalEstabelecimentoId: null,
+            metaQuantidadeContas: 0,
+            metaValorFaturado: "0.00",
+            metaSlaHoras: 48,
+            observacao: payloadJson,
           });
-          contasDevolvidasFila++;
-        }
-      }
 
-      // 3. Limpar permissões hospitalares criadas exclusivamente pela Esteira (preserva acessos diretos a portais)
-      let permissoesEsteiraLimpas = 0;
-      let hospitaisPortalMantidos = 0;
-      if (input.limparPermissoesEsteira && colab.role !== "admin") {
-        const countLimpasRes = await db.execute(sql`
-          SELECT COUNT(*) as total FROM permissoesEstabelecimento
-          WHERE userId = ${input.colaboradorId}
-            AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
-            AND somenteEsteira = 'sim'
-        `);
-        permissoesEsteiraLimpas = Number(extrairLinhasSql(countLimpasRes)[0]?.total || 0);
+          const perfilConfirmadoRes = await tx.execute(sql`
+            SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas
+            WHERE competencia = 'PERFIL' AND usuario_id = ${input.colaboradorId}
+            ORDER BY id DESC LIMIT 1
+          `);
+          const perfilConfirmadoRows = extrairLinhasSql(perfilConfirmadoRes);
+          if (perfilConfirmadoRows.length !== 1) {
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Não foi possível confirmar a gravação da revisão de remoção do colaborador.",
+            });
+          }
+          const perfilConfirmado = parsePerfilObservacao(
+            perfilConfirmadoRows[0].observacao,
+            input.colaboradorId,
+            nomeColab,
+          );
+          if (perfilEstaAtivoNaEsteira(perfilConfirmado)) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Conflito concorrente na revisão do perfil durante a remoção; nenhuma alteração foi aplicada.",
+            });
+          }
 
-        await db.execute(sql`
-          DELETE FROM permissoesEstabelecimento
-          WHERE userId = ${input.colaboradorId}
-            AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
-            AND somenteEsteira = 'sim'
-        `);
+          // 2. Devolver contas em andamento atribuídas a este colaborador sob lock + CAS + affectedRows + readback
+          let devolvidas = 0;
+          if (input.devolverContasParaFila) {
+            const contasAtribuidasRes = await tx.execute(sql`
+              SELECT id, hospital_estabelecimento_id as hospitalEstabelecimentoId,
+                     setor_atual as setorAtual, status_setor as statusSetor,
+                     responsavel_atual_id as responsavelAtualId
+              FROM fabrica_contas
+              WHERE responsavel_atual_id = ${input.colaboradorId}
+                AND setor_atual NOT IN ('enviado_convenio', 'finalizado')
+                AND ${filtroHospitaisSql("hospital_estabelecimento_id", hospitalIdsEscopo)}
+              ORDER BY id
+              LIMIT 500
+              FOR UPDATE
+            `);
+            const contasAtribuidas = extrairLinhasSql(contasAtribuidasRes);
 
-        const countPortalRes = await db.execute(sql`
-          SELECT COUNT(*) as total FROM permissoesEstabelecimento
-          WHERE userId = ${input.colaboradorId}
-            AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
-            AND somenteEsteira != 'sim'
-        `);
-        hospitaisPortalMantidos = Number(extrairLinhasSql(countPortalRes)[0]?.total || 0);
+            for (const conta of contasAtribuidas) {
+              const contaId = Number(conta.id);
+              const hospitalId = Number(conta.hospitalEstabelecimentoId);
+              const setorAtual = String(conta.setorAtual || "");
+              const statusAtual = String(conta.statusSetor || "");
+              if (!contaId || !hospitalId || !setorAtual || !statusAtual) {
+                throw new TRPCError({
+                  code: "CONFLICT",
+                  message: "Estado inconsistente em conta atribuída durante a remoção do colaborador.",
+                });
+              }
+              const novoStatus = statusAtual === "devolvido_erro" ? "devolvido_erro" : "fila";
 
-        // Na Central SAFATLE, desabilita acessoFaturamento apenas se não houver papel gestor;
-        // mantém outros módulos corporativos Safatle (Financeiro, Contratos, RH, Painel Executivo) intactos.
-        await db.execute(sql`
-          UPDATE permissoesEstabelecimento
-          SET acessoFaturamento = 'nao'
-          WHERE userId = ${input.colaboradorId}
-            AND estabelecimentoId = ${ESTABELECIMENTO_CENTRAL_SAFATLE}
-            AND podeGerenciar != 'sim'
-        `);
-      }
+              const [updHeader] = await tx.execute(sql`
+                UPDATE fabrica_contas
+                SET responsavel_atual_id = NULL,
+                    responsavel_atual_nome = NULL,
+                    status_setor = ${novoStatus}
+                WHERE id = ${contaId}
+                  AND hospital_estabelecimento_id = ${hospitalId}
+                  AND responsavel_atual_id = ${input.colaboradorId}
+                  AND setor_atual = ${setorAtual}
+                  AND status_setor = ${statusAtual}
+              `);
+              const afetadas = Number((updHeader as any)?.affectedRows ?? 0);
+              if (afetadas !== 1) {
+                throw new TRPCError({
+                  code: "CONFLICT",
+                  message: "Uma conta atribuída mudou de responsável ou setor concorrentemente. Operação revertida; atualize a tela e tente novamente.",
+                });
+              }
+
+              const readbackRes = await tx.execute(sql`
+                SELECT id, responsavel_atual_id as responsavelAtualId,
+                       setor_atual as setorAtual, status_setor as statusSetor
+                FROM fabrica_contas
+                WHERE id = ${contaId} AND hospital_estabelecimento_id = ${hospitalId}
+                LIMIT 1
+              `);
+              const readbackRows = extrairLinhasSql(readbackRes);
+              if (
+                readbackRows.length !== 1 ||
+                readbackRows[0].responsavelAtualId != null ||
+                String(readbackRows[0].setorAtual) !== setorAtual ||
+                String(readbackRows[0].statusSetor) !== novoStatus
+              ) {
+                throw new TRPCError({
+                  code: "CONFLICT",
+                  message: "Leitura de confirmação após devolução de conta à fila falhou.",
+                });
+              }
+
+              await tx.insert(fabricaHistoricoFluxo).values({
+                fabricaContaId: contaId,
+                hospitalEstabelecimentoId: hospitalId,
+                setorOrigem: setorAtual as any,
+                setorDestino: setorAtual as any,
+                acao: "assumido",
+                usuarioId: usuario.id,
+                usuarioNome: gestorNome,
+                dataEntradaSetor: nowStr,
+                dataSaidaSetor: nowStr,
+                duracaoSegundos: 0,
+                observacao: `Conta devolvida à Fila Geral após remoção de ${nomeColab} da Esteira.`,
+              });
+              devolvidas++;
+            }
+          }
+
+          // 3. Limpar APENAS vínculos hospitalares comprovadamente somenteEsteira = 'sim' (preserva portais diretos)
+          let limpas = 0;
+          let portalMantidos = 0;
+          if (input.limparPermissoesEsteira) {
+            const permsRes = await tx.execute(sql`
+              SELECT id, estabelecimentoId, somenteEsteira, podeGerenciar
+              FROM permissoesEstabelecimento
+              WHERE userId = ${input.colaboradorId}
+              ORDER BY id
+              LIMIT 500
+              FOR UPDATE
+            `);
+            const perms = extrairLinhasSql(permsRes);
+            const esteiraRows = perms.filter(
+              (p: any) => Number(p.estabelecimentoId) !== ESTABELECIMENTO_CENTRAL_SAFATLE && String(p.somenteEsteira) === "sim",
+            );
+            const portalRows = perms.filter(
+              (p: any) => Number(p.estabelecimentoId) !== ESTABELECIMENTO_CENTRAL_SAFATLE && String(p.somenteEsteira) !== "sim",
+            );
+            limpas = esteiraRows.length;
+            portalMantidos = portalRows.length;
+
+            if (limpas > 0) {
+              const [delHeader] = await tx.execute(sql`
+                DELETE FROM permissoesEstabelecimento
+                WHERE userId = ${input.colaboradorId}
+                  AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
+                  AND somenteEsteira = 'sim'
+              `);
+              const removidas = Number((delHeader as any)?.affectedRows ?? 0);
+              if (removidas !== limpas) {
+                throw new TRPCError({
+                  code: "CONFLICT",
+                  message: "Conflito concorrente ao limpar permissões somente-Esteira do colaborador.",
+                });
+              }
+            }
+
+            // Na Central SAFATLE, desabilita acessoFaturamento apenas se não houver papel gestor;
+            // mantém outros módulos corporativos Safatle (Financeiro, Contratos, RH, Painel Executivo) intactos.
+            await tx.execute(sql`
+              UPDATE permissoesEstabelecimento
+              SET acessoFaturamento = 'nao'
+              WHERE userId = ${input.colaboradorId}
+                AND estabelecimentoId = ${ESTABELECIMENTO_CENTRAL_SAFATLE}
+                AND podeGerenciar != 'sim'
+            `);
+          }
+
+          return {
+            contasDevolvidasFila: devolvidas,
+            permissoesEsteiraLimpas: limpas,
+            hospitaisPortalMantidos: portalMantidos,
+          };
+        });
 
       const detalhes: string[] = [];
       if (contasDevolvidasFila > 0) {
@@ -3964,9 +4164,9 @@ export const fabricaFaturamentoRouter = router({
     const db = await obterDbFabrica();
 
     const [usersRes, perfisRes, hospRes] = await Promise.all([
-      db.execute(sql`SELECT id, name, email, role FROM users ORDER BY id`),
-      db.execute(sql`SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas WHERE competencia = 'PERFIL' ORDER BY id DESC`),
-      db.execute(sql`SELECT id FROM estabelecimentos WHERE ativo = 'sim' AND id != ${ESTABELECIMENTO_CENTRAL_SAFATLE}`),
+      db.execute(sql`SELECT id, name, email, role FROM users ORDER BY id LIMIT 5000`),
+      db.execute(sql`SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas WHERE competencia = 'PERFIL' ORDER BY id DESC LIMIT 5000`),
+      db.execute(sql`SELECT id FROM estabelecimentos WHERE ativo = 'sim' AND id != ${ESTABELECIMENTO_CENTRAL_SAFATLE} ORDER BY id LIMIT 1000`),
     ]);
 
     const listaUsuarios = extrairLinhasSql(usersRes);
@@ -3975,31 +4175,26 @@ export const fabricaFaturamentoRouter = router({
       .map((r: any) => Number(r.id))
       .filter((id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE);
 
-    const mapaPerfis = new Map<number, PerfilColaboradorFabrica>();
-    for (const row of perfisRows) {
-      const uId = Number(row.usuario_id);
-      if (!uId || mapaPerfis.has(uId)) continue;
-      try {
-        mapaPerfis.set(uId, parsePerfilObservacao(row.observacao, uId, row.usuario_nome || `Usuário #${uId}`));
-      } catch {
-        // Ignora perfis corrompidos
-      }
-    }
+    // Elege estritamente a revisão mais recente por usuário ANTES do parse:
+    // revisão mais recente corrompida grava sentinela inativa e NUNCA ressuscita perfil antigo.
+    const mapaPerfis = indexarUltimosPerfisColaborador(perfisRows);
 
     let totalUsuariosLiberados = 0;
 
     for (const u of listaUsuarios) {
       const uId = Number(u.id);
-      if (!uId) continue;
+      if (!uId || u.role === "admin") continue;
       const perfil = mapaPerfis.get(uId);
       if (!perfilEstaAtivoNaEsteira(perfil)) continue;
 
-      await sincronizarPermissoesColaboradorEsteira({
-        db,
-        targetUserId: uId,
-        hospitaisSelecionados: perfil!.hospitaisPermitidos,
-        somenteViaSafatle: perfil!.somenteViaSafatle ?? true,
-        isAdminTarget: u.role === "admin",
+      await db.transaction(async (tx: any) => {
+        await sincronizarPermissoesColaboradorEsteira({
+          db: tx,
+          targetUserId: uId,
+          hospitaisSelecionados: perfil!.hospitaisPermitidos,
+          somenteViaSafatle: perfil!.somenteViaSafatle ?? true,
+          isAdminTarget: false,
+        });
       });
       totalUsuariosLiberados++;
     }

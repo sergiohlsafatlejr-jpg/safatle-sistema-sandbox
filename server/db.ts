@@ -7063,6 +7063,7 @@ export async function getEstabelecimentosGerenciaveis(userId: number) {
     .where(and(
       eq(permissoesEstabelecimento.userId, userId),
       eq(permissoesEstabelecimento.podeGerenciar, "sim"),
+      ne(permissoesEstabelecimento.somenteEsteira, "sim"),
       eq(estabelecimentos.ativo, "sim"),
     ))
     .orderBy(estabelecimentos.nome);
@@ -7085,7 +7086,8 @@ export async function verificarSeGestor(userId: number): Promise<boolean> {
     .from(permissoesEstabelecimento)
     .where(and(
       eq(permissoesEstabelecimento.userId, userId),
-      eq(permissoesEstabelecimento.podeGerenciar, "sim")
+      eq(permissoesEstabelecimento.podeGerenciar, "sim"),
+      ne(permissoesEstabelecimento.somenteEsteira, "sim")
     ))
     .limit(1);
 
@@ -7111,11 +7113,21 @@ export async function getPermissaoUsuarioEstabelecimento(userId: number, estabel
 /**
  * Verifica se um usuário pode acessar um estabelecimento específico
  */
+export type OpcoesPermissaoEstabelecimento = {
+  /**
+   * Somente guardas explícitas da Esteira (Central SAFATLE) passam true.
+   * No canal padrão de portal direto, vínculos `somenteEsteira = 'sim'` são
+   * negados (fail-closed) para bloquear acesso direto a rotas/APIs hospitalares.
+   */
+  permitirSomenteEsteira?: boolean;
+};
+
 export async function verificarPermissaoEstabelecimento(
   userId: number,
   estabelecimentoId: number,
   tipoPermissao: "visualizar" | "editar" | "excluir" | "gerenciar" = "visualizar",
   connection?: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
+  options?: OpcoesPermissaoEstabelecimento,
 ): Promise<boolean> {
   const db = connection ?? await getDb();
   if (!db) return false;
@@ -7134,6 +7146,16 @@ export async function verificarPermissaoEstabelecimento(
     .limit(1);
 
   if (!permissao) return false;
+
+  if (permissao.somenteEsteira === "sim") {
+    if (!options?.permitirSomenteEsteira) {
+      return false;
+    }
+    // Vínculo somente-Esteira jamais autoriza exclusão ou gestão administrativa no hospital.
+    if (tipoPermissao === "excluir" || tipoPermissao === "gerenciar") {
+      return false;
+    }
+  }
 
   switch (tipoPermissao) {
     case "visualizar":
@@ -8387,6 +8409,9 @@ export async function verificarAcessoModulo(
     .limit(1);
 
   if (!permissao) return false;
+
+  // Vínculo exclusivo da Esteira (Central SAFATLE) não libera rotas/módulos diretos no portal do hospital.
+  if (permissao.somenteEsteira === "sim") return false;
 
   // Verificar permissão específica do módulo
   const moduloMap: Record<string, keyof typeof permissao | "acessoRecursosHumanos"> = {

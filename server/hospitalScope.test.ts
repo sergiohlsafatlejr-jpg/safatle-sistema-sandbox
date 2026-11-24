@@ -87,7 +87,7 @@ describe("escopo central SAFATLE", () => {
   it("filtro normal valida a ação do hospital, sem exigir workspace central", async () => {
     mocks.getDb.mockResolvedValue(database([{ id: 101 }], permissoes));
     await expect(resolverHospitaisAutorizados(usuario, 101)).resolves.toEqual([101]);
-    expect(mocks.verificar).toHaveBeenCalledWith(42, 101, "visualizar");
+    expect(mocks.verificar).toHaveBeenCalledWith(42, 101, "visualizar", undefined, { permitirSomenteEsteira: true });
     expect(mocks.verificar).not.toHaveBeenCalledWith(42, CENTRAL, "visualizar");
   });
   it("não permite escrever num hospital sem permissão de edição", async () => {
@@ -98,7 +98,7 @@ describe("escopo central SAFATLE", () => {
     mocks.verificar.mockImplementation(async (_u: number, h: number) => h === 101);
     await expect(autorizarLoteHospitalar(usuario, [{ hospitalEstabelecimentoId: 101 }, { hospitalEstabelecimentoId: 202 }], "editar"))
       .rejects.toMatchObject({ code: "FORBIDDEN" });
-    expect(mocks.verificar).toHaveBeenCalledWith(42, 202, "editar");
+    expect(mocks.verificar).toHaveBeenCalledWith(42, 202, "editar", undefined, { permitirSomenteEsteira: true });
   });
   it("rejeita um hospital proprietário central ou inválido", async () => {
     await expect(exigirHospitalProprietario(usuario, CENTRAL, "editar")).rejects.toMatchObject({ code: "BAD_REQUEST" });
@@ -108,5 +108,14 @@ describe("escopo central SAFATLE", () => {
   it("não aceita identidade cron nem lote vazio", async () => {
     await expect(exigirAcessoFabrica({ id: 0, role: "admin" })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     await expect(autorizarLoteHospitalar(usuario, [], "excluir")).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  });
+  it("vínculo somenteEsteira autoriza operar visualizar/editar na Esteira, mas nega excluir/gerenciar", () => {
+    const permsEsteira = [
+      { userId: 42, estabelecimentoId: 101, podeVisualizar: "sim", podeEditar: "sim", podeExcluir: "sim", podeGerenciar: "sim", somenteEsteira: "sim" },
+    ];
+    expect(filtrarHospitaisPorPermissoes(usuario, hospitais, permsEsteira, "visualizar")).toEqual([101]);
+    expect(filtrarHospitaisPorPermissoes(usuario, hospitais, permsEsteira, "editar")).toEqual([101]);
+    expect(filtrarHospitaisPorPermissoes(usuario, hospitais, permsEsteira, "excluir")).toEqual([]);
+    expect(filtrarHospitaisPorPermissoes(usuario, hospitais, permsEsteira, "gerenciar")).toEqual([]);
   });
 });

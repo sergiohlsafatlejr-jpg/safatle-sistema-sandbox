@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import type { SQL } from "drizzle-orm";
+import { TRPCError } from "@trpc/server";
 
 const scope = vi.hoisted(() => ({
   exigirAcessoFabrica: vi.fn(),
@@ -36,6 +37,7 @@ vi.mock("./faturamentoUnificadoService", () => ({
 
 import { getDb, verificarPermissaoEstabelecimento } from "./db";
 import {
+  indexarUltimosPerfisColaborador,
   parsePerfilObservacao,
   perfilEstaAtivoNaEsteira,
 } from "./fabricaPerfilColaborador";
@@ -51,7 +53,7 @@ function makeCaller(role = "user", id = 71) {
   } as any);
 }
 
-describe("Perfis da Esteira: ativo, removido e modo somenteViaSafatle", () => {
+describe("Perfis da Esteira: ativo, removido, modo somenteViaSafatle e latest-before-parse", () => {
   it("reconhece perfil ativo com somenteViaSafatle e bloqueia perfil removido (ativo=false)", () => {
     const ativo = parsePerfilObservacao(
       JSON.stringify({
@@ -117,9 +119,39 @@ describe("Perfis da Esteira: ativo, removido e modo somenteViaSafatle", () => {
       ),
     ).toThrow(/Não foi possível validar seu perfil/);
   });
+
+  it("P1·2: revisão mais recente corrompida grava sentinela inativa e NUNCA ressuscita perfil ativo antigo", () => {
+    const mapa = indexarUltimosPerfisColaborador([
+      {
+        id: 3,
+        usuario_id: 10,
+        usuario_nome: "Ana",
+        observacao: "{json-corrompido",
+      },
+      {
+        id: 2,
+        usuario_id: 10,
+        usuario_nome: "Ana",
+        observacao: JSON.stringify({
+          cargoSetor: "Faturista",
+          setoresPermitidos: ["faturamento"],
+          hospitaisPermitidos: [20],
+          verRelatoriosGerenciais: false,
+          ativo: true,
+          somenteViaSafatle: true,
+        }),
+      },
+    ]);
+
+    const perfil = mapa.get(10);
+    expect(perfil).toBeDefined();
+    expect(perfil?.ativo).toBe(false);
+    expect(perfil?.setoresPermitidos).toEqual([]);
+    expect(perfilEstaAtivoNaEsteira(perfil)).toBe(false);
+  });
 });
 
-describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoção da Esteira", () => {
+describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preservação de portal e remoção atômica", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     scope.exigirAcessoFabrica.mockResolvedValue(undefined);
@@ -208,9 +240,23 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
     ]);
   });
 
-  it("salvarPerfilColaborador grava somenteEsteira='nao' na SAFATLE e 'sim' nos hospitais quando somenteViaSafatle=true", async () => {
+  it("salvarPerfilColaborador grava somenteEsteira='nao' na SAFATLE e 'sim' nos hospitais sem conceder faturamentoExterno (em transação)", async () => {
     const sqlExecutados: Array<{ sql: string; params: unknown[] }> = [];
     const insertedValues: any[] = [];
+
+    const tx = {
+      insert: vi.fn(() => ({
+        values: vi.fn(async (v: any) => {
+          insertedValues.push(v);
+          return [{ insertId: 1 }];
+        }),
+      })),
+      execute: vi.fn(async (statement: SQL) => {
+        const q = dialect.sqlToQuery(statement);
+        sqlExecutados.push({ sql: q.sql.replace(/\s+/g, " ").trim(), params: q.params });
+        return [[], []];
+      }),
+    };
 
     const db = {
       select: vi.fn(() => ({
@@ -220,18 +266,8 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
           }),
         }),
       })),
-      insert: vi.fn(() => ({
-        values: vi.fn(async (v: any) => {
-          insertedValues.push(v);
-          return [{ insertId: 1 }];
-        }),
-      })),
+      transaction: vi.fn(async (fn: any) => fn(tx)),
       delete: vi.fn(),
-      execute: vi.fn(async (statement: SQL) => {
-        const q = dialect.sqlToQuery(statement);
-        sqlExecutados.push({ sql: q.sql.replace(/\s+/g, " ").trim(), params: q.params });
-        return [[], []];
-      }),
     };
     vi.mocked(getDb).mockResolvedValue(db as any);
 
@@ -245,6 +281,7 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
     });
 
     expect(res.sucesso).toBe(true);
+    expect(db.transaction).toHaveBeenCalledOnce();
     expect(db.delete).not.toHaveBeenCalled();
 
     const perfilSalvo = JSON.parse(insertedValues[0].observacao);
@@ -256,19 +293,20 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
       somenteViaSafatle: true,
     });
 
-    // Central SAFATLE inserida com somenteEsteira = 'nao'
+    // Central SAFATLE inserida com somenteEsteira = 'nao' e acessoFaturamentoExterno = 'nao'
     const insertCentral = sqlExecutados.find(
       (q) => q.sql.includes("INSERT INTO permissoesEstabelecimento") && q.params.includes(2160001),
     );
     expect(insertCentral).toBeDefined();
-    expect(insertCentral!.sql).toContain("'nao'");
+    expect(insertCentral!.sql).toContain("'nao', 'sim', 'sim', 'nao'");
 
-    // Hospital 20 inserido com somenteEsteira = 'sim'
+    // Hospital 20 inserido com somenteEsteira = 'sim' e acessoFaturamentoExterno = 'nao'
     const insertHospital = sqlExecutados.find(
       (q) => q.sql.includes("INSERT INTO permissoesEstabelecimento") && q.params.includes(20),
     );
     expect(insertHospital).toBeDefined();
     expect(insertHospital!.params).toContain("sim");
+    expect(insertHospital!.sql).not.toMatch(/acessoFaturamentoExterno\s*=\s*'sim'/);
 
     // Limpeza de hospitais somenteEsteira fora do escopo [20]
     const deleteForaEscopo = sqlExecutados.find(
@@ -278,10 +316,123 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
     expect(deleteForaEscopo!.params).toEqual([88, 2160001, 20]);
   });
 
-  it("removerColaboradorEsteira grava ativo=false, devolve contas à fila e limpa apenas vínculos somenteEsteira", async () => {
+  it("P1·5: vínculo direto preexistente de portal (somenteEsteira='nao') NUNCA é reclassificado para 'sim' nem apagado", async () => {
+    const sqlExecutados: Array<{ sql: string; params: unknown[] }> = [];
+
+    const tx = {
+      insert: vi.fn(() => ({
+        values: vi.fn(async () => [{ insertId: 1 }]),
+      })),
+      execute: vi.fn(async (statement: SQL) => {
+        const q = dialect.sqlToQuery(statement);
+        const s = q.sql.replace(/\s+/g, " ").trim();
+        sqlExecutados.push({ sql: s, params: q.params });
+        if (s.includes("SELECT id, somenteEsteira FROM permissoesEstabelecimento") && q.params.includes(20)) {
+          return [[{ id: 500, somenteEsteira: "nao" }], []];
+        }
+        return [[], []];
+      }),
+    };
+
+    const db = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ id: 88, name: "Gestora Portal H20", role: "user" }],
+          }),
+        }),
+      })),
+      transaction: vi.fn(async (fn: any) => fn(tx)),
+    };
+    vi.mocked(getDb).mockResolvedValue(db as any);
+
+    await makeCaller("user", 71).salvarPerfilColaborador({
+      colaboradorId: 88,
+      cargoSetor: "Faturista",
+      setoresPermitidos: ["faturamento"],
+      hospitaisPermitidos: [20],
+      verRelatoriosGerenciais: false,
+      somenteViaSafatle: true,
+    });
+
+    const updateHospital20 = sqlExecutados.find(
+      (q) => q.sql.includes("UPDATE permissoesEstabelecimento") && q.params.includes(20),
+    );
+    expect(updateHospital20).toBeDefined();
+    // JAMAIS inclui somenteEsteira = 'sim' nem reescreve a flag de portal preexistente!
+    expect(updateHospital20!.sql).not.toContain("SET somenteEsteira");
+    expect(updateHospital20!.sql).toContain("AND somenteEsteira = 'nao'");
+    expect(updateHospital20!.params).not.toContain("sim");
+  });
+
+  it("P1·4: removerColaboradorEsteira roda em transação real com FOR UPDATE, CAS, affectedRows, readback e preserva vínculos de portal", async () => {
     const sqlExecutados: Array<{ sql: string; params: unknown[] }> = [];
     const insertedValues: any[] = [];
-    const updatedSets: any[] = [];
+    const contasBanco: Array<Record<string, any>> = [
+      { id: 501, hospitalEstabelecimentoId: 20, setorAtual: "faturamento", statusSetor: "em_andamento", responsavelAtualId: 88 },
+      { id: 502, hospitalEstabelecimentoId: 20, setorAtual: "faturamento", statusSetor: "devolvido_erro", responsavelAtualId: 88 },
+    ];
+    let ultimoPerfilObs = "";
+    let txCommits = 0;
+
+    const tx = {
+      insert: vi.fn(() => ({
+        values: vi.fn(async (v: any) => {
+          insertedValues.push(v);
+          if (v?.competencia === "PERFIL") {
+            ultimoPerfilObs = String(v.observacao);
+          }
+          return [{ insertId: insertedValues.length }];
+        }),
+      })),
+      execute: vi.fn(async (statement: SQL) => {
+        const q = dialect.sqlToQuery(statement);
+        const s = q.sql.replace(/\s+/g, " ").trim();
+        sqlExecutados.push({ sql: s, params: q.params });
+
+        if (s.includes("FROM fabrica_metas") && s.includes("FOR UPDATE")) {
+          return [[{ id: 10 }], []];
+        }
+        if (s.includes("FROM fabrica_metas") && s.includes("observacao")) {
+          return [[{ id: 11, usuario_id: 88, usuario_nome: "Usuário Removido", observacao: ultimoPerfilObs }], []];
+        }
+        if (s.includes("FROM fabrica_contas") && s.includes("FOR UPDATE")) {
+          return [contasBanco.map((c) => ({ ...c })), []];
+        }
+        if (s.startsWith("UPDATE fabrica_contas")) {
+          const [novoStatus, contaId, hospitalId, respId, setorAtual, statusAtual] = q.params;
+          const conta = contasBanco.find(
+            (c) =>
+              c.id === Number(contaId) &&
+              c.hospitalEstabelecimentoId === Number(hospitalId) &&
+              c.responsavelAtualId === Number(respId) &&
+              c.setorAtual === String(setorAtual) &&
+              c.statusSetor === String(statusAtual),
+          );
+          if (!conta) return [{ affectedRows: 0 }, []];
+          conta.responsavelAtualId = null;
+          conta.statusSetor = String(novoStatus);
+          return [{ affectedRows: 1 }, []];
+        }
+        if (s.includes("FROM fabrica_contas") && s.includes("LIMIT 1")) {
+          const [contaId] = q.params;
+          const conta = contasBanco.find((c) => c.id === Number(contaId));
+          return [conta ? [{ ...conta }] : [], []];
+        }
+        if (s.includes("FROM permissoesEstabelecimento") && s.includes("FOR UPDATE")) {
+          return [[
+            { id: 1, estabelecimentoId: 2160001, somenteEsteira: "nao", podeGerenciar: "nao" },
+            { id: 2, estabelecimentoId: 20, somenteEsteira: "sim", podeGerenciar: "nao" },
+            { id: 3, estabelecimentoId: 21, somenteEsteira: "sim", podeGerenciar: "nao" },
+            { id: 4, estabelecimentoId: 31, somenteEsteira: "nao", podeGerenciar: "nao" },
+          ], []];
+        }
+        if (s.startsWith("DELETE FROM permissoesEstabelecimento")) {
+          return [{ affectedRows: 2 }, []];
+        }
+        return [{ affectedRows: 1 }, []];
+      }),
+    };
 
     const db = {
       select: vi.fn(() => ({
@@ -291,35 +442,10 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
           }),
         }),
       })),
-      insert: vi.fn(() => ({
-        values: vi.fn(async (v: any) => {
-          insertedValues.push(v);
-          return [{ insertId: insertedValues.length }];
-        }),
-      })),
-      update: vi.fn(() => ({
-        set: vi.fn((vals: any) => {
-          updatedSets.push(vals);
-          return { where: vi.fn(async () => undefined) };
-        }),
-      })),
-      execute: vi.fn(async (statement: SQL) => {
-        const q = dialect.sqlToQuery(statement);
-        const s = q.sql.replace(/\s+/g, " ").trim();
-        sqlExecutados.push({ sql: s, params: q.params });
-        if (s.includes("FROM fabrica_contas") && s.includes("responsavel_atual_id")) {
-          return [[
-            { id: 501, hospitalEstabelecimentoId: 20, setorAtual: "faturamento", statusSetor: "em_andamento" },
-            { id: 502, hospitalEstabelecimentoId: 20, setorAtual: "faturamento", statusSetor: "devolvido_erro" },
-          ], []];
-        }
-        if (s.includes("SELECT COUNT(*) as total FROM permissoesEstabelecimento") && s.includes("somenteEsteira = 'sim'")) {
-          return [[{ total: 4 }], []];
-        }
-        if (s.includes("SELECT COUNT(*) as total FROM permissoesEstabelecimento") && s.includes("somenteEsteira != 'sim'")) {
-          return [[{ total: 1 }], []];
-        }
-        return [[], []];
+      transaction: vi.fn(async (fn: any) => {
+        const res = await fn(tx);
+        txCommits++;
+        return res;
       }),
     };
     vi.mocked(getDb).mockResolvedValue(db as any);
@@ -331,37 +457,131 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
       motivo: "Usuário mudou para o Financeiro",
     });
 
+    expect(db.transaction).toHaveBeenCalledOnce();
+    expect(txCommits).toBe(1);
     expect(res).toMatchObject({
       sucesso: true,
       contasDevolvidasFila: 2,
-      permissoesEsteiraLimpas: 4,
+      permissoesEsteiraLimpas: 2,
       hospitaisPortalMantidos: 1,
     });
+    expect(contasBanco[0]).toMatchObject({ responsavelAtualId: null, statusSetor: "fila" });
+    expect(contasBanco[1]).toMatchObject({ responsavelAtualId: null, statusSetor: "devolvido_erro" });
 
-    const perfilRemocao = JSON.parse(insertedValues[0].observacao);
-    expect(perfilRemocao).toMatchObject({
-      ativo: false,
-      setoresPermitidos: [],
-      hospitaisPermitidos: [],
-      verRelatoriosGerenciais: false,
-      auditoria: expect.objectContaining({
-        alteradoPor: 71,
-        acao: "removido_da_esteira",
-        motivo: "Usuário mudou para o Financeiro",
-      }),
-    });
-
-    // Conta em_andamento volta para 'fila'; conta devolvido_erro mantém 'devolvido_erro' mas sem responsável
-    expect(updatedSets).toEqual([
-      { responsavelAtualId: null, responsavelAtualNome: null, statusSetor: "fila" },
-      { responsavelAtualId: null, responsavelAtualNome: null, statusSetor: "devolvido_erro" },
-    ]);
-
-    // Garante que o DELETE de permissoesEstabelecimento só toca em somenteEsteira = 'sim' e nunca na SAFATLE
     const deleteEsteira = sqlExecutados.find((q) => q.sql.includes("DELETE FROM permissoesEstabelecimento"));
     expect(deleteEsteira).toBeDefined();
     expect(deleteEsteira!.sql).toContain("somenteEsteira = 'sim'");
     expect(deleteEsteira!.sql).toContain("estabelecimentoId !=");
+  });
+
+  it("P1·4: removerColaboradorEsteira aborta pré-escrita se escopo hospitalar falhar e faz rollback se conta mudar concorrentemente", async () => {
+    // Caso A: resolverEscopoFabrica falha -> NÃO abre transação nem grava ativo=false
+    scope.resolverHospitaisAutorizados.mockRejectedValueOnce(new TRPCError({ code: "FORBIDDEN", message: "Sem permissão editar" }));
+    const dbPreAuth = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ id: 88, name: "Usuário Alvo", role: "user" }],
+          }),
+        }),
+      })),
+      transaction: vi.fn(),
+    };
+    vi.mocked(getDb).mockResolvedValue(dbPreAuth as any);
+
+    await expect(
+      makeCaller("user", 71).removerColaboradorEsteira({ colaboradorId: 88, devolverContasParaFila: true }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(dbPreAuth.transaction).not.toHaveBeenCalled();
+
+    // Caso B: conta assumida concorrentemente por usuário 99 -> CAS affectedRows=0 -> CONFLICT e rollback
+    let rollbacks = 0;
+    let commits = 0;
+    let ultimoObs = "";
+    const txConcorrente = {
+      insert: vi.fn(() => ({
+        values: vi.fn(async (v: any) => {
+          if (v?.competencia === "PERFIL") ultimoObs = String(v.observacao);
+          return [{ insertId: 1 }];
+        }),
+      })),
+      execute: vi.fn(async (statement: SQL) => {
+        const s = dialect.sqlToQuery(statement).sql.replace(/\s+/g, " ").trim();
+        if (s.includes("FROM fabrica_metas") && s.includes("observacao")) {
+          return [[{ id: 11, usuario_id: 88, usuario_nome: "Alvo", observacao: ultimoObs }], []];
+        }
+        if (s.includes("FROM fabrica_contas") && s.includes("FOR UPDATE")) {
+          return [[{ id: 501, hospitalEstabelecimentoId: 20, setorAtual: "faturamento", statusSetor: "em_andamento", responsavelAtualId: 88 }], []];
+        }
+        if (s.startsWith("UPDATE fabrica_contas")) {
+          // Simula que outro operador (99) assumiu a conta antes do UPDATE CAS
+          return [{ affectedRows: 0 }, []];
+        }
+        return [[], []];
+      }),
+    };
+    const dbConcorrente = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ id: 88, name: "Alvo", role: "user" }],
+          }),
+        }),
+      })),
+      transaction: vi.fn(async (fn: any) => {
+        try {
+          const r = await fn(txConcorrente);
+          commits++;
+          return r;
+        } catch (err) {
+          rollbacks++;
+          throw err;
+        }
+      }),
+    };
+    vi.mocked(getDb).mockResolvedValue(dbConcorrente as any);
+
+    await expect(
+      makeCaller("user", 71).removerColaboradorEsteira({ colaboradorId: 88, devolverContasParaFila: true }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(commits).toBe(0);
+    expect(rollbacks).toBe(1);
+  });
+
+  it("P2: bloqueia remoção de admin global e autorremoção do próprio gestor antes de abrir transação", async () => {
+    const dbAdminTarget = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ id: 1, name: "Admin", role: "admin" }],
+          }),
+        }),
+      })),
+      transaction: vi.fn(),
+    };
+    vi.mocked(getDb).mockResolvedValue(dbAdminTarget as any);
+
+    await expect(
+      makeCaller("admin", 2).removerColaboradorEsteira({ colaboradorId: 1 }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(dbAdminTarget.transaction).not.toHaveBeenCalled();
+
+    const dbSelf = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ id: 71, name: "Gestor 71", role: "user" }],
+          }),
+        }),
+      })),
+      transaction: vi.fn(),
+    };
+    vi.mocked(getDb).mockResolvedValue(dbSelf as any);
+
+    await expect(
+      makeCaller("user", 71).removerColaboradorEsteira({ colaboradorId: 71 }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(dbSelf.transaction).not.toHaveBeenCalled();
   });
 
   it("removerColaboradorEsteira exige permissão de gestão da Central SAFATLE", async () => {
@@ -373,9 +593,65 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
     expect(getDb).not.toHaveBeenCalled();
   });
 
-  it("liberarAcessoEquipeRecepcao sincroniza apenas membros ativos da Esteira, ignorando usuários fora ou removidos", async () => {
+  it("P1·3: exigirColaboradorNoEscopo falha fechado em erro de banco/JSON corrompido sem executar UPDATE", async () => {
+    let callCount = 0;
+    const dbErroLeitura = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => Promise.resolve([
+            { id: 10, hospitalEstabelecimentoId: 20, setorAtual: "faturamento", tipoAtendimento: "internacao", statusSetor: "fila" },
+          ]),
+        }),
+      })),
+      update: vi.fn(),
+      insert: vi.fn(),
+      execute: vi.fn(async () => {
+        callCount++;
+        // 1ª chamada: perfil do chamador (vazio/legado); 2ª chamada: perfil do destinatário 88 falha no banco!
+        if (callCount === 1) return [[], []];
+        throw new Error("Simulated DB read error on recipient profile");
+      }),
+    };
+    vi.mocked(getDb).mockResolvedValue(dbErroLeitura as any);
+
+    await expect(
+      makeCaller("user", 71).assumirConta({ contaIds: [10], responsavelId: 88 }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(dbErroLeitura.update).not.toHaveBeenCalled();
+    expect(dbErroLeitura.insert).not.toHaveBeenCalled();
+
+    // JSON corrompido no perfil do destinatário também falha fechado
+    let callCount2 = 0;
+    const dbCorrupto = {
+      ...dbErroLeitura,
+      update: vi.fn(),
+      insert: vi.fn(),
+      execute: vi.fn(async () => {
+        callCount2++;
+        if (callCount2 === 1) return [[], []];
+        return [[{ id: 9, usuario_id: 88, usuario_nome: "Alvo", observacao: "{corrupt" }], []];
+      }),
+    };
+    vi.mocked(getDb).mockResolvedValue(dbCorrupto as any);
+
+    await expect(
+      makeCaller("user", 71).assumirConta({ contaIds: [10], responsavelId: 88 }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(dbCorrupto.update).not.toHaveBeenCalled();
+  });
+
+  it("P1·2: liberarAcessoEquipeRecepcao ignora usuários removidos/fora e NUNCA ressuscita perfil ativo antigo quando latest está corrompida", async () => {
     const sqlExecutados: Array<{ sql: string; params: unknown[] }> = [];
+    const tx = {
+      execute: vi.fn(async (statement: SQL) => {
+        const q = dialect.sqlToQuery(statement);
+        const s = q.sql.replace(/\s+/g, " ").trim();
+        sqlExecutados.push({ sql: s, params: q.params });
+        return [[], []];
+      }),
+    };
     const db = {
+      transaction: vi.fn(async (fn: any) => fn(tx)),
       execute: vi.fn(async (statement: SQL) => {
         const q = dialect.sqlToQuery(statement);
         const s = q.sql.replace(/\s+/g, " ").trim();
@@ -385,10 +661,26 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
             { id: 10, name: "Ativo", email: "ativo@safatle.test", role: "user" },
             { id: 11, name: "Removido", email: "rem@safatle.test", role: "user" },
             { id: 12, name: "NuncaAdicionado", email: "fora@hosp.test", role: "user" },
+            { id: 13, name: "LatestCorrupto", email: "corrupt@safatle.test", role: "user" },
           ], []];
         }
         if (s.includes("FROM fabrica_metas")) {
           return [[
+            // Usuário 13: latest id=5 corrompido, histórico id=4 ativo -> NÃO pode ressuscitar!
+            { id: 5, usuario_id: 13, usuario_nome: "LatestCorrupto", observacao: "{corrupt-json" },
+            {
+              id: 4,
+              usuario_id: 13,
+              usuario_nome: "LatestCorrupto",
+              observacao: JSON.stringify({
+                cargoSetor: "Faturista Antigo",
+                setoresPermitidos: ["faturamento"],
+                hospitaisPermitidos: [20],
+                verRelatoriosGerenciais: false,
+                ativo: true,
+                somenteViaSafatle: true,
+              }),
+            },
             {
               id: 2,
               usuario_id: 10,
@@ -430,13 +722,21 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
     const escritaPermissoes = sqlExecutados.filter(
       (q) => q.sql.includes("INSERT INTO permissoesEstabelecimento") || q.sql.includes("UPDATE permissoesEstabelecimento"),
     );
-    // Nenhuma permissão criada/alterada para os usuários 11 (removido) ou 12 (nunca adicionado)
+    // Somente usuário 10 recebeu sincronização; 11 (removido), 12 (fora) e 13 (latest corrupto) jamais são sincronizados
+    expect(escritaPermissoes.length).toBeGreaterThan(0);
     expect(escritaPermissoes.every((q) => q.params[0] === 10)).toBe(true);
+    // Consultas bounded com LIMIT
+    expect(sqlExecutados.some((q) => q.sql.includes("FROM users") && q.sql.includes("LIMIT 5000"))).toBe(true);
+    expect(sqlExecutados.some((q) => q.sql.includes("FROM fabrica_metas") && q.sql.includes("LIMIT 5000"))).toBe(true);
   });
 
-  it("verifica contratos de UI de auto-entrada na SAFATLE, ocultação no menu lateral e gestão de equipe", () => {
+  it("verifica contratos de UI de auto-entrada na SAFATLE, ocultação no menu lateral, gestão de equipe e reset/invalidação de sessão", () => {
     const contextSrc = readFileSync(
       fileURLToPath(new URL("../client/src/contexts/EstabelecimentoContext.tsx", import.meta.url)),
+      "utf8",
+    );
+    const useAuthSrc = readFileSync(
+      fileURLToPath(new URL("../client/src/_core/hooks/useAuth.ts", import.meta.url)),
       "utf8",
     );
     const selectPageSrc = readFileSync(
@@ -455,6 +755,10 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
     expect(contextSrc).toContain("estabelecimentosOperacionais");
     expect(contextSrc).toContain("podeVerTodosEstabelecimentos");
     expect(contextSrc).toContain("if (estabelecimentos.length === 1)");
+    expect(contextSrc).toContain("lastUserIdRef");
+    expect(useAuthSrc).toContain("limparCachesIdentidade");
+    expect(useAuthSrc).toContain("utils.permissoes?.invalidate");
+    expect(useAuthSrc).toContain("utils.fabricaFaturamento?.invalidate");
     expect(selectPageSrc).toContain("estabelecimentos.length === 1");
     expect(layoutSrc).toContain("estabelecimentos.length <= 1");
     expect(layoutSrc).toContain("podeVerTodosEstabelecimentos &&");
@@ -463,5 +767,7 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE e remoç�
     expect(fabricaPageSrc).toContain("removerColaboradorEsteira");
     expect(fabricaPageSrc).toContain("Adicionar Colaborador à Esteira");
     expect(fabricaPageSrc).toContain("perfilSomenteViaSafatle");
+    expect(fabricaPageSrc).toContain("invalidarCachesPermissoesEquipe");
+    expect(fabricaPageSrc).toContain("Não houve repetição automática");
   });
 });

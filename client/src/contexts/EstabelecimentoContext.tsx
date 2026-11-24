@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { createContext, useContext, useState, useEffect, useRef, ReactNode } from 'react';
 import { trpc } from '@/lib/trpc';
 import { useAuth } from '@/_core/hooks/useAuth';
 
@@ -215,32 +215,56 @@ const moduloParaCampo: Record<ModuloPermissao, keyof PermissoesModulo> = {
 
 export function EstabelecimentoProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth();
+  const userIdAtual = user?.id ?? null;
+  const lastUserIdRef = useRef<number | null>(userIdAtual);
   const [estabelecimentoAtual, setEstabelecimentoAtualState] = useState<Estabelecimento | null>(null);
   const [selecionado, setSelecionado] = useState(false);
 
+  // Limpa imediatamente o estabelecimento selecionado em logout ou troca de usuário
+  // para evitar reaproveitar unidade/permissão de identidade anterior.
+  useEffect(() => {
+    if (lastUserIdRef.current !== userIdAtual) {
+      lastUserIdRef.current = userIdAtual;
+      setEstabelecimentoAtualState(null);
+      setSelecionado(false);
+      if (userIdAtual === null) {
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [userIdAtual]);
+
   // Buscar estabelecimentos permitidos para navegação (exclui vínculos somenteEsteira)
-  const { data: estabelecimentosPermitidos = [], isLoading: loadingPermitidos } = 
+  const { data: estabelecimentosPermitidosRaw = [], isLoading: loadingPermitidos } =
     trpc.permissoes.estabelecimentosPermitidos.useQuery(undefined, {
-      enabled: !!user,
+      enabled: !!userIdAtual,
     });
 
   // Buscar todos os estabelecimentos operacionais (inclui hospitais operados via Esteira SAFATLE)
-  const { data: estabelecimentosOperacionaisData = [] } =
+  const { data: estabelecimentosOperacionaisRaw = [] } =
     trpc.permissoes.estabelecimentosOperacionais.useQuery(undefined, {
-      enabled: !!user,
+      enabled: !!userIdAtual,
     });
 
   // Verificar se é gestor
-  const { data: isGestor = false, isLoading: loadingGestor } = 
+  const { data: isGestorRaw = false, isLoading: loadingGestor } =
     trpc.permissoes.verificarGestor.useQuery(undefined, {
-      enabled: !!user,
+      enabled: !!userIdAtual,
     });
 
   // Buscar permissões do usuário
-  const { data: minhasPermissoes = [], isLoading: loadingPermissoes } = 
+  const { data: minhasPermissoesRaw = [], isLoading: loadingPermissoes } =
     trpc.permissoes.minhasPermissoes.useQuery(undefined, {
-      enabled: !!user,
+      enabled: !!userIdAtual,
     });
+
+  const estabelecimentosPermitidos = userIdAtual ? estabelecimentosPermitidosRaw : [];
+  const estabelecimentosOperacionaisData = userIdAtual ? estabelecimentosOperacionaisRaw : [];
+  const isGestor = userIdAtual ? isGestorRaw : false;
+  const minhasPermissoes = userIdAtual ? minhasPermissoesRaw : [];
 
   // Usar estabelecimentos permitidos para navegação e operacionais para filtros internos da Central
   const estabelecimentos = estabelecimentosPermitidos;

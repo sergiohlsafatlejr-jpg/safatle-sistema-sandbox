@@ -211,6 +211,15 @@ function formatDateStr(d: string | Date | null | undefined) {
 
 export default function FabricaFaturamento() {
   const { user } = useAuth();
+  const utils = typeof trpc.useUtils === "function" ? trpc.useUtils() : null;
+  const invalidarCachesPermissoesEquipe = () => {
+    if (typeof utils?.permissoes?.invalidate === "function") {
+      void utils.permissoes.invalidate().catch(() => {});
+    }
+    if (typeof utils?.fabricaFaturamento?.dadosAuxiliares?.invalidate === "function") {
+      void utils.fabricaFaturamento.dadosAuxiliares.invalidate().catch(() => {});
+    }
+  };
   const [, setLocation] = useLocation();
   const searchString = useSearch();
   const urlParams = new URLSearchParams(searchString);
@@ -775,6 +784,7 @@ export default function FabricaFaturamento() {
 
   const salvarPerfilColaboradorMutation =
     trpc.fabricaFaturamento.salvarPerfilColaborador.useMutation({
+      retry: false,
       onSuccess: (res) => {
         toast.success(res.mensagem);
         setModalPerfilOpen(false);
@@ -784,10 +794,12 @@ export default function FabricaFaturamento() {
         refetchAuxData();
       },
       onError: (err) => toast.error(err.message),
+      onSettled: () => invalidarCachesPermissoesEquipe(),
     });
 
   const removerColaboradorEsteiraMutation =
     trpc.fabricaFaturamento.removerColaboradorEsteira.useMutation({
+      retry: false,
       onSuccess: (res) => {
         toast.success(res.mensagem);
         if (res.hospitaisPortalMantidos > 0) {
@@ -801,17 +813,29 @@ export default function FabricaFaturamento() {
         refetchAuxData();
         recarregarTudo();
       },
-      onError: (err) => toast.error(err.message),
+      onError: (err) => {
+        const code = (err as any)?.data?.code;
+        if (code === "BAD_REQUEST" || code === "FORBIDDEN" || code === "NOT_FOUND" || code === "CONFLICT") {
+          toast.error(err.message);
+          return;
+        }
+        toast.error(
+          "Não foi possível confirmar a remoção do colaborador. O resultado pode ser incerto; aguarde a releitura da equipe antes de tentar novamente. Não houve repetição automática."
+        );
+      },
+      onSettled: () => invalidarCachesPermissoesEquipe(),
     });
 
   const liberarAcessoEquipeMutation =
     trpc.fabricaFaturamento.liberarAcessoEquipeRecepcao.useMutation({
+      retry: false,
       onSuccess: (res) => {
         toast.success(res.mensagem);
         refetchAuxData();
         recarregarTudo();
       },
       onError: (err) => toast.error(err.message),
+      onSettled: () => invalidarCachesPermissoesEquipe(),
     });
 
   const transicionarMutation = trpc.fabricaFaturamento.transicionarSetor.useMutation({
