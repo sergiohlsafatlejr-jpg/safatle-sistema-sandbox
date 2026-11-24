@@ -803,4 +803,86 @@ describe("PR #231 — opt-in estrito, isolamento de escopo na retomada e distin�
     expect(uploadSrc).toContain("dispararProcessamentoLoteXml(escopo)");
     expect(uploadSrc).toContain("dispararProcessamentoLoteXml({\n            estabelecimentoId,\n            loteId: reservation.lote.id,\n          })");
   });
+
+  it.each([
+    { origem: "caller", delayMs: 250, claims: 1 },
+    { origem: "caller", delayMs: 500, claims: 2 },
+    { origem: "shutdown", delayMs: 250, claims: 1 },
+    { origem: "deadline", delayMs: 250, claims: 1 },
+    { origem: "aviso restrito", delayMs: 250, claims: 1 },
+    { origem: "aviso global explícito", delayMs: 250, claims: 1 },
+  ])("R1 backoff: $origem no delay $delayMs cancela sem claim/write/fetch/continuação extra", async ({ origem, delayMs, claims }) => {
+    const xml = Buffer.from("<mensagemTISS><guia>SINTETICA</guia></mensagemTISS>");
+    const lotes = [makeBatch(xml, { loteId: 99, estabelecimentoId: 9 }), makeBatch(xml)];
+    const intactos = structuredClone(lotes);
+    const pool = makeMultiBatchPool(lotes);
+    pool.query.mockImplementation(async (sql: string) => {
+      if (!sql.includes("FROM xml_importacao_lotes") || !sql.includes("FOR UPDATE")) {
+        throw new Error("Consulta inesperada durante backoff cancelado");
+      }
+      throw new Error("Falha transitória sintética de aquisição");
+    });
+    mocks.getRawPool.mockResolvedValue(pool);
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    vi.stubGlobal("fetch", fetchMock);
+    // Opt-in ligado apenas no ambiente sintético: ausência de fetch não pode ser
+    // explicada por flag desligada ou segredo faltante.
+    vi.stubEnv("XML_IMPORTACAO_HTTP_DISPATCH_ENABLED", "true");
+    vi.stubEnv("INTERNAL_PROCESSING_SECRET_KEY", "e".repeat(64));
+    const abort = new AbortController();
+    let delayInstalado!: () => void;
+    const noBackoff = new Promise<void>(resolve => { delayInstalado = resolve; });
+    const nativeTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+      const timer = nativeTimeout(callback, ms, ...args);
+      if (ms === delayMs) delayInstalado();
+      return timer;
+    }) as typeof setTimeout);
+
+    const drain = drenarFilaLotesXmlImportacao({
+      maxDurationMs: origem === "deadline" ? 80 : 5_000,
+      signal: abort.signal,
+      escopo: { estabelecimentoId: 3, loteId: 401 },
+    });
+    await noBackoff;
+    const temAviso = origem.startsWith("aviso");
+    const aviso = origem === "aviso restrito" ? { estabelecimentoId: 9, loteId: 99 } : undefined;
+    if (temAviso) {
+      expect(await drenarFilaLotesXmlImportacao({ escopo: aviso })).toMatchObject({ estado: "ocupado" });
+    }
+    if (origem === "shutdown") shutdownXmlImportacaoLoteWorker();
+    else if (origem !== "deadline") abort.abort();
+    const resultado = await drain;
+    // Aguarda além dos dois delays reais: nenhum timer órfão pode continuar.
+    await new Promise(resolve => nativeTimeout(resolve, 550));
+    expect(pool.query).toHaveBeenCalledTimes(claims);
+    expect(pool.query.mock.calls.every(([, params]) => JSON.stringify(params) === "[3,401]")).toBe(true);
+    expect(pool.getConnection).toHaveBeenCalledTimes(claims);
+    expect(pool.execute).not.toHaveBeenCalled();
+    expect(mocks.lerXmlImportacaoProtegido).not.toHaveBeenCalled();
+    expect(mocks.processarArquivoHospitalarDeLote).not.toHaveBeenCalled();
+    expect(mocks.syncContaConvenioFromFaturamentoTiss).not.toHaveBeenCalled();
+    expect(mocks.rotearEnvioXmlParaContextoMedico).not.toHaveBeenCalled();
+    expect(mocks.executarComparacaoESalvar).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(lotes).toEqual(intactos);
+    expect(resultado).toEqual({
+      processados: 0, pendenteContinuacao: false,
+      estado: "interrompido", categoria: "LOTE_PROCESSAMENTO_CANCELADO",
+    });
+
+    if (temAviso) {
+      // Um aviso independente não é perdido nem ampliado pelo abort do caller.
+      // Só uma NOVA drenagem válida pode liberar esse aviso volátil preservado.
+      pool.query.mockResolvedValue([[]]);
+      expect(await drenarFilaLotesXmlImportacao({ escopo: { estabelecimentoId: 3, loteId: 401 } })).toMatchObject({ estado: "concluido" });
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      expect(JSON.parse(String(init.body))).toEqual({
+        secret: "e".repeat(64), ...(aviso ? { escopo: aviso } : {}),
+      });
+      expect(pool.execute).not.toHaveBeenCalled();
+      expect(lotes).toEqual(intactos);
+    }
+  });
 });
