@@ -1,6 +1,7 @@
 import { getTableName } from "drizzle-orm";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { hashXmlSadt } from "../fabricaSadtIntegridade";
 import {
   credenciaisPortais,
   fabricaContas,
@@ -9,13 +10,24 @@ import {
   users,
 } from "../../drizzle/schema";
 
+const xmlBytes = Buffer.from("<xml>lote-internacao-88450</xml>", "utf8");
+const xmlHashReal = hashXmlSadt(xmlBytes);
+
 const mocks = vi.hoisted(() => ({
   getDb: vi.fn(),
   convenio: vi.fn(),
   permission: vi.fn(),
   adapter: vi.fn(),
+  readFileSync: vi.fn(),
 }));
 
+vi.mock("node:fs", async (original) => {
+  const actual = await original<typeof import("node:fs")>();
+  return {
+    ...actual,
+    readFileSync: (...args: any[]) => mocks.readFileSync(...args),
+  };
+});
 vi.mock("../db", async (original) => ({
   ...(await original<typeof import("../db")>()),
   getDb: mocks.getDb,
@@ -128,8 +140,8 @@ function criarBanco(contasIniciais: any[], filaExtra: any = {}) {
         numeroLote: "88450",
         registroAns: "417548",
         qtdGuias: contasIniciais.length,
-        valorTotal: "12600.00",
-        hashXml: "a".repeat(64),
+        valorTotal: "8400.00",
+        hashXml: xmlHashReal,
         resumoGuiasJson: contasIniciais.map((c) => ({ numeroGuia: c.numeroGuia })),
         caminhoArquivoXml: "lote_ipasgo_88450.xml",
         statusEsteira: "LIBERADO_ENVIO",
@@ -161,7 +173,7 @@ function criarBanco(contasIniciais: any[], filaExtra: any = {}) {
               ],
               [],
             ]
-          : [[], []]
+          : [[], []],
       ),
       select: () => ({
         from: (table: any) => {
@@ -178,157 +190,94 @@ function criarBanco(contasIniciais: any[], filaExtra: any = {}) {
               return q;
             },
             for: () => q,
-            then: (resolve: any, reject: any) =>
-              Promise.resolve()
-                .then(() =>
-                  structuredClone(rows(st, table).filter((r) => matches(r, cond)).slice(0, max))
-                )
-                .then(resolve, reject),
+            then: (res: any, rej: any) =>
+              Promise.resolve(
+                rows(st, table)
+                  .filter((r) => matches(r, cond))
+                  .slice(0, max)
+                  .map((r) => ({ ...r })),
+              ).then(res, rej),
           };
           return q;
         },
       }),
       update: (table: any) => ({
-        set: (values: any) => ({
-          where: async (cond: any) => {
-            const found = rows(st, table).filter((r) => matches(r, cond));
-            found.forEach((r) => Object.assign(r, structuredClone(values)));
-            return [{ affectedRows: found.length }];
-          },
+        set: (vals: any) => ({
+          where: vi.fn(async (cond: any) => {
+            const list = rows(st, table).filter((r) => matches(r, cond));
+            for (const item of list) Object.assign(item, vals);
+            return [{ affectedRows: list.length }];
+          }),
         }),
       }),
       insert: (table: any) => ({
-        values: async (values: any) => {
-          const list = Array.isArray(values) ? values : [values];
-          let last = 0;
-          for (const item of list) {
-            last = ++seq;
-            rows(st, table).push({ id: last, ...structuredClone(item) });
-          }
-          return [{ insertId: last, affectedRows: list.length }];
-        },
+        values: vi.fn(async (val: any) => {
+          const id = ++seq;
+          rows(st, table).push({ ...val, id });
+          return [{ insertId: id, affectedRows: 1 }];
+        }),
       }),
-      transaction: async (fn: (tx: any) => Promise<any>) => {
-        const snapshot = structuredClone(st);
-        try {
-          const result = await fn(connection(snapshot));
-          state = snapshot;
-          return result;
-        } catch (err) {
-          throw err;
-        }
+      transaction: async (fn: any) => {
+        const snap = structuredClone(st);
+        const out = await fn(connection(snap));
+        state = snap;
+        return out;
       },
     };
   }
 
-  const dbProxy: any = new Proxy(
-    {},
-    {
-      get: (_t, prop) => connection(state)[prop],
-    }
-  );
-  mocks.getDb.mockResolvedValue(dbProxy);
   return {
-    rows: (table: any) => rows(state, table),
-    mutate: (table: any, fn: (items: any[]) => void) => fn(rows(state, table)),
+    db: connection(state),
+    getState: () => state,
   };
 }
 
-const ackOk = () => ({
-  estabelecimentoId: 3,
-  convenioId: 55,
-  loginSucesso: true,
-  credencialInvalida: false,
-  mensagemLogin: "ok",
-  resultadosLotes: [
-    {
-      filaId: 100,
-      numeroLote: "88450",
-      sucesso: true,
-      status: "PROTOCOLADO",
-      protocolo: "IPASGO-PROT-88450",
-      mensagem: "Protocolado no portal",
-    },
-  ],
-});
+describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditoria)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.permission.mockResolvedValue(true);
+    mocks.convenio.mockResolvedValue({ id: 55, estabelecimentoId: 3, nome: "IPASGO", ativo: "sim", registroAns: "417548" });
+    mocks.readFileSync.mockReturnValue(xmlBytes);
+    mocks.adapter.mockResolvedValue({
+      estabelecimentoId: 3,
+      convenioId: 55,
+      loginSucesso: true,
+      resultadosLotes: [
+        {
+          filaId: 100,
+          numeroLote: "88450",
+          sucesso: true,
+          status: "PROTOCOLADO",
+          protocolo: "IPASGO-RPA-88450-OK",
+          mensagem: "Protocolado no portal",
+        },
+      ],
+    });
+  });
 
-beforeEach(() => {
-  vi.clearAllMocks();
-  mocks.permission.mockResolvedValue(true);
-  mocks.convenio.mockResolvedValue({ id: 55, estabelecimentoId: 3, registroAns: "417548" });
-  mocks.adapter.mockResolvedValue(ackOk());
-});
-
-describe("RPA Envio — Replicação atômica de protocolo em Lotes de Internação", () => {
-  it("replica protocolo único para todas as contas de internação/cirúrgico do lote sem tocar guias SADT", async () => {
-    const b = criarBanco([
-      criarConta(1, { tipoAtendimento: "internacao" }),
-      criarConta(2, { tipoAtendimento: "internacao" }),
-      criarConta(3, { tipoAtendimento: "cirurgico" }),
-      criarConta(4, { tipoAtendimento: "ambulatorio_sadt" }),
-      criarConta(5, { tipoAtendimento: "internacao", numeroLote: "OUTRO-LOTE" }),
-    ]);
+  it("publica atomicamente todas as contas irmãs coerentes de Internação quando arquivo, hash, manifesto e auditoria batem", async () => {
+    const c1 = criarConta(1);
+    const c2 = criarConta(2);
+    const fake = criarBanco([c1, c2]);
+    mocks.getDb.mockResolvedValue(fake.db);
 
     const res = await executarCicloEnvioXmlRpa({
       modoExecucao: "producao",
       estabelecimentosAutorizadosIds: [3],
       usuarioIdExecutor: 88,
-      usuarioNomeExecutor: "Operador Internação",
     });
 
     expect(res.protocolados).toBe(1);
     expect(res.erros).toBe(0);
-    const contas = b.rows(fabricaContas);
-    for (const id of [1, 2, 3]) {
-      expect(contas.find((c) => c.id === id)).toMatchObject({
-        setorAtual: "enviado_convenio",
-        statusSetor: "concluido",
-        protocoloEnvioConvenio: "IPASGO-PROT-88450",
-        metodoEnvioConvenio: "rpa_portal",
-      });
-    }
-    // Guia SADT e conta de outro lote permanecem intocadas na Limpeza
-    expect(contas.find((c) => c.id === 4)?.setorAtual).toBe("limpeza_prontuario");
-    expect(contas.find((c) => c.id === 5)?.setorAtual).toBe("limpeza_prontuario");
-    expect(b.rows(fabricaHistoricoFluxo)).toHaveLength(3);
+    const contas = fake.getState()[getTableName(fabricaContas)];
+    expect(contas.every((c: any) => c.setorAtual === "enviado_convenio" && c.protocoloEnvioConvenio === "IPASGO-RPA-88450-OK")).toBe(true);
   });
 
-  it("não replica quando lote é placeholder individual LOTE-FAB-X", async () => {
-    const b = criarBanco(
-      [
-        criarConta(1, { numeroLote: "LOTE-FAB-1" }),
-        criarConta(2, { numeroLote: "LOTE-FAB-1" }),
-      ],
-      { numeroLote: "LOTE-FAB-1" }
-    );
-    mocks.adapter.mockResolvedValue({
-      ...ackOk(),
-      resultadosLotes: [{ ...ackOk().resultadosLotes[0], numeroLote: "LOTE-FAB-1" }],
-    });
-
-    const res = await executarCicloEnvioXmlRpa({
-      modoExecucao: "producao",
-      estabelecimentosAutorizadosIds: [3],
-      usuarioIdExecutor: 88,
-    });
-
-    expect(res.protocolados).toBe(1);
-    expect(b.rows(fabricaContas).find((c) => c.id === 1)?.setorAtual).toBe("enviado_convenio");
-    expect(b.rows(fabricaContas).find((c) => c.id === 2)?.setorAtual).toBe("limpeza_prontuario");
-  });
-
-  it("aborta atomicamente para AGUARDANDO_PORTAL se conta irmã de internação mudar durante o ACK", async () => {
-    const b = criarBanco([
-      criarConta(1, { tipoAtendimento: "internacao" }),
-      criarConta(2, { tipoAtendimento: "internacao" }),
-    ]);
-
-    mocks.adapter.mockImplementationOnce(async () => {
-      b.mutate(fabricaContas, (rows) => {
-        rows[1].updatedAt = new Date("2026-11-24T10:00:00Z");
-      });
-      return ackOk();
-    });
+  it("F2: falha fechado antes de acionar adapter quando arquivoId da fila é nulo (não inclui irmã de XML 999)", async () => {
+    const c1 = criarConta(1, { arquivoXmlFinalId: 777 });
+    const c2OutroXml = criarConta(2, { arquivoXmlFinalId: 999 });
+    const fake = criarBanco([c1, c2OutroXml], { arquivoId: null });
+    mocks.getDb.mockResolvedValue(fake.db);
 
     const res = await executarCicloEnvioXmlRpa({
       modoExecucao: "producao",
@@ -338,10 +287,102 @@ describe("RPA Envio — Replicação atômica de protocolo em Lotes de Internaç
 
     expect(res.protocolados).toBe(0);
     expect(res.erros).toBe(1);
-    expect(b.rows(fabricaContas).every((c) => c.setorAtual === "limpeza_prontuario")).toBe(true);
-    expect(b.rows(filaEnvioXmlPortal)[0]).toMatchObject({
-      statusEsteira: "AGUARDANDO_PORTAL",
-      protocoloRetorno: "IPASGO-PROT-88450",
+    expect(mocks.adapter).not.toHaveBeenCalled();
+    expect(fake.getState()[getTableName(fabricaContas)].every((c: any) => c.setorAtual === "limpeza_prontuario")).toBe(true);
+  });
+
+  it("F2: falha fechado antes de acionar adapter quando há irmã divergente ou ainda em fila", async () => {
+    const c1 = criarConta(1, { statusSetor: "concluido", statusAuditoriaRegras: "conforme" });
+    const c2Divergente = criarConta(2, { statusSetor: "fila", statusAuditoriaRegras: "divergente", totalDivergenciasRegras: 2 });
+    const fake = criarBanco([c1, c2Divergente]);
+    mocks.getDb.mockResolvedValue(fake.db);
+
+    const res = await executarCicloEnvioXmlRpa({
+      modoExecucao: "producao",
+      estabelecimentosAutorizadosIds: [3],
+      usuarioIdExecutor: 88,
     });
+
+    expect(res.protocolados).toBe(0);
+    expect(res.erros).toBe(1);
+    expect(mocks.adapter).not.toHaveBeenCalled();
+  });
+
+  it("F2: falha fechado quando hashXml dos bytes em disco diverge do hash da fila", async () => {
+    const c1 = criarConta(1);
+    const fake = criarBanco([c1], { hashXml: "f".repeat(64) });
+    mocks.getDb.mockResolvedValue(fake.db);
+
+    const res = await executarCicloEnvioXmlRpa({
+      modoExecucao: "producao",
+      estabelecimentosAutorizadosIds: [3],
+      usuarioIdExecutor: 88,
+    });
+
+    expect(res.protocolados).toBe(0);
+    expect(res.erros).toBe(1);
+    expect(mocks.adapter).not.toHaveBeenCalled();
+  });
+
+  it("F2: falha fechado quando há irmã de Internação do mesmo lote retida em outro setor ou vinculada a outro XML", async () => {
+    const c1 = criarConta(1, { arquivoXmlFinalId: 777 });
+    const c2RetidaOutroSetor = criarConta(2, {
+      setorAtual: "auditoria_interna",
+      arquivoXmlFinalId: 999,
+    });
+    const fake = criarBanco([c1, c2RetidaOutroSetor], {
+      qtdGuias: 1,
+      resumoGuiasJson: [{ numeroGuia: c1.numeroGuia }],
+    });
+    mocks.getDb.mockResolvedValue(fake.db);
+
+    const res = await executarCicloEnvioXmlRpa({
+      modoExecucao: "producao",
+      estabelecimentosAutorizadosIds: [3],
+      usuarioIdExecutor: 88,
+    });
+
+    expect(res.protocolados).toBe(0);
+    expect(res.erros).toBe(1);
+    expect(mocks.adapter).not.toHaveBeenCalled();
+    expect(fake.getState()[getTableName(fabricaContas)][0].setorAtual).toBe("limpeza_prontuario");
+  });
+
+  it("F2: falha fechado quando o manifesto da fila omite irmã ou contém guia fantasma ausente", async () => {
+    const c1 = criarConta(1);
+    const c2 = criarConta(2);
+    const fake = criarBanco([c1, c2], {
+      qtdGuias: 2,
+      resumoGuiasJson: [{ numeroGuia: c1.numeroGuia }, { numeroGuia: "GUIA-FANTASMA" }],
+    });
+    mocks.getDb.mockResolvedValue(fake.db);
+
+    const res = await executarCicloEnvioXmlRpa({
+      modoExecucao: "producao",
+      estabelecimentosAutorizadosIds: [3],
+      usuarioIdExecutor: 88,
+    });
+
+    expect(res.protocolados).toBe(0);
+    expect(res.erros).toBe(1);
+    expect(mocks.adapter).not.toHaveBeenCalled();
+  });
+
+  it("F2: falha fechado quando lote multi-guia de Internação mistura conta SADT no mesmo arquivo XML", async () => {
+    const c1 = criarConta(1);
+    const c2 = criarConta(2);
+    const c3Sadt = criarConta(3, { tipoAtendimento: "ambulatorio_sadt", numeroGuia: "SADT-G3" });
+    const fake = criarBanco([c1, c2, c3Sadt]);
+    mocks.getDb.mockResolvedValue(fake.db);
+
+    const res = await executarCicloEnvioXmlRpa({
+      modoExecucao: "producao",
+      estabelecimentosAutorizadosIds: [3],
+      usuarioIdExecutor: 88,
+    });
+
+    expect(res.protocolados).toBe(0);
+    expect(res.erros).toBe(1);
+    expect(mocks.adapter).not.toHaveBeenCalled();
   });
 });

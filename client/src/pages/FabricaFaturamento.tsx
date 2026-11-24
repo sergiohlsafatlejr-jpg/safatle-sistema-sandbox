@@ -485,9 +485,13 @@ export default function FabricaFaturamento() {
       : {}),
     ...(setorSelecionado === "limpeza_prontuario" && filtroLoteInternacaoLimpeza
       ? {
+          escopoAtendimento: "hospitalar" as const,
           hospitalEstabelecimentoId: filtroLoteInternacaoLimpeza.hospitalEstabelecimentoId,
           convenioId: filtroLoteInternacaoLimpeza.convenioId ?? undefined,
           numeroLote: filtroLoteInternacaoLimpeza.numeroLote ?? undefined,
+          ...(filtroLoteInternacaoLimpeza.arquivoXmlFinalId
+            ? { arquivoXmlFinalId: filtroLoteInternacaoLimpeza.arquivoXmlFinalId }
+            : {}),
           apenasSemLoteFechadoInternacao: !filtroLoteInternacaoLimpeza.possuiLoteDefinido
             ? true
             : undefined,

@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useAuth } from "@/_core/hooks/useAuth";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -45,8 +46,12 @@ interface ModalLoteInternacaoFaturamentoProps {
   onRecarregarEsteira: () => void;
 }
 
+const ERRO_COMMIT_INCERTO_INTERNACAO =
+  "Não foi possível confirmar a operação do lote de internação. O resultado pode ser incerto; aguarde a releitura da esteira antes de tentar novamente. Não houve repetição automática.";
+
 function formatCurrency(val: number | string | null | undefined) {
   const n = typeof val === "string" ? parseFloat(val) : val;
+  if (val === 0 || val === "0" || val === "0.00") return "R$ 0,00";
   if (!n || isNaN(n)) return "R$ 0,00";
   return n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 }
@@ -71,12 +76,42 @@ export default function ModalLoteInternacaoFaturamento({
   contaIdsSelecionadas = [],
   onRecarregarEsteira,
 }: ModalLoteInternacaoFaturamentoProps) {
+  const { user } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hospitaisValidos = useMemo(
     () => hospitais.filter((h) => h.id !== 2160001),
     [hospitais]
   );
+
+  const scopeSignature = useMemo(
+    () =>
+      JSON.stringify([
+        user?.id ?? null,
+        hospitalFiltro,
+        convenioFiltro,
+        [...contaIdsSelecionadas].sort((a, b) => a - b),
+      ]),
+    [user?.id, hospitalFiltro, convenioFiltro, contaIdsSelecionadas]
+  );
+
+  // Geração monotônica de escopo/sessão/modal (anti-A-B-A e cancelamento lógico)
+  const scopeEpochRef = useRef(0);
+  const prevScopeRef = useRef(scopeSignature);
+  if (prevScopeRef.current !== scopeSignature) {
+    prevScopeRef.current = scopeSignature;
+    scopeEpochRef.current += 1;
+  }
+  const modalEpochRef = useRef(0);
+  const submitLockRef = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const [upHospitalId, setUpHospitalId] = useState<string>(() =>
     hospitalFiltro !== "todos"
@@ -93,6 +128,32 @@ export default function ModalLoteInternacaoFaturamento({
   const [arquivoXmlLote, setArquivoXmlLote] = useState<File | null>(null);
   const [resultadoImportacao, setResultadoImportacao] = useState<any | null>(null);
 
+  // Ao trocar usuário, hospital ou escopo da página: invalida e fecha o modal aberto
+  useEffect(() => {
+    modalEpochRef.current += 1;
+    setResultadoImportacao(null);
+    setArquivoXmlLote(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    setUpHospitalId(
+      hospitalFiltro !== "todos"
+        ? hospitalFiltro
+        : hospitaisValidos[0]
+          ? String(hospitaisValidos[0].id)
+          : ""
+    );
+    setUpConvenioId(convenioFiltro !== "todos" ? convenioFiltro : "auto");
+    if (open) {
+      onOpenChange(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopeSignature]);
+
+  useEffect(() => {
+    if (open) {
+      modalEpochRef.current += 1;
+    }
+  }, [open]);
+
   const conveniosDoHospital = useMemo(() => {
     if (!upHospitalId) return convenios;
     return convenios.filter(
@@ -101,26 +162,56 @@ export default function ModalLoteInternacaoFaturamento({
     );
   }, [convenios, upHospitalId]);
 
+  const originCtxRef = useRef<{ scopeEpoch: number; modalEpoch: number } | null>(null);
+
   const importarLoteFatMutation =
     trpc.fabricaFaturamento.importarLoteInternacaoFaturamentoXml.useMutation({
+      retry: false,
       onSuccess: (res) => {
+        const origin = originCtxRef.current;
+        onRecarregarEsteira();
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalEpochRef.current
+        ) {
+          return;
+        }
         setResultadoImportacao(res);
         setArquivoXmlLote(null);
         if (fileInputRef.current) fileInputRef.current.value = "";
-        if (
-          Array.isArray(res.guiasForaDaFilaFaturamento) &&
-          res.guiasForaDaFilaFaturamento.length > 0
-        ) {
-          toast.warning(res.mensagem);
-        } else {
-          toast.success(res.mensagem);
-        }
-        onRecarregarEsteira();
+        toast.success(res.mensagem);
       },
-      onError: (err) => toast.error(err.message),
+      onError: (err) => {
+        const origin = originCtxRef.current;
+        onRecarregarEsteira();
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalEpochRef.current
+        ) {
+          return;
+        }
+        const code = (err as any)?.data?.code;
+        if (code === "BAD_REQUEST" || code === "FORBIDDEN" || code === "CONFLICT" || code === "PRECONDITION_FAILED") {
+          toast.error(err.message);
+        } else {
+          toast.error(ERRO_COMMIT_INCERTO_INTERNACAO);
+        }
+      },
+      onSettled: () => {
+        submitLockRef.current = false;
+        if (mountedRef.current) setSubmitting(false);
+      },
     });
 
   const handleExecutarImportacao = async () => {
+    // Serialização síncrona ANTES de qualquer await (impede double-submit durante fileToBase64)
+    if (submitLockRef.current || importarLoteFatMutation.isPending || !user?.id || !open) {
+      return;
+    }
     if (!upHospitalId) {
       toast.error("Selecione o Hospital do lote de Internação.");
       return;
@@ -130,27 +221,53 @@ export default function ModalLoteInternacaoFaturamento({
       return;
     }
 
-    const base64 = await fileToBase64(arquivoXmlLote);
-    const convObj =
-      upConvenioId && upConvenioId !== "auto"
-        ? convenios.find((c) => String(c.id) === upConvenioId)
-        : null;
+    const originScopeEpoch = scopeEpochRef.current;
+    const originModalEpoch = modalEpochRef.current;
+    submitLockRef.current = true;
+    setSubmitting(true);
+    originCtxRef.current = { scopeEpoch: originScopeEpoch, modalEpoch: originModalEpoch };
 
-    importarLoteFatMutation.mutate({
-      hospitalEstabelecimentoId: Number(upHospitalId),
-      convenioId: convObj ? Number(convObj.id) : null,
-      convenioNome: convObj ? convObj.nome : null,
-      nomeArquivo: arquivoXmlLote.name,
-      conteudoBase64: base64,
-      numeroLoteManual: upNumeroLoteManual.trim() || null,
-      avancarSetorAutomatico,
-      contaIdsFiltro:
-        contaIdsSelecionadas.length > 0 ? contaIdsSelecionadas : undefined,
-    });
+    try {
+      const base64 = await fileToBase64(arquivoXmlLote);
+      // Cancelamento lógico se usuário/escopo/modal mudou durante leitura do arquivo
+      if (
+        !mountedRef.current ||
+        originScopeEpoch !== scopeEpochRef.current ||
+        originModalEpoch !== modalEpochRef.current
+      ) {
+        submitLockRef.current = false;
+        if (mountedRef.current) setSubmitting(false);
+        return;
+      }
+
+      const convObj =
+        upConvenioId && upConvenioId !== "auto"
+          ? convenios.find((c) => String(c.id) === upConvenioId)
+          : null;
+
+      importarLoteFatMutation.mutate({
+        hospitalEstabelecimentoId: Number(upHospitalId),
+        convenioId: convObj ? Number(convObj.id) : null,
+        convenioNome: convObj ? convObj.nome : null,
+        nomeArquivo: arquivoXmlLote.name,
+        conteudoBase64: base64,
+        numeroLoteManual: upNumeroLoteManual.trim() || null,
+        avancarSetorAutomatico,
+        contaIdsFiltro:
+          contaIdsSelecionadas.length > 0 ? contaIdsSelecionadas : undefined,
+      });
+    } catch {
+      submitLockRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+        toast.error("Não foi possível ler o arquivo XML selecionado.");
+      }
+    }
   };
 
   const handleClose = (nextOpen: boolean) => {
     if (!nextOpen) {
+      modalEpochRef.current += 1;
       setResultadoImportacao(null);
       setArquivoXmlLote(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -158,8 +275,11 @@ export default function ModalLoteInternacaoFaturamento({
     onOpenChange(nextOpen);
   };
 
+  const acaoDesabilitada =
+    !user?.id || !arquivoXmlLote || !upHospitalId || submitting || importarLoteFatMutation.isPending;
+
   return (
-    <Dialog open={open} onOpenChange={handleClose}>
+    <Dialog open={open && !!user?.id} onOpenChange={handleClose}>
       <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -171,7 +291,7 @@ export default function ModalLoteInternacaoFaturamento({
           <DialogDescription>
             {resultadoImportacao
               ? "Confira abaixo as contas de Internação que receberam os itens do XML de lote e o resultado do Motor de Regras."
-              : "Quando o sistema do hospital exporta 1 único XML contendo várias contas de internação (ex: IPASGO e outros convênios, sem limite fixo de contas), suba o arquivo aqui para distribuir automaticamente cada guia para a respectiva conta na fila do Faturamento."}
+              : "Suba um XML de guiaResumoInternacao contendo contas de internação do mesmo hospital e convênio para distribuir e auditar cada conta na fila do Faturamento."}
           </DialogDescription>
         </DialogHeader>
 
@@ -188,7 +308,7 @@ export default function ModalLoteInternacaoFaturamento({
             <div className="grid sm:grid-cols-3 gap-3">
               <div className="space-y-1.5">
                 <Label className="text-xs">Hospital (Estabelecimento) *</Label>
-                <Select value={upHospitalId} onValueChange={setUpHospitalId}>
+                <Select value={upHospitalId} onValueChange={setUpHospitalId} disabled={submitting}>
                   <SelectTrigger className="h-9 text-xs">
                     <SelectValue placeholder="Selecione..." />
                   </SelectTrigger>
@@ -204,7 +324,7 @@ export default function ModalLoteInternacaoFaturamento({
 
               <div className="space-y-1.5">
                 <Label className="text-xs">Convênio</Label>
-                <Select value={upConvenioId} onValueChange={setUpConvenioId}>
+                <Select value={upConvenioId} onValueChange={setUpConvenioId} disabled={submitting}>
                   <SelectTrigger className="h-9 text-xs">
                     <SelectValue placeholder="Auto pelo Registro ANS..." />
                   </SelectTrigger>
@@ -225,6 +345,7 @@ export default function ModalLoteInternacaoFaturamento({
                   value={upNumeroLoteManual}
                   onChange={(e) => setUpNumeroLoteManual(e.target.value)}
                   maxLength={64}
+                  disabled={submitting}
                   placeholder="Extraído do XML..."
                   className="h-9 text-xs font-mono"
                 />
@@ -248,6 +369,7 @@ export default function ModalLoteInternacaoFaturamento({
                   <button
                     type="button"
                     className="text-red-600 hover:underline"
+                    disabled={submitting}
                     onClick={() => setArquivoXmlLote(null)}
                   >
                     Remover
@@ -262,6 +384,7 @@ export default function ModalLoteInternacaoFaturamento({
                 type="button"
                 variant="outline"
                 size="sm"
+                disabled={submitting}
                 onClick={() => fileInputRef.current?.click()}
               >
                 Escolher XML de Lote (Internação)
@@ -272,6 +395,7 @@ export default function ModalLoteInternacaoFaturamento({
               <input
                 type="checkbox"
                 checked={avancarSetorAutomatico}
+                disabled={submitting}
                 onChange={(e) => setAvancarSetorAutomatico(e.target.checked)}
               />
               Avançar automaticamente as contas vinculadas para o Setor 3 (Auditoria Interna) após
@@ -279,15 +403,15 @@ export default function ModalLoteInternacaoFaturamento({
             </label>
 
             <DialogFooter>
-              <Button variant="outline" onClick={() => handleClose(false)}>
+              <Button variant="outline" onClick={() => handleClose(false)} disabled={submitting}>
                 Cancelar
               </Button>
               <Button
                 onClick={handleExecutarImportacao}
-                disabled={!arquivoXmlLote || importarLoteFatMutation.isPending}
+                disabled={acaoDesabilitada}
                 className="gap-2 bg-blue-600 hover:bg-blue-700 text-white"
               >
-                {importarLoteFatMutation.isPending ? (
+                {submitting || importarLoteFatMutation.isPending ? (
                   <>
                     <RefreshCw className="h-4 w-4 animate-spin" />
                     Distribuindo Contas do Lote...
@@ -333,54 +457,12 @@ export default function ModalLoteInternacaoFaturamento({
                     variant="outline"
                     className="bg-red-100 text-red-900 border-red-300"
                   >
+                    <AlertTriangle className="h-3 w-3 mr-1" />
                     Com divergência nas regras: {resultadoImportacao.qtdDivergentes}
                   </Badge>
                 )}
               </div>
             </div>
-
-            {Array.isArray(resultadoImportacao.guiasForaDaFilaFaturamento) &&
-              resultadoImportacao.guiasForaDaFilaFaturamento.length > 0 && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50/90 dark:bg-amber-950/30 p-4 space-y-2.5">
-                  <div className="flex items-start gap-2">
-                    <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-                    <div className="space-y-0.5 text-xs">
-                      <div className="font-bold text-sm text-amber-950 dark:text-amber-100">
-                        Atenção: {resultadoImportacao.guiasForaDaFilaFaturamento.length} guia(s) do
-                        XML não estavam na fila de Recepção/Faturamento
-                      </div>
-                      <p className="text-amber-900/90 dark:text-amber-200/90">
-                        Essas guias não foram alteradas no Faturamento. Confira o motivo de cada
-                        uma abaixo:
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="max-h-44 overflow-y-auto rounded-lg border border-amber-200 bg-white dark:bg-slate-900 divide-y">
-                    {resultadoImportacao.guiasForaDaFilaFaturamento.map(
-                      (g: any, idx: number) => (
-                        <div
-                          key={`${g.numeroGuia}-${idx}`}
-                          className="px-3 py-2 text-xs space-y-0.5"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span className="font-mono font-semibold text-amber-800 dark:text-amber-300">
-                                Guia #{g.numeroGuia}
-                              </span>
-                              <span className="font-medium truncate">{g.nomePaciente}</span>
-                            </div>
-                            <span className="font-semibold shrink-0">
-                              {formatCurrency(g.valorTotal)}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-muted-foreground">{g.motivo}</div>
-                        </div>
-                      )
-                    )}
-                  </div>
-                </div>
-              )}
 
             <DialogFooter>
               <Button onClick={() => handleClose(false)}>Concluir e Fechar</Button>

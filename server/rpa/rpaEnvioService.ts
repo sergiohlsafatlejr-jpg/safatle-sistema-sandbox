@@ -87,12 +87,12 @@ function numeroLoteRealInternacao(numeroLote: unknown): string | null {
   return num && !/^LOTE-FAB-\d+$/i.test(num) ? num : null;
 }
 
-function revisaoLoteInternacaoRpa(contas: readonly any[]): string {
-  return [...contas]
+function revisaoLoteInternacaoRpa(contas: readonly any[], hashXml: string): string {
+  return `${hashXml}#` + [...contas]
     .sort((a, b) => Number(a.id) - Number(b.id))
     .map((c) => {
       const upd = c.updatedAt instanceof Date ? c.updatedAt.toISOString() : String(c.updatedAt ?? "");
-      return `${Number(c.id)}:${c.tipoAtendimento}:${c.setorAtual}:${c.numeroLote ?? ""}:${c.arquivoXmlFinalId ?? ""}:${upd}`;
+      return `${Number(c.id)}:${c.tipoAtendimento}:${c.setorAtual}:${c.statusSetor}:${c.statusAuditoriaRegras ?? ""}:${c.totalDivergenciasRegras ?? ""}:${c.numeroLote ?? ""}:${c.arquivoXmlFinalId ?? ""}:${upd}`;
     })
     .join("|");
 }
@@ -392,29 +392,130 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
         if (!revalidar) revisoesExternas.set(candidato.id, revisoes);
       };
       if (mae.tipoAtendimento !== "ambulatorio_sadt") {
-        const numLoteInternacao = ehTipoLoteInternacaoRpa(mae.tipoAtendimento) && mae.setorAtual === "limpeza_prontuario"
-          ? numeroLoteRealInternacao(candidato.numeroLote)
-          : null;
-        if (numLoteInternacao) {
-          const condicoesIrmas = [
-            eq(fabricaContas.hospitalEstabelecimentoId, estabId),
-            eq(fabricaContas.convenioId, convId),
-            inArray(fabricaContas.tipoAtendimento, [...TIPOS_LOTE_INTERNACAO_RPA]),
-            eq(fabricaContas.setorAtual, "limpeza_prontuario"),
-            eq(fabricaContas.numeroLote, numLoteInternacao),
-          ];
-          if (candidato.arquivoId != null) {
-            condicoesIrmas.push(eq(fabricaContas.arquivoXmlFinalId, Number(candidato.arquivoId)));
+        if (ehTipoLoteInternacaoRpa(mae.tipoAtendimento)) {
+          // F2: Lote de Internação na fila RPA exige arquivoId não-nulo coerente com a mãe,
+          // manifesto exato (resumoGuiasJson + qtdGuias + hashXml dos bytes em disco),
+          // igualdade integral de todas as contas vinculadas ao arquivo e ao lote (sem irmã
+          // deixada para trás ou de outro arquivo) e auditoria limpa em todas as contas.
+          const numLoteInternacao = numeroLoteRealInternacao(candidato.numeroLote);
+          const arquivoIdCandidato = candidato.arquivoId != null ? Number(candidato.arquivoId) : null;
+          const arquivoIdMae = mae.arquivoXmlFinalId != null ? Number(mae.arquivoXmlFinalId) : null;
+          if (
+            !numLoteInternacao ||
+            !arquivoIdCandidato ||
+            !Number.isSafeInteger(arquivoIdCandidato) ||
+            arquivoIdCandidato <= 0 ||
+            !arquivoIdMae ||
+            arquivoIdCandidato !== arquivoIdMae
+          ) {
+            throw new Error("INTERNACAO_FILE_INVALID");
           }
-          const irmas = await tx.select().from(fabricaContas).where(and(...condicoesIrmas)).for("update");
-          const porId = new Map<number, any>([[Number(mae.id), mae]]);
-          for (const irma of irmas || []) porId.set(Number(irma.id), irma);
-          const contasInternacao = [...porId.values()];
+
+          // Seleciona TODAS as contas ligadas a este arquivo SEM filtrar setor/lote/convênio
+          const contasPorArquivo = await tx
+            .select()
+            .from(fabricaContas)
+            .where(eq(fabricaContas.arquivoXmlFinalId, arquivoIdCandidato))
+            .for("update");
+          // Seleciona TODAS as contas de Internação do mesmo (hospital, convênio, lote) em qualquer setor
+          // para impedir que irmã retida em outro setor ou vinculada a outro XML seja deixada para trás.
+          const contasInternacaoPorLote = await tx
+            .select()
+            .from(fabricaContas)
+            .where(
+              and(
+                eq(fabricaContas.hospitalEstabelecimentoId, estabId),
+                eq(fabricaContas.convenioId, convId),
+                inArray(fabricaContas.tipoAtendimento, [...TIPOS_LOTE_INTERNACAO_RPA]),
+                eq(fabricaContas.numeroLote, numLoteInternacao),
+              ),
+            )
+            .for("update");
+
+          const contasInternacaoPorArquivo = (contasPorArquivo || []).filter((c: any) =>
+            ehTipoLoteInternacaoRpa(c.tipoAtendimento),
+          );
+          const contasNaoInternacaoPorArquivo = (contasPorArquivo || []).filter(
+            (c: any) => !ehTipoLoteInternacaoRpa(c.tipoAtendimento),
+          );
+          const idsInternacaoArquivo = contasInternacaoPorArquivo.map((c: any) => Number(c.id));
+          const idsInternacaoLote = (contasInternacaoPorLote || []).map((c: any) => Number(c.id));
+          if (
+            idsInternacaoArquivo.length === 0 ||
+            !idsInternacaoArquivo.includes(Number(mae.id)) ||
+            !mesmoConjuntoSadt(idsInternacaoArquivo, idsInternacaoLote)
+          ) {
+            throw new Error("INTERNACAO_SIBLINGS_INCOHERENT");
+          }
+
+          const contasInternacao = [...contasInternacaoPorArquivo].sort(
+            (a: any, b: any) => Number(a.id) - Number(b.id),
+          );
+          for (const conta of contasInternacao) {
+            if (
+              Number(conta.hospitalEstabelecimentoId) !== estabId ||
+              Number(conta.convenioId) !== convId ||
+              !ehTipoLoteInternacaoRpa(conta.tipoAtendimento) ||
+              conta.setorAtual !== "limpeza_prontuario" ||
+              conta.statusSetor !== "concluido" ||
+              String(conta.numeroLote || "") !== numLoteInternacao ||
+              Number(conta.arquivoXmlFinalId) !== arquivoIdCandidato ||
+              !["conforme", "revisado"].includes(String(conta.statusAuditoriaRegras)) ||
+              conta.totalDivergenciasRegras == null ||
+              Number(conta.totalDivergenciasRegras) !== 0
+            ) {
+              throw new Error("INTERNACAO_ACK_INELIGIBLE");
+            }
+          }
+
+          const manifestoFila = candidato.resumoGuiasJson;
+          const hashCandidato = String(candidato.hashXml || "").trim();
+          const guiasManifesto = Array.isArray(manifestoFila)
+            ? manifestoFila.map((g: any) => String(g?.numeroGuia || "").trim())
+            : [];
+          if (
+            !Array.isArray(manifestoFila) ||
+            guiasManifesto.length === 0 ||
+            guiasManifesto.some((g) => !g) ||
+            new Set(guiasManifesto).size !== guiasManifesto.length ||
+            Number(candidato.qtdGuias) !== guiasManifesto.length ||
+            !/^[a-f0-9]{64}$/i.test(hashCandidato) ||
+            hashXmlSadt(readFileSync(validarCaminhoContidoXmlRpa(process.cwd(), candidato.caminhoArquivoXml))) !== hashCandidato
+          ) {
+            throw new Error("INTERNACAO_MANIFEST_INVALID");
+          }
+
+          // Preserva contrato PR #228: mãe hospitalar isolada (sem irmãs de internação) que
+          // coexiste no mesmo arquivo sintético com conta SADT nunca expande nem replica SADT.
+          if (contasInternacao.length === 1 && contasNaoInternacaoPorArquivo.length > 0) {
+            const guiasPorArquivo = (contasPorArquivo || []).map((c: any) => String(c.numeroGuia || "").trim());
+            if (!mesmoConjuntoSadt(guiasManifesto, guiasPorArquivo)) {
+              throw new Error("INTERNACAO_MANIFEST_INVALID");
+            }
+            await validarSaida(maes);
+            return null;
+          }
+
+          if (
+            contasNaoInternacaoPorArquivo.length > 0 ||
+            guiasManifesto.length !== contasInternacao.length ||
+            !mesmoConjuntoSadt(
+              guiasManifesto,
+              contasInternacao.map((c: any) => String(c.numeroGuia || "").trim()),
+            )
+          ) {
+            throw new Error("INTERNACAO_MANIFEST_INVALID");
+          }
+
           await validarSaida(contasInternacao);
-          return { modo: "internacao" as const, contas: contasInternacao, revisao: revisaoLoteInternacaoRpa(contasInternacao) };
+          return {
+            modo: "internacao" as const,
+            contas: contasInternacao,
+            revisao: revisaoLoteInternacaoRpa(contasInternacao, hashCandidato),
+          };
         }
         await validarSaida(maes);
-        return null; // Sem replicação para mãe de outro tipo; hospitalar sem gate XML/ANS.
+        return null;
       }
       if (!mae.arquivoXmlFinalId || (candidato.arquivoId != null && Number(candidato.arquivoId) !== Number(mae.arquivoXmlFinalId))) throw new Error("SADT_FILE_INVALID");
       // Fila legada pode não ter arquivoId: hash dos bytes + manifesto protegido da mãe vinculam o arquivo real, nunca um ID inventado.

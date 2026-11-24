@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useAuth } from "@/_core/hooks/useAuth";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -19,7 +20,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc";
 import { toast } from "sonner";
 import {
@@ -27,6 +27,7 @@ import {
   ArrowRight,
   Building2,
   CheckCircle2,
+  Download,
   FileText,
   Filter,
   FolderPlus,
@@ -76,8 +77,12 @@ interface PainelLotesInternacaoLimpezaProps {
   onAbrirUploadIndividualFallback?: (conta: any) => void;
 }
 
+const ERRO_COMMIT_INCERTO_LIMPEZA =
+  "Não foi possível confirmar a operação do lote de internação. O resultado pode ser incerto; aguarde a releitura da fila antes de tentar novamente. Não houve repetição automática.";
+
 function formatCurrency(val: number | string | null | undefined) {
   const n = typeof val === "string" ? parseFloat(val) : val;
+  if (val === 0 || val === "0" || val === "0.00") return "R$ 0,00";
   if (!n || isNaN(n)) return "R$ 0,00";
   return n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 }
@@ -90,6 +95,23 @@ async function fileToBase64(file: File): Promise<string> {
     binary += String.fromCharCode(bytes[i]);
   }
   return window.btoa(binary);
+}
+
+function downloadBase64File(base64: string, fileName: string, mime = "application/zip") {
+  const binary = window.atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 export default function PainelLotesInternacaoLimpeza({
@@ -105,29 +127,82 @@ export default function PainelLotesInternacaoLimpeza({
   onLimparAcaoExternaLinha,
   onAbrirUploadIndividualFallback,
 }: PainelLotesInternacaoLimpezaProps) {
+  const { user } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hospitaisValidos = useMemo(
     () => hospitais.filter((h) => h.id !== 2160001),
     [hospitais]
   );
 
-  const {
-    data: resumoInternacao,
-    isLoading: loadingLotes,
-    refetch: refetchLotesInternacao,
-  } = trpc.fabricaFaturamento.resumoLotesInternacaoLimpeza.useQuery({
-    hospitalEstabelecimentoId:
-      hospitalFiltro !== "todos" ? Number(hospitalFiltro) : undefined,
-    convenioId: convenioFiltro !== "todos" ? Number(convenioFiltro) : undefined,
-    competenciaFaturamento:
-      competenciaFiltro !== "todas" ? competenciaFiltro : undefined,
-  });
+  // Chave canônica de sessão + escopo (qualquer mudança incrementa scopeEpoch e fecha modais)
+  const scopeKey = useMemo(
+    () =>
+      JSON.stringify([
+        user?.id ?? null,
+        hospitalFiltro,
+        convenioFiltro,
+        competenciaFiltro,
+      ]),
+    [user?.id, hospitalFiltro, convenioFiltro, competenciaFiltro]
+  );
 
-  const lotes = resumoInternacao?.lotes || [];
+  const scopeEpochRef = useRef(0);
+  const prevScopeKeyRef = useRef(scopeKey);
+  if (prevScopeKeyRef.current !== scopeKey) {
+    prevScopeKeyRef.current = scopeKey;
+    scopeEpochRef.current += 1;
+  }
+
+  const modalUploadEpochRef = useRef(0);
+  const modalEnvioEpochRef = useRef(0);
+  const modalAgruparEpochRef = useRef(0);
+
+  // Travas síncronas antes de qualquer await / mutate (impede double-submit)
+  const submitUploadLockRef = useRef(false);
+  const submitEnvioLockRef = useRef(false);
+  const submitAgruparLockRef = useRef(false);
+  const submitRetiradasLockRef = useRef(false);
+  const submitZipLockRef = useRef(false);
+  const [uploadSubmitting, setUploadSubmitting] = useState(false);
+
+  const resumoQuery = trpc.fabricaFaturamento.resumoLotesInternacaoLimpeza.useQuery(
+    {
+      hospitalEstabelecimentoId:
+        hospitalFiltro !== "todos" ? Number(hospitalFiltro) : undefined,
+      convenioId: convenioFiltro !== "todos" ? Number(convenioFiltro) : undefined,
+      competenciaFaturamento:
+        competenciaFiltro !== "todas" ? competenciaFiltro : undefined,
+    },
+    {
+      enabled: !!user?.id,
+      placeholderData: () => undefined,
+    }
+  );
+
+  const resumoInternacao = resumoQuery.data;
+  const loadingLotes = resumoQuery.isLoading;
+  const fetchingLotes = resumoQuery.isFetching;
+  const erroLotes = resumoQuery.isError;
+  const placeholderLotes = resumoQuery.isPlaceholderData;
+  const dataUpdatedAt = resumoQuery.dataUpdatedAt;
+  const refetchLotesInternacao = resumoQuery.refetch;
+
+  // Dados frescos bloqueiam ações em loading, fetching, erro, placeholder ou sessão ausente
+  const painelBloqueado =
+    !user?.id || loadingLotes || fetchingLotes || erroLotes || placeholderLotes;
+  const lotes = painelBloqueado ? [] : resumoInternacao?.lotes || [];
 
   // Modal 1: Upload Único & Conciliação do XML Limpo de Lote de Internação
   const [modalUploadOpen, setModalUploadOpen] = useState(false);
+  const [modalUploadScopeSnapshot, setModalUploadScopeSnapshot] = useState<string>("");
   const [contaReferenciaIndividual, setContaReferenciaIndividual] = useState<any | null>(null);
   const [upHospitalId, setUpHospitalId] = useState<string>("");
   const [upConvenioId, setUpConvenioId] = useState<string>("auto");
@@ -140,96 +215,256 @@ export default function PainelLotesInternacaoLimpeza({
   const [motivoRetiradas, setMotivoRetiradas] = useState<string>("");
   const [retiradasJaTratadas, setRetiradasJaTratadas] = useState<boolean>(false);
 
-  // Modal 2: Envio Único do Lote de Internação ao Convênio
+  // Modal 2: Registro Manual Explícito de Envio do Lote de Internação ao Convênio
   const [modalEnvioLoteOpen, setModalEnvioLoteOpen] = useState(false);
   const [loteAlvoEnvio, setLoteAlvoEnvio] = useState<{
+    scopeKey: string;
+    scopeEpoch: number;
+    modalEpoch: number;
+    userId: number;
+    dataUpdatedAt: number;
     hospitalEstabelecimentoId: number;
     hospitalNome: string;
     convenioId: number;
     convenioNome: string;
     numeroLote: string;
-    arquivoXmlFinalId: number | null;
+    arquivoXmlFinalId: number;
+    revisaoLote: string;
     totalGuias: number;
     valorTotal: number;
     guiasDivergentes: number;
+    xmlLimpoReconciliado: boolean;
     contaIds: number[];
   } | null>(null);
-  const [numeroLoteEnvioEditavel, setNumeroLoteEnvioEditavel] = useState<string>("");
-  const [metodoEnvioLote, setMetodoEnvioLote] = useState<
-    "rpa_portal" | "webservice_tiss" | "manual"
-  >("rpa_portal");
+  const [confirmacaoEnvioExterno, setConfirmacaoEnvioExterno] = useState<boolean>(false);
   const [protocoloEnvioLote, setProtocoloEnvioLote] = useState<string>("");
-  const [confirmarComDivergencia, setConfirmarComDivergencia] = useState<boolean>(false);
-  const [justificativaDivergencia, setJustificativaDivergencia] = useState<string>("");
 
   // Modal 3: Agrupar / Definir Nº do Lote Manualmente na Limpeza
   const [modalAgruparOpen, setModalAgruparOpen] = useState(false);
-  const [contaIdsParaAgrupar, setContaIdsParaAgrupar] = useState<number[]>([]);
+  const [agruparSnapshot, setAgruparSnapshot] = useState<{
+    scopeKey: string;
+    scopeEpoch: number;
+    modalEpoch: number;
+    userId: number;
+    contaIds: number[];
+    revisaoLote?: string;
+  } | null>(null);
   const [numeroLoteAgrupamento, setNumeroLoteAgrupamento] = useState<string>("");
 
+  // Fechar e invalidar imediatamente todos os modais ao trocar sessão/usuário/hospital/filtros
+  useEffect(() => {
+    modalUploadEpochRef.current += 1;
+    modalEnvioEpochRef.current += 1;
+    modalAgruparEpochRef.current += 1;
+    setModalUploadOpen(false);
+    setModalEnvioLoteOpen(false);
+    setModalAgruparOpen(false);
+    setLoteAlvoEnvio(null);
+    setAgruparSnapshot(null);
+    setResultadoConciliacao(null);
+    setArquivoXmlLimpo(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }, [scopeKey]);
+
   const recarregarTudoInternacao = () => {
-    refetchLotesInternacao();
+    void refetchLotesInternacao();
     onRecarregarEsteira();
+  };
+
+  // Referências de origem por mutação para descartar callbacks tardios fora da geração de origem
+  const uploadOriginRef = useRef<{ scopeEpoch: number; modalEpoch: number } | null>(null);
+  const retiradasOriginRef = useRef<{ scopeEpoch: number; modalEpoch: number } | null>(null);
+  const agruparOriginRef = useRef<{ scopeEpoch: number; modalEpoch: number } | null>(null);
+  const envioOriginRef = useRef<{ scopeEpoch: number; modalEpoch: number } | null>(null);
+
+  const tratarErroMutacao = (err: unknown) => {
+    const code = (err as any)?.data?.code;
+    if (
+      code === "BAD_REQUEST" ||
+      code === "FORBIDDEN" ||
+      code === "NOT_FOUND" ||
+      code === "CONFLICT" ||
+      code === "PRECONDITION_FAILED"
+    ) {
+      toast.error((err as Error).message);
+      return;
+    }
+    toast.error(ERRO_COMMIT_INCERTO_LIMPEZA);
   };
 
   const importarXmlLimpoMutation =
     trpc.fabricaFaturamento.importarXmlLimpoLoteInternacao.useMutation({
+      retry: false,
       onSuccess: (res) => {
+        const origin = uploadOriginRef.current;
+        recarregarTudoInternacao();
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalUploadEpochRef.current
+        ) {
+          return;
+        }
         setResultadoConciliacao(res);
         setArquivoXmlLimpo(null);
         if (fileInputRef.current) fileInputRef.current.value = "";
         const idsFora = (res.guiasForaDoXml || []).map((g: any) => Number(g.id));
         setIdsRetiradasSelecionadas(idsFora);
         setRetiradasJaTratadas(idsFora.length === 0);
-        if (
-          idsFora.length > 0 ||
-          (Array.isArray(res.guiasXmlForaDaFilaLimpeza) &&
-            res.guiasXmlForaDaFilaLimpeza.length > 0)
-        ) {
+        if (idsFora.length > 0) {
           toast.warning(res.mensagem);
         } else {
           toast.success(res.mensagem);
         }
-        recarregarTudoInternacao();
       },
-      onError: (err) => toast.error(err.message),
+      onError: (err) => {
+        const origin = uploadOriginRef.current;
+        recarregarTudoInternacao();
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalUploadEpochRef.current
+        ) {
+          return;
+        }
+        tratarErroMutacao(err);
+      },
+      onSettled: () => {
+        submitUploadLockRef.current = false;
+        if (mountedRef.current) setUploadSubmitting(false);
+      },
     });
 
   const tratarRetiradasMutation =
     trpc.fabricaFaturamento.tratarContasRetiradasLoteInternacao.useMutation({
+      retry: false,
       onSuccess: (res) => {
+        const origin = retiradasOriginRef.current;
+        recarregarTudoInternacao();
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalUploadEpochRef.current
+        ) {
+          return;
+        }
         toast.success(res.mensagem);
         setRetiradasJaTratadas(true);
         setIdsRetiradasSelecionadas([]);
-        recarregarTudoInternacao();
       },
-      onError: (err) => toast.error(err.message),
+      onError: (err) => {
+        const origin = retiradasOriginRef.current;
+        recarregarTudoInternacao();
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalUploadEpochRef.current
+        ) {
+          return;
+        }
+        tratarErroMutacao(err);
+      },
+      onSettled: () => {
+        submitRetiradasLockRef.current = false;
+      },
     });
 
   const agruparContasMutation =
     trpc.fabricaFaturamento.agruparContasLoteInternacaoLimpeza.useMutation({
+      retry: false,
       onSuccess: (res) => {
+        const origin = agruparOriginRef.current;
+        recarregarTudoInternacao();
+        // Callback antigo JAMAIS fecha modal novo
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalAgruparEpochRef.current
+        ) {
+          return;
+        }
         toast.success(res.mensagem);
         setModalAgruparOpen(false);
-        setContaIdsParaAgrupar([]);
+        setAgruparSnapshot(null);
         setNumeroLoteAgrupamento("");
-        recarregarTudoInternacao();
       },
-      onError: (err) => toast.error(err.message),
+      onError: (err) => {
+        const origin = agruparOriginRef.current;
+        recarregarTudoInternacao();
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalAgruparEpochRef.current
+        ) {
+          return;
+        }
+        tratarErroMutacao(err);
+      },
+      onSettled: () => {
+        submitAgruparLockRef.current = false;
+      },
     });
 
   const enviarLoteMutation =
     trpc.fabricaFaturamento.enviarLoteInternacaoConvenio.useMutation({
+      retry: false,
       onSuccess: (res) => {
+        const origin = envioOriginRef.current;
+        recarregarTudoInternacao();
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalEnvioEpochRef.current
+        ) {
+          return;
+        }
         toast.success(res.mensagem);
         setModalEnvioLoteOpen(false);
         setLoteAlvoEnvio(null);
+        setConfirmacaoEnvioExterno(false);
+        setProtocoloEnvioLote("");
         if (filtroLoteAtivo) {
           onChangeFiltroLote(null);
         }
-        recarregarTudoInternacao();
       },
-      onError: (err) => toast.error(err.message),
+      onError: (err) => {
+        const origin = envioOriginRef.current;
+        recarregarTudoInternacao();
+        if (
+          !mountedRef.current ||
+          !origin ||
+          origin.scopeEpoch !== scopeEpochRef.current ||
+          origin.modalEpoch !== modalEnvioEpochRef.current
+        ) {
+          return;
+        }
+        tratarErroMutacao(err);
+      },
+      onSettled: () => {
+        submitEnvioLockRef.current = false;
+      },
+    });
+
+  const baixarZipMutation =
+    trpc.fabricaFaturamento.baixarZipLotesInternacaoLimpeza.useMutation({
+      retry: false,
+      onSuccess: (res) => {
+        downloadBase64File(res.conteudoBase64, res.nomeArquivoZip);
+        toast.success(
+          `ZIP gerado com ${res.totalArquivosXmlDistintos} arquivo(s) XML único(s) (${res.totalGuias} conta(s)).`,
+        );
+      },
+      onError: (err) => tratarErroMutacao(err),
+      onSettled: () => {
+        submitZipLockRef.current = false;
+      },
     });
 
   const abrirModalUploadParaGrupo = (
@@ -241,6 +476,9 @@ export default function PainelLotesInternacaoLimpeza({
     },
     contaIndividualRef?: any
   ) => {
+    if (painelBloqueado) return;
+    modalUploadEpochRef.current += 1;
+    setModalUploadScopeSnapshot(scopeKey);
     setResultadoConciliacao(null);
     setArquivoXmlLimpo(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -281,52 +519,61 @@ export default function PainelLotesInternacaoLimpeza({
     convenioNome: string;
     numeroLote: string | null;
     arquivoXmlFinalId: number | null;
+    revisaoLote: string;
     totalGuias: number;
     valorTotal: number;
     guiasDivergentes: number;
+    xmlLimpoReconciliado: boolean;
     contaIds: number[];
   }) => {
-    if (!grupo.convenioId) {
+    if (painelBloqueado || !user?.id) return;
+    if (!grupo.convenioId || !grupo.numeroLote || !grupo.arquivoXmlFinalId || !grupo.xmlLimpoReconciliado) {
       toast.error(
-        "Estas contas ainda não possuem convênio vinculado. Importe o XML Limpo do Lote de Internação antes de enviar."
+        "Concilie primeiro o XML Limpo íntegro do lote inteiro (sem divergências e com todas as contas concluídas) antes de registrar o envio manual."
       );
-      abrirModalUploadParaGrupo({
-        hospitalEstabelecimentoId: grupo.hospitalEstabelecimentoId,
-        convenioId: grupo.convenioId,
-        numeroLote: grupo.numeroLote,
-        contaIds: grupo.contaIds,
-      });
       return;
     }
 
-    const ehPlaceholder = /^LOTE-FAB-\d+$/i.test(String(grupo.numeroLote || ""));
-    const loteInicial =
-      grupo.numeroLote && !ehPlaceholder
-        ? grupo.numeroLote
-        : `LOTE-INT-${grupo.hospitalEstabelecimentoId}-${Date.now().toString().slice(-5)}`;
-
+    modalEnvioEpochRef.current += 1;
     setLoteAlvoEnvio({
+      scopeKey,
+      scopeEpoch: scopeEpochRef.current,
+      modalEpoch: modalEnvioEpochRef.current,
+      userId: user.id,
+      dataUpdatedAt,
       hospitalEstabelecimentoId: grupo.hospitalEstabelecimentoId,
       hospitalNome: grupo.hospitalNome,
       convenioId: grupo.convenioId,
       convenioNome: grupo.convenioNome,
-      numeroLote: loteInicial,
+      numeroLote: grupo.numeroLote,
       arquivoXmlFinalId: grupo.arquivoXmlFinalId,
+      revisaoLote: grupo.revisaoLote,
       totalGuias: grupo.totalGuias,
       valorTotal: grupo.valorTotal,
       guiasDivergentes: grupo.guiasDivergentes,
-      contaIds: grupo.contaIds,
+      xmlLimpoReconciliado: grupo.xmlLimpoReconciliado,
+      contaIds: [...grupo.contaIds].sort((a, b) => a - b),
     });
-    setNumeroLoteEnvioEditavel(loteInicial);
-    setMetodoEnvioLote("rpa_portal");
+    setConfirmacaoEnvioExterno(false);
     setProtocoloEnvioLote("");
-    setConfirmarComDivergencia(false);
-    setJustificativaDivergencia("");
     setModalEnvioLoteOpen(true);
   };
 
-  const abrirModalAgruparContas = (contaIds: number[], numeroLoteSugerido?: string | null) => {
-    setContaIdsParaAgrupar(contaIds);
+  const abrirModalAgruparContas = (
+    contaIds: number[],
+    numeroLoteSugerido?: string | null,
+    revisaoLote?: string
+  ) => {
+    if (painelBloqueado || !user?.id) return;
+    modalAgruparEpochRef.current += 1;
+    setAgruparSnapshot({
+      scopeKey,
+      scopeEpoch: scopeEpochRef.current,
+      modalEpoch: modalAgruparEpochRef.current,
+      userId: user.id,
+      contaIds: [...contaIds].sort((a, b) => a - b),
+      revisaoLote,
+    });
     const ehPlaceholder = /^LOTE-FAB-\d+$/i.test(String(numeroLoteSugerido || ""));
     setNumeroLoteAgrupamento(
       numeroLoteSugerido && !ehPlaceholder ? numeroLoteSugerido : ""
@@ -335,7 +582,7 @@ export default function PainelLotesInternacaoLimpeza({
   };
 
   useEffect(() => {
-    if (!acaoExternaLinha) return;
+    if (!acaoExternaLinha || painelBloqueado) return;
     const { tipo, conta, contaIdsSelecionadas } = acaoExternaLinha;
     onLimparAcaoExternaLinha();
 
@@ -370,34 +617,13 @@ export default function PainelLotesInternacaoLimpeza({
         },
         conta
       );
+    } else if (tipo === "enviar_lote" && grupoCorrespondente) {
+      abrirModalEnvioParaGrupo(grupoCorrespondente);
     } else if (tipo === "enviar_lote") {
-      abrirModalEnvioParaGrupo(
-        grupoCorrespondente || {
-          hospitalEstabelecimentoId: Number(conta.hospitalEstabelecimentoId),
-          hospitalNome: conta.hospitalNome || `Hospital #${conta.hospitalEstabelecimentoId}`,
-          convenioId: convIdConta,
-          convenioNome: conta.convenioNome || "Convênio",
-          numeroLote: numLoteConta,
-          arquivoXmlFinalId: conta.arquivoXmlFinalId
-            ? Number(conta.arquivoXmlFinalId)
-            : conta.arquivoXmlFaturamentoId
-              ? Number(conta.arquivoXmlFaturamentoId)
-              : null,
-          totalGuias:
-            contaIdsSelecionadas && contaIdsSelecionadas.length > 0
-              ? contaIdsSelecionadas.length
-              : 1,
-          valorTotal:
-            Number(conta.valorFaturadoFinal) || Number(conta.valorFaturadoInicial) || 0,
-          guiasDivergentes: conta.statusAuditoriaRegras === "divergente" ? 1 : 0,
-          contaIds:
-            contaIdsSelecionadas && contaIdsSelecionadas.length > 0
-              ? contaIdsSelecionadas
-              : [Number(conta.id)],
-        }
-      );
+      toast.error("Atualize e concilie o XML limpo do lote antes de registrar o envio manual.");
     }
-  }, [acaoExternaLinha, lotes]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [acaoExternaLinha, lotes, painelBloqueado]);
 
   const conveniosDoHospitalUpload = useMemo(() => {
     if (!upHospitalId) return convenios;
@@ -408,6 +634,15 @@ export default function PainelLotesInternacaoLimpeza({
   }, [convenios, upHospitalId]);
 
   const handleExecutarUploadXmlLimpo = async () => {
+    if (
+      submitUploadLockRef.current ||
+      importarXmlLimpoMutation.isPending ||
+      painelBloqueado ||
+      !modalUploadOpen ||
+      modalUploadScopeSnapshot !== scopeKey
+    ) {
+      return;
+    }
     if (!upHospitalId) {
       toast.error("Selecione o Hospital do lote de Internação.");
       return;
@@ -417,32 +652,68 @@ export default function PainelLotesInternacaoLimpeza({
       return;
     }
 
-    const base64 = await fileToBase64(arquivoXmlLimpo);
-    const convObj =
-      upConvenioId && upConvenioId !== "auto"
-        ? convenios.find((c) => String(c.id) === upConvenioId)
-        : null;
+    const originScopeEpoch = scopeEpochRef.current;
+    const originModalEpoch = modalUploadEpochRef.current;
+    submitUploadLockRef.current = true;
+    setUploadSubmitting(true);
+    uploadOriginRef.current = { scopeEpoch: originScopeEpoch, modalEpoch: originModalEpoch };
 
-    importarXmlLimpoMutation.mutate({
-      hospitalEstabelecimentoId: Number(upHospitalId),
-      convenioId: convObj ? Number(convObj.id) : null,
-      convenioNome: convObj ? convObj.nome : null,
-      nomeArquivo: arquivoXmlLimpo.name,
-      conteudoBase64: base64,
-      numeroLoteManual: upNumeroLoteManual.trim() || null,
-      numeroLoteOrigem: upNumeroLoteOrigem,
-      contaIdsEsperadasLimpeza:
-        upContaIdsEsperadas.length > 0 ? upContaIdsEsperadas : undefined,
-    });
+    try {
+      const base64 = await fileToBase64(arquivoXmlLimpo);
+      if (
+        !mountedRef.current ||
+        originScopeEpoch !== scopeEpochRef.current ||
+        originModalEpoch !== modalUploadEpochRef.current
+      ) {
+        submitUploadLockRef.current = false;
+        if (mountedRef.current) setUploadSubmitting(false);
+        return;
+      }
+
+      const convObj =
+        upConvenioId && upConvenioId !== "auto"
+          ? convenios.find((c) => String(c.id) === upConvenioId)
+          : null;
+
+      importarXmlLimpoMutation.mutate({
+        hospitalEstabelecimentoId: Number(upHospitalId),
+        convenioId: convObj ? Number(convObj.id) : null,
+        convenioNome: convObj ? convObj.nome : null,
+        nomeArquivo: arquivoXmlLimpo.name,
+        conteudoBase64: base64,
+        numeroLoteManual: upNumeroLoteManual.trim() || null,
+        numeroLoteOrigem: upNumeroLoteOrigem,
+        contaIdsEsperadasLimpeza:
+          upContaIdsEsperadas.length > 0 ? upContaIdsEsperadas : undefined,
+      });
+    } catch {
+      submitUploadLockRef.current = false;
+      if (mountedRef.current) {
+        setUploadSubmitting(false);
+        toast.error("Não foi possível ler o arquivo XML selecionado.");
+      }
+    }
   };
 
   const handleTratarRetiradas = (
     acao: "manter_limpeza_sem_lote" | "devolver_faturamento"
   ) => {
+    if (
+      submitRetiradasLockRef.current ||
+      tratarRetiradasMutation.isPending ||
+      modalUploadScopeSnapshot !== scopeKey
+    ) {
+      return;
+    }
     if (idsRetiradasSelecionadas.length === 0) {
       toast.error("Selecione pelo menos uma conta retirada do arquivo.");
       return;
     }
+    submitRetiradasLockRef.current = true;
+    retiradasOriginRef.current = {
+      scopeEpoch: scopeEpochRef.current,
+      modalEpoch: modalUploadEpochRef.current,
+    };
     tratarRetiradasMutation.mutate({
       contaIds: idsRetiradasSelecionadas,
       acao,
@@ -451,12 +722,23 @@ export default function PainelLotesInternacaoLimpeza({
   };
 
   const handleAvancarEnvioPosConciliacao = () => {
-    if (!resultadoConciliacao) return;
+    if (!resultadoConciliacao || !user?.id || modalUploadScopeSnapshot !== scopeKey) return;
+    if (resultadoConciliacao.guiasDivergentes > 0) {
+      toast.error("Existem contas divergentes neste lote; revise a auditoria antes de registrar o envio.");
+      return;
+    }
     const hospObj = hospitais.find(
       (h) => Number(h.id) === Number(resultadoConciliacao.hospitalEstabelecimentoId)
     );
+    modalUploadEpochRef.current += 1;
     setModalUploadOpen(false);
-    abrirModalEnvioParaGrupo({
+    modalEnvioEpochRef.current += 1;
+    setLoteAlvoEnvio({
+      scopeKey,
+      scopeEpoch: scopeEpochRef.current,
+      modalEpoch: modalEnvioEpochRef.current,
+      userId: user.id,
+      dataUpdatedAt,
       hospitalEstabelecimentoId: Number(resultadoConciliacao.hospitalEstabelecimentoId),
       hospitalNome:
         hospObj?.nome || `Hospital #${resultadoConciliacao.hospitalEstabelecimentoId}`,
@@ -464,47 +746,122 @@ export default function PainelLotesInternacaoLimpeza({
       convenioNome: resultadoConciliacao.convenioNome || "Convênio",
       numeroLote: resultadoConciliacao.numeroLote,
       arquivoXmlFinalId: Number(resultadoConciliacao.arquivoId),
+      revisaoLote: String(resultadoConciliacao.revisaoLote || ""),
       totalGuias: Number(resultadoConciliacao.qtdConciliadasLimpeza),
       valorTotal: Number(resultadoConciliacao.valorTotalLote),
       guiasDivergentes: Number(resultadoConciliacao.guiasDivergentes) || 0,
-      contaIds: resultadoConciliacao.contaIdsDoLoteLimpo || [],
+      xmlLimpoReconciliado: Number(resultadoConciliacao.guiasDivergentes) === 0,
+      contaIds: [...(resultadoConciliacao.contaIdsDoLoteLimpo || [])].sort((a: number, b: number) => a - b),
     });
+    setConfirmacaoEnvioExterno(false);
+    setProtocoloEnvioLote("");
+    setModalEnvioLoteOpen(true);
   };
 
+  const envioModalFresco =
+    !!loteAlvoEnvio &&
+    !painelBloqueado &&
+    loteAlvoEnvio.scopeKey === scopeKey &&
+    loteAlvoEnvio.scopeEpoch === scopeEpochRef.current &&
+    loteAlvoEnvio.modalEpoch === modalEnvioEpochRef.current &&
+    loteAlvoEnvio.userId === user?.id &&
+    loteAlvoEnvio.xmlLimpoReconciliado &&
+    loteAlvoEnvio.guiasDivergentes === 0 &&
+    Boolean(loteAlvoEnvio.revisaoLote) &&
+    confirmacaoEnvioExterno &&
+    protocoloEnvioLote.trim().length >= 3;
+
   const handleConfirmarEnvioLote = () => {
-    if (!loteAlvoEnvio) return;
-    const numLoteFinal = numeroLoteEnvioEditavel.trim() || loteAlvoEnvio.numeroLote;
-    if (!numLoteFinal) {
-      toast.error("Informe o Número do Lote de Internação para registrar o envio.");
-      return;
-    }
-    if (loteAlvoEnvio.guiasDivergentes > 0 && !confirmarComDivergencia) {
-      toast.error(
-        "Confirme o envio com justificativa técnica ou revise as contas divergentes antes de enviar."
-      );
-      return;
-    }
     if (
-      loteAlvoEnvio.guiasDivergentes > 0 &&
-      confirmarComDivergencia &&
-      justificativaDivergencia.trim().length < 3
+      !envioModalFresco ||
+      !loteAlvoEnvio ||
+      submitEnvioLockRef.current ||
+      enviarLoteMutation.isPending
     ) {
-      toast.error("Informe a justificativa técnica/contratual para as divergências do lote.");
       return;
     }
+    const protocolo = protocoloEnvioLote.trim();
+    if (/^PROT-(?:INT|SAF|AMB|SADT|ENV)(?:-|$)/i.test(protocolo)) {
+      toast.error("Informe o protocolo externo real obtido no portal do convênio (protocolos sintéticos não são aceitos).");
+      return;
+    }
+
+    submitEnvioLockRef.current = true;
+    envioOriginRef.current = {
+      scopeEpoch: loteAlvoEnvio.scopeEpoch,
+      modalEpoch: loteAlvoEnvio.modalEpoch,
+    };
 
     enviarLoteMutation.mutate({
       hospitalEstabelecimentoId: loteAlvoEnvio.hospitalEstabelecimentoId,
       convenioId: loteAlvoEnvio.convenioId,
-      numeroLote: numLoteFinal,
+      numeroLote: loteAlvoEnvio.numeroLote,
       arquivoXmlFinalId: loteAlvoEnvio.arquivoXmlFinalId,
       contaIds: loteAlvoEnvio.contaIds,
-      metodoEnvioConvenio: metodoEnvioLote,
-      protocoloEnvio: protocoloEnvioLote.trim() || null,
-      permitirComDivergenciaRegra: confirmarComDivergencia,
-      justificativaDivergencia: justificativaDivergencia.trim() || null,
+      revisaoEsperada: loteAlvoEnvio.revisaoLote,
+      confirmacaoEnvioExterno: true,
+      metodoEnvioConvenio: "manual",
+      protocoloEnvio: protocolo,
     });
   };
+
+  const handleConfirmarAgrupamento = () => {
+    if (
+      !agruparSnapshot ||
+      painelBloqueado ||
+      submitAgruparLockRef.current ||
+      agruparContasMutation.isPending ||
+      agruparSnapshot.scopeKey !== scopeKey ||
+      agruparSnapshot.scopeEpoch !== scopeEpochRef.current ||
+      agruparSnapshot.modalEpoch !== modalAgruparEpochRef.current ||
+      agruparSnapshot.userId !== user?.id
+    ) {
+      return;
+    }
+
+    submitAgruparLockRef.current = true;
+    agruparOriginRef.current = {
+      scopeEpoch: agruparSnapshot.scopeEpoch,
+      modalEpoch: agruparSnapshot.modalEpoch,
+    };
+    agruparContasMutation.mutate({
+      contaIds: agruparSnapshot.contaIds,
+      numeroLote: numeroLoteAgrupamento.trim() || null,
+      ...(agruparSnapshot.revisaoLote ? { revisaoEsperada: agruparSnapshot.revisaoLote } : {}),
+    });
+  };
+
+  const handleBaixarZipHospital = (hospitalId: number, arquivoIds: number[]) => {
+    if (painelBloqueado || submitZipLockRef.current || baixarZipMutation.isPending) return;
+    const unicos = [...new Set(arquivoIds)].filter((id) => Number.isSafeInteger(id) && id > 0);
+    if (unicos.length === 0) {
+      toast.error("Nenhum arquivo XML limpo elegível para exportar neste hospital.");
+      return;
+    }
+    submitZipLockRef.current = true;
+    baixarZipMutation.mutate({
+      hospitalEstabelecimentoId: hospitalId,
+      arquivoXmlFinalIds: unicos,
+    });
+  };
+
+  const zipElegiveisPorHospital = useMemo(() => {
+    const mapa = new Map<number, { hospitalNome: string; arquivoIds: Set<number> }>();
+    for (const l of lotes) {
+      if (!l.xmlLimpoReconciliado || !l.arquivoXmlFinalId) continue;
+      let entry = mapa.get(l.hospitalEstabelecimentoId);
+      if (!entry) {
+        entry = { hospitalNome: l.hospitalNome, arquivoIds: new Set<number>() };
+        mapa.set(l.hospitalEstabelecimentoId, entry);
+      }
+      entry.arquivoIds.add(l.arquivoXmlFinalId);
+    }
+    return [...mapa.entries()].map(([hospitalId, info]) => ({
+      hospitalId,
+      hospitalNome: info.hospitalNome,
+      arquivoIds: [...info.arquivoIds].sort((a, b) => a - b),
+    }));
+  }, [lotes]);
 
   return (
     <>
@@ -515,25 +872,22 @@ export default function PainelLotesInternacaoLimpeza({
             <div className="flex items-center gap-2 flex-wrap">
               <Layers className="h-4 w-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
               <span className="text-sm font-bold text-emerald-950 dark:text-emerald-100">
-                Lotes de Internação para Limpeza & Envio Único (Múltiplas Contas por Lote)
+                Lotes de Internação para Limpeza & Registro de Envio (Múltiplas Contas por Lote)
               </span>
-              {lotes.length > 0 && (
+              {!painelBloqueado && lotes.length > 0 && (
                 <Badge className="bg-emerald-700 text-white text-[11px]">
-                  {resumoInternacao?.totalLotes || 0} grupo(s)/lote(s) •{" "}
+                  {resumoInternacao?.totalLotes || 0} lote(s) •{" "}
                   {resumoInternacao?.totalContasInternacaoLimpeza || 0} conta(s) •{" "}
+                  {resumoInternacao?.totalArquivosXmlDistintos || 0} XML(s) único(s) •{" "}
+                  {resumoInternacao?.totalProtocolosDistintos || 0} protocolo(s) •{" "}
                   {formatCurrency(resumoInternacao?.valorTotalInternacaoLimpeza || 0)}
                 </Badge>
               )}
             </div>
             <p className="text-xs text-muted-foreground">
-              Para convênios como <strong>IPASGO</strong> (e demais convênios que aceitam várias
-              contas de internação por lote, em quantidade livre), suba{" "}
-              <strong>1 único XML do lote de internação</strong> ou agrupe as contas na Limpeza para
-              fazer o <strong>envio único</strong> com um só protocolo.{" "}
-              <em>
-                Apenas contas que já estão na fila do Setor 5 (Limpeza) são vinculadas (guias fora
-                da fila geram alerta).
-              </em>
+              Concilie o XML limpo de internação (<strong>guiaResumoInternacao</strong>) com manifesto
+              íntegro, confira contagens distintas de XMLs/protocolos, baixe o ZIP deduplicado por
+              hospital e registre o envio manual somente com protocolo externo real.
             </p>
           </div>
 
@@ -550,9 +904,25 @@ export default function PainelLotesInternacaoLimpeza({
                 Limpar Filtro de Lote
               </Button>
             )}
+            {zipElegiveisPorHospital.map((hz) => (
+              <Button
+                key={hz.hospitalId}
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={painelBloqueado || baixarZipMutation.isPending}
+                onClick={() => handleBaixarZipHospital(hz.hospitalId, hz.arquivoIds)}
+                className="h-8 gap-1.5 text-xs border-emerald-300 text-emerald-900 bg-white dark:bg-slate-900"
+                title={`Baixar ZIP deduplicado (${hz.arquivoIds.length} XML único(s)) do hospital ${hz.hospitalNome}`}
+              >
+                <Download className="h-3.5 w-3.5" />
+                ZIP {hz.hospitalNome} ({hz.arquivoIds.length} XML)
+              </Button>
+            ))}
             <Button
               type="button"
               size="sm"
+              disabled={painelBloqueado}
               onClick={() => abrirModalUploadParaGrupo()}
               className="h-8 gap-1.5 text-xs bg-emerald-700 hover:bg-emerald-800 text-white"
             >
@@ -562,10 +932,30 @@ export default function PainelLotesInternacaoLimpeza({
           </div>
         </div>
 
-        {loadingLotes ? (
+        {erroLotes ? (
+          <div className="rounded-lg border border-red-300 bg-red-50/90 dark:bg-red-950/30 p-3 flex items-center justify-between gap-3 text-xs text-red-900 dark:text-red-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-red-600 shrink-0" />
+              <span>
+                Falha ao carregar os lotes de Internação da Limpeza. Ações bloqueadas sobre cache
+                antigo até nova leitura confirmada.
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void refetchLotesInternacao()}
+              className="h-7 text-xs bg-white dark:bg-slate-900 shrink-0"
+            >
+              <RefreshCw className="h-3 w-3 mr-1" />
+              Tentar novamente
+            </Button>
+          </div>
+        ) : loadingLotes || fetchingLotes ? (
           <div className="text-xs text-muted-foreground py-2 flex items-center gap-1.5">
             <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-            Agrupando contas de Internação em Limpeza...
+            Atualizando lotes de Internação em Limpeza...
           </div>
         ) : lotes.length === 0 ? (
           <div className="text-xs text-muted-foreground py-1">
@@ -575,6 +965,11 @@ export default function PainelLotesInternacaoLimpeza({
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {lotes.map((lote) => {
               const isFiltrado = filtroLoteAtivo?.chaveGrupo === lote.chaveGrupo;
+              const podeEnviarManual =
+                !painelBloqueado &&
+                lote.xmlLimpoReconciliado &&
+                Boolean(lote.arquivoXmlFinalId) &&
+                lote.guiasDivergentes === 0;
               return (
                 <Card
                   key={lote.chaveGrupo}
@@ -619,7 +1014,7 @@ export default function PainelLotesInternacaoLimpeza({
                           {lote.totalGuias}
                         </span>{" "}
                         <span className="text-muted-foreground">
-                          conta(s) • {lote.totalItens} itens
+                          conta(s) • {lote.totalItens} itens • {lote.totalArquivosXmlDistintos} XML(s) • {lote.totalProtocolosDistintos} prot.
                         </span>
                       </div>
                       <div className="text-sm font-bold text-emerald-700 dark:text-emerald-300">
@@ -641,7 +1036,7 @@ export default function PainelLotesInternacaoLimpeza({
                           variant="outline"
                           className="text-[10px] bg-sky-50 text-sky-800 border-sky-200"
                         >
-                          Agrupado em Lote
+                          Agrupado (Conciliação Pendente)
                         </Badge>
                       ) : (
                         <Badge
@@ -684,6 +1079,7 @@ export default function PainelLotesInternacaoLimpeza({
                         type="button"
                         size="sm"
                         variant={isFiltrado ? "default" : "ghost"}
+                        disabled={painelBloqueado}
                         onClick={() =>
                           onChangeFiltroLote(
                             isFiltrado
@@ -711,8 +1107,9 @@ export default function PainelLotesInternacaoLimpeza({
                         type="button"
                         size="sm"
                         variant="outline"
+                        disabled={painelBloqueado}
                         onClick={() =>
-                          abrirModalAgruparContas(lote.contaIds, lote.numeroLote)
+                          abrirModalAgruparContas(lote.contaIds, lote.numeroLote, lote.revisaoLote)
                         }
                         className="h-7 px-2 text-[11px] gap-1"
                         title="Definir ou alterar o Nº do Lote destas contas de Internação"
@@ -725,6 +1122,7 @@ export default function PainelLotesInternacaoLimpeza({
                         type="button"
                         size="sm"
                         variant="outline"
+                        disabled={painelBloqueado}
                         onClick={() => abrirModalUploadParaGrupo(lote)}
                         className="h-7 px-2.5 text-[11px] gap-1 border-emerald-200 text-emerald-800 hover:bg-emerald-50"
                       >
@@ -732,14 +1130,39 @@ export default function PainelLotesInternacaoLimpeza({
                         XML Limpo
                       </Button>
 
+                      {lote.xmlLimpoReconciliado && lote.arquivoXmlFinalId && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={painelBloqueado || baixarZipMutation.isPending}
+                          onClick={() =>
+                            handleBaixarZipHospital(lote.hospitalEstabelecimentoId, [
+                              lote.arquivoXmlFinalId!,
+                            ])
+                          }
+                          className="h-7 px-2 text-[11px] gap-1"
+                          title="Baixar ZIP com o XML único deste lote"
+                        >
+                          <Download className="h-3 w-3" />
+                          ZIP
+                        </Button>
+                      )}
+
                       <Button
                         type="button"
                         size="sm"
+                        disabled={!podeEnviarManual}
                         onClick={() => abrirModalEnvioParaGrupo(lote)}
                         className="h-7 px-2.5 text-[11px] gap-1 ml-auto bg-cyan-600 hover:bg-cyan-700 text-white"
+                        title={
+                          podeEnviarManual
+                            ? "Registrar envio manual externo já realizado com protocolo real"
+                            : "Exige XML Limpo conciliado, 100% das contas concluídas e sem divergências"
+                        }
                       >
                         <Send className="h-3 w-3" />
-                        Enviar Lote ({lote.totalGuias})
+                        Registrar Envio ({lote.totalGuias})
                       </Button>
                     </div>
                   </CardContent>
@@ -751,19 +1174,27 @@ export default function PainelLotesInternacaoLimpeza({
       </div>
 
       {/* MODAL 1: UPLOAD ÚNICO & CONCILIAÇÃO DO ARQUIVO XML LIMPO DE LOTE DE INTERNAÇÃO */}
-      <Dialog open={modalUploadOpen} onOpenChange={setModalUploadOpen}>
+      <Dialog
+        open={modalUploadOpen && modalUploadScopeSnapshot === scopeKey && !!user?.id}
+        onOpenChange={(next) => {
+          if (!next) {
+            modalUploadEpochRef.current += 1;
+            setModalUploadOpen(false);
+          }
+        }}
+      >
         <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Layers className="h-5 w-5 text-emerald-700" />
               {resultadoConciliacao
                 ? `Conciliação Concluída — Lote Internação #${resultadoConciliacao.numeroLote}`
-                : "Importar XML Limpo de Lote de Internação (Múltiplas Contas no Mesmo Lote)"}
+                : "Importar XML Limpo de Lote de Internação (Manifesto Integral)"}
             </DialogTitle>
             <DialogDescription>
               {resultadoConciliacao
-                ? "Confira o resultado da conciliação das contas na Limpeza e eventuais alertas de guias fora da fila antes de enviar o lote ao convênio."
-                : "Suba 1 única vez o arquivo XML do lote de internação exportado pelo hospital (quantidade livre de contas). O sistema vincula apenas as contas que já estejam na fila do Setor 5 (Limpeza) e alerta caso alguma guia do XML esteja fora da fila."}
+                ? "Confira o resultado da conciliação das contas na Limpeza e trate eventuais contas retiradas antes do registro de envio."
+                : "Suba o arquivo XML de guiaResumoInternacao exportado pelo hospital. Todas as guias presentes no arquivo devem estar elegíveis na fila do Setor 5 (Limpeza) do mesmo hospital e convênio."}
             </DialogDescription>
           </DialogHeader>
 
@@ -779,16 +1210,14 @@ export default function PainelLotesInternacaoLimpeza({
                   ) : (
                     "o grupo selecionado"
                   )}{" "}
-                  (<strong>{upContaIdsEsperadas.length} conta(s)</strong> aguardando na Limpeza). Se
-                  alguma dessas contas tiver saído do arquivo XML final, ou se o XML trouxer alguma
-                  guia que não está na Limpeza, o sistema alertará no próximo passo.
+                  (<strong>{upContaIdsEsperadas.length} conta(s)</strong> aguardando na Limpeza).
                 </div>
               )}
 
               <div className="grid sm:grid-cols-3 gap-3">
                 <div className="space-y-1.5">
                   <Label className="text-xs">Hospital (Estabelecimento) *</Label>
-                  <Select value={upHospitalId} onValueChange={setUpHospitalId}>
+                  <Select value={upHospitalId} onValueChange={setUpHospitalId} disabled={uploadSubmitting}>
                     <SelectTrigger className="h-9 text-xs">
                       <SelectValue placeholder="Selecione..." />
                     </SelectTrigger>
@@ -804,7 +1233,7 @@ export default function PainelLotesInternacaoLimpeza({
 
                 <div className="space-y-1.5">
                   <Label className="text-xs">Convênio</Label>
-                  <Select value={upConvenioId} onValueChange={setUpConvenioId}>
+                  <Select value={upConvenioId} onValueChange={setUpConvenioId} disabled={uploadSubmitting}>
                     <SelectTrigger className="h-9 text-xs">
                       <SelectValue placeholder="Auto pelo Registro ANS..." />
                     </SelectTrigger>
@@ -825,6 +1254,7 @@ export default function PainelLotesInternacaoLimpeza({
                     value={upNumeroLoteManual}
                     onChange={(e) => setUpNumeroLoteManual(e.target.value)}
                     maxLength={64}
+                    disabled={uploadSubmitting}
                     placeholder="Extraído do XML..."
                     className="h-9 text-xs font-mono"
                   />
@@ -848,6 +1278,7 @@ export default function PainelLotesInternacaoLimpeza({
                     <button
                       type="button"
                       className="text-red-600 hover:underline"
+                      disabled={uploadSubmitting}
                       onClick={() => setArquivoXmlLimpo(null)}
                     >
                       Remover
@@ -862,6 +1293,7 @@ export default function PainelLotesInternacaoLimpeza({
                   type="button"
                   variant="outline"
                   size="sm"
+                  disabled={uploadSubmitting}
                   onClick={() => fileInputRef.current?.click()}
                 >
                   Escolher XML do Lote de Internação
@@ -871,14 +1303,14 @@ export default function PainelLotesInternacaoLimpeza({
               {contaReferenciaIndividual && onAbrirUploadIndividualFallback && (
                 <div className="pt-1 border-t flex items-center justify-between text-[11px] text-muted-foreground">
                   <span>
-                    Abriu a partir da Conta #{contaReferenciaIndividual.numeroContaHospital || contaReferenciaIndividual.numeroGuia}. Deseja anexar
-                    XML apenas nessa conta isolada (+ Honorários)?
+                    Abriu a partir da Conta #{contaReferenciaIndividual.numeroContaHospital || contaReferenciaIndividual.numeroGuia}.
                   </span>
                   <button
                     type="button"
                     className="text-primary underline font-medium"
                     onClick={() => {
                       const alvo = contaReferenciaIndividual;
+                      modalUploadEpochRef.current += 1;
                       setModalUploadOpen(false);
                       onAbrirUploadIndividualFallback(alvo);
                     }}
@@ -889,15 +1321,22 @@ export default function PainelLotesInternacaoLimpeza({
               )}
 
               <DialogFooter>
-                <Button variant="outline" onClick={() => setModalUploadOpen(false)}>
+                <Button
+                  variant="outline"
+                  disabled={uploadSubmitting}
+                  onClick={() => {
+                    modalUploadEpochRef.current += 1;
+                    setModalUploadOpen(false);
+                  }}
+                >
                   Cancelar
                 </Button>
                 <Button
                   onClick={handleExecutarUploadXmlLimpo}
-                  disabled={!arquivoXmlLimpo || importarXmlLimpoMutation.isPending}
+                  disabled={!arquivoXmlLimpo || !upHospitalId || uploadSubmitting || importarXmlLimpoMutation.isPending || painelBloqueado}
                   className="gap-2 bg-emerald-700 hover:bg-emerald-800 text-white"
                 >
-                  {importarXmlLimpoMutation.isPending ? (
+                  {uploadSubmitting || importarXmlLimpoMutation.isPending ? (
                     <>
                       <RefreshCw className="h-4 w-4 animate-spin" />
                       Conciliando Contas na Limpeza...
@@ -912,7 +1351,6 @@ export default function PainelLotesInternacaoLimpeza({
               </DialogFooter>
             </div>
           ) : (
-            /* PASSO 2: RESUMO DA CONCILIAÇÃO + ALERTA DE GUIAS FORA DA FILA + TRATAMENTO DE RETIRADAS */
             <div className="space-y-4 py-2">
               <div className="rounded-xl border border-emerald-300 bg-emerald-50/80 dark:bg-emerald-950/30 p-4 space-y-2.5">
                 <div className="flex items-center justify-between flex-wrap gap-2">
@@ -951,58 +1389,6 @@ export default function PainelLotesInternacaoLimpeza({
                 </div>
               </div>
 
-              {/* ALERTA 1: GUIAS PRESENTES NO XML QUE NÃO ESTAVAM NA FILA DO SETOR 5 (LIMPEZA) */}
-              {Array.isArray(resultadoConciliacao.guiasXmlForaDaFilaLimpeza) &&
-                resultadoConciliacao.guiasXmlForaDaFilaLimpeza.length > 0 && (
-                  <div className="rounded-xl border border-red-300 bg-red-50/90 dark:bg-red-950/30 p-4 space-y-2.5">
-                    <div className="flex items-start gap-2">
-                      <AlertTriangle className="h-5 w-5 text-red-600 shrink-0 mt-0.5" />
-                      <div className="space-y-0.5 text-xs">
-                        <div className="font-bold text-sm text-red-950 dark:text-red-100">
-                          Alerta: {resultadoConciliacao.guiasXmlForaDaFilaLimpeza.length} guia(s) do
-                          XML NÃO estavam na fila do Setor 5 (Limpeza) e não foram vinculadas
-                        </div>
-                        <p className="text-red-900/90 dark:text-red-200/90">
-                          Conforme a regra da esteira de Internação, apenas contas que já chegaram na
-                          fila de Limpeza são vinculadas ao lote de envio. Confira abaixo onde estão
-                          as guias fora da fila:
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="max-h-44 overflow-y-auto rounded-lg border border-red-200 bg-white dark:bg-slate-900 divide-y">
-                      {resultadoConciliacao.guiasXmlForaDaFilaLimpeza.map(
-                        (g: any, idx: number) => (
-                          <div
-                            key={`${g.numeroGuia}-${idx}`}
-                            className="px-3 py-2 text-xs space-y-0.5"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span className="font-mono font-semibold text-red-700 dark:text-red-400">
-                                  Guia #{g.numeroGuia}
-                                </span>
-                                <span className="font-medium truncate">{g.nomePaciente}</span>
-                                <Badge
-                                  variant="outline"
-                                  className="text-[10px] border-red-300 text-red-800 bg-red-50"
-                                >
-                                  {g.setorRotulo}
-                                </Badge>
-                              </div>
-                              <span className="font-semibold shrink-0">
-                                {formatCurrency(g.valorTotal)}
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-muted-foreground">{g.motivo}</div>
-                          </div>
-                        )
-                      )}
-                    </div>
-                  </div>
-                )}
-
-              {/* ALERTA 2: CONTAS QUE ESTAVAM NO LOTE NA LIMPEZA MAS NÃO VIERAM NESTE XML */}
               {Array.isArray(resultadoConciliacao.guiasForaDoXml) &&
                 resultadoConciliacao.guiasForaDoXml.length > 0 && (
                   <div className="rounded-xl border border-amber-300 bg-amber-50/85 dark:bg-amber-950/30 p-4 space-y-3">
@@ -1014,9 +1400,8 @@ export default function PainelLotesInternacaoLimpeza({
                           na Limpeza NÃO vieram neste XML final
                         </div>
                         <p className="text-amber-900/90 dark:text-amber-200/90">
-                          Essas contas <strong>não serão enviadas</strong> neste lote. Escolha
-                          abaixo se deseja mantê-las na fila de Limpeza (aguardando um próximo lote)
-                          ou devolvê-las ao Faturamento para correção:
+                          Escolha abaixo se deseja mantê-las na fila de Limpeza ou devolvê-las ao
+                          Faturamento para correção:
                         </p>
                       </div>
                     </div>
@@ -1114,16 +1499,27 @@ export default function PainelLotesInternacaoLimpeza({
                 )}
 
               <DialogFooter className="gap-2">
-                <Button variant="outline" onClick={() => setModalUploadOpen(false)}>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    modalUploadEpochRef.current += 1;
+                    setModalUploadOpen(false);
+                  }}
+                >
                   Concluir e Fechar
                 </Button>
                 <Button
+                  disabled={
+                    resultadoConciliacao.guiasDivergentes > 0 ||
+                    (Array.isArray(resultadoConciliacao.guiasForaDoXml) &&
+                      resultadoConciliacao.guiasForaDoXml.length > 0 &&
+                      !retiradasJaTratadas)
+                  }
                   onClick={handleAvancarEnvioPosConciliacao}
                   className="gap-1.5 bg-cyan-600 hover:bg-cyan-700 text-white"
                 >
                   <Send className="h-4 w-4" />
-                  Enviar Lote #{resultadoConciliacao.numeroLote} ao Convênio Agora (
-                  {resultadoConciliacao.qtdConciliadasLimpeza} contas)
+                  Registrar Envio Manual do Lote #{resultadoConciliacao.numeroLote}
                   <ArrowRight className="h-4 w-4" />
                 </Button>
               </DialogFooter>
@@ -1132,142 +1528,130 @@ export default function PainelLotesInternacaoLimpeza({
         </DialogContent>
       </Dialog>
 
-      {/* MODAL 2: ENVIO FINAL UNIFICADO DO LOTE DE INTERNAÇÃO AO CONVÊNIO */}
-      <Dialog open={modalEnvioLoteOpen} onOpenChange={setModalEnvioLoteOpen}>
+      {/* MODAL 2: REGISTRO MANUAL EXPLÍCITO DE ENVIO DO LOTE DE INTERNAÇÃO */}
+      <Dialog
+        open={
+          modalEnvioLoteOpen &&
+          !!loteAlvoEnvio &&
+          loteAlvoEnvio.scopeKey === scopeKey &&
+          loteAlvoEnvio.scopeEpoch === scopeEpochRef.current &&
+          loteAlvoEnvio.userId === user?.id &&
+          !painelBloqueado
+        }
+        onOpenChange={(next) => {
+          if (!next && !enviarLoteMutation.isPending) {
+            modalEnvioEpochRef.current += 1;
+            setModalEnvioLoteOpen(false);
+            setLoteAlvoEnvio(null);
+          }
+        }}
+      >
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Send className="h-5 w-5 text-cyan-600" />
-              Enviar Lote de Internação ao Convênio ({loteAlvoEnvio?.convenioNome})
+              Registrar Envio Manual — Lote #{loteAlvoEnvio?.numeroLote} ({loteAlvoEnvio?.convenioNome})
             </DialogTitle>
             <DialogDescription>
               <strong>{loteAlvoEnvio?.hospitalNome}</strong> •{" "}
-              <strong>{loteAlvoEnvio?.convenioNome}</strong>
+              <strong>{loteAlvoEnvio?.convenioNome}</strong> • Arquivo XML #
+              {loteAlvoEnvio?.arquivoXmlFinalId}
               <br />
-              Todas as <strong>{loteAlvoEnvio?.totalGuias} conta(s)</strong> deste lote (
-              <strong>{formatCurrency(loteAlvoEnvio?.valorTotal)}</strong>) avançarão juntas para{" "}
-              <strong>Enviado / Recursos</strong> com o mesmo número de lote e protocolo.
+              Esta ação <strong>não transmite XML</strong>; registra apenas o protocolo real de um
+              envio já realizado no portal do convênio para todas as{" "}
+              <strong>{loteAlvoEnvio?.totalGuias} conta(s)</strong> (
+              <strong>{formatCurrency(loteAlvoEnvio?.valorTotal)}</strong>).
             </DialogDescription>
           </DialogHeader>
 
           {loteAlvoEnvio && (
             <div className="space-y-4 py-2">
-              {loteAlvoEnvio.guiasDivergentes > 0 && (
-                <div className="rounded-lg border border-amber-300 bg-amber-50/90 dark:bg-amber-950/30 p-3 space-y-2.5 text-xs">
-                  <div className="font-semibold text-amber-950 dark:text-amber-100 flex items-center gap-1.5">
-                    <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
-                    Este lote possui {loteAlvoEnvio.guiasDivergentes} conta(s) com divergência nas
-                    regras contratuais.
-                  </div>
-                  <label className="flex items-center gap-2 cursor-pointer font-medium">
-                    <input
-                      type="checkbox"
-                      checked={confirmarComDivergencia}
-                      onChange={(e) => setConfirmarComDivergencia(e.target.checked)}
-                    />
-                    Autorizar e justificar o envio deste lote mesmo com divergência apontada
-                  </label>
-                  {confirmarComDivergencia && (
-                    <div className="space-y-1">
-                      <Label className="text-xs">Justificativa Técnica / Contratual *</Label>
-                      <Textarea
-                        rows={2}
-                        value={justificativaDivergencia}
-                        onChange={(e) => setJustificativaDivergencia(e.target.value)}
-                        placeholder="Informe o motivo técnico/contratual para liberar o lote..."
-                        className="text-xs bg-white dark:bg-slate-900"
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <div className="grid sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <Label className="text-xs">Nº do Lote de Internação *</Label>
-                  <Input
-                    value={numeroLoteEnvioEditavel}
-                    onChange={(e) => setNumeroLoteEnvioEditavel(e.target.value)}
-                    placeholder="Ex: 45890"
-                    className="font-mono text-xs"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label className="text-xs">Mecanismo de Envio</Label>
-                  <Select
-                    value={metodoEnvioLote}
-                    onValueChange={(v: any) => setMetodoEnvioLote(v)}
-                  >
-                    <SelectTrigger className="text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="rpa_portal">
-                        Robô RPA Safatle — Portal do Convênio
-                      </SelectItem>
-                      <SelectItem value="webservice_tiss">
-                        Webservice TISS (SOAP/ANS)
-                      </SelectItem>
-                      <SelectItem value="manual">
-                        Protocolo Manual (Já enviado no portal)
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <Label>
-                  Número de Protocolo Único do Lote{" "}
-                  {metodoEnvioLote !== "manual" && "(Gerado automaticamente se em branco)"}
-                </Label>
+              <div className="space-y-1.5">
+                <Label className="text-xs">Protocolo Externo Real do Portal do Convênio *</Label>
                 <Input
                   value={protocoloEnvioLote}
+                  disabled={enviarLoteMutation.isPending}
                   onChange={(e) => setProtocoloEnvioLote(e.target.value)}
-                  placeholder="Ex: PROT-IPASGO-2026-994812"
+                  placeholder="Informe o protocolo oficial retornado pelo convênio"
+                  className="font-mono text-xs"
                 />
               </div>
 
-              <div className="rounded-lg bg-cyan-50 dark:bg-cyan-950/30 border border-cyan-200 p-3 text-xs text-cyan-800 dark:text-cyan-300">
-                Todas as <strong>{loteAlvoEnvio.totalGuias} conta(s)</strong> de Internação ficarão
-                registradas sob o Lote <strong>#{numeroLoteEnvioEditavel || loteAlvoEnvio.numeroLote}</strong>{" "}
-                no hospital <strong>{loteAlvoEnvio.hospitalNome}</strong>, mantendo cada paciente
-                individualizado para conciliação de demonstrativos e Recurso de Glosa.
-              </div>
+              <label className="flex items-start gap-2 rounded-lg border border-cyan-200 bg-cyan-50/80 dark:bg-cyan-950/30 p-3 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={confirmacaoEnvioExterno}
+                  disabled={enviarLoteMutation.isPending}
+                  onChange={(e) => setConfirmacaoEnvioExterno(e.target.checked)}
+                />
+                <span>
+                  Confirmo que o arquivo XML #{loteAlvoEnvio.arquivoXmlFinalId} do Lote{" "}
+                  <strong>#{loteAlvoEnvio.numeroLote}</strong> já foi efetivamente transmitido
+                  manualmente no portal do convênio e que o protocolo informado é autêntico.
+                </span>
+              </label>
+
+              <p className="text-[11px] text-muted-foreground">
+                Envios automatizados por Robô RPA ou Webservice TISS acontecem exclusivamente pela
+                fila RPA autorizada com ACK externo correlacionado.
+              </p>
             </div>
           )}
 
           <DialogFooter>
-            <Button variant="outline" onClick={() => setModalEnvioLoteOpen(false)}>
+            <Button
+              variant="outline"
+              disabled={enviarLoteMutation.isPending}
+              onClick={() => {
+                modalEnvioEpochRef.current += 1;
+                setModalEnvioLoteOpen(false);
+                setLoteAlvoEnvio(null);
+              }}
+            >
               Cancelar
             </Button>
             <Button
               onClick={handleConfirmarEnvioLote}
-              disabled={enviarLoteMutation.isPending}
+              disabled={!envioModalFresco || enviarLoteMutation.isPending}
               className="gap-2 bg-cyan-600 hover:bg-cyan-700 text-white"
             >
               <Send className="h-4 w-4" />
               {enviarLoteMutation.isPending
-                ? "Enviando Lote..."
-                : `Confirmar Envio do Lote (${loteAlvoEnvio?.totalGuias || 0} contas)`}
+                ? "Registrando Envio..."
+                : `Confirmar Registro Manual (${loteAlvoEnvio?.totalGuias || 0} contas)`}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       {/* MODAL 3: AGRUPAR / DEFINIR Nº DO LOTE DE INTERNAÇÃO NA LIMPEZA */}
-      <Dialog open={modalAgruparOpen} onOpenChange={setModalAgruparOpen}>
+      <Dialog
+        open={
+          modalAgruparOpen &&
+          !!agruparSnapshot &&
+          agruparSnapshot.scopeKey === scopeKey &&
+          agruparSnapshot.scopeEpoch === scopeEpochRef.current &&
+          agruparSnapshot.userId === user?.id &&
+          !painelBloqueado
+        }
+        onOpenChange={(next) => {
+          if (!next && !agruparContasMutation.isPending) {
+            modalAgruparEpochRef.current += 1;
+            setModalAgruparOpen(false);
+            setAgruparSnapshot(null);
+          }
+        }}
+      >
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <FolderPlus className="h-5 w-5 text-emerald-700" />
-              Agrupar Contas em Lote de Internação ({contaIdsParaAgrupar.length} conta(s))
+              Agrupar Contas em Lote de Internação ({agruparSnapshot?.contaIds.length ?? 0} conta(s))
             </DialogTitle>
             <DialogDescription>
               Defina o número do lote gerado pelo sistema do hospital para agrupar essas{" "}
-              <strong>{contaIdsParaAgrupar.length} conta(s)</strong> de internação na Limpeza (sem
-              limite fixo de quantidade).
+              <strong>{agruparSnapshot?.contaIds.length ?? 0} conta(s)</strong> de internação na Limpeza.
             </DialogDescription>
           </DialogHeader>
 
@@ -1276,6 +1660,7 @@ export default function PainelLotesInternacaoLimpeza({
               <Label className="text-xs">Número do Lote do Hospital</Label>
               <Input
                 value={numeroLoteAgrupamento}
+                disabled={agruparContasMutation.isPending}
                 onChange={(e) => setNumeroLoteAgrupamento(e.target.value)}
                 placeholder="Ex: 45890 (deixe em branco p/ desvincular do lote)"
                 className="font-mono"
@@ -1284,17 +1669,20 @@ export default function PainelLotesInternacaoLimpeza({
           </div>
 
           <DialogFooter className="gap-2">
-            <Button variant="outline" onClick={() => setModalAgruparOpen(false)}>
+            <Button
+              variant="outline"
+              disabled={agruparContasMutation.isPending}
+              onClick={() => {
+                modalAgruparEpochRef.current += 1;
+                setModalAgruparOpen(false);
+                setAgruparSnapshot(null);
+              }}
+            >
               Cancelar
             </Button>
             <Button
-              onClick={() =>
-                agruparContasMutation.mutate({
-                  contaIds: contaIdsParaAgrupar,
-                  numeroLote: numeroLoteAgrupamento.trim() || null,
-                })
-              }
-              disabled={agruparContasMutation.isPending}
+              onClick={handleConfirmarAgrupamento}
+              disabled={agruparContasMutation.isPending || painelBloqueado || !agruparSnapshot}
               className="bg-emerald-700 hover:bg-emerald-800 text-white"
             >
               {agruparContasMutation.isPending
