@@ -52,6 +52,24 @@ export function montarUrlLotesPosEnvio(params: {
   return qs ? `/envio-recursos-lote?${qs}` : "/envio-recursos-lote";
 }
 
+export const ERRO_COMMIT_INCERTO_ENVIAR_LOTES =
+  "Não foi possível confirmar o preparo para Lotes XML / Excel. O resultado pode ser incerto; aguarde a releitura independente e confira os itens em 3. Lotes XML / Excel antes de tentar novamente. Não houve repetição automática.";
+
+export type EnviarDemonstrativoParaLotesInputUi = {
+  estabelecimentoId: number;
+  convenioId?: number;
+  competencias?: string[];
+  datasPagto?: string[];
+  protocolo?: string;
+  recebimentoIds?: number[];
+  guias?: string[];
+  busca?: string;
+  decisao?: "todos" | "recursar" | "aceita" | "pendente";
+  guia?: string;
+  item?: string;
+  codigoGlosa?: string;
+};
+
 export type ResumoRespostaEnvioLotes = {
   promovidos: number;
   liberadosLegado: number;
@@ -61,6 +79,7 @@ export type ResumoRespostaEnvioLotes = {
   ignorados: {
     foraDoRecorte: number;
     aceitos: number;
+    semDecisaoRecursar?: number;
     semJustificativa: number;
     jaEmLoteOuEnviado: number;
     pagosOuConflito: number;
@@ -71,6 +90,9 @@ export function resumirMensagemIgnoradosEnvioLotes(
   ignorados: ResumoRespostaEnvioLotes["ignorados"],
 ): string | null {
   const partes: string[] = [];
+  if ((ignorados.semDecisaoRecursar ?? 0) > 0) {
+    partes.push(`${ignorados.semDecisaoRecursar} sem decisão "A recursar"`);
+  }
   if (ignorados.semJustificativa > 0) partes.push(`${ignorados.semJustificativa} sem justificativa`);
   if (ignorados.aceitos > 0) partes.push(`${ignorados.aceitos} aceito(s)`);
   if (ignorados.jaEmLoteOuEnviado > 0) partes.push(`${ignorados.jaEmLoteOuEnviado} já em lote/enviado(s)`);

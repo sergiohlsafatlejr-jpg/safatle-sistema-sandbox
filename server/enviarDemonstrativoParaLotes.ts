@@ -48,6 +48,7 @@ export type ResultadoEnviarDemonstrativoParaLotes = {
   ignorados: {
     foraDoRecorte: number;
     aceitos: number;
+    semDecisaoRecursar: number;
     semJustificativa: number;
     jaEmLoteOuEnviado: number;
     pagosOuConflito: number;
@@ -56,8 +57,8 @@ export type ResultadoEnviarDemonstrativoParaLotes = {
 
 type Linha = Record<string, unknown>;
 
-const ALTERADOS_PROMOVER = new Set(["recurso_status", "classificacao_glosa", "valor_recurso"]);
-const ALTERADOS_LIBERAR_LEGADO = new Set(["recurso_id", "recurso_status", "classificacao_glosa", "valor_recurso"]);
+const ALTERADOS_PROMOVER = new Set(["recurso_status", "valor_recurso"]);
+const ALTERADOS_LIBERAR_LEGADO = new Set(["recurso_id", "recurso_status", "valor_recurso"]);
 const COLUNAS_PROVA = new Set([
   "glosaAcatadaSituacao",
   "glosaAcatadaValor",
@@ -70,6 +71,24 @@ function moeda(valor: unknown): Decimal | undefined {
   if ((typeof valor !== "string" && typeof valor !== "number") || !/^\d+(?:\.\d{1,2})?$/.test(String(valor))) return;
   const n = new Decimal(valor);
   return n.isFinite() && n.gte(0) && n.lte("9999999999.99") ? n : undefined;
+}
+
+type ParseValorRecursoCanonico =
+  | { estado: "ausente" }
+  | { estado: "valido"; valor: Decimal }
+  | { estado: "invalido" };
+
+/**
+ * Separa ausência (NULL/undefined) de decimal válido (incluindo zero explícito
+ * 0.00) e de valor monetário inválido (negativo, NaN, formato incorreto).
+ * Valores inválidos falham fechado e nunca caem em fallback para valor_glosa.
+ */
+function parseValorRecursoCanonico(valor: unknown): ParseValorRecursoCanonico {
+  if (valor === null || valor === undefined) {
+    return { estado: "ausente" };
+  }
+  const parsed = moeda(valor);
+  return parsed ? { estado: "valido", valor: parsed } : { estado: "invalido" };
 }
 
 function igual(a: unknown, b: unknown): boolean {
@@ -174,11 +193,12 @@ export async function enviarDemonstrativoParaLotes(
       ${parsed.codigoGlosa === "SEM_CODIGO" ? sql`AND ${exprCodigo} IS NULL`
         : parsed.codigoGlosa !== undefined ? sql`AND ${exprCodigo} = ${parsed.codigoGlosa}` : sql``}`;
 
-    // Quando o envio é por recorte/guias (sem lista explícita de IDs), filtra
-    // antecipadamente os aceitos para não consumir o limite operacional de 500 itens.
+    // Quando o envio é por recorte/guias (sem lista explícita de IDs), restringe
+    // antecipadamente aos itens com decisão explícita A recursar (recursar/auto_recursar)
+    // para nunca promover pendentes nem consumir o limite operacional de 500 itens.
     const filtroNaoAceitoRecorte = ids
       ? sql``
-      : sql`AND d.valor_glosa > 0 AND COALESCE(d.glosa_aceita, 0) = 0 AND COALESCE(d.classificacao_glosa, 'pendente') NOT IN ('aceitar', 'auto_aceitar')`;
+      : sql`AND d.valor_glosa > 0 AND COALESCE(d.glosa_aceita, 0) = 0 AND d.classificacao_glosa IN ('recursar', 'auto_recursar')`;
     const limiteRecorte = ids ? sql`` : sql`LIMIT ${MAX_ENVIAR_LOTES_ITENS + 1}`;
 
     const [initial] = await tx.execute(sql`
@@ -225,6 +245,7 @@ export async function enviarDemonstrativoParaLotes(
     const ignorados = {
       foraDoRecorte: ids ? ids.length - vistos.size : 0,
       aceitos: 0,
+      semDecisaoRecursar: 0,
       semJustificativa: 0,
       jaEmLoteOuEnviado: 0,
       pagosOuConflito: 0,
@@ -290,6 +311,13 @@ export async function enviarDemonstrativoParaLotes(
         continue;
       }
 
+      // Exige decisão explícita A recursar: pendente/NULL nunca é promovido
+      // com base apenas em texto de triagem (classificacao_motivo).
+      if (r.classificacao_glosa !== "recursar" && r.classificacao_glosa !== "auto_recursar") {
+        ignorados.semDecisaoRecursar++;
+        continue;
+      }
+
       if (["recurso_enviado", "recurso_deferido", "recurso_indeferido"].includes(String(r.recurso_status))) {
         ignorados.jaEmLoteOuEnviado++;
         continue;
@@ -327,17 +355,24 @@ export async function enviarDemonstrativoParaLotes(
         continue;
       }
 
+      const parsedRecurso = parseValorRecursoCanonico(r.valor_recurso);
+      if (parsedRecurso.estado === "invalido") {
+        ignorados.pagosOuConflito++;
+        continue;
+      }
+
       const defesa = defesaEfetiva(r);
       if (!defesa) {
         ignorados.semJustificativa++;
         continue;
       }
 
-      const valorRecursoAtual = moeda(r.valor_recurso);
-      const valorFinal = valorRecursoAtual && valorRecursoAtual.gt(0) ? valorRecursoAtual : glosa;
+      // Alinhado ao consumidor COALESCE(d.valor_recurso, d.valor_glosa) em server/db.ts:
+      // ausência (NULL) assume valor_glosa; zero explícito (0.00) e parciais são preservados
+      // exatamente como serão lidos pela Etapa 3, sem divergência entre declarado e persistido.
+      const valorFinal = parsedRecurso.estado === "ausente" ? glosa : parsedRecurso.valor;
       const valorFinalSql = valorFinal.toFixed(2);
-      const proximaClassificacao =
-        r.classificacao_glosa === "auto_recursar" ? "auto_recursar" : "recursar";
+      const classificacaoAtual = r.classificacao_glosa;
 
       // Caso 1: recurso_id IS NULL
       if (r.recurso_id === null) {
@@ -350,7 +385,6 @@ export async function enviarDemonstrativoParaLotes(
         const [header] = await tx.execute(sql`
           UPDATE demonstrativo d
           SET d.recurso_status = 'recurso_criado',
-              d.classificacao_glosa = ${proximaClassificacao},
               d.valor_recurso = ${valorFinalSql}
           WHERE ${filtro} ${detalhe}
             AND d.id = ${r.id}
@@ -358,9 +392,10 @@ export async function enviarDemonstrativoParaLotes(
             AND d.recurso_id IS NULL
             AND COALESCE(d.recurso_status, 'sem_recurso') = 'sem_recurso'
             AND COALESCE(d.glosa_aceita, 0) = 0
-            AND COALESCE(d.classificacao_glosa, 'pendente') NOT IN ('aceitar', 'auto_aceitar')
+            AND d.classificacao_glosa IN ('recursar', 'auto_recursar')
             AND d.glosa_aceita <=> ${r.glosa_aceita}
-            AND d.classificacao_glosa <=> ${r.classificacao_glosa}
+            AND d.classificacao_glosa = ${classificacaoAtual}
+            AND d.valor_recurso <=> ${r.valor_recurso}
             AND d.valor_glosa = ${glosa.toFixed(2)}
             AND d.valor_glosa > 0
         `);
@@ -373,7 +408,7 @@ export async function enviarDemonstrativoParaLotes(
           Number(confirmado.id) !== Number(r.id) ||
           confirmado.recurso_status !== "recurso_criado" ||
           confirmado.recurso_id !== null ||
-          confirmado.classificacao_glosa !== proximaClassificacao ||
+          confirmado.classificacao_glosa !== classificacaoAtual ||
           !moeda(confirmado.valor_recurso)?.eq(valorFinal) ||
           Object.keys(r).some(k => !ALTERADOS_PROMOVER.has(k) && !COLUNAS_PROVA.has(k) && !igual(r[k], confirmado[k]))
         ) {
@@ -386,29 +421,35 @@ export async function enviarDemonstrativoParaLotes(
       }
 
       // Caso 2: recurso_id !== null e já confirmado que NÃO pertence a lotesRecurso.
-      // Só libera se provarmos sob lock 1:1 que aponta para stub legado recursosGlosa
-      // nunca enviado, nunca pago e sem loteId.
-      const [compartilhados] = await tx.execute(sql`
-        SELECT COUNT(*) AS cnt FROM demonstrativo
-        WHERE recurso_id = ${r.recurso_id} AND id <> ${r.id}
-      `);
-      const qtdCompartilhados = Number((linhasGlosaAcatada(compartilhados)[0] as any)?.cnt ?? 1);
-      if (qtdCompartilhados !== 0) {
-        ignorados.jaEmLoteOuEnviado++;
-        continue;
-      }
+      // Serializa primeiro no stub legado recursosGlosa sob lock exclusivo (FOR UPDATE),
+      // depois comprova exclusividade 1:1 com busca limitada (LIMIT 1 FOR UPDATE, sem COUNT global),
+      // cancela com CAS + readback próprio de recursosGlosa e revalida ausência de segundo vínculo
+      // antes de desvincular o demonstrativo.
+      const lerStubLegado = async (recursoId: unknown) => {
+        const [rgRows] = await tx.execute(sql`
+          SELECT id, estabelecimentoId, convenioId, guiaNumero, codigoProcedimento,
+                 loteId, status, valorRecebido, valorRecuperado, dataEnvioRecurso, protocoloRecurso
+          FROM recursosGlosa
+          WHERE id = ${recursoId}
+            AND estabelecimentoId = ${parsed.estabelecimentoId}
+            AND convenioId = ${r.convenio_id}
+            AND guiaNumero = ${r.numero_guia}
+            AND codigoProcedimento = ${r.codigo_item}
+          LIMIT 1 FOR UPDATE
+        `);
+        return linhasGlosaAcatada(rgRows);
+      };
 
-      const [rgRows] = await tx.execute(sql`
-        SELECT id, loteId, status, valorRecebido, valorRecuperado, dataEnvioRecurso, protocoloRecurso
-        FROM recursosGlosa
-        WHERE id = ${r.recurso_id}
-          AND estabelecimentoId = ${parsed.estabelecimentoId}
-          AND convenioId = ${r.convenio_id}
-          AND guiaNumero = ${r.numero_guia}
-          AND codigoProcedimento = ${r.codigo_item}
-        LIMIT 1 FOR UPDATE
-      `);
-      const rgList = linhasGlosaAcatada(rgRows);
+      const existeOutroVinculoDemonstrativo = async (recursoId: unknown, selfId: unknown) => {
+        const [outro] = await tx.execute(sql`
+          SELECT id FROM demonstrativo
+          WHERE recurso_id = ${recursoId} AND id <> ${selfId}
+          LIMIT 1 FOR UPDATE
+        `);
+        return linhasGlosaAcatada(outro).length > 0;
+      };
+
+      const rgList = await lerStubLegado(r.recurso_id);
       if (rgList.length !== 1) {
         ignorados.jaEmLoteOuEnviado++;
         continue;
@@ -427,24 +468,58 @@ export async function enviarDemonstrativoParaLotes(
         continue;
       }
 
+      if (await existeOutroVinculoDemonstrativo(rg.id, r.id)) {
+        ignorados.jaEmLoteOuEnviado++;
+        continue;
+      }
+
       const [cancelHeader] = await tx.execute(sql`
         UPDATE recursosGlosa
         SET status = 'cancelado', updatedAt = NOW()
         WHERE id = ${rg.id}
           AND estabelecimentoId = ${parsed.estabelecimentoId}
           AND convenioId = ${r.convenio_id}
+          AND guiaNumero = ${r.numero_guia}
+          AND codigoProcedimento = ${r.codigo_item}
           AND loteId IS NULL
+          AND status = ${rg.status}
           AND status IN ('rascunho', 'pendente_envio')
+          AND valorRecebido IS NULL
+          AND valorRecuperado IS NULL
+          AND dataEnvioRecurso IS NULL
+          AND (protocoloRecurso IS NULL OR TRIM(protocoloRecurso) = '')
       `);
       if (!cancelHeader || Array.isArray(cancelHeader) || (cancelHeader as { affectedRows?: unknown }).affectedRows !== 1) {
         throw new Error("Liberação do registro legado não confirmada");
+      }
+
+      const rgConfirmadoList = await lerStubLegado(rg.id);
+      if (rgConfirmadoList.length !== 1) {
+        throw new Error("Leitura de confirmação do registro legado falhou");
+      }
+      const rgConfirmado = rgConfirmadoList[0];
+      if (
+        Number(rgConfirmado.id) !== Number(rg.id) ||
+        rgConfirmado.status !== "cancelado" ||
+        rgConfirmado.loteId != null ||
+        rgConfirmado.valorRecebido != null ||
+        rgConfirmado.valorRecuperado != null ||
+        rgConfirmado.dataEnvioRecurso != null ||
+        !textoVazio(rgConfirmado.protocoloRecurso)
+      ) {
+        throw new Error("Leitura de confirmação do cancelamento do registro legado falhou");
+      }
+
+      // Revalida exclusividade 1:1 após o lock e cancelamento do stub para impedir
+      // interleaving concorrente que anexe uma segunda referência antes da desvinculação.
+      if (await existeOutroVinculoDemonstrativo(rg.id, r.id)) {
+        throw new Error("Conflito concorrente no vínculo do registro legado");
       }
 
       const [demoHeader] = await tx.execute(sql`
         UPDATE demonstrativo d
         SET d.recurso_id = NULL,
             d.recurso_status = 'recurso_criado',
-            d.classificacao_glosa = ${proximaClassificacao},
             d.valor_recurso = ${valorFinalSql}
         WHERE ${filtro} ${detalhe}
           AND d.id = ${r.id}
@@ -452,9 +527,10 @@ export async function enviarDemonstrativoParaLotes(
           AND d.recurso_id = ${rg.id}
           AND COALESCE(d.recurso_status, 'sem_recurso') IN ('sem_recurso', 'recurso_criado')
           AND COALESCE(d.glosa_aceita, 0) = 0
-          AND COALESCE(d.classificacao_glosa, 'pendente') NOT IN ('aceitar', 'auto_aceitar')
+          AND d.classificacao_glosa IN ('recursar', 'auto_recursar')
           AND d.glosa_aceita <=> ${r.glosa_aceita}
-          AND d.classificacao_glosa <=> ${r.classificacao_glosa}
+          AND d.classificacao_glosa = ${classificacaoAtual}
+          AND d.valor_recurso <=> ${r.valor_recurso}
           AND d.valor_glosa = ${glosa.toFixed(2)}
           AND d.valor_glosa > 0
       `);
@@ -467,7 +543,7 @@ export async function enviarDemonstrativoParaLotes(
         Number(confirmado.id) !== Number(r.id) ||
         confirmado.recurso_id !== null ||
         confirmado.recurso_status !== "recurso_criado" ||
-        confirmado.classificacao_glosa !== proximaClassificacao ||
+        confirmado.classificacao_glosa !== classificacaoAtual ||
         !moeda(confirmado.valor_recurso)?.eq(valorFinal) ||
         Object.keys(r).some(k => !ALTERADOS_LIBERAR_LEGADO.has(k) && !COLUNAS_PROVA.has(k) && !igual(r[k], confirmado[k]))
       ) {

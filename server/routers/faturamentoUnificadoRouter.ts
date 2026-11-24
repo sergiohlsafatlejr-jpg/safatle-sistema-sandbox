@@ -1187,7 +1187,7 @@ export const faturamentoUnificadoRouter = router({
         }
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
-          message: "Não foi possível preparar os itens para Lotes XML / Excel. Atualize os dados e tente novamente.",
+          message: "Não foi possível confirmar o preparo para Lotes XML / Excel. O resultado pode ser incerto; aguarde a releitura independente dos itens antes de tentar novamente. Não houve repetição automática.",
         });
       }
     }),
