@@ -78,6 +78,7 @@ import { logger } from "../_core/logger";
 import {
   TODOS_SETORES_OPERACIONAIS,
   parsePerfilObservacao,
+  perfilEstaAtivoNaEsteira,
   obterPerfilPersonalizadoColaborador,
   resolverEscopoLeituraFabrica,
   exigirSetorColaborador,
@@ -880,6 +881,131 @@ async function exigirColaboradorNoEscopo(
       });
     }
   }
+
+  try {
+    const executor =
+      connection && typeof (connection as any).execute === "function"
+        ? (connection as any)
+        : await obterDbFabrica();
+    const resPerfil = await executor.execute(
+      sql`SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas
+          WHERE competencia = 'PERFIL' AND usuario_id = ${colaboradorId}
+          ORDER BY id DESC LIMIT 1`,
+    );
+    const rows = extrairLinhasSql(resPerfil);
+    if (rows.length > 0 && typeof rows[0]?.observacao === "string") {
+      const parsed = parsePerfilObservacao(
+        rows[0].observacao,
+        colaboradorId,
+        rows[0].usuario_nome || `Usuário #${colaboradorId}`,
+      );
+      if (!perfilEstaAtivoNaEsteira(parsed)) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Este usuário não está ativo na Esteira de Faturamento.",
+        });
+      }
+    }
+  } catch (err) {
+    if (err instanceof TRPCError && err.code === "BAD_REQUEST") throw err;
+  }
+}
+
+async function sincronizarPermissoesColaboradorEsteira(params: {
+  db: any;
+  targetUserId: number;
+  hospitaisSelecionados: number[];
+  somenteViaSafatle: boolean;
+  isAdminTarget?: boolean;
+}): Promise<number> {
+  const { db, targetUserId, hospitaisSelecionados, somenteViaSafatle, isAdminTarget } = params;
+  if (isAdminTarget) return 0;
+
+  let hospitaisParaLiberar = hospitaisSelecionados.filter(
+    (id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE,
+  );
+  if (hospitaisParaLiberar.length === 0) {
+    const [todosHospRes] = await db.execute(
+      sql`SELECT id FROM estabelecimentos WHERE ativo = 'sim' AND id != ${ESTABELECIMENTO_CENTRAL_SAFATLE}`
+    );
+    hospitaisParaLiberar = extrairLinhasSql(todosHospRes)
+      .map((r: any) => Number(r.id))
+      .filter((id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE);
+  }
+
+  // 1. Central SAFATLE: sempre visível no seletor (somenteEsteira = 'nao') com acesso aos módulos da Esteira.
+  const [existCentralRes] = await db.execute(
+    sql`SELECT id FROM permissoesEstabelecimento WHERE userId = ${targetUserId} AND estabelecimentoId = ${ESTABELECIMENTO_CENTRAL_SAFATLE} LIMIT 1`
+  );
+  if (extrairLinhasSql(existCentralRes).length > 0) {
+    await db.execute(sql`
+      UPDATE permissoesEstabelecimento
+      SET podeVisualizar = 'sim',
+          podeEditar = 'sim',
+          acessoFaturamento = 'sim',
+          acessoContaConvenio = 'sim',
+          acessoFaturamentoExterno = 'sim',
+          somenteEsteira = 'nao'
+      WHERE userId = ${targetUserId} AND estabelecimentoId = ${ESTABELECIMENTO_CENTRAL_SAFATLE}
+    `);
+  } else {
+    await db.execute(sql`
+      INSERT INTO permissoesEstabelecimento (
+        userId, estabelecimentoId, grupoServico, podeVisualizar, podeEditar, somenteEsteira,
+        acessoDashboard, acessoFaturamento, acessoContaConvenio, acessoFaturamentoExterno
+      ) VALUES (
+        ${targetUserId}, ${ESTABELECIMENTO_CENTRAL_SAFATLE}, 'faturista', 'sim', 'sim', 'nao',
+        'nao', 'sim', 'sim', 'sim'
+      )
+    `);
+  }
+
+  // 2. Hospitais operados via Esteira: quando somenteViaSafatle = true, ocultos do seletor de estabelecimentos.
+  const flagSomenteEsteira = somenteViaSafatle ? "sim" : "nao";
+  const grupoPadraoHospital = somenteViaSafatle ? "visualizador" : "faturista";
+  for (const estabId of hospitaisParaLiberar) {
+    const [existRes] = await db.execute(
+      sql`SELECT id FROM permissoesEstabelecimento WHERE userId = ${targetUserId} AND estabelecimentoId = ${estabId} LIMIT 1`
+    );
+    if (extrairLinhasSql(existRes).length > 0) {
+      await db.execute(sql`
+        UPDATE permissoesEstabelecimento
+        SET podeVisualizar = 'sim',
+            podeEditar = 'sim',
+            acessoFaturamento = 'sim',
+            acessoContaConvenio = 'sim',
+            acessoFaturamentoExterno = 'sim',
+            somenteEsteira = ${flagSomenteEsteira}
+        WHERE userId = ${targetUserId} AND estabelecimentoId = ${estabId}
+      `);
+    } else {
+      await db.execute(sql`
+        INSERT INTO permissoesEstabelecimento (
+          userId, estabelecimentoId, grupoServico, podeVisualizar, podeEditar, somenteEsteira,
+          acessoDashboard, acessoFaturamento, acessoContaConvenio, acessoFaturamentoExterno
+        ) VALUES (
+          ${targetUserId}, ${estabId}, ${grupoPadraoHospital}, 'sim', 'sim', ${flagSomenteEsteira},
+          'nao', 'sim', 'sim', 'sim'
+        )
+      `);
+    }
+  }
+
+  // 3. Se o gestor restringiu a hospitais específicos, limpar vínculos somenteEsteira de hospitais que saíram do escopo.
+  if (hospitaisSelecionados.length > 0) {
+    const idsMantidos = hospitaisParaLiberar;
+    if (idsMantidos.length > 0) {
+      await db.execute(sql`
+        DELETE FROM permissoesEstabelecimento
+        WHERE userId = ${targetUserId}
+          AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
+          AND somenteEsteira = 'sim'
+          AND estabelecimentoId NOT IN (${sql.join(idsMantidos.map((id) => sql`${id}`), sql`, `)})
+      `);
+    }
+  }
+
+  return hospitaisParaLiberar.length;
 }
 
 async function podeGerenciarMetaGlobal(usuario: UsuarioHospital): Promise<boolean> {
@@ -1055,16 +1181,16 @@ export const fabricaFaturamentoRouter = router({
     const perfisRows = (perfisResult as any)[0] || [];
     const cargaRows = (cargaAtivaResult as any)[0] || [];
 
-    const mapaPerfis = new Map<number, PerfilColaboradorFabrica>();
+    const mapaPerfisSalvos = new Map<number, PerfilColaboradorFabrica>();
     for (const row of perfisRows) {
       const uId = Number(row.usuario_id);
-      if (!uId || mapaPerfis.has(uId)) continue;
+      if (!uId || mapaPerfisSalvos.has(uId)) continue;
       try {
-        mapaPerfis.set(uId, parsePerfilObservacao(row.observacao, uId, row.usuario_nome || `Usuário #${uId}`));
+        mapaPerfisSalvos.set(uId, parsePerfilObservacao(row.observacao, uId, row.usuario_nome || `Usuário #${uId}`));
       } catch {
         // Uma configuração corrupta não concede setor nem derruba os auxiliares de outros usuários.
         // A guarda operacional continua recusando a linha inválida no servidor.
-        mapaPerfis.set(uId, {
+        mapaPerfisSalvos.set(uId, {
           usuarioId: uId, usuarioNome: row.usuario_nome || `Usuário #${uId}`,
           cargoSetor: "Perfil com revisão pendente", setoresPermitidos: [], hospitaisPermitidos: [],
           verRelatoriosGerenciais: false, isGestorFabrica: false,
@@ -1088,8 +1214,6 @@ export const fabricaFaturamentoRouter = router({
       verRelatoriosGerenciais: isGestorGlobal,
       isGestorFabrica: isGestorGlobal,
     };
-    // O DTO do usuário atual usa a mesma leitura efetiva das guardas operacionais.
-    mapaPerfis.set(usuario.id, meuPerfil);
 
     // Se o colaborador possui hospitais específicos restritos no perfil da Fábrica, filtrar a lista
     const hospitaisFiltrados =
@@ -1097,40 +1221,57 @@ export const fabricaFaturamentoRouter = router({
         ? hospitaisTodos.filter((h: any) => meuPerfil.hospitaisPermitidos.includes(Number(h.id)))
         : hospitaisTodos;
 
-    const colaboradoresFormatados = colaboradoresRaw.map((u: any) => {
+    const podeGerenciarEquipe = isGestorGlobal || usuario.role === "admin";
+    const colaboradoresFormatados: any[] = [];
+    const usuariosDisponiveisParaEsteira: any[] = [];
+
+    for (const u of colaboradoresRaw) {
       const uId = Number(u.id);
       const nome = u.name || `Usuário #${uId}`;
-      const isAdminColab = u.role === "admin";
-      const perfilColab = mapaPerfis.get(uId) || {
-        usuarioId: uId,
-        usuarioNome: nome,
-        cargoSetor: isAdminColab ? "Administrador" : "Equipe Operacional",
-        setoresPermitidos: [...TODOS_SETORES_OPERACIONAIS],
-        hospitaisPermitidos: [],
-        verRelatoriosGerenciais: isAdminColab,
-        isGestorFabrica: isAdminColab,
-      };
-      return {
-        id: uId,
-        nome,
-        email: u.email || "",
-        role: u.role,
-        cargoSetor: perfilColab.cargoSetor,
-        setoresPermitidos: perfilColab.setoresPermitidos,
-        hospitaisPermitidos: perfilColab.hospitaisPermitidos,
-        verRelatoriosGerenciais: perfilColab.verRelatoriosGerenciais,
-        isGestorFabrica: perfilColab.isGestorFabrica,
-        contasEmAndamento: mapaCarga.get(uId) || 0,
-      };
-    });
+      const perfilSalvo = mapaPerfisSalvos.get(uId);
+      const perfilColab =
+        uId === usuario.id && perfilEfetivo ? meuPerfil : perfilSalvo;
+
+      if (perfilEstaAtivoNaEsteira(perfilColab)) {
+        colaboradoresFormatados.push({
+          id: uId,
+          nome,
+          email: u.email || "",
+          role: u.role,
+          cargoSetor: perfilColab!.cargoSetor,
+          setoresPermitidos: perfilColab!.setoresPermitidos,
+          hospitaisPermitidos: perfilColab!.hospitaisPermitidos,
+          verRelatoriosGerenciais: perfilColab!.verRelatoriosGerenciais,
+          isGestorFabrica: perfilColab!.isGestorFabrica,
+          somenteViaSafatle: perfilColab!.somenteViaSafatle ?? true,
+          ativo: true,
+          contasEmAndamento: mapaCarga.get(uId) || 0,
+        });
+      } else if (podeGerenciarEquipe) {
+        usuariosDisponiveisParaEsteira.push({
+          id: uId,
+          nome,
+          email: u.email || "",
+          role: u.role,
+          statusEsteira:
+            perfilSalvo?.ativo === false
+              ? "removido"
+              : perfilSalvo
+                ? "revisao_pendente"
+                : "nao_incluido",
+          contasEmAndamento: mapaCarga.get(uId) || 0,
+        });
+      }
+    }
 
     return {
       hospitais: hospitaisFiltrados,
       todosHospitaisEscopo: hospitaisTodos,
       convenios: conveniosAutorizados,
       colaboradores: colaboradoresFormatados,
+      usuariosDisponiveisParaEsteira,
       meuPerfil,
-      podeGerenciarEquipe: isGestorGlobal || usuario.role === "admin",
+      podeGerenciarEquipe,
     };
   }),
 
@@ -3569,6 +3710,7 @@ export const fabricaFaturamentoRouter = router({
         setoresPermitidos: z.array(z.enum(TODOS_SETORES_OPERACIONAIS)).min(1),
         hospitaisPermitidos: z.array(z.number().positive()).default([]),
         verRelatoriosGerenciais: z.boolean().default(false),
+        somenteViaSafatle: z.boolean().default(true),
       })
     )
     .mutation(async ({ input, ctx }) => {
@@ -3586,7 +3728,7 @@ export const fabricaFaturamentoRouter = router({
       }
       const db = await obterDbFabrica();
       const [colab] = await db
-        .select({ id: users.id, name: users.name })
+        .select({ id: users.id, name: users.name, role: users.role })
         .from(users)
         .where(eq(users.id, targetUserId))
         .limit(1);
@@ -3594,12 +3736,14 @@ export const fabricaFaturamentoRouter = router({
         throw new TRPCError({ code: "NOT_FOUND", message: "Colaborador não encontrado." });
       }
       const nomeColab = colab.name || `Usuário #${targetUserId}`;
-      const hospitaisSelecionados = [...new Set(input.hospitaisPermitidos.filter((id) => Number.isFinite(id) && id > 0))];
+      const hospitaisSelecionados = [...new Set(input.hospitaisPermitidos.filter((id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE))];
       const payloadJson = JSON.stringify({
         cargoSetor: input.cargoSetor.trim(),
         setoresPermitidos: [...new Set(input.setoresPermitidos)],
         hospitaisPermitidos: hospitaisSelecionados,
         verRelatoriosGerenciais: input.verRelatoriosGerenciais,
+        ativo: true,
+        somenteViaSafatle: input.somenteViaSafatle,
         auditoria: { alteradoPor: usuario.id, alteradoEm: new Date().toISOString() },
       });
 
@@ -3616,53 +3760,197 @@ export const fabricaFaturamentoRouter = router({
         observacao: payloadJson,
       });
 
-      // Sincronizar automaticamente as permissões de estabelecimento (Central Safatle + Hospitais atendidos)
-      // para que o colaborador consiga acessar a Esteira e visualizar/operar as contas encaminhadas pela Recepção.
-      let hospitaisParaLiberar = hospitaisSelecionados;
-      if (hospitaisParaLiberar.length === 0) {
-        const [todosHospRes] = await db.execute(
-          sql`SELECT id FROM estabelecimentos WHERE ativo = 'sim' AND id != ${ESTABELECIMENTO_CENTRAL_SAFATLE}`
-        );
-        hospitaisParaLiberar = extrairLinhasSql(todosHospRes)
-          .map((r: any) => Number(r.id))
-          .filter((id) => Number.isFinite(id) && id > 0);
-      }
-
-      const estabelecimentosParaVincular = [
-        ESTABELECIMENTO_CENTRAL_SAFATLE,
-        ...hospitaisParaLiberar.filter((id) => id !== ESTABELECIMENTO_CENTRAL_SAFATLE),
-      ];
-
-      for (const estabId of estabelecimentosParaVincular) {
-        const [existRes] = await db.execute(
-          sql`SELECT id FROM permissoesEstabelecimento WHERE userId = ${targetUserId} AND estabelecimentoId = ${estabId} LIMIT 1`
-        );
-        const existRows = extrairLinhasSql(existRes);
-        if (existRows.length > 0) {
-          await db.execute(sql`
-            UPDATE permissoesEstabelecimento
-            SET podeVisualizar = 'sim', podeEditar = 'sim', acessoFaturamentoExterno = 'sim'
-            WHERE userId = ${targetUserId} AND estabelecimentoId = ${estabId}
-          `);
-        } else {
-          await db.execute(sql`
-            INSERT INTO permissoesEstabelecimento (
-              userId, estabelecimentoId, grupoServico, podeVisualizar, podeEditar, acessoFaturamentoExterno
-            ) VALUES (
-              ${targetUserId}, ${estabId}, 'faturista', 'sim', 'sim', 'sim'
-            )
-          `);
-        }
-      }
+      await sincronizarPermissoesColaboradorEsteira({
+        db,
+        targetUserId,
+        hospitaisSelecionados,
+        somenteViaSafatle: input.somenteViaSafatle,
+        isAdminTarget: colab.role === "admin",
+      });
 
       return {
         sucesso: true,
-        mensagem: `Permissões de setor e hospitais liberadas para ${nomeColab}!`,
+        mensagem: input.somenteViaSafatle
+          ? `Colaborador ${nomeColab} configurado na Esteira (acesso exclusivo via Central SAFATLE).`
+          : `Permissões de setor e hospitais salvas para ${nomeColab}!`,
       };
     }),
 
   // ============================================================
-  // 14B. LIBERAR ACESSO ÀS CONTAS DA RECEPÇÃO PARA TODA A EQUIPE
+  // 14A. REMOVER / EXCLUIR COLABORADOR DA ESTEIRA DE FATURAMENTO
+  // ============================================================
+  removerColaboradorEsteira: fabricaProcedure
+    .input(
+      z.object({
+        colaboradorId: z.number().positive(),
+        devolverContasParaFila: z.boolean().default(true),
+        limparPermissoesEsteira: z.boolean().default(true),
+        motivo: z.string().max(255).optional(),
+      })
+    )
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await exigirAcessoFabrica(usuario);
+      if (!(await podeGerenciarMetaGlobal(usuario))) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Apenas gestores ou administradores da Fábrica podem remover colaboradores da Esteira.",
+        });
+      }
+
+      const db = await obterDbFabrica();
+
+      const [colab] = await db
+        .select({ id: users.id, name: users.name, role: users.role })
+        .from(users)
+        .where(eq(users.id, input.colaboradorId))
+        .limit(1);
+      if (!colab) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Colaborador não encontrado." });
+      }
+      const nomeColab = colab.name || `Usuário #${input.colaboradorId}`;
+
+      // 1. Append-only: grava revisão de remoção da Esteira com setores vazios e ativo = false
+      const payloadJson = JSON.stringify({
+        cargoSetor: "Removido da Esteira",
+        setoresPermitidos: [],
+        hospitaisPermitidos: [],
+        verRelatoriosGerenciais: false,
+        ativo: false,
+        somenteViaSafatle: true,
+        auditoria: {
+          alteradoPor: usuario.id,
+          alteradoEm: new Date().toISOString(),
+          acao: "removido_da_esteira",
+          motivo: input.motivo?.trim() || null,
+        },
+      });
+
+      await db.insert(fabricaMetas).values({
+        competencia: "PERFIL",
+        setor: "faturamento",
+        usuarioId: input.colaboradorId,
+        usuarioNome: nomeColab,
+        hospitalEstabelecimentoId: null,
+        metaQuantidadeContas: 0,
+        metaValorFaturado: "0.00",
+        metaSlaHoras: 48,
+        observacao: payloadJson,
+      });
+
+      // 2. Devolver contas em andamento atribuídas a este colaborador para a fila geral do setor
+      let contasDevolvidasFila = 0;
+      if (input.devolverContasParaFila) {
+        const hospitalIdsEscopo = await resolverEscopoFabrica(usuario, null, "editar");
+        const contasAtribuidasRes = await db.execute(sql`
+          SELECT id, hospital_estabelecimento_id as hospitalEstabelecimentoId,
+                 setor_atual as setorAtual, status_setor as statusSetor
+          FROM fabrica_contas
+          WHERE responsavel_atual_id = ${input.colaboradorId}
+            AND setor_atual NOT IN ('enviado_convenio', 'finalizado')
+            AND ${filtroHospitaisSql("hospital_estabelecimento_id", hospitalIdsEscopo)}
+        `);
+        const contasAtribuidas = extrairLinhasSql(contasAtribuidasRes);
+        const nowStr = toMysqlDateTime();
+        const gestorNome = ctx.user.name || `Usuário #${usuario.id}`;
+
+        for (const conta of contasAtribuidas) {
+          const contaId = Number(conta.id);
+          const hospitalId = Number(conta.hospitalEstabelecimentoId);
+          const setorAtual = String(conta.setorAtual || "faturamento");
+          const novoStatus = conta.statusSetor === "devolvido_erro" ? "devolvido_erro" : "fila";
+
+          await db
+            .update(fabricaContas)
+            .set({
+              responsavelAtualId: null,
+              responsavelAtualNome: null,
+              statusSetor: novoStatus as any,
+            })
+            .where(
+              and(
+                eq(fabricaContas.id, contaId),
+                eq(fabricaContas.hospitalEstabelecimentoId, hospitalId)
+              )
+            );
+
+          await db.insert(fabricaHistoricoFluxo).values({
+            fabricaContaId: contaId,
+            hospitalEstabelecimentoId: hospitalId,
+            setorOrigem: setorAtual as any,
+            setorDestino: setorAtual as any,
+            acao: "assumido",
+            usuarioId: usuario.id,
+            usuarioNome: gestorNome,
+            dataEntradaSetor: nowStr,
+            dataSaidaSetor: nowStr,
+            duracaoSegundos: 0,
+            observacao: `Conta devolvida à Fila Geral após remoção de ${nomeColab} da Esteira.`,
+          });
+          contasDevolvidasFila++;
+        }
+      }
+
+      // 3. Limpar permissões hospitalares criadas exclusivamente pela Esteira (preserva acessos diretos a portais)
+      let permissoesEsteiraLimpas = 0;
+      let hospitaisPortalMantidos = 0;
+      if (input.limparPermissoesEsteira && colab.role !== "admin") {
+        const countLimpasRes = await db.execute(sql`
+          SELECT COUNT(*) as total FROM permissoesEstabelecimento
+          WHERE userId = ${input.colaboradorId}
+            AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
+            AND somenteEsteira = 'sim'
+        `);
+        permissoesEsteiraLimpas = Number(extrairLinhasSql(countLimpasRes)[0]?.total || 0);
+
+        await db.execute(sql`
+          DELETE FROM permissoesEstabelecimento
+          WHERE userId = ${input.colaboradorId}
+            AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
+            AND somenteEsteira = 'sim'
+        `);
+
+        const countPortalRes = await db.execute(sql`
+          SELECT COUNT(*) as total FROM permissoesEstabelecimento
+          WHERE userId = ${input.colaboradorId}
+            AND estabelecimentoId != ${ESTABELECIMENTO_CENTRAL_SAFATLE}
+            AND somenteEsteira != 'sim'
+        `);
+        hospitaisPortalMantidos = Number(extrairLinhasSql(countPortalRes)[0]?.total || 0);
+
+        // Na Central SAFATLE, desabilita acessoFaturamento apenas se não houver papel gestor;
+        // mantém outros módulos corporativos Safatle (Financeiro, Contratos, RH, Painel Executivo) intactos.
+        await db.execute(sql`
+          UPDATE permissoesEstabelecimento
+          SET acessoFaturamento = 'nao'
+          WHERE userId = ${input.colaboradorId}
+            AND estabelecimentoId = ${ESTABELECIMENTO_CENTRAL_SAFATLE}
+            AND podeGerenciar != 'sim'
+        `);
+      }
+
+      const detalhes: string[] = [];
+      if (contasDevolvidasFila > 0) {
+        detalhes.push(`${contasDevolvidasFila} conta(s) devolvida(s) para a Fila Geral`);
+      }
+      if (permissoesEsteiraLimpas > 0) {
+        detalhes.push(`${permissoesEsteiraLimpas} vínculo(s) hospitalar(es) somente-Esteira removido(s)`);
+      }
+
+      return {
+        sucesso: true,
+        contasDevolvidasFila,
+        permissoesEsteiraLimpas,
+        hospitaisPortalMantidos,
+        mensagem:
+          detalhes.length > 0
+            ? `${nomeColab} removido(a) da Esteira (${detalhes.join("; ")}).`
+            : `${nomeColab} removido(a) da Esteira de Faturamento.`,
+      };
+    }),
+
+  // ============================================================
+  // 14B. SINCRONIZAR PERMISSÕES SOMENTE DOS MEMBROS ATIVOS DA ESTEIRA
   // ============================================================
   liberarAcessoEquipeRecepcao: fabricaProcedure.mutation(async ({ ctx }) => {
     const usuario = usuarioFabrica(ctx);
@@ -3670,46 +3958,49 @@ export const fabricaFaturamentoRouter = router({
     if (!(await podeGerenciarMetaGlobal(usuario))) {
       throw new TRPCError({
         code: "FORBIDDEN",
-        message: "Apenas gestores ou administradores da Fábrica podem liberar acesso em lote para a equipe.",
+        message: "Apenas gestores ou administradores da Fábrica podem sincronizar permissões da equipe.",
       });
     }
     const db = await obterDbFabrica();
-    const [usersRes, hospRes] = await Promise.all([
-      db.execute(sql`SELECT id, name, email FROM users ORDER BY id`),
+
+    const [usersRes, perfisRes, hospRes] = await Promise.all([
+      db.execute(sql`SELECT id, name, email, role FROM users ORDER BY id`),
+      db.execute(sql`SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas WHERE competencia = 'PERFIL' ORDER BY id DESC`),
       db.execute(sql`SELECT id FROM estabelecimentos WHERE ativo = 'sim' AND id != ${ESTABELECIMENTO_CENTRAL_SAFATLE}`),
     ]);
+
     const listaUsuarios = extrairLinhasSql(usersRes);
+    const perfisRows = extrairLinhasSql(perfisRes);
     const listaHospitais = extrairLinhasSql(hospRes)
       .map((r: any) => Number(r.id))
-      .filter((id) => Number.isFinite(id) && id > 0);
+      .filter((id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE);
 
-    const estabelecimentosAlvo = [ESTABELECIMENTO_CENTRAL_SAFATLE, ...listaHospitais];
+    const mapaPerfis = new Map<number, PerfilColaboradorFabrica>();
+    for (const row of perfisRows) {
+      const uId = Number(row.usuario_id);
+      if (!uId || mapaPerfis.has(uId)) continue;
+      try {
+        mapaPerfis.set(uId, parsePerfilObservacao(row.observacao, uId, row.usuario_nome || `Usuário #${uId}`));
+      } catch {
+        // Ignora perfis corrompidos
+      }
+    }
+
     let totalUsuariosLiberados = 0;
 
     for (const u of listaUsuarios) {
       const uId = Number(u.id);
       if (!uId) continue;
-      for (const estabId of estabelecimentosAlvo) {
-        const [existRes] = await db.execute(
-          sql`SELECT id FROM permissoesEstabelecimento WHERE userId = ${uId} AND estabelecimentoId = ${estabId} LIMIT 1`
-        );
-        const existRows = extrairLinhasSql(existRes);
-        if (existRows.length > 0) {
-          await db.execute(sql`
-            UPDATE permissoesEstabelecimento
-            SET podeVisualizar = 'sim', podeEditar = 'sim', acessoFaturamentoExterno = 'sim'
-            WHERE userId = ${uId} AND estabelecimentoId = ${estabId}
-          `);
-        } else {
-          await db.execute(sql`
-            INSERT INTO permissoesEstabelecimento (
-              userId, estabelecimentoId, grupoServico, podeVisualizar, podeEditar, acessoFaturamentoExterno
-            ) VALUES (
-              ${uId}, ${estabId}, 'faturista', 'sim', 'sim', 'sim'
-            )
-          `);
-        }
-      }
+      const perfil = mapaPerfis.get(uId);
+      if (!perfilEstaAtivoNaEsteira(perfil)) continue;
+
+      await sincronizarPermissoesColaboradorEsteira({
+        db,
+        targetUserId: uId,
+        hospitaisSelecionados: perfil!.hospitaisPermitidos,
+        somenteViaSafatle: perfil!.somenteViaSafatle ?? true,
+        isAdminTarget: u.role === "admin",
+      });
       totalUsuariosLiberados++;
     }
 
@@ -3717,7 +4008,10 @@ export const fabricaFaturamentoRouter = router({
       sucesso: true,
       totalUsuariosLiberados,
       totalHospitais: listaHospitais.length,
-      mensagem: `Acesso à Esteira e às contas de todos os ${listaHospitais.length} hospitais liberado para ${totalUsuariosLiberados} usuário(s)!`,
+      mensagem:
+        totalUsuariosLiberados > 0
+          ? `Permissões sincronizadas para ${totalUsuariosLiberados} membro(s) ativo(s) da Esteira (respeitando o modo Somente SAFATLE e os hospitais de cada perfil).`
+          : "Nenhum colaborador ativo na Esteira para sincronizar. Adicione membros primeiro.",
     };
   }),
 

@@ -477,6 +477,13 @@
       "when": 1795218755190,
       "tag": "0149_tabelas_convenios_uf_recurso_glosa",
       "breakpoints": true
+    },
+    {
+      "idx": 150,
+      "version": "5",
+      "when": 1795544416742,
+      "tag": "0150_permissoes_escopo_esteira",
+      "breakpoints": true
     }
   ]
 }

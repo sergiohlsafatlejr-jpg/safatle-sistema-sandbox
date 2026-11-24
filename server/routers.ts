@@ -5179,13 +5179,26 @@ export const appRouter = router({
       return db.getPermissoesUsuario(ctx.user.id);
     }),
 
-    // Buscar estabelecimentos permitidos para o usuário
+    // Buscar estabelecimentos permitidos para navegação do usuário (exclui vínculos somenteEsteira)
     estabelecimentosPermitidos: protectedProcedure.query(async ({ ctx }) => {
       // Admins têm acesso a todos
       if (ctx.user.role === "admin") {
         return db.getEstabelecimentos("sim");
       }
       const idsPermitidos = await db.getEstabelecimentosPermitidos(ctx.user.id);
+      if (idsPermitidos.length === 0) {
+        return [];
+      }
+      const todosEst = await db.getEstabelecimentos("sim");
+      return todosEst.filter(e => idsPermitidos.includes(e.id));
+    }),
+
+    // Buscar todos os estabelecimentos em que o usuário pode operar dados (inclui hospitais da Esteira SAFATLE)
+    estabelecimentosOperacionais: protectedProcedure.query(async ({ ctx }) => {
+      if (ctx.user.role === "admin") {
+        return db.getEstabelecimentos("sim");
+      }
+      const idsPermitidos = await db.getEstabelecimentosOperacionaisPermitidos(ctx.user.id);
       if (idsPermitidos.length === 0) {
         return [];
       }
@@ -5261,6 +5274,7 @@ export const appRouter = router({
         podeEditar: z.enum(["sim", "nao"]).optional(),
         podeExcluir: z.enum(["sim", "nao"]).optional(),
         podeGerenciar: z.enum(["sim", "nao"]).optional(),
+        somenteEsteira: z.enum(["sim", "nao"]).optional(),
         acessoDashboard: z.enum(["sim", "nao"]).optional(),
         acessoArquivos: z.enum(["sim", "nao"]).optional(),
         acessoComparacoes: z.enum(["sim", "nao"]).optional(),

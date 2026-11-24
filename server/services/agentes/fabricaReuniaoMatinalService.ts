@@ -51,6 +51,7 @@ import { getDb, verificarPermissaoEstabelecimento } from "../../db";
 import {
   obterPerfilPersonalizadoColaborador,
   parsePerfilObservacao,
+  perfilEstaAtivoNaEsteira,
   resolverEscopoLeituraFabrica,
   type PerfilColaboradorFabrica,
 } from "../../fabricaPerfilColaborador";
@@ -1128,28 +1129,21 @@ async function carregarContextoBrutoEsteira(
     }
   }
 
-  const colaboradores: ColaboradorCadastro[] = extrairLinhasSql(colaboradoresRes).map((u: any) => {
+  const colaboradores: ColaboradorCadastro[] = [];
+  for (const u of extrairLinhasSql(colaboradoresRes)) {
     const id = Number(u.id);
+    const perfil = mapaPerfis.get(id);
+    if (!perfilEstaAtivoNaEsteira(perfil)) continue;
     const nome = String(u.name || u.email || `Usuário #${id}`);
     const role = String(u.role || "user");
-    const isAdmin = role === "admin";
-    const perfil = mapaPerfis.get(id) ?? {
-      usuarioId: id,
-      usuarioNome: nome,
-      cargoSetor: isAdmin ? "Administrador" : "Equipe Operacional",
-      setoresPermitidos: [...TODOS_SETORES_OPERACIONAIS],
-      hospitaisPermitidos: [],
-      verRelatoriosGerenciais: isAdmin,
-      isGestorFabrica: isAdmin,
-    };
-    return {
+    colaboradores.push({
       id,
       nome,
       email: String(u.email || ""),
       role,
-      perfil,
-    };
-  });
+      perfil: perfil!,
+    });
+  }
 
   return {
     agora,

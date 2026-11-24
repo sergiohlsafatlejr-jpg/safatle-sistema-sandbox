@@ -136,11 +136,13 @@ interface PermissoesModulo {
 
 interface EstabelecimentoContextType {
   estabelecimentos: Estabelecimento[];
+  estabelecimentosOperacionais: Estabelecimento[];
   estabelecimentoAtual: Estabelecimento | null;
   setEstabelecimentoAtual: (estabelecimento: Estabelecimento | null) => void;
   isLoading: boolean;
   selecionado: boolean;
   visualizandoTodos: boolean;
+  podeVerTodosEstabelecimentos: boolean;
   isGestor: boolean;
   // Novas propriedades para permissões
   permissoesModulo: PermissoesModulo | null;
@@ -216,9 +218,15 @@ export function EstabelecimentoProvider({ children }: { children: ReactNode }) {
   const [estabelecimentoAtual, setEstabelecimentoAtualState] = useState<Estabelecimento | null>(null);
   const [selecionado, setSelecionado] = useState(false);
 
-  // Buscar estabelecimentos permitidos para o usuário
+  // Buscar estabelecimentos permitidos para navegação (exclui vínculos somenteEsteira)
   const { data: estabelecimentosPermitidos = [], isLoading: loadingPermitidos } = 
     trpc.permissoes.estabelecimentosPermitidos.useQuery(undefined, {
+      enabled: !!user,
+    });
+
+  // Buscar todos os estabelecimentos operacionais (inclui hospitais operados via Esteira SAFATLE)
+  const { data: estabelecimentosOperacionaisData = [] } =
+    trpc.permissoes.estabelecimentosOperacionais.useQuery(undefined, {
       enabled: !!user,
     });
 
@@ -234,9 +242,15 @@ export function EstabelecimentoProvider({ children }: { children: ReactNode }) {
       enabled: !!user,
     });
 
-  // Usar estabelecimentos permitidos ou todos (fallback)
+  // Usar estabelecimentos permitidos para navegação e operacionais para filtros internos da Central
   const estabelecimentos = estabelecimentosPermitidos;
+  const estabelecimentosOperacionais =
+    estabelecimentosOperacionaisData.length > 0
+      ? estabelecimentosOperacionaisData
+      : estabelecimentosPermitidos;
   const isLoading = loadingPermitidos || loadingGestor || loadingPermissoes;
+  const podeVerTodosEstabelecimentos =
+    estabelecimentos.length > 1 && (user?.role === "admin" || isGestor);
 
   // Obter permissões do estabelecimento atual
   const permissoesModulo: PermissoesModulo | null = (() => {
@@ -505,27 +519,56 @@ export function EstabelecimentoProvider({ children }: { children: ReactNode }) {
     return temAcessoModuloNoEstabelecimento(modulo, estabelecimentoAtual.id);
   };
 
-  // Carregar estabelecimento salvo do localStorage
+  // Carregar estabelecimento salvo do localStorage ou selecionar automaticamente quando há apenas 1 unidade navegável
   useEffect(() => {
-    if (!isLoading && estabelecimentos.length > 0) {
-      const savedId = localStorage.getItem(STORAGE_KEY);
-      if (savedId) {
-        if (savedId === '0') {
-          // Visualizando todos
+    if (isLoading) return;
+
+    if (estabelecimentos.length === 0) {
+      setEstabelecimentoAtualState(null);
+      setSelecionado(false);
+      localStorage.removeItem(STORAGE_KEY);
+      return;
+    }
+
+    // Se o usuário só tem 1 estabelecimento navegável (ex.: operador exclusivo Central SAFATLE),
+    // entra automaticamente nele e limpa qualquer seleção antiga de hospital oculto.
+    if (estabelecimentos.length === 1) {
+      const unico = estabelecimentos[0];
+      setEstabelecimentoAtualState(unico);
+      localStorage.setItem(STORAGE_KEY, unico.id.toString());
+      setSelecionado(true);
+      return;
+    }
+
+    const savedId = localStorage.getItem(STORAGE_KEY);
+    if (savedId) {
+      if (savedId === '0') {
+        if (podeVerTodosEstabelecimentos) {
           setEstabelecimentoAtualState(TODOS_ESTABELECIMENTOS);
           setSelecionado(true);
         } else {
-          const found = estabelecimentos.find((e: Estabelecimento) => e.id === parseInt(savedId));
-          if (found) {
-            setEstabelecimentoAtualState(found);
-            setSelecionado(true);
-          }
+          localStorage.removeItem(STORAGE_KEY);
+          setEstabelecimentoAtualState(null);
+          setSelecionado(false);
+        }
+      } else {
+        const found = estabelecimentos.find((e: Estabelecimento) => e.id === parseInt(savedId, 10));
+        if (found) {
+          setEstabelecimentoAtualState(found);
+          setSelecionado(true);
+        } else {
+          localStorage.removeItem(STORAGE_KEY);
+          setEstabelecimentoAtualState(null);
+          setSelecionado(false);
         }
       }
     }
-  }, [estabelecimentos, isLoading]);
+  }, [estabelecimentos, isLoading, podeVerTodosEstabelecimentos]);
 
   const setEstabelecimentoAtual = (estabelecimento: Estabelecimento | null) => {
+    if (estabelecimento?.id === 0 && !podeVerTodosEstabelecimentos) {
+      return;
+    }
     setEstabelecimentoAtualState(estabelecimento);
     if (estabelecimento) {
       localStorage.setItem(STORAGE_KEY, estabelecimento.id.toString());
@@ -543,11 +586,13 @@ export function EstabelecimentoProvider({ children }: { children: ReactNode }) {
     <EstabelecimentoContext.Provider
       value={{
         estabelecimentos,
+        estabelecimentosOperacionais,
         estabelecimentoAtual,
         setEstabelecimentoAtual,
         isLoading,
         selecionado,
         visualizandoTodos,
+        podeVerTodosEstabelecimentos,
         isGestor,
         permissoesModulo,
         temAcessoModulo,

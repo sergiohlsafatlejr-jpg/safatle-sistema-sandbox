@@ -201,7 +201,7 @@ export function montarPayloadComparacaoConta(conta: ContaComHospitalOrigem) {
 
 export default function ContaConvenio() {
   const { user } = useAuth();
-  const { estabelecimentoAtual, estabelecimentos } = useEstabelecimento();
+  const { estabelecimentoAtual, estabelecimentosOperacionais } = useEstabelecimento();
   const [, setLocation] = useLocation();
   const searchString = useSearch();
   const urlParams = new URLSearchParams(searchString);
@@ -611,11 +611,11 @@ export default function ContaConvenio() {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="all">Todos os Hospitais</SelectItem>
-                      {(estabelecimentos || [])
+                      {(estabelecimentosOperacionais || [])
                         .filter((est: any) => est.id !== 2160001)
                         .map((est: any) => (
                           <SelectItem key={est.id} value={String(est.id)}>
-                            {est.nomeFantasia || est.razaoSocial}
+                            {est.nome || est.nomeFantasia || est.razaoSocial}
                           </SelectItem>
                         ))}
                     </SelectContent>

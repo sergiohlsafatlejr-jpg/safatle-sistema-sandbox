@@ -20,6 +20,14 @@ export interface PerfilColaboradorFabrica {
   hospitaisPermitidos: number[];
   verRelatoriosGerenciais: boolean;
   isGestorFabrica: boolean;
+  ativo?: boolean;
+  somenteViaSafatle?: boolean;
+}
+
+export function perfilEstaAtivoNaEsteira(
+  perfil: PerfilColaboradorFabrica | null | undefined,
+): boolean {
+  return Boolean(perfil && perfil.ativo !== false && perfil.setoresPermitidos.length > 0);
 }
 
 type DbComExecute = {
@@ -113,17 +121,31 @@ export function parsePerfilObservacao(
   if (typeof parsed.verRelatoriosGerenciais !== "boolean") {
     throw erroPerfilNaoValidado();
   }
+  if (parsed.ativo !== undefined && typeof parsed.ativo !== "boolean") {
+    throw erroPerfilNaoValidado();
+  }
+  if (parsed.somenteViaSafatle !== undefined && typeof parsed.somenteViaSafatle !== "boolean") {
+    throw erroPerfilNaoValidado();
+  }
 
-  return {
+  const removidoDaEsteira = parsed.ativo === false;
+  const perfil: PerfilColaboradorFabrica = {
     usuarioId,
     usuarioNome,
     cargoSetor,
-    setoresPermitidos,
-    hospitaisPermitidos,
-    verRelatoriosGerenciais: parsed.verRelatoriosGerenciais,
+    setoresPermitidos: removidoDaEsteira ? [] : setoresPermitidos,
+    hospitaisPermitidos: removidoDaEsteira ? [] : hospitaisPermitidos,
+    verRelatoriosGerenciais: removidoDaEsteira ? false : parsed.verRelatoriosGerenciais,
     // Gestão da equipe é separada: não neutraliza um perfil operacional salvo.
     isGestorFabrica: false,
   };
+  if (parsed.ativo !== undefined) {
+    perfil.ativo = parsed.ativo;
+  }
+  if (parsed.somenteViaSafatle !== undefined) {
+    perfil.somenteViaSafatle = parsed.somenteViaSafatle;
+  }
+  return perfil;
 }
 
 function nomePerfil(row: RegistroPerfilFabrica, fallback: string): string {
