@@ -247,7 +247,7 @@ export default function RecursoGlosaDemonstrativo() {
       page,
       pageSize: 50,
     },
-    { enabled: !!estabelecimentoId && !entradaBloqueada, placeholderData: undefined }
+    { enabled: !!estabelecimentoId && !entradaBloqueada, placeholderData: undefined, refetchOnWindowFocus: false }
   );
 
   const isScopeAtual = !incorporacaoPendente && !entradaBloqueada && !!estabelecimentoId && detailScope === scopeKey;
@@ -262,7 +262,7 @@ export default function RecursoGlosaDemonstrativo() {
       decisaoAnalise,
       decisao: modoConferencia ? undefined : decisao,
     },
-    { enabled: !!expandedGuia && agrupamento === 'guia' && isScopeAtual, placeholderData: undefined }
+    { enabled: !!expandedGuia && agrupamento === 'guia' && isScopeAtual, placeholderData: undefined, refetchOnWindowFocus: false }
   );
 
   const { data: detalheItem, dataUpdatedAt: detalheItemRevisao, refetch: refetchDetalheItem, isLoading: detalheItemCarregando, isFetching: detalheItemAtualizando, isError: detalheItemComErro, isPlaceholderData: detalheItemPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorItemDemonstrativo.useQuery(
@@ -276,7 +276,7 @@ export default function RecursoGlosaDemonstrativo() {
       decisaoAnalise,
       decisao: modoConferencia ? undefined : decisao,
     },
-    { enabled: !!expandedItem && agrupamento === 'item' && isScopeAtual, placeholderData: undefined }
+    { enabled: !!expandedItem && agrupamento === 'item' && isScopeAtual, placeholderData: undefined, refetchOnWindowFocus: false }
   );
 
   const { data: detalheMotivo, dataUpdatedAt: detalheMotivoRevisao, refetch: refetchDetalheMotivo, isLoading: detalheMotivoCarregando, isFetching: detalheMotivoAtualizando, isError: detalheMotivoComErro, isPlaceholderData: detalheMotivoPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.useQuery(
@@ -290,7 +290,7 @@ export default function RecursoGlosaDemonstrativo() {
       decisaoAnalise,
       decisao: modoConferencia ? undefined : decisao,
     },
-    { enabled: !!expandedMotivo && agrupamento === 'motivo' && isScopeAtual, placeholderData: undefined }
+    { enabled: !!expandedMotivo && agrupamento === 'motivo' && isScopeAtual, placeholderData: undefined, refetchOnWindowFocus: false }
   );
 
   const [dossieModalAberto, setDossieModalAberto] = useState(false);
@@ -1684,7 +1684,6 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-left w-8"></th>
                       <th className="p-2 text-left">Código Glosa</th>
                       <th className="p-2 text-left">Motivo</th>
-              <th className="p-2 text-left">Tipo de Glosa</th>
                       <th className="p-2 text-left">Justificativa</th>
                       <th className="p-2 text-left">Convênio</th>
                       <th className="p-2 text-right">Itens Glosados</th>
@@ -2072,6 +2071,16 @@ export default function RecursoGlosaDemonstrativo() {
           >
             <Package className="h-3 w-3 mr-1" /> Enviar para Lotes ({selectedUniqueIds.length})
           </Button>
+          {(recursarItensMutation.isPending || replicarItensMutation.isPending || enviarParaLotesMutation.isPending) && (
+            <p role="status" className="w-full text-xs font-medium text-blue-800 flex items-center gap-1.5">
+              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              {recursarItensMutation.isPending
+                ? "Salvando itens marcados como A recursar... aguarde a confirmação do servidor."
+                : replicarItensMutation.isPending
+                  ? "Replicando justificativa nos itens marcados... aguarde a confirmação do servidor."
+                  : "Preparando itens selecionados para Lotes XML / Excel..."}
+            </p>
+          )}
           {selectedUniqueIds.length !== selectedRecursaveisIds.length && <p role="status" className="w-full text-xs text-amber-700">
             {selectedUniqueIds.length} marcado(s), {selectedRecursaveisIds.length} elegível(is) para A recursar. Já A recursar, pagos, conflitos, vinculados, dados desconhecidos ou sem comprovação são excluídos.
           </p>}
@@ -2181,6 +2190,7 @@ export default function RecursoGlosaDemonstrativo() {
               <th className="p-2 text-left">Contrato</th>
               <th className="p-2 text-left">Cód. Glosa</th>
               <th className="p-2 text-left">Motivo</th>
+              <th className="p-2 text-left">Tipo de Glosa</th>
               <th className="p-2 text-right">Vlr Recurso</th>
               <th className="p-2 text-center">Aceite / decisão<span className="block text-[10px] font-normal">{modoConferencia ? "Somente leitura — Decisão não muda a flag operacional" : "Aceitar ou voltar p/ recurso"}</span></th>
               <th className="p-2 text-left">Status da decisão / orientação da análise</th>

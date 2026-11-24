@@ -116,8 +116,15 @@ export async function recursarItensMarcadosDemonstrativo(
       vistos.add(id);
     }
     const ignorados = { foraDoRecorte: ids.length - vistos.size, naoAceitos: 0, pagosOuConflito: 0, vinculados: 0 };
-    const acatamento = sqlGlosaAcatadaDemonstrativo();
     const ler = async (r: Linha) => {
+      // Escopo PK na fonte derivada go_ac: evita full-table scan de demonstrativo
+      // a cada item sem restringir as testemunhas o/c_outro da comprovação.
+      const acatamento = sqlGlosaAcatadaDemonstrativo(
+        normalizarRecorteRecursoGlosaDemonstrativo({
+          estabelecimentoId: parsed.estabelecimentoId,
+          recebimentoIds: [Number(r.id)],
+        }),
+      );
       const [rows] = await tx.execute(sql`
         SELECT d.*, ${sql.raw(acatamento.colunas)} FROM demonstrativo d ${sql.raw(acatamento.join)}
         WHERE ${filtro} ${detalhe} AND d.id = ${r.id} AND d.convenio_id = ${r.convenio_id} FOR UPDATE

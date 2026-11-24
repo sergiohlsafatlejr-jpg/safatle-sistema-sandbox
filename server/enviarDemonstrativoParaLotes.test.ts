@@ -27,6 +27,8 @@ import {
   enviarDemonstrativoParaLotes,
   MAX_ENVIAR_LOTES_ITENS,
 } from "./enviarDemonstrativoParaLotes";
+import { recursarItensMarcadosDemonstrativo } from "./recursarItensMarcadosDemonstrativo";
+import { replicarJustificativaItensMarcadosDemonstrativo } from "./replicarJustificativaItensMarcadosDemonstrativo";
 import { faturamentoUnificadoRouter } from "./routers/faturamentoUnificadoRouter";
 
 const dialect = new MySqlDialect();
@@ -416,5 +418,106 @@ describe("enviarDemonstrativoParaLotes", () => {
     ).rejects.toThrow();
     expect(permMocks.exigirConvenioDoEstabelecimento).toHaveBeenCalledWith(1, 99, 7, "editar");
     expect(permMocks.getDb).not.toHaveBeenCalled();
+  });
+
+  it("escopa a subquery go_ac por hospital e PK (dn.id IN) evitando full-table scan em demonstrativo", async () => {
+    permMocks.exigirAcessoEstabelecimento.mockResolvedValue(true);
+    permMocks.exigirConvenioDoEstabelecimento.mockResolvedValue(true);
+
+    const fake = criarBancoFake({ demos: [baseDemo(777)] });
+    await enviarDemonstrativoParaLotes(fake.db, {
+      estabelecimentoId: 7,
+      convenioId: 8,
+      recebimentoIds: [777],
+      userId: 1,
+    });
+
+    const consultasProva = fake.queries.filter(q => q.sql.includes("go_ac"));
+    expect(consultasProva.length).toBeGreaterThanOrEqual(2);
+    for (const q of consultasProva) {
+      expect(q.sql).toContain("dn.estabelecimentoId = 7 AND dn.id IN (777)");
+    }
+  });
+
+  it("recursar e replicar também escopam go_ac por hospital e PK (sem full-table scan)", async () => {
+    permMocks.exigirAcessoEstabelecimento.mockResolvedValue(true);
+    permMocks.exigirConvenioDoEstabelecimento.mockResolvedValue(true);
+
+    // 1) Recursar marcados
+    const queriesRec: Array<{ sql: string; params: unknown[] }> = [];
+    const rowRec = baseDemo(801, { classificacao_glosa: "pendente", valor_recurso: "0.00" });
+    const dbRec = {
+      transaction: async (fn: any) =>
+        fn({
+          execute: async (q: any) => {
+            const c = dialect.sqlToQuery(q);
+            queriesRec.push(c);
+            if (c.sql.includes("INNER JOIN convenios")) return [[{ ...rowRec }]];
+            if (c.sql.includes("UPDATE demonstrativo")) {
+              rowRec.classificacao_glosa = "recursar";
+              rowRec.valor_recurso = "100.00";
+              return [{ affectedRows: 1 }];
+            }
+            return [[{ ...rowRec }]];
+          },
+        }),
+    };
+    const resRec = await recursarItensMarcadosDemonstrativo(dbRec as any, {
+      estabelecimentoId: 7,
+      convenioId: 8,
+      recebimentoIds: [801],
+      userId: 1,
+    });
+    expect(resRec.aplicados).toBe(1);
+    const provasRec = queriesRec.filter(q => q.sql.includes("go_ac"));
+    expect(provasRec.length).toBeGreaterThanOrEqual(2);
+    for (const q of provasRec) {
+      expect(q.sql).toContain("dn.estabelecimentoId = 7 AND dn.id IN (801)");
+    }
+
+    // 2) Replicar justificativa
+    const queriesRep: Array<{ sql: string; params: unknown[] }> = [];
+    const fonte = baseDemo(802, {
+      origem_tipo: "xml",
+      justificativa_recurso: "Justificativa fonte salva",
+    });
+    const dest = baseDemo(803, {
+      origem_tipo: "xml",
+      justificativa_recurso: null,
+      classificacao_glosa: "pendente",
+    });
+    const rowsRep = [fonte, dest];
+    const dbRep = {
+      transaction: async (fn: any) =>
+        fn({
+          execute: async (q: any) => {
+            const c = dialect.sqlToQuery(q);
+            queriesRep.push(c);
+            if (c.sql.includes("INNER JOIN convenios")) return [rowsRep.map(r => ({ ...r }))];
+            if (c.sql.includes("UPDATE demonstrativo")) {
+              dest.justificativa_recurso = String(c.params[0]);
+              return [{ affectedRows: 1 }];
+            }
+            const idMatch = Number(c.params[c.params.length - 2]);
+            const found = rowsRep.find(r => r.id === idMatch);
+            return [found ? [{ ...found }] : []];
+          },
+        }),
+    };
+    const resRep = await replicarJustificativaItensMarcadosDemonstrativo(dbRep as any, {
+      estabelecimentoId: 7,
+      convenioId: 8,
+      fonteRecebimentoId: 802,
+      justificativaEsperada: "Justificativa fonte salva",
+      recebimentoIds: [803],
+      sobrescreverExistentes: false,
+      userId: 1,
+    });
+    expect(resRep.aplicados).toBe(1);
+    const provasRep = queriesRep.filter(q => q.sql.includes("go_ac"));
+    expect(provasRep.length).toBeGreaterThanOrEqual(2);
+    for (const q of provasRep) {
+      expect(q.sql).toContain("dn.estabelecimentoId = 7 AND dn.id IN (803)");
+    }
   });
 });
