@@ -616,12 +616,30 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       mensagem: mensagemIncerta,
     });
     let resultadoGrupo: ResultadoCicloGrupoRpa;
+    let dispatchIniciado = false;
     try {
       const adapter = obterAdapterEnvioConvenio(
         primeiro.convenioNome,
         primeiro.registroAns || credEspecifica.registroAns
       );
-      resultadoGrupo = await adapter.enviarLotesXml(
+      const dispatch = await db.transaction(async (tx: any) => {
+        // Current reads com locks na fila/identidade e testemunha integral.
+        // Não há COMMIT/await entre a última validação e a entrada no adapter.
+        await autorizarGrupo(tx, true);
+        for (const lote of listaLotesReivindicados) {
+          const fila = await tx.select().from(filaEnvioXmlPortal).where(and(eq(filaEnvioXmlPortal.id, lote.id), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId))).for("update");
+          if (fila.length !== 1 || fila[0].statusEsteira !== "PROCESSANDO_ROBO" || ["fabricaContaId", "arquivoId", "numeroLote", "hashXml", "caminhoArquivoXml", "qtdGuias", "registroAns", "valorTotal"].some(key => fila[0][key] !== (lote as any)[key]) || JSON.stringify(fila[0].resumoGuiasJson) !== JSON.stringify(lote.resumoGuiasJson)) throw new Error("QUEUE_CHANGED_BEFORE_DISPATCH");
+          if (lote.fabricaContaId) {
+            const validado = await validarSadtFila(tx, lote, true);
+            if (validado?.modo === "internacao" && revisoesInternacao.get(lote.id) !== validado.revisao) throw new Error("INTERNACAO_REVISION_CHANGED_BEFORE_DISPATCH");
+            if (validado?.modo === "sadt" && revisoesSadt.get(lote.id) !== validado.revisao) throw new Error("SADT_REVISION_CHANGED_BEFORE_DISPATCH");
+          } else {
+            const executor = await autorizarGrupo(tx, true);
+            await exigirSetorColaborador(tx, executor, ["limpeza_prontuario", "recursos"], [estabId]);
+          }
+        }
+        dispatchIniciado = true;
+        const resultado = Promise.resolve(adapter.enviarLotesXml(
         {
           url: urlPortalValidada,
           login: credEspecifica.login,
@@ -634,11 +652,29 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
         },
         lotesParaAdapter,
         { modoExecucao }
-      );
+        )).then(value => ({ value }), () => ({ value: null }));
+        // Não assimilar a Promise na TX: locks protegem a fronteira de dispatch,
+        // não uma sessão remota longa. ACK terá a revalidação/publicação existente.
+        return { resultado };
+      });
+      const retorno = await dispatch.resultado;
+      if (!retorno.value) throw new Error("ADAPTER_RESULT_UNCERTAIN");
+      resultadoGrupo = retorno.value;
       if (!resultadoGrupo || !Array.isArray(resultadoGrupo.resultadosLotes)) {
         throw new Error("Retorno de adapter RPA inválido.");
       }
     } catch {
+      if (!dispatchIniciado) {
+        // Claim obsoleto antes de qualquer adapter: falha fechado, sem publicação.
+        // Falha de persistência conserva PROCESSANDO, nunca libera retry implícito.
+        for (const lote of listaLotesReivindicados) {
+          try {
+            await db.update(filaEnvioXmlPortal).set({ statusEsteira: "ERRO_ROBO", mensagemPortal: "Revisão/identidade alterada antes do dispatch. Nenhuma transmissão iniciada; reconcilie o lote." }).where(and(eq(filaEnvioXmlPortal.id, lote.id), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId), eq(filaEnvioXmlPortal.statusEsteira, "PROCESSANDO_ROBO")));
+          } catch { /* Claim não elegível permanece para reconciliação local. */ }
+          erros++; totalLotesProcessados++;
+        }
+        continue;
+      }
       // O adapter pode ter transmitido antes de lançar (inclusive no finally).
       // Não divulgar a exceção, senha, XML, URL ou conteúdo da página.
       logger.error({

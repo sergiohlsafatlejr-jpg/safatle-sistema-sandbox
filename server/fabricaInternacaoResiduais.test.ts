@@ -279,6 +279,7 @@ function criarDbSintetico(opts: {
           return [[{ observacao: JSON.stringify(perfilCompleto) }], []];
         }
         const source = opts.resumoSqlRows ?? getRows(st, fabricaContas);
+        if (/SELECT fc.id, fc.convenio_id, fc.data_entrada/.test(s)) return [source.slice(0, Number(compiled.params.at(-1))), []];
         const normalizedLote=(r:any)=> /^LOTE-FAB-\d+$/i.test(String(r.numeroLote||'')) ? null : String(r.numeroLote||'').trim() || null;
         const groups = new Map<string,any>();
         for(const r of source){const key=JSON.stringify([r.hospitalEstabelecimentoId,r.convenioId??null,normalizedLote(r)]);const g=groups.get(key)||{hospitalEstabelecimentoId:r.hospitalEstabelecimentoId,convenioId:r.convenioId??null,numeroLote:normalizedLote(r),totalGuias:0};g.totalGuias++;groups.set(key,g);}
@@ -456,4 +457,43 @@ it('F8 segura: resumo executa agregação paginada em SQL antes das linhas de re
 it('F4 expectativa segura endpoint: prefixos distintos não devem reescrever identidade de guia',async()=>{await realParser();const c=criarContaInternacao(1,{numeroGuia:'OUTRO-1234',numeroContaHospital:'OUTRO-1234',numeroAtendimento:'ATD-Z'});const b=criarDbSintetico({contas:[c]});mocks.getDb.mockResolvedValue(b.db);let result:any,error:any;try{result=await clean(xml(guide('GUIA-1234')));}catch(e){error=e;}console.log('IDENTIDADE ENDPOINT SINTETICA',JSON.stringify({antes:c.numeroGuia,depois:b.getState()[getTableName(fabricaContas)][0].numeroGuia,sucesso:result?.sucesso,arquivoCriado:mocks.criarXml.mock.calls.length,error:error?.code}));expect(error).toBeDefined();expect(b.getState()[getTableName(fabricaContas)][0].numeroGuia).toBe('OUTRO-1234');});
 it('F2/F9 código trocado com mesmo total não equivale a item real do XML',async()=>{const {b,args}=await fixture();b.getState()[getTableName(contasConvenioItens)][0].codigoItem='99999999';await expect(caller().enviarLoteInternacaoConvenio(args as any)).rejects.toMatchObject({code:'CONFLICT'});await expect(caller().baixarZipLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,arquivoXmlFinalIds:[901]})).rejects.toMatchObject({code:'CONFLICT'});expect(b.stats().commits).toBe(0);});
 it('F8 paginação 101 lotes: grupos completos e totais integrais sem falso truncamento',async()=>{const rows=Array.from({length:101},(_,i)=>criarContaInternacao(i+1,{numeroLote:'L'+String(i).padStart(3,'0'),valorFaturadoFinal:'0.00'}));const b=criarDbSintetico({contas:rows});mocks.getDb.mockResolvedValue(b.db);const first=await caller().resumoLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,pagina:0,tamanhoPagina:20});expect(first.lotes).toHaveLength(20);expect(first.paginacao.temProximaPagina).toBe(true);expect(first.totalContasInternacaoLimpeza).toBe(101);expect(first.valorTotalInternacaoLimpeza).toBe(0);const last=await caller().resumoLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,pagina:5,tamanhoPagina:20});expect(last.lotes).toHaveLength(1);expect(last.paginacao.temProximaPagina).toBe(false);expect(last.totalContasInternacaoLimpeza).toBe(101);});
+it('PEER-F8 competência não pode transferir pool completo antes de paginação',async()=>{
+ const b=criarDbSintetico({contas:[]});mocks.getDb.mockResolvedValue(b.db);
+ await caller().resumoLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,competenciaFaturamento:'2026-11',pagina:0,tamanhoPagina:20});
+ const queries=b.db.execute.mock.calls.map((x:any)=>dialect.sqlToQuery(x[0]).sql);
+ const unbounded=queries.filter((q:string)=>/SELECT fc\.\* FROM fabrica_contas fc/i.test(q)&&!/LIMIT/i.test(q));
+ console.log('PEER_F8_SQL',JSON.stringify(queries));expect(unbounded).toHaveLength(0);
+});
+it('PEER-F9 item tornado pendente entre SELECT e leitura XML deve bloquear ZIP',async()=>{
+ const {b,buffer}=await fixture();let changed=false;
+ mocks.lerXml.mockImplementation(async()=>{b.getState()[getTableName(contasConvenioItens)][0].statusAnalise='pendente';changed=true;return buffer;});
+ let result:any,error:any;try{result=await caller().baixarZipLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,arquivoXmlFinalIds:[901]});}catch(e){error=e;}
+ console.log('PEER_F9_RACE',JSON.stringify({changed,statusAtual:b.getState()[getTableName(contasConvenioItens)][0].statusAnalise,exportado:result?.sucesso,error:error?.code,transactionCommits:b.stats().commits}));
+ expect(changed).toBe(true);expect(error).toBeDefined();expect(result).toBeUndefined();
+});
+
+it('F8 competência: sentinela 501 recusa pool sem totais truncados/IN e conserva endpoint sem filtro',async()=>{
+ const b=criarDbSintetico({contas:Array.from({length:501},(_,i)=>criarContaInternacao(i+1,{numeroLote:'L'+i}))});mocks.getDb.mockResolvedValue(b.db);
+ await expect(caller().resumoLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,competenciaFaturamento:'2026-11',pagina:0,tamanhoPagina:20})).rejects.toMatchObject({code:'PRECONDITION_FAILED'});
+ const qs=b.db.execute.mock.calls.map((x:any)=>dialect.sqlToQuery(x[0]));expect(qs.some(q=>/GROUP BY|resumoInternacaoTotais/.test(q.sql))).toBe(false);
+ const pool=qs.find(q=>/SELECT fc.id, fc.convenio_id, fc.data_entrada/.test(q.sql))!;expect(pool.sql).toContain('LIMIT');expect(pool.params.at(-1)).toBe(501);expect(pool.sql).not.toContain('fc.*');
+ const r=await caller().resumoLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,pagina:0,tamanhoPagina:20});expect(r.lotes).toHaveLength(20);expect(r.totalContasInternacaoLimpeza).toBe(501);expect(r.paginacao.temProximaPagina).toBe(true);
+});
+it('F8 competência: 101 contas completas usam ciclo canônico, paginação e totais integrais',async()=>{
+ vi.useFakeTimers();vi.setSystemTime(new Date('2026-11-24T12:00:00Z'));
+ try {const b=criarDbSintetico({contas:Array.from({length:101},(_,i)=>criarContaInternacao(i+1,{numeroLote:'L'+String(i).padStart(3,'0'),valorFaturadoFinal:'0.00'}))});mocks.getDb.mockResolvedValue(b.db);
+ const r=await caller().resumoLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,competenciaFaturamento:'2026-11',pagina:0,tamanhoPagina:20});expect(r.lotes).toHaveLength(20);expect(r.totalContasInternacaoLimpeza).toBe(101);expect(r.valorTotalInternacaoLimpeza).toBe(0);expect(r.paginacao.temProximaPagina).toBe(true);
+ const qs=b.db.execute.mock.calls.map((x:any)=>dialect.sqlToQuery(x[0]));const aggregate=qs.find(q=>/GROUP BY/.test(q.sql))!;expect(aggregate.params.filter(x=>typeof x==='number').length).toBeLessThan(110);expect(aggregate.sql).toContain('fc.id IN');
+ }finally{vi.useRealTimers();}
+});
+it('F9 ZIP mantém locks e transação até geração; COMMIT incerto não exporta nem repete',async()=>{
+ const {b}=await fixture();const tx=b.db.transaction;let active=false,locks=0;
+ b.db.transaction=(fn:any)=>tx(async(conn:any)=>{active=true;const select=conn.select;conn.select=(...args:any[])=>{const q=select(...args),from=q.from;q.from=(table:any)=>{const c=from(table),lock=c.for;c.for=(kind:string)=>{expect(active).toBe(true);expect(kind).toBe('update');locks++;return lock(kind);};return c;};return q;};try{return await fn(conn);}finally{active=false;}});
+ const r=await caller().baixarZipLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,arquivoXmlFinalIds:[901]});expect(r.sucesso).toBe(true);expect(locks).toBeGreaterThanOrEqual(6);expect(b.stats().commits).toBe(1);
+ b.db.transaction=async(fn:any)=>{await tx(fn);throw Error('SYNTHETIC_ZIP_COMMIT_REPLY_LOST');};await expect(caller().baixarZipLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,arquivoXmlFinalIds:[901]})).rejects.toThrow('SYNTHETIC_ZIP_COMMIT_REPLY_LOST');expect(b.stats().commits).toBe(2);
+});
+
+it('F9 mudança do registro do arquivo durante pré-leitura protegida bloqueia ZIP na TX',async()=>{
+ const {b,buffer}=await fixture();mocks.lerXml.mockImplementation(async()=>{b.getState()[getTableName(arquivos)][0].s3Key='changed-key';return buffer;});await expect(caller().baixarZipLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,arquivoXmlFinalIds:[901]})).rejects.toMatchObject({code:'CONFLICT'});expect(b.stats().commits).toBe(0);
+});
 });

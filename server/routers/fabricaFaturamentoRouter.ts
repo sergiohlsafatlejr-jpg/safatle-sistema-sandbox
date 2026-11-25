@@ -90,6 +90,7 @@ import {
   criarArquivoXmlFabricaProtegido,
   confirmarArquivoXmlFabrica,
   decodificarXmlFabricaBase64,
+  lerXmlFabricaProtegido,
 } from "../fabricaXmlSeguro";
 import { carregarIntegridadeSadt, manifestoXmlSadt, mesmoConjuntoSadt, gravarEvidenciaSadt, hashSadt, revisaoContaSadt, atualizarContaSadtCas, exigirRetiradaSadt, affectedSadt, codigoTabelaSadt, conflitoSadt, validarPrestadorContextoSadt, snapshotsAdicionaisSadtBloqueados, criarProvaRetiradaSadt, detalhesSnapshotSadt, atualizarMetadadosRetiradaSadtCas, gravarTratamentoRetiradaSadt, hashXmlSadt } from "../fabricaSadtIntegridade";
 import { indexarHonorariosFabricaCanonicos } from "../fabricaContextoMedico";
@@ -6786,12 +6787,25 @@ export const fabricaFaturamentoRouter = router({
         whereSql = sql`${whereSql} AND fc.convenio_id = ${input.convenioId}`;
       }
 
-      const idsCiclo = await idsCompetenciaAtiva(
-        db,
-        whereSql,
-        hospitalIds,
-        input?.competenciaFaturamento
-      );
+      // O cálculo canônico do ciclo inclui regras/calendários dinâmicos. Enquanto
+      // não houver projeção SQL equivalente, o resumo usa pool limitado + sentinela,
+      // nunca fc.* ilimitado/IN ilimitado nem totais de uma amostra truncada.
+      let idsCiclo: number[] | null = null;
+      if (input?.competenciaFaturamento) {
+        const [poolResult] = await db.execute(sql`
+          SELECT fc.id, fc.convenio_id, fc.data_entrada, fc.data_alta,
+            fc.data_recebimento_safatle, fc.data_envio_convenio, fc.setor_atual
+          FROM fabrica_contas fc WHERE ${whereSql}
+          ORDER BY fc.id LIMIT ${MAX_POOL_LOOKUP_INTERNACAO + 1}
+        `);
+        const pool = extrairLinhasSql(poolResult);
+        if (pool.length > MAX_POOL_LOOKUP_INTERNACAO) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: `O filtro de competência requer avaliar no máximo ${MAX_POOL_LOOKUP_INTERNACAO} contas no escopo de internação. Refine hospital/convênio ou consulte a paginação sem competência; nenhum resultado ou total foi truncado.` });
+        }
+        const contexto = await carregarContextoCicloConvenios(db, hospitalIds);
+        const agora = new Date();
+        idsCiclo = pool.filter(r => cicloLinhaSql(r, contexto, agora).competenciaFaturamento === input.competenciaFaturamento).map(r => Number(r.id));
+      }
       if (idsCiclo) {
         whereSql = sql`${whereSql} AND ${
           idsCiclo.length
@@ -7071,98 +7085,117 @@ export const fabricaFaturamentoRouter = router({
     .mutation(async ({ input, ctx }) => {
       const usuario = usuarioFabrica(ctx);
       await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "visualizar");
-      const db = await obterDbFabrica();
-      await exigirSetorColaborador(
-        db,
-        usuario,
-        ["limpeza_prontuario", "recursos"],
-        [input.hospitalEstabelecimentoId]
-      );
-
+      const dbOuter = await obterDbFabrica();
       const idsUnicos = [...new Set(input.arquivoXmlFinalIds)].sort((a, b) => a - b);
-      const entradasZip: Array<{ nomeNoZip: string; xmlBuffer: Buffer }> = [];
-      const protocolosDistintos = new Set<string>();
-      let totalGuias = 0;
-
-      for (const arquivoId of idsUnicos) {
-        const contasDoArq = await db
-          .select()
-          .from(fabricaContas)
-          .where(eq(fabricaContas.arquivoXmlFinalId, arquivoId));
-        if (contasDoArq.length === 0) {
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: `Arquivo XML #${arquivoId} não possui contas de internação vinculadas.`,
-          });
+      const leiturasProtegidas = new Map<number, { arquivoRevisao: string; xmlBuffer: Buffer }>();
+      await exigirSetorColaborador(dbOuter, usuario, ["limpeza_prontuario", "recursos"], [input.hospitalEstabelecimentoId]);
+      // I/O protegido não fornece uma revisão autorizadora. Após abri-lo, a TX
+      // faz current reads completos e compara o registro/hash dos bytes, conservando
+      // os locks até a geração do ZIP. Evita validar auditoria anterior ao await.
+      for (const id of idsUnicos) {
+        const registros = await dbOuter.select().from(arquivos).where(eq(arquivos.id, id));
+        const arquivo = registros[0];
+        if (registros.length !== 1 || Number(arquivo.estabelecimentoId) !== input.hospitalEstabelecimentoId || !arquivo.convenioId || arquivo.tipoArquivo !== "xml" || arquivo.direcao !== "enviado" || arquivo.status !== "processado" || !String(arquivo.s3Url ?? "").startsWith("cofre-xml-fabrica://")) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Arquivo XML não é protegido e autorizado integralmente no hospital selecionado." });
         }
-        const primeira = contasDoArq[0];
-        if (
-          Number(primeira.hospitalEstabelecimentoId) !== input.hospitalEstabelecimentoId ||
-          !primeira.convenioId ||
-          !primeira.numeroLote
-        ) {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: `Arquivo XML #${arquivoId} não pertence integralmente ao hospital selecionado.`,
-          });
-        }
-        await exigirConvenioDoEstabelecimento(
-          usuario.id,
-          Number(primeira.convenioId),
-          input.hospitalEstabelecimentoId,
-          "visualizar",
-          db,
-        );
-
-        const lote = await carregarIntegridadeLoteInternacao(
-          db,
-          usuario.id,
-          {
-            hospitalEstabelecimentoId: input.hospitalEstabelecimentoId,
-            convenioId: Number(primeira.convenioId),
-            numeroLote: String(primeira.numeroLote),
-            arquivoXmlFinalId: arquivoId,
-          },
-          { exigirElegivelEnvio: false, exigirEvidenciaSnapshot: true, exigirAuditoriaIntegral: true },
-        );
-
-        // Nenhuma guia inelegível (fora de limpeza/enviado ou divergente) pode ser exportada no ZIP
-        if (
-          lote.contas.some(
-            (c: any) =>
-              !["limpeza_prontuario", "enviado_convenio"].includes(String(c.setorAtual)) ||
-              !["conforme", "revisado"].includes(String(c.statusAuditoriaRegras)) ||
-              Number(c.totalDivergenciasRegras ?? 0) !== 0,
-          )
-        ) {
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: `Arquivo XML #${arquivoId} contém contas inelegíveis ou com divergência; exportação bloqueada.`,
-          });
-        }
-
-        totalGuias += lote.contas.length;
-        for (const c of lote.contas) {
-          if (c.protocoloEnvioConvenio && String(c.protocoloEnvioConvenio).trim()) {
-            protocolosDistintos.add(String(c.protocoloEnvioConvenio).trim());
-          }
-        }
-        const loteSafe = String(lote.manifesto.numeroLote).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
-        entradasZip.push({
-          nomeNoZip: `lote_${loteSafe}_arq_${arquivoId}.xml`,
-          xmlBuffer: lote.xmlBuffer,
-        });
+        await exigirConvenioDoEstabelecimento(usuario.id, Number(arquivo.convenioId), input.hospitalEstabelecimentoId, "visualizar", dbOuter);
+        const arquivoRevisao = hashSadt(arquivo);
+        leiturasProtegidas.set(id, { arquivoRevisao, xmlBuffer: await lerXmlFabricaProtegido(arquivo) });
       }
+      return dbOuter.transaction(async (db: any) => {
+        await exigirSetorColaborador(
+          db,
+          usuario,
+          ["limpeza_prontuario", "recursos"],
+          [input.hospitalEstabelecimentoId]
+        );
 
-      const zipBuffer = await gerarZipDeduplicadoXmls(entradasZip);
-      return {
-        sucesso: true,
-        nomeArquivoZip: `lotes_internacao_hosp_${input.hospitalEstabelecimentoId}.zip`,
-        conteudoBase64: zipBuffer.toString("base64"),
-        totalArquivosXmlDistintos: entradasZip.length,
-        totalGuias,
-        totalProtocolosDistintos: protocolosDistintos.size,
-      };
+        const entradasZip: Array<{ nomeNoZip: string; xmlBuffer: Buffer }> = [];
+        const protocolosDistintos = new Set<string>();
+        let totalGuias = 0;
+
+        for (const arquivoId of idsUnicos) {
+          const contasDoArq = await db
+            .select()
+            .from(fabricaContas)
+            .where(eq(fabricaContas.arquivoXmlFinalId, arquivoId))
+            .limit(MAX_CONTAS_LOTE_INTERNACAO + 1)
+            .for("update");
+          if (contasDoArq.length === 0) {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: `Arquivo XML #${arquivoId} não possui contas de internação vinculadas.`,
+            });
+          }
+          const primeira = contasDoArq[0];
+          if (
+            Number(primeira.hospitalEstabelecimentoId) !== input.hospitalEstabelecimentoId ||
+            !primeira.convenioId ||
+            !primeira.numeroLote
+          ) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: `Arquivo XML #${arquivoId} não pertence integralmente ao hospital selecionado.`,
+            });
+          }
+          await exigirConvenioDoEstabelecimento(
+            usuario.id,
+            Number(primeira.convenioId),
+            input.hospitalEstabelecimentoId,
+            "visualizar",
+            db,
+          );
+
+          const lote = await carregarIntegridadeLoteInternacao(
+            db,
+            usuario.id,
+            {
+              hospitalEstabelecimentoId: input.hospitalEstabelecimentoId,
+              convenioId: Number(primeira.convenioId),
+              numeroLote: String(primeira.numeroLote),
+              arquivoXmlFinalId: arquivoId,
+            },
+            { exigirElegivelEnvio: false, exigirEvidenciaSnapshot: true, exigirAuditoriaIntegral: true, leituraProtegida: leiturasProtegidas.get(arquivoId) },
+          );
+
+          // Nenhuma guia inelegível (fora de limpeza/enviado ou divergente) pode ser exportada no ZIP
+          if (
+            lote.contas.some(
+              (c: any) =>
+                !["limpeza_prontuario", "enviado_convenio"].includes(String(c.setorAtual)) ||
+                !["conforme", "revisado"].includes(String(c.statusAuditoriaRegras)) ||
+                Number(c.totalDivergenciasRegras ?? 0) !== 0,
+            )
+          ) {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: `Arquivo XML #${arquivoId} contém contas inelegíveis ou com divergência; exportação bloqueada.`,
+            });
+          }
+
+          totalGuias += lote.contas.length;
+          for (const c of lote.contas) {
+            if (c.protocoloEnvioConvenio && String(c.protocoloEnvioConvenio).trim()) {
+              protocolosDistintos.add(String(c.protocoloEnvioConvenio).trim());
+            }
+          }
+          const loteSafe = String(lote.manifesto.numeroLote).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+          entradasZip.push({
+            nomeNoZip: `lote_${loteSafe}_arq_${arquivoId}.xml`,
+            xmlBuffer: lote.xmlBuffer,
+          });
+        }
+
+        const zipBuffer = await gerarZipDeduplicadoXmls(entradasZip);
+        return {
+          sucesso: true,
+          nomeArquivoZip: `lotes_internacao_hosp_${input.hospitalEstabelecimentoId}.zip`,
+          conteudoBase64: zipBuffer.toString("base64"),
+          totalArquivosXmlDistintos: entradasZip.length,
+          totalGuias,
+          totalProtocolosDistintos: protocolosDistintos.size,
+        };
+      });
     }),
 
   agruparContasLoteInternacaoLimpeza: fabricaProcedure

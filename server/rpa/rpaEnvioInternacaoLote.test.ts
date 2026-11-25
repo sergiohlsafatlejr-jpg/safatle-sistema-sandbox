@@ -239,8 +239,11 @@ async function criarBanco(contasIniciais: any[], filaExtra: any = {}) {
       }),
       transaction: async (fn: any) => {
         const snap = structuredClone(st);
+        const before = JSON.stringify(snap);
         const out = await fn(connection(snap));
-        Object.assign(st, snap); state = st;
+        // Read-only COMMIT never persists a stale read snapshot over external writes.
+        if (JSON.stringify(snap) !== before) Object.assign(st, snap);
+        state = st;
         return out;
       },
     };
@@ -423,5 +426,30 @@ describe("RPA Envio — Lotes de Internação (F2 manifesto/arquivo/hash/auditor
     const run=()=>executarCicloEnvioXmlRpa({modoExecucao:'producao',estabelecimentosAutorizadosIds:[3],usuarioIdExecutor:88});
     expect((await run()).protocolados).toBe(0);expect(fake.getState()[getTableName(fabricaContas)].every(c=>c.setorAtual==='limpeza_prontuario')).toBe(true);
     expect(fake.getState()[getTableName(filaEnvioXmlPortal)][0].statusEsteira).toBe('AGUARDANDO_PORTAL');await run();expect(mocks.adapter).toHaveBeenCalledTimes(1);
+  });
+it('PEER-F2 item pendente antes do adapter após claim não pode transmitir',async()=>{
+ const fake=await criarBanco([criarConta(1),criarConta(2)]);mocks.getDb.mockResolvedValue(fake.db);
+ const original=fake.db.update;fake.db.update=(table:any)=>{const u=original(table);const set=u.set;u.set=(values:any)=>{const q=set(values);const where=q.where;q.where=async(condition:any)=>{const out=await where(condition);if(table===filaEnvioXmlPortal&&values.statusEsteira==='PROCESSANDO_ROBO'){fake.getState()[getTableName(contasConvenioItens)][0].statusAnalise='pendente';}return out;};return q;};return u;};
+ let itemStatusAtAdapter:any;const reply={estabelecimentoId:3,convenioId:55,loginSucesso:true,resultadosLotes:[{filaId:100,numeroLote:'88450',sucesso:true,status:'PROTOCOLADO',protocolo:'IPASGO-RPA-88450-OK'}]};mocks.adapter.mockImplementation(async()=>{itemStatusAtAdapter=fake.getState()[getTableName(contasConvenioItens)][0].statusAnalise;return reply;});
+ const r=await executarCicloEnvioXmlRpa({modoExecucao:'producao',estabelecimentosAutorizadosIds:[3],usuarioIdExecutor:88});
+ console.log('PEER_F2_PRE_ADAPTER',JSON.stringify({itemStatusAtAdapter,adapterCalls:mocks.adapter.mock.calls.length,protocolados:r.protocolados,statusFila:fake.getState()[getTableName(filaEnvioXmlPortal)][0].statusEsteira}));expect(mocks.adapter).not.toHaveBeenCalled();
+});
+
+  it('F2 dispatch entra no adapter dentro da TX com fila/arquivo/snapshots/itens bloqueados',async()=>{
+    const fake=await criarBanco([criarConta(1),criarConta(2)]);mocks.getDb.mockResolvedValue(fake.db);
+    let active=false;const locked=new Set<string>();const tx=fake.db.transaction;
+    fake.db.transaction=(fn:any)=>tx(async(conn:any)=>{active=true;locked.clear();const select=conn.select;conn.select=(...args:any[])=>{const q=select(...args),from=q.from;q.from=(table:any)=>{const c=from(table),lock=c.for;c.for=(kind:string)=>{expect(active).toBe(true);expect(kind).toBe('update');locked.add(getTableName(table));return lock(kind);};return c;};return q;};try{return await fn(conn);}finally{active=false;}});
+    mocks.adapter.mockImplementation(async()=>{expect(active).toBe(true);for(const table of [filaEnvioXmlPortal,arquivos,fabricaContas,contasConvenioResumo,contasConvenioItens])expect(locked.has(getTableName(table))).toBe(true);return {estabelecimentoId:3,convenioId:55,loginSucesso:true,resultadosLotes:[{filaId:100,numeroLote:'88450',sucesso:true,status:'PROTOCOLADO',protocolo:'IPASGO-RPA-88450-OK'}]};});
+    expect((await executarCicloEnvioXmlRpa({modoExecucao:'producao',estabelecimentosAutorizadosIds:[3],usuarioIdExecutor:88})).protocolados).toBe(1);expect(mocks.adapter).toHaveBeenCalledTimes(1);
+  });
+  it('F2 dispatch COMMIT perdido após início do adapter mantém incerteza sem publicar/retry',async()=>{
+    const fake=await criarBanco([criarConta(1),criarConta(2)]);mocks.getDb.mockResolvedValue(fake.db);const tx=fake.db.transaction;let calls=0;
+    fake.db.transaction=async(fn:any)=>{calls++;const value=await tx(fn);if(calls===2)throw Error('SYNTHETIC_DISPATCH_COMMIT_REPLY_LOST');return value;};
+    const run=()=>executarCicloEnvioXmlRpa({modoExecucao:'producao',estabelecimentosAutorizadosIds:[3],usuarioIdExecutor:88});expect((await run()).protocolados).toBe(0);expect(fake.getState()[getTableName(fabricaContas)].every(c=>c.setorAtual==='limpeza_prontuario')).toBe(true);expect(fake.getState()[getTableName(filaEnvioXmlPortal)][0].statusEsteira).toBe('AGUARDANDO_PORTAL');await run();expect(mocks.adapter).toHaveBeenCalledTimes(1);
+  });
+  it('F2 identidade da fila alterada após claim recusa dispatch e não publica',async()=>{
+    const fake=await criarBanco([criarConta(1),criarConta(2)]);mocks.getDb.mockResolvedValue(fake.db);const update=fake.db.update;
+    fake.db.update=(table:any)=>{const u=update(table),set=u.set;u.set=(values:any)=>{const q=set(values),where=q.where;q.where=async(condition:any)=>{const r=await where(condition);if(table===filaEnvioXmlPortal&&values.statusEsteira==='PROCESSANDO_ROBO')fake.getState()[getTableName(filaEnvioXmlPortal)][0].caminhoArquivoXml='changed-after-claim.xml';return r;};return q;};return u;};
+    expect((await executarCicloEnvioXmlRpa({modoExecucao:'producao',estabelecimentosAutorizadosIds:[3],usuarioIdExecutor:88})).protocolados).toBe(0);expect(mocks.adapter).not.toHaveBeenCalled();expect(fake.getState()[getTableName(fabricaHistoricoFluxo)]).toHaveLength(0);
   });
 });

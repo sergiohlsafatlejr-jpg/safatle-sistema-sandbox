@@ -600,7 +600,7 @@ export async function carregarIntegridadeLoteInternacao(
     arquivoXmlFinalId: number;
     contaIdsEsperadas?: readonly number[];
   },
-  options: { exigirElegivelEnvio?: boolean; exigirEvidenciaSnapshot?: boolean; exigirAuditoriaIntegral?: boolean } = {},
+  options: { exigirElegivelEnvio?: boolean; exigirEvidenciaSnapshot?: boolean; exigirAuditoriaIntegral?: boolean; leituraProtegida?: { arquivoRevisao: string; xmlBuffer: Buffer } } = {},
 ) {
   const arquivoRows = await db
     .select()
@@ -620,6 +620,20 @@ export async function carregarIntegridadeLoteInternacao(
   ) {
     conflitoInternacao("Arquivo XML do lote de internação não é original protegido, processado e proprietário do hospital/convênio.");
   }
+
+  // O registro do arquivo está bloqueado. Abra/parseie os bytes antes dos
+  // current reads da auditoria: não validar cópias capturadas antes do await do cofre.
+  // O chamador de envio/exportação mantém a mesma TX até a fronteira protegida.
+  if (options.leituraProtegida && options.leituraProtegida.arquivoRevisao !== hashSadt(arquivo)) {
+    conflitoInternacao("Registro do arquivo mudou durante a leitura protegida; exportação bloqueada.");
+  }
+  const xmlBuffer = options.leituraProtegida?.xmlBuffer ?? await lerXmlFabricaProtegido(arquivo);
+  if (Number(arquivo.tamanho) !== xmlBuffer.length) {
+    conflitoInternacao("Tamanho dos bytes protegidos diverge do registro do arquivo XML.");
+  }
+  const xmlHash = hashXmlSadt(xmlBuffer);
+  const parsedXml = await parseXML(xmlBuffer);
+  const { manifesto, mapaGuias } = manifestoXmlInternacao(parsedXml, input.numeroLote);
 
   // Busca TODAS as contas ligadas a este arquivo SEM filtrar setor/lote para não esconder irmãs discrepantes
   const contasArquivo = await db
@@ -675,14 +689,6 @@ export async function carregarIntegridadeLoteInternacao(
     .where(eq(contasConvenioItens.arquivoId, input.arquivoXmlFinalId))
     .limit(MAX_ITENS_XML_INTERNACAO + 1)
     .for("update");
-
-  const xmlBuffer = await lerXmlFabricaProtegido(arquivo);
-  if (Number(arquivo.tamanho) !== xmlBuffer.length) {
-    conflitoInternacao("Tamanho dos bytes protegidos diverge do registro do arquivo XML.");
-  }
-  const xmlHash = hashXmlSadt(xmlBuffer);
-  const parsedXml = await parseXML(xmlBuffer);
-  const { manifesto, mapaGuias } = manifestoXmlInternacao(parsedXml, input.numeroLote);
 
   const ansAutorizado = await ansConvenioAutorizado(db, usuarioId, contasArquivo[0], "editar");
   if (ansAutorizado !== null && !registrosAnsEquivalentes(ansAutorizado, manifesto.registroAns)) {
