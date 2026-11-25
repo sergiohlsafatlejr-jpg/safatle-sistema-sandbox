@@ -2054,7 +2054,10 @@ export async function importarCatalogoBrasindiceSimpro(
   const { unicos: itensUnicos, mescladosOuDuplicados } = mergeCatalogoItemsInMemory(
     parsed.itens,
   );
-  const ignorados = mescladosOuDuplicados + ("ignorados" in parsed ? parsed.ignorados ?? 0 : 0);
+  const ignoradosParser = "ignorados" in parsed && typeof parsed.ignorados === "number"
+    ? parsed.ignorados
+    : 0;
+  const ignorados = mescladosOuDuplicados + ignoradosParser;
 
   let inseridos = 0;
   let atualizados = 0;

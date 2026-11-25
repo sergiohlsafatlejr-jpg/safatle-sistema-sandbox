@@ -890,6 +890,12 @@ export default function TabelasPreco() {
       toast.error("Aguarde uma pré-visualização válida do arquivo e das opções atuais antes de importar.");
       return;
     }
+    const convenioValidado = snapshot.pedido.convenioId;
+    if (typeof convenioValidado !== "number" || !Number.isSafeInteger(convenioValidado) ||
+        convenioValidado <= 0 || convenioValidado !== convenioId) {
+      toast.error("O convênio da pré-visualização não corresponde à seleção atual. Analise o arquivo novamente.");
+      return;
+    }
     const possuiMultiplasVigencias = Boolean(previewData?.possuiMultiplasVigencias);
     const modoVigenciaEfetivo: ModoVigenciaImportacao =
       importModoVigencia === "unificar_padrao"
@@ -922,6 +928,7 @@ export default function TabelasPreco() {
       const { forcarVigenciaPadrao: _forcar, ...uploadValidado } = snapshot.pedido;
       const resultado: any = await importMutation.mutateAsync({
         ...uploadValidado,
+        convenioId: convenioValidado,
         substituirExistentes: importSubstituir,
         modoVigencia: modoVigenciaEfetivo,
         vigenciasConfirmadas,
