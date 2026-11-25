@@ -47,6 +47,42 @@ export const regrasContrato220Schema = z
     aplicaAcrescimoEm: z.enum(["todos_procedimentos", "honorarios_e_sadt", "consultas_ps"]),
     observacoesRegra: z.string().trim().max(1000).nullable().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    // PROD-248-02: Tabela Própria utiliza preço final fixo (0% de margem/deflator).
+    if (data.brasindiceBasePreco === "tabela_propria" && data.brasindiceMargemDeflator !== 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["brasindiceMargemDeflator"],
+        message: "Tabela Própria utiliza preço final fixo (Brasíndice % deve ser 0).",
+      });
+    }
+    if (data.simproBasePreco === "tabela_propria" && data.simproMargemDeflator !== 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["simproMargemDeflator"],
+        message: "Tabela Própria utiliza preço final fixo (Simpro % deve ser 0).",
+      });
+    }
+    if (data.tnummBasePreco === "tabela_propria" && data.tnummMargemDeflator !== 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["tnummMargemDeflator"],
+        message: "Tabela Própria utiliza preço final fixo (TNUMM % deve ser 0).",
+      });
+    }
+    if (
+      data.brasindiceRestritoBasePreco === "tabela_propria" &&
+      data.brasindiceRestritoMargemDeflator !== null &&
+      data.brasindiceRestritoMargemDeflator !== undefined &&
+      data.brasindiceRestritoMargemDeflator !== 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["brasindiceRestritoMargemDeflator"],
+        message: "Tabela Própria para Restrito Hospitalar utiliza preço final fixo (% deve ser 0).",
+      });
+    }
+  });
 
 export type RegrasContrato220Input = z.infer<typeof regrasContrato220Schema>;

@@ -12,7 +12,22 @@ import {
 import {
   formatarFormulaBaseMatMed,
   formatarPercentualRegra,
+  formatarRotuloPadraoCmedRestrito,
 } from "../../../shared/basesMatMed";
+import {
+  aplicarSelecaoBaseBrasindice220,
+  aplicarSelecaoBaseRestrito220,
+  aplicarSelecaoBaseSimpro220,
+  aplicarSelecaoBaseTnumm220,
+  derivarBaseLegada220,
+  filtrarBasesParaFonte220,
+  hidratarFormRegras220,
+  margemBloqueadaParaBase220,
+  margemRestritoBloqueada220,
+  normalizarPayloadRegras220,
+  type BaseFonteValor220,
+  type BaseRestritoValor220,
+} from "@/lib/regrasPrecoContrato220Ui";
 import { CadastroBasesMatMedSection } from "@/components/CadastroBasesMatMedSection";
 import { Layers, Pill, Package, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
@@ -29,19 +44,8 @@ type Props = {
   onClose: () => void;
 };
 
-type BaseFonteValor = NonNullable<RegrasContrato220Input["brasindiceBasePreco"]>;
-type BaseRestritoValor = NonNullable<RegrasContrato220Input["brasindiceRestritoBasePreco"]>;
-
-function derivarBaseLegada(
-  bras: BaseFonteValor | null | undefined,
-  simpro: BaseFonteValor | null | undefined,
-  atual: RegrasContrato220Input["matMedBasePreco"],
-): RegrasContrato220Input["matMedBasePreco"] {
-  const validas = new Set(["pf", "pmc", "pmvg", "auto"]);
-  if (bras && validas.has(bras)) return bras as RegrasContrato220Input["matMedBasePreco"];
-  if (simpro && validas.has(simpro)) return simpro as RegrasContrato220Input["matMedBasePreco"];
-  return atual;
-}
+type BaseFonteValor = BaseFonteValor220;
+type BaseRestritoValor = BaseRestritoValor220;
 
 /** Não executa IA, não envia XML e não altera modo do convênio; clonagem entre vigências exige confirmação explícita no mesmo hospital/convênio. */
 export function RegrasPrecoContrato220({
@@ -54,18 +58,6 @@ export function RegrasPrecoContrato220({
   open,
   onClose,
 }: Props) {
-  const [form, setForm] = useState<RegrasContrato220Input | null>(null);
-  const [confirmado, setConfirmado] = useState(false);
-  const [contratoOrigemId, setContratoOrigemId] = useState<number>(0);
-  const [gerenciarBasesAberto, setGerenciarBasesAberto] = useState(false);
-  const [erro, setErro] = useState("");
-  const escopoAtual = useRef({ contratoId, estabelecimentoId, convenioId, open });
-  escopoAtual.current = { contratoId, estabelecimentoId, convenioId, open };
-  const mesmoEscopo = (input: { contratoId: number; estabelecimentoId: number }) =>
-    escopoAtual.current.open &&
-    input.contratoId === escopoAtual.current.contratoId &&
-    input.estabelecimentoId === escopoAtual.current.estabelecimentoId;
-
   const utils = trpc.useUtils();
   const consulta = trpc.contratosConvenios.obterRegrasPreco.useQuery(
     { contratoId, estabelecimentoId },
@@ -78,6 +70,22 @@ export function RegrasPrecoContrato220({
   const aliquotasUfQuery = trpc.catalogoMatMed.aliquotasPadraoUf.useQuery(undefined, {
     enabled: open,
   });
+
+  const [form, setForm] = useState<RegrasContrato220Input | null>(() => {
+    if (!consulta.data || !open || consulta.error || consulta.isFetching) return null;
+    const hidratado = hidratarFormRegras220(consulta.data, contratoId, estabelecimentoId);
+    return hidratado.ok ? hidratado.data : null;
+  });
+  const [confirmado, setConfirmado] = useState(false);
+  const [contratoOrigemId, setContratoOrigemId] = useState<number>(0);
+  const [gerenciarBasesAberto, setGerenciarBasesAberto] = useState(false);
+  const [erro, setErro] = useState("");
+  const escopoAtual = useRef({ contratoId, estabelecimentoId, convenioId, open });
+  escopoAtual.current = { contratoId, estabelecimentoId, convenioId, open };
+  const mesmoEscopo = (input: { contratoId: number; estabelecimentoId: number }) =>
+    escopoAtual.current.open &&
+    input.contratoId === escopoAtual.current.contratoId &&
+    input.estabelecimentoId === escopoAtual.current.estabelecimentoId;
 
   const salvar = trpc.contratosConvenios.salvarRegrasPreco.useMutation({
     onSuccess: (data, input) => {
@@ -135,42 +143,14 @@ export function RegrasPrecoContrato220({
 
   useEffect(() => {
     if (!consulta.data || !open || consulta.error || consulta.isFetching) return;
-    const r = consulta.data;
-    if (r.contratoId !== contratoId || r.estabelecimentoId !== estabelecimentoId) {
+    const hidratado = hidratarFormRegras220(consulta.data, contratoId, estabelecimentoId);
+    if (hidratado.ok) {
+      setForm(hidratado.data);
+    } else {
       setForm(null);
       setConfirmado(false);
-      setErro("Resposta de parâmetros fora do escopo");
-      return;
+      setErro(hidratado.erro);
     }
-    const parsed = regrasContrato220Schema.safeParse({
-      contratoId,
-      estabelecimentoId,
-      matMedBasePreco: r.matMedBasePreco,
-      brasindiceBaseMatMedId: r.brasindiceBaseMatMedId ?? null,
-      brasindiceBasePreco: r.brasindiceBasePreco ?? r.matMedBasePreco,
-      brasindiceMargemDeflator: r.brasindiceMargemDeflator,
-      brasindiceRestritoBaseMatMedId: r.brasindiceRestritoBaseMatMedId ?? null,
-      brasindiceRestritoBasePreco: r.brasindiceRestritoBasePreco ?? null,
-      brasindiceRestritoMargemDeflator: r.brasindiceRestritoMargemDeflator ?? null,
-      simproBaseMatMedId: r.simproBaseMatMedId ?? null,
-      simproBasePreco: r.simproBasePreco ?? r.matMedBasePreco,
-      simproMargemDeflator: r.simproMargemDeflator,
-      tnummBaseMatMedId: r.tnummBaseMatMedId ?? null,
-      tnummBasePreco: r.tnummBasePreco ?? r.matMedBasePreco,
-      tnummMargemDeflator: r.tnummMargemDeflator,
-      priorizarTabelaFixaSobreCatalogo: r.priorizarTabelaFixaSobreCatalogo,
-      prazoEnvioDias: r.prazoEnvioDias,
-      alertaPreventivoPercentual: r.alertaPreventivoPercentual,
-      permiteAcrescimoUrgencia: r.permiteAcrescimoUrgencia,
-      percentualAcrescimoUrgencia: r.percentualAcrescimoUrgencia,
-      horaInicioNoturno: r.horaInicioNoturno,
-      horaFimNoturno: r.horaFimNoturno,
-      horarioEspecialFds: r.horarioEspecialFds,
-      aplicaAcrescimoEm: r.aplicaAcrescimoEm,
-      observacoesRegra: r.observacoesRegra,
-    });
-    if (parsed.success) setForm(parsed.data);
-    else setErro("Configuração existente inválida; não foi preenchida automaticamente");
   }, [consulta.data, consulta.error, consulta.isFetching, contratoId, estabelecimentoId, open]);
 
   useEffect(() => {
@@ -183,24 +163,19 @@ export function RegrasPrecoContrato220({
     [basesAtivas],
   );
   const basesBrasindice = useMemo(
-    () => basesAtivas.filter((b) => b.fonte === "brasindice" || b.fonte === "tabela_propria"),
+    () => filtrarBasesParaFonte220(basesAtivas, "brasindice"),
     [basesAtivas],
   );
   const basesBrasindiceRestrito = useMemo(
-    () =>
-      basesAtivas.filter(
-        (b) =>
-          (b.fonte === "brasindice" && b.basePreco !== "pmc") ||
-          b.fonte === "tabela_propria",
-      ),
+    () => filtrarBasesParaFonte220(basesAtivas, "brasindice_restrito"),
     [basesAtivas],
   );
   const basesSimpro = useMemo(
-    () => basesAtivas.filter((b) => b.fonte === "simpro" || b.fonte === "tabela_propria"),
+    () => filtrarBasesParaFonte220(basesAtivas, "simpro"),
     [basesAtivas],
   );
   const basesTnumm = useMemo(
-    () => basesAtivas.filter((b) => b.fonte === "tnumm" || b.fonte === "tabela_propria"),
+    () => filtrarBasesParaFonte220(basesAtivas, "tnumm"),
     [basesAtivas],
   );
 
@@ -219,91 +194,45 @@ export function RegrasPrecoContrato220({
   const selecionarBaseBrasindice = (idRaw: string) => {
     if (!form) return;
     if (!idRaw) {
-      alterar("brasindiceBaseMatMedId", null);
+      aplicarMultiplos(aplicarSelecaoBaseBrasindice220(form, null));
       return;
     }
     const base = basesPorId.get(Number(idRaw));
     if (!base) return;
-    const novaBasePreco: BaseFonteValor =
-      base.fonte === "tabela_propria" ? "tabela_propria" : base.basePreco;
-    const ehPmc = novaBasePreco === "pmc";
-    aplicarMultiplos({
-      brasindiceBaseMatMedId: base.id,
-      brasindiceBasePreco: novaBasePreco,
-      brasindiceMargemDeflator: base.percentualPadrao,
-      matMedBasePreco: derivarBaseLegada(novaBasePreco, form.simproBasePreco, form.matMedBasePreco),
-      ...(ehPmc
-        ? {}
-        : {
-            brasindiceRestritoBaseMatMedId: null,
-            brasindiceRestritoBasePreco: null,
-            brasindiceRestritoMargemDeflator: null,
-          }),
-    });
+    aplicarMultiplos(aplicarSelecaoBaseBrasindice220(form, base));
   };
 
   const selecionarBaseRestrito = (idRaw: string) => {
     if (!form) return;
     if (!idRaw) {
-      aplicarMultiplos({
-        brasindiceRestritoBaseMatMedId: null,
-        brasindiceRestritoBasePreco: null,
-        brasindiceRestritoMargemDeflator: null,
-      });
+      aplicarMultiplos(aplicarSelecaoBaseRestrito220(form, null));
       return;
     }
     const base = basesPorId.get(Number(idRaw));
     if (!base) return;
-    const novoTipo: BaseRestritoValor =
-      base.fonte === "tabela_propria"
-        ? "tabela_propria"
-        : base.basePreco === "pmvg"
-          ? "pmvg"
-          : "pf";
-    aplicarMultiplos({
-      brasindiceRestritoBaseMatMedId: base.id,
-      brasindiceRestritoBasePreco: novoTipo,
-      brasindiceRestritoMargemDeflator: base.percentualPadrao,
-    });
+    aplicarMultiplos(aplicarSelecaoBaseRestrito220(form, base));
   };
 
   const selecionarBaseSimpro = (idRaw: string) => {
     if (!form) return;
     if (!idRaw) {
-      alterar("simproBaseMatMedId", null);
+      aplicarMultiplos(aplicarSelecaoBaseSimpro220(form, null));
       return;
     }
     const base = basesPorId.get(Number(idRaw));
     if (!base) return;
-    const novaBasePreco: BaseFonteValor =
-      base.fonte === "tabela_propria" ? "tabela_propria" : base.basePreco;
-    aplicarMultiplos({
-      simproBaseMatMedId: base.id,
-      simproBasePreco: novaBasePreco,
-      simproMargemDeflator: base.percentualPadrao,
-      matMedBasePreco: derivarBaseLegada(
-        form.brasindiceBasePreco,
-        novaBasePreco,
-        form.matMedBasePreco,
-      ),
-    });
+    aplicarMultiplos(aplicarSelecaoBaseSimpro220(form, base));
   };
 
   const selecionarBaseTnumm = (idRaw: string) => {
     if (!form) return;
     if (!idRaw) {
-      alterar("tnummBaseMatMedId", null);
+      aplicarMultiplos(aplicarSelecaoBaseTnumm220(form, null));
       return;
     }
     const base = basesPorId.get(Number(idRaw));
     if (!base) return;
-    const novaBasePreco: BaseFonteValor =
-      base.fonte === "tabela_propria" ? "tabela_propria" : base.basePreco;
-    aplicarMultiplos({
-      tnummBaseMatMedId: base.id,
-      tnummBasePreco: novaBasePreco,
-      tnummMargemDeflator: base.percentualPadrao,
-    });
+    aplicarMultiplos(aplicarSelecaoBaseTnumm220(form, base));
   };
 
   const convenioEfetivo = convenioId ?? consulta.data?.convenioId;
@@ -431,22 +360,7 @@ export function RegrasPrecoContrato220({
                   e.preventDefault();
                   if (!mesmoEscopo(form) || salvar.isPending || consulta.error || consulta.isFetching)
                     return;
-                  const payloadNormalizado: RegrasContrato220Input = {
-                    ...form,
-                    matMedBasePreco: derivarBaseLegada(
-                      form.brasindiceBasePreco,
-                      form.simproBasePreco,
-                      form.matMedBasePreco,
-                    ),
-                    brasindiceRestritoBaseMatMedId:
-                      brasBaseAtual === "pmc" ? (form.brasindiceRestritoBaseMatMedId ?? null) : null,
-                    brasindiceRestritoBasePreco:
-                      brasBaseAtual === "pmc" ? (form.brasindiceRestritoBasePreco ?? null) : null,
-                    brasindiceRestritoMargemDeflator:
-                      brasBaseAtual === "pmc" && form.brasindiceRestritoBasePreco
-                        ? (form.brasindiceRestritoMargemDeflator ?? 0)
-                        : null,
-                  };
+                  const payloadNormalizado = normalizarPayloadRegras220(form);
                   const parsed = regrasContrato220Schema.safeParse(payloadNormalizado);
                   if (!parsed.success) {
                     setErro(
@@ -491,6 +405,11 @@ export function RegrasPrecoContrato220({
                         className="border rounded p-2 w-full bg-background text-sm"
                       >
                         <option value="">Personalizado (definir abaixo)</option>
+                        {form.brasindiceBaseMatMedId && !basesPorId.has(form.brasindiceBaseMatMedId) && (
+                          <option value={String(form.brasindiceBaseMatMedId)}>
+                            Base #{form.brasindiceBaseMatMedId} (inativa — vínculo histórico preservado)
+                          </option>
+                        )}
                         {basesBrasindice.map((b) => (
                           <option key={b.id} value={String(b.id)}>
                             {b.nome} ({formatarFormulaBaseMatMed(b)})
@@ -512,7 +431,8 @@ export function RegrasPrecoContrato220({
                             aplicarMultiplos({
                               brasindiceBaseMatMedId: null,
                               brasindiceBasePreco: novo,
-                              matMedBasePreco: derivarBaseLegada(
+                              ...(novo === "tabela_propria" ? { brasindiceMargemDeflator: 0 } : {}),
+                              matMedBasePreco: derivarBaseLegada220(
                                 novo,
                                 form.simproBasePreco,
                                 form.matMedBasePreco,
@@ -548,8 +468,8 @@ export function RegrasPrecoContrato220({
                           max={1000}
                           step="0.01"
                           required
-                          disabled={brasBaseAtual === "nao_aplica"}
-                          value={form.brasindiceMargemDeflator}
+                          disabled={margemBloqueadaParaBase220(brasBaseAtual)}
+                          value={brasBaseAtual === "tabela_propria" ? 0 : form.brasindiceMargemDeflator}
                           onChange={(e) =>
                             alterar(
                               "brasindiceMargemDeflator",
@@ -560,7 +480,14 @@ export function RegrasPrecoContrato220({
                       </div>
                     </div>
 
+                    {brasBaseAtual === "tabela_propria" && (
+                      <p className="text-[11px] text-muted-foreground">
+                        Tabela Própria aplica preço final fixo acordado (0%, sem ajuste %).
+                      </p>
+                    )}
+
                     {baseBrasSelecionada &&
+                      brasBaseAtual !== "tabela_propria" &&
                       Number(form.brasindiceMargemDeflator) !==
                         Number(baseBrasSelecionada.percentualPadrao) && (
                         <p className="text-[11px] text-amber-800 dark:text-amber-300">
@@ -595,8 +522,14 @@ export function RegrasPrecoContrato220({
                             <option value="">
                               {form.brasindiceRestritoBasePreco
                                 ? "Personalizado (definido abaixo)"
-                                : "Padrão CMED (PF + 0%)"}
+                                : formatarRotuloPadraoCmedRestrito(form.brasindiceMargemDeflator)}
                             </option>
+                            {form.brasindiceRestritoBaseMatMedId &&
+                              !basesPorId.has(form.brasindiceRestritoBaseMatMedId) && (
+                                <option value={String(form.brasindiceRestritoBaseMatMedId)}>
+                                  Base #{form.brasindiceRestritoBaseMatMedId} (inativa — vínculo histórico preservado)
+                                </option>
+                              )}
                             {basesBrasindiceRestrito.map((b) => (
                               <option key={b.id} value={String(b.id)}>
                                 {b.nome} ({formatarFormulaBaseMatMed(b)})
@@ -621,18 +554,28 @@ export function RegrasPrecoContrato220({
                                     brasindiceRestritoBasePreco: null,
                                     brasindiceRestritoMargemDeflator: null,
                                   });
+                                } else if (val === "tabela_propria") {
+                                  aplicarMultiplos({
+                                    brasindiceRestritoBaseMatMedId: null,
+                                    brasindiceRestritoBasePreco: "tabela_propria",
+                                    brasindiceRestritoMargemDeflator: 0,
+                                  });
                                 } else {
                                   aplicarMultiplos({
                                     brasindiceRestritoBaseMatMedId: null,
                                     brasindiceRestritoBasePreco: val as BaseRestritoValor,
                                     brasindiceRestritoMargemDeflator:
-                                      form.brasindiceRestritoMargemDeflator ?? 30,
+                                      form.brasindiceRestritoBasePreco === "tabela_propria"
+                                        ? 30
+                                        : (form.brasindiceRestritoMargemDeflator ?? 30),
                                   });
                                 }
                               }}
                               className="border rounded p-1.5 w-full bg-background text-xs"
                             >
-                              <option value="">Padrão CMED (PF)</option>
+                              <option value="">
+                                {formatarRotuloPadraoCmedRestrito(form.brasindiceMargemDeflator)}
+                              </option>
                               <option value="pf">PF (Fábrica)</option>
                               <option value="pmvg">PMVG</option>
                               <option value="tabela_propria">Tabela Própria</option>
@@ -650,12 +593,15 @@ export function RegrasPrecoContrato220({
                               max={1000}
                               step="0.01"
                               className="h-8 text-xs"
-                              disabled={
-                                !form.brasindiceRestritoBasePreco ||
+                              disabled={margemRestritoBloqueada220(form.brasindiceRestritoBasePreco)}
+                              value={
                                 form.brasindiceRestritoBasePreco === "tabela_propria"
+                                  ? 0
+                                  : (form.brasindiceRestritoMargemDeflator ?? "")
                               }
-                              value={form.brasindiceRestritoMargemDeflator ?? ""}
-                              placeholder="Ex: 30"
+                              placeholder={
+                                !form.brasindiceRestritoBasePreco ? "Herda geral" : "Ex: 30"
+                              }
                               onChange={(e) =>
                                 alterar(
                                   "brasindiceRestritoMargemDeflator",
@@ -666,7 +612,27 @@ export function RegrasPrecoContrato220({
                           </div>
                         </div>
 
+                        {!form.brasindiceRestritoBasePreco && (
+                          <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                            Sem base alternativa, itens de <strong>Restrito Hospitalar</strong> usam{" "}
+                            <strong>
+                              PF {formatarPercentualRegra(form.brasindiceMargemDeflator)}
+                            </strong>{" "}
+                            (herdando a margem geral do Brasíndice). Para aplicar outro percentual ou
+                            Tabela Própria, selecione uma alternativa acima.
+                          </p>
+                        )}
+
+                        {form.brasindiceRestritoBasePreco === "tabela_propria" && (
+                          <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                            Restrito Hospitalar marcado no catálogo consulta a{" "}
+                            <strong>Tabela Própria (preço final fixo, 0%)</strong>. Itens comuns
+                            sem referência no catálogo não fazem fallback automático.
+                          </p>
+                        )}
+
                         {baseRestritoSelecionada &&
+                          form.brasindiceRestritoBasePreco !== "tabela_propria" &&
                           form.brasindiceRestritoMargemDeflator !== null &&
                           form.brasindiceRestritoMargemDeflator !== undefined &&
                           Number(form.brasindiceRestritoMargemDeflator) !==
@@ -701,6 +667,11 @@ export function RegrasPrecoContrato220({
                         className="border rounded p-2 w-full bg-background text-sm"
                       >
                         <option value="">Personalizado (definir abaixo)</option>
+                        {form.simproBaseMatMedId && !basesPorId.has(form.simproBaseMatMedId) && (
+                          <option value={String(form.simproBaseMatMedId)}>
+                            Base #{form.simproBaseMatMedId} (inativa — vínculo histórico preservado)
+                          </option>
+                        )}
                         {basesSimpro.map((b) => (
                           <option key={b.id} value={String(b.id)}>
                             {b.nome} ({formatarFormulaBaseMatMed(b)})
@@ -722,7 +693,8 @@ export function RegrasPrecoContrato220({
                             aplicarMultiplos({
                               simproBaseMatMedId: null,
                               simproBasePreco: novo,
-                              matMedBasePreco: derivarBaseLegada(
+                              ...(novo === "tabela_propria" ? { simproMargemDeflator: 0 } : {}),
+                              matMedBasePreco: derivarBaseLegada220(
                                 form.brasindiceBasePreco,
                                 novo,
                                 form.matMedBasePreco,
@@ -751,8 +723,8 @@ export function RegrasPrecoContrato220({
                           max={1000}
                           step="0.01"
                           required
-                          disabled={simproBaseAtual === "nao_aplica"}
-                          value={form.simproMargemDeflator}
+                          disabled={margemBloqueadaParaBase220(simproBaseAtual)}
+                          value={simproBaseAtual === "tabela_propria" ? 0 : form.simproMargemDeflator}
                           onChange={(e) =>
                             alterar(
                               "simproMargemDeflator",
@@ -763,7 +735,14 @@ export function RegrasPrecoContrato220({
                       </div>
                     </div>
 
+                    {simproBaseAtual === "tabela_propria" && (
+                      <p className="text-[11px] text-muted-foreground">
+                        Tabela Própria aplica preço final fixo acordado (0%, sem ajuste %).
+                      </p>
+                    )}
+
                     {baseSimproSelecionada &&
+                      simproBaseAtual !== "tabela_propria" &&
                       Number(form.simproMargemDeflator) !==
                         Number(baseSimproSelecionada.percentualPadrao) && (
                         <p className="text-[11px] text-amber-800 dark:text-amber-300">
@@ -777,7 +756,7 @@ export function RegrasPrecoContrato220({
                     <p className="text-[11px] text-muted-foreground">
                       Positivo = margem/acréscimo (ex.: <code>30</code> = +30%). Negativo = deflator
                       (ex.: <code>-10</code> = -10%). Se o convênio usar tabela própria para
-                      materiais, selecione <strong>Tabela Própria</strong>.
+                      materiais, selecione <strong>Tabela Própria</strong> (preço final fixo, 0%).
                     </p>
                   </div>
                 </div>
@@ -796,6 +775,11 @@ export function RegrasPrecoContrato220({
                         className="border rounded p-2 w-full bg-background text-sm"
                       >
                         <option value="">Personalizado</option>
+                        {form.tnummBaseMatMedId && !basesPorId.has(form.tnummBaseMatMedId) && (
+                          <option value={String(form.tnummBaseMatMedId)}>
+                            Base #{form.tnummBaseMatMedId} (inativa — vínculo histórico preservado)
+                          </option>
+                        )}
                         {basesTnumm.map((b) => (
                           <option key={b.id} value={String(b.id)}>
                             {b.nome}
@@ -810,12 +794,14 @@ export function RegrasPrecoContrato220({
                       <select
                         id="tnummBasePreco220"
                         value={tnummBaseAtual}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const novo = e.target.value as BaseFonteValor;
                           aplicarMultiplos({
                             tnummBaseMatMedId: null,
-                            tnummBasePreco: e.target.value as BaseFonteValor,
-                          })
-                        }
+                            tnummBasePreco: novo,
+                            ...(novo === "tabela_propria" ? { tnummMargemDeflator: 0 } : {}),
+                          });
+                        }}
                         className="border rounded p-2 w-full bg-background text-sm"
                       >
                         <option value="pf">PF</option>
@@ -837,8 +823,8 @@ export function RegrasPrecoContrato220({
                         max={1000}
                         step="0.01"
                         required
-                        disabled={tnummBaseAtual === "nao_aplica"}
-                        value={form.tnummMargemDeflator}
+                        disabled={margemBloqueadaParaBase220(tnummBaseAtual)}
+                        value={tnummBaseAtual === "tabela_propria" ? 0 : form.tnummMargemDeflator}
                         onChange={(e) =>
                           alterar(
                             "tnummMargemDeflator",

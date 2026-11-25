@@ -84,7 +84,7 @@ const baseMatMedCamposBase = z.object({
 });
 
 function validarConsistenciaFonteBase(
-  data: { fonte: BaseMatMedFonte; basePreco: BaseMatMedTipoPreco },
+  data: { fonte: BaseMatMedFonte; basePreco: BaseMatMedTipoPreco; percentualPadrao: number },
   ctx: z.RefinementCtx,
 ) {
   if (data.fonte === "tabela_propria" && data.basePreco !== "nao_aplica") {
@@ -92,6 +92,13 @@ function validarConsistenciaFonteBase(
       code: z.ZodIssueCode.custom,
       path: ["basePreco"],
       message: "Tabela Própria deve usar basePreco = 'nao_aplica'.",
+    });
+  }
+  if (data.fonte === "tabela_propria" && data.percentualPadrao !== 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["percentualPadrao"],
+      message: "Tabela Própria utiliza preço final fixo (percentual deve ser 0%).",
     });
   }
   if (data.fonte !== "tabela_propria" && data.basePreco === "nao_aplica") {
@@ -138,9 +145,7 @@ export function formatarFormulaBaseMatMed(item: {
   percentualPadrao: number;
 }): string {
   if (item.fonte === "tabela_propria") {
-    return item.percentualPadrao !== 0
-      ? `Tabela Própria (${formatarPercentualRegra(item.percentualPadrao)})`
-      : "Tabela Própria";
+    return "Tabela Própria (preço final)";
   }
   const baseLabel =
     item.basePreco === "auto"
@@ -150,4 +155,12 @@ export function formatarFormulaBaseMatMed(item: {
         : item.basePreco.toUpperCase();
   if (item.percentualPadrao === 0) return baseLabel;
   return `${baseLabel} ${formatarPercentualRegra(item.percentualPadrao)}`;
+}
+
+export function formatarRotuloPadraoCmedRestrito(brasindiceMargemDeflator: number): string {
+  const margem = Number.isFinite(brasindiceMargemDeflator) ? brasindiceMargemDeflator : 0;
+  if (margem === 0) {
+    return "Padrão CMED (PF herdando margem do Brasíndice: 0%)";
+  }
+  return `Padrão CMED (PF herdando margem do Brasíndice: ${formatarPercentualRegra(margem)})`;
 }

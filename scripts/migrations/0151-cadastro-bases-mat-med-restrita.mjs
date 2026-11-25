@@ -276,14 +276,25 @@ async function approval(options, attestation, target) {
   need(same(m.physicalContract, EXPECTED_PHYSICAL_CONTRACT), 'physical_scope_invalid');
   const a = m.authorization, r = m.reservation, b = m.backupExceptionOrProof, w = m.window, now = Date.now();
   need(a && ref(a.reference) && ref(a.operator) && a.operation === 'applyRestricted0151' && a.only0151 === true
-    && r && ref(r.reference) && r.issue === 34 && r.status === 'MIGRAÇÃO RESERVADA' && r.exclusive === true
-    && r.migrationTag === MIGRATION_TAG && r.revision === attestation.gitRevision && r.operator === a.operator, 'reservation_or_authorization_invalid');
+    && a.approvedBy === 'Sergio'
+    && (a.migrationTag === undefined || a.migrationTag === MIGRATION_TAG)
+    && (a.revision === undefined || a.revision === attestation.gitRevision)
+    && r && ref(r.reference) && r.preparationOnly === false && r.issue === 34 && r.status === 'MIGRAÇÃO RESERVADA' && r.exclusive === true
+    && r.migrationTag === MIGRATION_TAG && r.revision === attestation.gitRevision && r.operator === a.operator
+    && (r.approvedBy === undefined || r.approvedBy === 'Sergio'), 'reservation_or_authorization_invalid');
   need(b && b.migrationTag === MIGRATION_TAG && b.approvedBy === 'Sergio' && b.confirmed === true
     && ref(b.confirmationReference) && ref(b.riskReference)
+    && (b.revision === undefined || b.revision === attestation.gitRevision)
+    && (b.inheritedFrom === undefined || b.inheritedFrom === null)
+    && (b.reusedFrom === undefined || b.reusedFrom === null)
     && ((b.kind === 'proof' && b.durable === true && b.restorationVerified === true
+      && b.homologationVerified === true && ref(b.homologationReference)
       && ref(b.proofReference) && ref(b.restorationReference) && ref(b.recoveryOwner) && ref(b.retentionReference))
       || (b.kind === 'exception' && b.exceptionAuthorized === true && same(b.waivedRequirements, ['backup', 'recovery', 'homologation']))), 'backup_or_specific_exception_required');
-  need(w && Number.isSafeInteger(w.issuedAt) && Number.isSafeInteger(w.expiresAt) && w.issuedAt <= now
+  need(w && w.exclusive === true && ref(w.reference) && w.approvedBy === 'Sergio'
+    && (w.migrationTag === undefined || w.migrationTag === MIGRATION_TAG)
+    && (w.revision === undefined || w.revision === attestation.gitRevision)
+    && Number.isSafeInteger(w.issuedAt) && Number.isSafeInteger(w.expiresAt) && w.issuedAt <= now
     && now < w.expiresAt && w.expiresAt > w.issuedAt && w.expiresAt - w.issuedAt <= MAX_PREFLIGHT_AGE_MS, 'window_invalid');
   return copy(m);
 }

@@ -235,18 +235,32 @@ async function fixture(options = {}) {
       approvedBy: 'Sergio', issue: 34, scope: [api.MIGRATION_TAG], approvalRevision: revision, reviewRevision: revision,
       gitRevision: revision, reviewReference: 'synthetic-review-only', exactSql: api.EXPECTED_SQL_SHA256, fileSha256: clone(attestation.fileSha256),
       canonicalTarget: publicTarget, physicalContract: clone(api.EXPECTED_PHYSICAL_CONTRACT),
-      authorization: { reference: 'synthetic-approval-only', operator: 'synthetic-operator', operation: 'applyRestricted0151', only0151: true },
+      authorization: {
+        reference: 'synthetic-approval-only',
+        operator: 'synthetic-operator',
+        operation: 'applyRestricted0151',
+        only0151: true,
+        approvedBy: 'Sergio',
+      },
       reservation: {
         reference: 'synthetic-reservation-only', issue: 34, status: 'MIGRAÇÃO RESERVADA', exclusive: true,
+        preparationOnly: false,
         migrationTag: api.MIGRATION_TAG, revision, operator: 'synthetic-operator',
       },
       backupExceptionOrProof: {
         kind: 'proof', approvedBy: 'Sergio', confirmed: true, migrationTag: api.MIGRATION_TAG,
         confirmationReference: 'synthetic-confirmation-only', riskReference: 'synthetic-risk-only',
-        durable: true, restorationVerified: true, proofReference: 'synthetic-backup',
+        durable: true, restorationVerified: true, homologationVerified: true,
+        homologationReference: 'synthetic-homologation', proofReference: 'synthetic-backup',
         restorationReference: 'synthetic-restore', recoveryOwner: 'Sergio', retentionReference: 'synthetic-retention',
       },
-      window: { issuedAt: Date.now(), expiresAt: Date.now() + 290000 },
+      window: {
+        exclusive: true,
+        reference: 'synthetic-window-0151',
+        approvedBy: 'Sergio',
+        issuedAt: Date.now(),
+        expiresAt: Date.now() + 290000,
+      },
     },
   };
   context.options = {
@@ -380,4 +394,107 @@ test('negativo 7: ACKs sem efeito físico real param em verify-ddl com ddlVerifi
   assert.equal(result.ok, false); assert.equal(result.phase, 'verify-ddl');
   assert.equal(result.ddlCount, 11); assert.equal(result.ddlVerifiedCount, 0);
   assert.equal(result.ddlOutcomeUncertain, true); assert.equal(result.uncertain, true); noMarker(c.db); sanitized(result);
+});
+
+test('negativo 8 (E01): recusa reserva de preparação ou autorização/delegação contraditória antes de conectar', async () => {
+  const cases = [
+    m => { m.reservation.preparationOnly = true; },
+    m => { delete m.reservation.preparationOnly; },
+    m => { m.authorization.approvedBy = 'OutroAprovador'; },
+    m => { delete m.authorization.approvedBy; },
+    m => { m.authorization.migrationTag = '0150_permissoes_escopo_esteira'; },
+    m => { m.reservation.approvedBy = 'OutroAprovador'; },
+  ];
+  for (const mutate of cases) {
+    const c = await fixture();
+    mutate(c.manifest);
+    const res = await api.preflightRestricted0151(c.options);
+    assert.equal(res.ok, false);
+    assert.equal(res.phase, 'preflight');
+    assert.equal(c.db.sessions.length, 0);
+    assert.equal(writes(c.db).length, 0);
+    sanitized(res);
+  }
+});
+
+test('negativo 9 (E02): exige janela exclusiva, referência e aprovador coerentes com o pacote 0151 antes de conectar', async () => {
+  const cases = [
+    m => { m.window.exclusive = false; },
+    m => { delete m.window.exclusive; },
+    m => { delete m.window.reference; },
+    m => { m.window.reference = 'x'; },
+    m => { m.window.approvedBy = 'OutroAprovador'; },
+    m => { delete m.window.approvedBy; },
+    m => { m.window.migrationTag = '0150_permissoes_escopo_esteira'; },
+  ];
+  for (const mutate of cases) {
+    const c = await fixture();
+    mutate(c.manifest);
+    const res = await api.preflightRestricted0151(c.options);
+    assert.equal(res.ok, false);
+    assert.equal(res.phase, 'preflight');
+    assert.equal(c.db.sessions.length, 0);
+    assert.equal(writes(c.db).length, 0);
+    sanitized(res);
+  }
+});
+
+test('negativo 10 (E03): exige prova de homologação no caminho proof ou exceção específica 0151 nunca herdada da 0150', async () => {
+  const cases = [
+    m => { m.backupExceptionOrProof.homologationVerified = false; },
+    m => { delete m.backupExceptionOrProof.homologationVerified; },
+    m => { delete m.backupExceptionOrProof.homologationReference; },
+    m => {
+      m.backupExceptionOrProof = {
+        kind: 'exception',
+        approvedBy: 'Sergio',
+        confirmed: true,
+        migrationTag: '0150_permissoes_escopo_esteira',
+        confirmationReference: 'issue-34-comment-0150',
+        riskReference: 'risk-0150',
+        exceptionAuthorized: true,
+        waivedRequirements: ['backup', 'recovery', 'homologation'],
+      };
+    },
+    m => {
+      m.backupExceptionOrProof = {
+        kind: 'exception',
+        approvedBy: 'Sergio',
+        confirmed: true,
+        migrationTag: api.MIGRATION_TAG,
+        inheritedFrom: '0150_permissoes_escopo_esteira',
+        confirmationReference: 'issue-34-comment-0151',
+        riskReference: 'risk-0151',
+        exceptionAuthorized: true,
+        waivedRequirements: ['backup', 'recovery', 'homologation'],
+      };
+    },
+  ];
+  for (const mutate of cases) {
+    const c = await fixture();
+    mutate(c.manifest);
+    const res = await api.preflightRestricted0151(c.options);
+    assert.equal(res.ok, false);
+    assert.equal(res.phase, 'preflight');
+    assert.equal(c.db.sessions.length, 0);
+    assert.equal(writes(c.db).length, 0);
+    sanitized(res);
+  }
+
+  // Caminho de exceção específica própria da 0151 deve passar normalmente
+  const cEx = await fixture();
+  cEx.manifest.backupExceptionOrProof = {
+    kind: 'exception',
+    approvedBy: 'Sergio',
+    confirmed: true,
+    migrationTag: api.MIGRATION_TAG,
+    confirmationReference: 'issue-34-excecao-0151',
+    riskReference: 'risk-aceito-0151',
+    exceptionAuthorized: true,
+    waivedRequirements: ['backup', 'recovery', 'homologation'],
+  };
+  const { result: rEx } = await run(cEx);
+  assert.equal(rEx.ok, true);
+  assert.equal(rEx.phase, 'complete');
+  sanitized(rEx);
 });

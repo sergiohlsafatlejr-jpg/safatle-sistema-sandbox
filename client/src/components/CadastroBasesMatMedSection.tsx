@@ -161,7 +161,7 @@ export function CadastroBasesMatMedSection({
     setNome(item.nome);
     setFonte(item.fonte);
     setBasePreco(item.basePreco);
-    setPercentualPadrao(String(item.percentualPadrao));
+    setPercentualPadrao(item.fonte === "tabela_propria" ? "0" : String(item.percentualPadrao));
     setDescricao(item.descricao ?? "");
     setDialogAberto(true);
   };
@@ -182,7 +182,7 @@ export function CadastroBasesMatMedSection({
       toast.error("Informe o nome da Base MAT/MED (ex.: Brasíndice — PF + 30%).");
       return;
     }
-    const pct = Number(percentualPadrao.replace(",", "."));
+    const pct = fonte === "tabela_propria" ? 0 : Number(percentualPadrao.replace(",", "."));
     if (!Number.isFinite(pct) || pct < -100 || pct > 1000) {
       toast.error("Informe um percentual válido entre -100% e 1000%.");
       return;
@@ -214,7 +214,7 @@ export function CadastroBasesMatMedSection({
   const migrationPendente = Boolean(data?.migrationPendente);
   const salvando = criarMutation.isPending || atualizarMutation.isPending;
 
-  const pctPreview = Number(percentualPadrao.replace(",", "."));
+  const pctPreview = fonte === "tabela_propria" ? 0 : Number(percentualPadrao.replace(",", "."));
   const previewFormula = formatarFormulaBaseMatMed({
     fonte,
     basePreco: fonte === "tabela_propria" ? "nao_aplica" : basePreco,
@@ -499,12 +499,19 @@ export function CadastroBasesMatMedSection({
                   step="0.01"
                   min={-100}
                   max={1000}
-                  value={percentualPadrao}
+                  disabled={fonte === "tabela_propria"}
+                  value={fonte === "tabela_propria" ? "0" : percentualPadrao}
                   onChange={(e) => setPercentualPadrao(e.target.value)}
                 />
                 <p className="text-[11px] text-muted-foreground">
-                  Positivo = acréscimo (ex.: <code>30</code> = +30%). Negativo = deflator (ex.:{" "}
-                  <code>-10</code> = -10%).
+                  {fonte === "tabela_propria" ? (
+                    <>Tabela Própria utiliza preço final fixo acordado (0%, sem margem ou deflator).</>
+                  ) : (
+                    <>
+                      Positivo = acréscimo (ex.: <code>30</code> = +30%). Negativo = deflator (ex.:{" "}
+                      <code>-10</code> = -10%).
+                    </>
+                  )}
                 </p>
               </div>
 
@@ -516,7 +523,7 @@ export function CadastroBasesMatMedSection({
                   </Badge>
                   <span className="font-mono">{previewFormula}</span>
                 </div>
-                {Number.isFinite(pctPreview) && pctPreview !== 0 && (
+                {fonte !== "tabela_propria" && Number.isFinite(pctPreview) && pctPreview !== 0 && (
                   <div className="text-[11px] text-muted-foreground">
                     Ajuste padrão: {formatarPercentualRegra(pctPreview)}
                   </div>

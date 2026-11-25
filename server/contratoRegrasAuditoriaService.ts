@@ -625,6 +625,269 @@ export function baseContratoPorFonte(
   return regra.brasindiceBasePreco ?? regra.matMedBasePreco;
 }
 
+const restritoTabelaPropriaPorMapa = new WeakMap<
+  Map<string, ReferenciaPrecoResolvida>,
+  Set<string>
+>();
+const modoPorMapaReferencias = new WeakMap<
+  Map<string, ReferenciaPrecoResolvida>,
+  TipoTabelaMatMedConvenio
+>();
+
+function parsearChaveReferenciaMatMed(chave: string): {
+  codigo: string;
+  dataIso: string;
+  fonte: CatalogoFonte | "";
+} | null {
+  const ultimo = chave.lastIndexOf("::");
+  if (ultimo < 0) return null;
+  const penultimo = chave.lastIndexOf("::", ultimo - 1);
+  if (penultimo < 0) return null;
+  const codigo = chave.slice(0, penultimo);
+  const dataIso = chave.slice(penultimo + 2, ultimo);
+  const fonte = chave.slice(ultimo + 2).trim() as CatalogoFonte | "";
+  if (!codigo || !dataIso) return null;
+  return { codigo, dataIso, fonte };
+}
+
+function resolverFonteAlvoItem(
+  modo: TipoTabelaMatMedConvenio | undefined,
+  codigoTabela?: string | null,
+  tipoItem?: string | null
+): CatalogoFonte | undefined {
+  if (modo === "somente_simpro") return "simpro";
+  if (modo === "somente_brasindice") return "brasindice";
+  return inferirFontePorCodigoTabelaTiss(codigoTabela, tipoItem);
+}
+
+function registrarRestritoTabelaPropriaNoMapa(
+  mapa: Map<string, ReferenciaPrecoResolvida>,
+  chave: string
+): void {
+  let set = restritoTabelaPropriaPorMapa.get(mapa);
+  if (!set) {
+    set = new Set<string>();
+    restritoTabelaPropriaPorMapa.set(mapa, set);
+  }
+  set.add(chave);
+  const parsed = parsearChaveReferenciaMatMed(chave);
+  if (parsed) {
+    set.add(`${parsed.codigo}::${parsed.dataIso}::brasindice`);
+    set.add(`${parsed.codigo}::${parsed.dataIso}::`);
+  }
+}
+
+export function mesclarMapasReferenciasMatMed(
+  destino: Map<string, ReferenciaPrecoResolvida>,
+  origem: Map<string, ReferenciaPrecoResolvida>
+): void {
+  for (const [chave, ref] of Array.from(origem.entries())) {
+    destino.set(chave, ref);
+  }
+  const modoOrigem = modoPorMapaReferencias.get(origem);
+  if (modoOrigem) {
+    modoPorMapaReferencias.set(destino, modoOrigem);
+  }
+  const restritosOrigem = restritoTabelaPropriaPorMapa.get(origem);
+  if (restritosOrigem && restritosOrigem.size > 0) {
+    let setDest = restritoTabelaPropriaPorMapa.get(destino);
+    if (!setDest) {
+      setDest = new Set<string>();
+      restritoTabelaPropriaPorMapa.set(destino, setDest);
+    }
+    for (const chave of Array.from(restritosOrigem.values())) {
+      setDest.add(chave);
+    }
+  }
+}
+
+export function itemRestritoRoteadoTabelaPropria(
+  mapa: Map<string, ReferenciaPrecoResolvida> | undefined,
+  params: {
+    codigoItem: string;
+    dataExecucao?: string | null;
+    codigoTabela?: string | null;
+    tipoItem?: string | null;
+  }
+): boolean {
+  if (!mapa) return false;
+  const set = restritoTabelaPropriaPorMapa.get(mapa);
+  if (!set || set.size === 0) return false;
+  const cod = String(params.codigoItem ?? "").trim();
+  const dataIso = normalizarDataExecucao(params.dataExecucao);
+  if (!cod || !dataIso) return false;
+  const modoMapa = modoPorMapaReferencias.get(mapa);
+  const fontePref = resolverFonteAlvoItem(modoMapa, params.codigoTabela, params.tipoItem);
+  if (fontePref && fontePref !== "brasindice") {
+    return false;
+  }
+  return (
+    set.has(`${cod}::${dataIso}::brasindice`) ||
+    set.has(`${cod}::${dataIso}::`)
+  );
+}
+
+export interface DecisaoFonteMatMedResultado {
+  origemEscolhida: "tabela_portal" | "catalogo_matmed" | "nenhuma";
+  referencia?: ReferenciaPrecoResolvida;
+  exigeCatalogoSemFallback: boolean;
+  direcionadoTabelaPropria: boolean;
+}
+
+/**
+ * Informa se a regra permite consultar a Tabela Própria do Portal para este item
+ * (antes ou depois da consulta ao catálogo Brasíndice/Simpro/TNUMM).
+ */
+export function podeConsultarTabelaPropriaParaItem(params: {
+  regra: RegraAuditoriaContratoConfig;
+  codigoTabela?: string | null;
+  tipoItem?: string | null;
+  restritoRoteadoTabelaPropria?: boolean;
+}): boolean {
+  const modo = params.regra.tipoTabelaMatMed ?? "hibrida";
+  if (modo === "tabela_propria" || modo === "hibrida") return true;
+  if (params.restritoRoteadoTabelaPropria) return true;
+  const fonteInferida = resolverFonteAlvoItem(modo, params.codigoTabela, params.tipoItem);
+  if (fonteInferida && baseContratoPorFonte(fonteInferida, params.regra) === "tabela_propria") {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Decisão única e canônica de fonte MAT/MED compartilhada por todos os consumidores
+ * (Auditoria de Contrato/XML, Esteira Ambulatorial e Demonstrativo/Glosas em lote e individual).
+ */
+export function decidirFonteMatMedItem(params: {
+  tabelaPortal?: ReferenciaPrecoResolvida;
+  catalogoMatMed?: ReferenciaPrecoResolvida;
+  restritoRoteadoTabelaPropria?: boolean;
+  regra: RegraAuditoriaContratoConfig;
+  codigoTabela?: string | null;
+  tipoItem?: string | null;
+  ehMatMedExplicito?: boolean;
+}): DecisaoFonteMatMedResultado {
+  const modo = params.regra.tipoTabelaMatMed ?? "hibrida";
+  if (modo === "tabela_propria") {
+    return {
+      origemEscolhida: params.tabelaPortal ? "tabela_portal" : "nenhuma",
+      referencia: params.tabelaPortal,
+      exigeCatalogoSemFallback: false,
+      direcionadoTabelaPropria: true,
+    };
+  }
+
+  const fonteInferidaExplicitamente = resolverFonteAlvoItem(
+    modo,
+    params.codigoTabela,
+    params.tipoItem
+  );
+  const fonteEfetiva = fonteInferidaExplicitamente ?? params.catalogoMatMed?.catalogoFonte;
+
+  if (
+    fonteInferidaExplicitamente &&
+    baseContratoPorFonte(fonteInferidaExplicitamente, params.regra) === "tabela_propria"
+  ) {
+    return {
+      origemEscolhida: params.tabelaPortal ? "tabela_portal" : "nenhuma",
+      referencia: params.tabelaPortal,
+      exigeCatalogoSemFallback: false,
+      direcionadoTabelaPropria: true,
+    };
+  }
+
+  if (params.restritoRoteadoTabelaPropria) {
+    return {
+      origemEscolhida: params.tabelaPortal ? "tabela_portal" : "nenhuma",
+      referencia: params.tabelaPortal,
+      exigeCatalogoSemFallback: false,
+      direcionadoTabelaPropria: true,
+    };
+  }
+
+  const filtrarCatalogo = (
+    ref?: ReferenciaPrecoResolvida
+  ): ReferenciaPrecoResolvida | undefined => {
+    if (!ref) return undefined;
+    if (
+      fonteInferidaExplicitamente &&
+      ref.catalogoFonte &&
+      ref.catalogoFonte !== fonteInferidaExplicitamente
+    ) {
+      return undefined;
+    }
+    if (ref.catalogoFonte) {
+      const baseCatalogo = baseContratoPorFonte(ref.catalogoFonte, params.regra);
+      if (baseCatalogo === "tabela_propria" || baseCatalogo === "nao_aplica") {
+        return undefined;
+      }
+    }
+    if (modo === "somente_brasindice" && ref.catalogoFonte && ref.catalogoFonte !== "brasindice") {
+      return undefined;
+    }
+    if (modo === "somente_simpro" && ref.catalogoFonte && ref.catalogoFonte !== "simpro") {
+      return undefined;
+    }
+    if (
+      modo === "brasindice_simpro" &&
+      ref.catalogoFonte &&
+      ref.catalogoFonte !== "brasindice" &&
+      ref.catalogoFonte !== "simpro"
+    ) {
+      return undefined;
+    }
+    return ref;
+  };
+
+  const catalogoPermitido = filtrarCatalogo(params.catalogoMatMed);
+
+  if (modo === "brasindice_simpro" || modo === "somente_brasindice" || modo === "somente_simpro") {
+    const ehMatMed =
+      Boolean(params.ehMatMedExplicito) ||
+      fonteEfetiva !== undefined ||
+      Boolean(params.catalogoMatMed);
+    if (ehMatMed) {
+      if (catalogoPermitido) {
+        return {
+          origemEscolhida: "catalogo_matmed",
+          referencia: catalogoPermitido,
+          exigeCatalogoSemFallback: false,
+          direcionadoTabelaPropria: false,
+        };
+      }
+      return {
+        origemEscolhida: "nenhuma",
+        referencia: undefined,
+        exigeCatalogoSemFallback: true,
+        direcionadoTabelaPropria: false,
+      };
+    }
+    return {
+      origemEscolhida: params.tabelaPortal ? "tabela_portal" : "nenhuma",
+      referencia: params.tabelaPortal,
+      exigeCatalogoSemFallback: false,
+      direcionadoTabelaPropria: false,
+    };
+  }
+
+  // Modo híbrido
+  const escolhida =
+    params.regra.priorizarTabelaFixaSobreCatalogo === "nao"
+      ? (catalogoPermitido ?? params.tabelaPortal)
+      : (params.tabelaPortal ?? catalogoPermitido);
+
+  return {
+    origemEscolhida: escolhida
+      ? escolhida.origem === "catalogo_matmed"
+        ? "catalogo_matmed"
+        : "tabela_portal"
+      : "nenhuma",
+    referencia: escolhida,
+    exigeCatalogoSemFallback: false,
+    direcionadoTabelaPropria: false,
+  };
+}
+
 /**
  * Resolve referências temporais no catálogo Brasíndice/Simpro/TNUMM aplicando
  * exatamente a base (PF/PMC/PMVG) e a margem/deflator específica de cada fonte no contrato,
@@ -649,6 +912,7 @@ export async function resolverReferenciasMatMedParaItens(
   }
 
   const modoMatMed = params.regra.tipoTabelaMatMed ?? "hibrida";
+  modoPorMapaReferencias.set(resultado, modoMatMed);
   if (modoMatMed === "tabela_propria") {
     return resultado;
   }
@@ -671,6 +935,7 @@ export async function resolverReferenciasMatMedParaItens(
     return resultado;
   }
 
+  const fontesAtivasSet = new Set<CatalogoFonte>(fontesAtivasNoContrato);
   const fontesPermitidas: CatalogoFonte[] | undefined =
     modoMatMed === "hibrida" && fontesAtivasNoContrato.length === 3
       ? undefined
@@ -681,7 +946,12 @@ export async function resolverReferenciasMatMedParaItens(
       const dataIso = normalizarDataExecucao(it.dataExecucao);
       const cod = String(it.codigoItem ?? "").trim();
       if (!cod || !dataIso) return null;
-      const fontePref = inferirFontePorCodigoTabelaTiss(it.codigoTabela, it.tipoItem);
+      const fontePref = resolverFonteAlvoItem(modoMatMed, it.codigoTabela, it.tipoItem);
+      // Nunca consulta catálogo para itens cuja fonte explícita está configurada como Tabela Própria ou Não aplica
+      // (evita contaminação cruzada em códigos coincidentes entre Simpro e Brasíndice).
+      if (fontePref && !fontesAtivasSet.has(fontePref)) {
+        return null;
+      }
       return {
         codigoItem: cod,
         dataExecucao: dataIso,
@@ -703,7 +973,16 @@ export async function resolverReferenciasMatMedParaItens(
     margemOuDeflatorPercentual: 0,
   });
 
-  const aplicarMargemContrato = (ref: ItemCalculoReferencia): ReferenciaPrecoResolvida | null => {
+  const aplicarMargemContrato = (
+    chave: string,
+    ref: ItemCalculoReferencia
+  ): ReferenciaPrecoResolvida | null => {
+    const parsedChave = parsearChaveReferenciaMatMed(chave);
+    const fonteSolicitada = parsedChave?.fonte ?? "";
+    if (fonteSolicitada && ref.item.fonte !== fonteSolicitada) {
+      return null;
+    }
+
     const baseFonte = baseContratoPorFonte(ref.item.fonte, params.regra);
     if (baseFonte === "tabela_propria" || baseFonte === "nao_aplica") {
       return null;
@@ -720,6 +999,7 @@ export async function resolverReferenciasMatMedParaItens(
     ) {
       const baseRestrito = params.regra.brasindiceRestritoBasePreco;
       if (baseRestrito === "tabela_propria") {
+        registrarRestritoTabelaPropriaNoMapa(resultado, chave);
         return null;
       }
       if (baseRestrito === "pf" || baseRestrito === "pmvg") {
@@ -756,12 +1036,12 @@ export async function resolverReferenciasMatMedParaItens(
   };
 
   for (const [chave, ref] of Array.from(refsBrutas.entries())) {
-    const resolvida = aplicarMargemContrato(ref);
+    const resolvida = aplicarMargemContrato(chave, ref);
     if (resolvida) {
       resultado.set(chave, resolvida);
-      const partes = chave.split("::");
-      if (partes.length >= 2) {
-        const chaveSemFonte = `${partes[0]}::${partes[1]}::`;
+      const parsedChave = parsearChaveReferenciaMatMed(chave);
+      if (parsedChave) {
+        const chaveSemFonte = `${parsedChave.codigo}::${parsedChave.dataIso}::`;
         if (!resultado.has(chaveSemFonte)) {
           resultado.set(chaveSemFonte, resolvida);
         }
@@ -783,86 +1063,28 @@ export function buscarReferenciaMatMedNoMapa(
   const cod = String(params.codigoItem ?? "").trim();
   const dataIso = normalizarDataExecucao(params.dataExecucao);
   if (!cod || !dataIso) return undefined;
-  const fontePref = inferirFontePorCodigoTabelaTiss(params.codigoTabela, params.tipoItem);
-  return (
-    mapa.get(`${cod}::${dataIso}::${fontePref ?? ""}`) ??
-    mapa.get(`${cod}::${dataIso}::`)
-  );
+  const modoMapa = modoPorMapaReferencias.get(mapa);
+  const fontePref = resolverFonteAlvoItem(modoMapa, params.codigoTabela, params.tipoItem);
+  if (fontePref) {
+    const exata = mapa.get(`${cod}::${dataIso}::${fontePref}`);
+    if (exata) return exata;
+    const semFonte = mapa.get(`${cod}::${dataIso}::`);
+    return semFonte && (!semFonte.catalogoFonte || semFonte.catalogoFonte === fontePref)
+      ? semFonte
+      : undefined;
+  }
+  return mapa.get(`${cod}::${dataIso}::`);
 }
 
 function selecionarFonteBaseItem(params: {
   tabelaPortal?: ReferenciaPrecoResolvida;
   catalogoMatMed?: ReferenciaPrecoResolvida;
+  restritoRoteadoTabelaPropria?: boolean;
   regra: RegraAuditoriaContratoConfig;
   codigoTabela?: string | null;
   tipoItem?: string | null;
 }): ReferenciaPrecoResolvida | undefined {
-  const modo = params.regra.tipoTabelaMatMed ?? "hibrida";
-  if (modo === "tabela_propria") {
-    return params.tabelaPortal;
-  }
-
-  const fonteInferida =
-    inferirFontePorCodigoTabelaTiss(params.codigoTabela, params.tipoItem) ??
-    params.catalogoMatMed?.catalogoFonte;
-
-  if (fonteInferida) {
-    const baseFonte = baseContratoPorFonte(fonteInferida, params.regra);
-    if (baseFonte === "tabela_propria") {
-      return params.tabelaPortal;
-    }
-  }
-
-  const filtrarCatalogo = (
-    ref?: ReferenciaPrecoResolvida
-  ): ReferenciaPrecoResolvida | undefined => {
-    if (!ref) return undefined;
-    if (ref.catalogoFonte) {
-      const baseCatalogo = baseContratoPorFonte(ref.catalogoFonte, params.regra);
-      if (baseCatalogo === "tabela_propria" || baseCatalogo === "nao_aplica") {
-        return undefined;
-      }
-    }
-    if (modo === "somente_brasindice" && ref.catalogoFonte && ref.catalogoFonte !== "brasindice") {
-      return undefined;
-    }
-    if (modo === "somente_simpro" && ref.catalogoFonte && ref.catalogoFonte !== "simpro") {
-      return undefined;
-    }
-    if (
-      modo === "brasindice_simpro" &&
-      ref.catalogoFonte &&
-      ref.catalogoFonte !== "brasindice" &&
-      ref.catalogoFonte !== "simpro"
-    ) {
-      return undefined;
-    }
-    return ref;
-  };
-
-  const catalogoPermitido = filtrarCatalogo(params.catalogoMatMed);
-
-  if (modo === "brasindice_simpro" || modo === "somente_brasindice" || modo === "somente_simpro") {
-    const ehMatMedExplicito = fonteInferida !== undefined || Boolean(params.catalogoMatMed);
-    if (ehMatMedExplicito) {
-      if (
-        !catalogoPermitido &&
-        fonteInferida === "brasindice" &&
-        baseContratoPorFonte("brasindice", params.regra) === "pmc" &&
-        params.regra.brasindiceRestritoBasePreco === "tabela_propria" &&
-        params.tabelaPortal
-      ) {
-        return params.tabelaPortal;
-      }
-      return catalogoPermitido;
-    }
-    return params.tabelaPortal;
-  }
-
-  if (params.regra.priorizarTabelaFixaSobreCatalogo === "nao") {
-    return catalogoPermitido ?? params.tabelaPortal;
-  }
-  return params.tabelaPortal ?? catalogoPermitido;
+  return decidirFonteMatMedItem(params).referencia;
 }
 
 export function avaliarItemXmlContraRegraContratual(params: {
@@ -876,6 +1098,7 @@ export function avaliarItemXmlContraRegraContratual(params: {
   tipoItem?: string | null;
   tabelaPortal?: ReferenciaPrecoResolvida;
   catalogoMatMed?: ReferenciaPrecoResolvida;
+  restritoRoteadoTabelaPropria?: boolean;
   metadadosTiss?: MetadadosXmlTissItem | null;
   regra: RegraAuditoriaContratoConfig;
   dataEnvioFallback?: string | null;
@@ -886,6 +1109,7 @@ export function avaliarItemXmlContraRegraContratual(params: {
   const baseSelecionada = selecionarFonteBaseItem({
     tabelaPortal: params.tabelaPortal,
     catalogoMatMed: params.catalogoMatMed,
+    restritoRoteadoTabelaPropria: params.restritoRoteadoTabelaPropria,
     regra: params.regra,
     codigoTabela: params.metadadosTiss?.codigoTabela,
     tipoItem: params.tipoItem ?? params.metadadosTiss?.tipoItem,
@@ -1088,6 +1312,7 @@ export function avaliarGlosaContraRegraContratual(params: {
   prazoRecursoGlosa: string;
   tabelaPortal?: ReferenciaPrecoResolvida;
   catalogoMatMed?: ReferenciaPrecoResolvida;
+  restritoRoteadoTabelaPropria?: boolean;
   metadadosTiss?: MetadadosXmlTissItem | null;
   regra: RegraAuditoriaContratoConfig;
 }): AvaliacaoGlosaContratualResultado {
@@ -1100,6 +1325,7 @@ export function avaliarGlosaContraRegraContratual(params: {
   const baseSelecionada = selecionarFonteBaseItem({
     tabelaPortal: params.tabelaPortal,
     catalogoMatMed: params.catalogoMatMed,
+    restritoRoteadoTabelaPropria: params.restritoRoteadoTabelaPropria,
     regra: params.regra,
     codigoTabela: params.metadadosTiss?.codigoTabela,
     tipoItem: params.metadadosTiss?.tipoItem,
@@ -1480,55 +1706,114 @@ export async function salvarRegrasAuditoriaContrato(
     )
   );
 
+  let existenteRegra: ContratoRegraAuditoria | undefined;
   if (baseIds.length > 0) {
+    try {
+      const [rowExistente] = (await db
+        .select()
+        .from(contratoRegrasAuditoria)
+        .where(eq(contratoRegrasAuditoria.contratoId, Number(contrato.id)))
+        .limit(1)) as ContratoRegraAuditoria[];
+      existenteRegra = rowExistente;
+    } catch (err) {
+      if (!isMissingCatalogoTissTableError(err)) throw err;
+    }
+
     const encontradas = (await db
       .select({
         id: basesMatMed.id,
         fonte: basesMatMed.fonte,
         basePreco: basesMatMed.basePreco,
+        ativo: basesMatMed.ativo,
       })
       .from(basesMatMed)
       .where(inArray(basesMatMed.id, baseIds))) as Array<{
       id: number;
       fonte: string;
       basePreco: string;
+      ativo?: string;
     }>;
     const porId = new Map(encontradas.map((b) => [Number(b.id), b]));
 
     const exigirBaseCompativel = (
       id: number | null | undefined,
+      idAnteriorNoContrato: number | null | undefined,
       fontesAceitas: string[],
       rotulo: string,
-      rejeitarPmc = false
+      tipoInformado: string | null | undefined,
+      somenteRestrito = false
     ) => {
       if (!id) return;
       const base = porId.get(id);
       if (!base) {
         throw new Error(`Base MAT/MED #${id} (${rotulo}) não encontrada no cadastro.`);
       }
+      const preservandoHistorico =
+        idAnteriorNoContrato !== null &&
+        idAnteriorNoContrato !== undefined &&
+        Number(idAnteriorNoContrato) === id;
+      if (!preservandoHistorico && base.ativo === "nao") {
+        throw new Error(
+          `Base MAT/MED #${id} (${rotulo}) está inativa e não pode ser vinculada a um novo contrato.`
+        );
+      }
       if (!fontesAceitas.includes(base.fonte)) {
         throw new Error(
           `Base MAT/MED #${id} (${rotulo}) possui fonte incompatível (${base.fonte}).`
         );
       }
-      if (rejeitarPmc && base.basePreco === "pmc") {
+      if (somenteRestrito) {
+        if (base.basePreco === "pmc") {
+          throw new Error(
+            `Base MAT/MED #${id} (${rotulo}) não pode usar PMC para medicamentos Restritos Hospitalares.`
+          );
+        }
+        if (base.basePreco === "auto") {
+          throw new Error(
+            `Base MAT/MED #${id} (${rotulo}) não pode usar base 'auto' para Restrito Hospitalar; escolha PF, PMVG ou Tabela Própria.`
+          );
+        }
+      }
+      const tipoEsperadoDaBase =
+        base.fonte === "tabela_propria" ? "tabela_propria" : base.basePreco;
+      if (tipoInformado && tipoInformado !== tipoEsperadoDaBase) {
         throw new Error(
-          `Base MAT/MED #${id} (${rotulo}) não pode usar PMC para medicamentos Restritos Hospitalares.`
+          `Tipo de preço '${tipoInformado}' diverge da Base MAT/MED #${id} (${rotulo}: '${tipoEsperadoDaBase}').`
         );
       }
     };
 
-    exigirBaseCompativel(input.brasindiceBaseMatMedId, ["brasindice", "tabela_propria"], "Brasíndice");
+    exigirBaseCompativel(
+      input.brasindiceBaseMatMedId,
+      (existenteRegra as any)?.brasindiceBaseMatMedId,
+      ["brasindice", "tabela_propria"],
+      "Brasíndice",
+      input.brasindiceBasePreco
+    );
     if (restritoHabilitado) {
       exigirBaseCompativel(
         input.brasindiceRestritoBaseMatMedId,
+        (existenteRegra as any)?.brasindiceRestritoBaseMatMedId,
         ["brasindice", "tabela_propria"],
         "Restrito Hospitalar",
+        input.brasindiceRestritoBasePreco,
         true
       );
     }
-    exigirBaseCompativel(input.simproBaseMatMedId, ["simpro", "tabela_propria"], "Simpro");
-    exigirBaseCompativel(input.tnummBaseMatMedId, ["tnumm", "tabela_propria"], "TNUMM");
+    exigirBaseCompativel(
+      input.simproBaseMatMedId,
+      (existenteRegra as any)?.simproBaseMatMedId,
+      ["simpro", "tabela_propria"],
+      "Simpro",
+      input.simproBasePreco
+    );
+    exigirBaseCompativel(
+      input.tnummBaseMatMedId,
+      (existenteRegra as any)?.tnummBaseMatMedId,
+      ["tnumm", "tabela_propria"],
+      "TNUMM",
+      input.tnummBasePreco
+    );
   }
 
   const restritoBasePrecoFinal: ContratoRestritoBasePreco | null = restritoHabilitado
