@@ -168,13 +168,15 @@ export async function sincronizarEsteiraBanco(params: {
 /** Cadastro e snapshot/históricos na mesma transação; falha nunca retorna cadastro bem-sucedido. */
 export async function cadastrarRecepcaoBanco(params: {
   db: any; usuario: UsuarioHospital; usuarioNome: string; values: any; colecao: ColecaoBanco | null; idempotencyKey?: string;
-  encaminhar: boolean; observacao: string;
+  encaminhar: boolean; observacao: string; validarResponsavel?: (tx: any) => Promise<void>;
 }) {
   const { db, usuario, values, colecao } = params;
   if (typeof db.transaction !== "function") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Transação local obrigatória indisponível." });
   const operation = hashBanco([usuario.id, values, colecao?.hash ?? null, params.encaminhar]);
   const key = hashBanco([usuario.id, params.idempotencyKey || operation]);
   return db.transaction(async (tx: any) => {
+    // Router revalida a atribuição sob o mesmo lock de remoção, antes de qualquer write.
+    await params.validarResponsavel?.(tx);
     // Serializa recepções do mesmo hospital para unicidade canônica sem criar constraint/DDL.
     const hospitals = await tx.select().from(estabelecimentos).where(eq(estabelecimentos.id, values.hospitalEstabelecimentoId)).for("update");
     if (hospitals.length !== 1) throw new TRPCError({ code: "NOT_FOUND", message: "Hospital não encontrado." });

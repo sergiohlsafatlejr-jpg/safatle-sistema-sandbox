@@ -874,6 +874,7 @@ async function exigirColaboradorNoEscopo(
   hospitalIds: readonly number[],
   connection?: Parameters<typeof verificarPermissaoEstabelecimento>[3],
   setoresRequeridos?: readonly string[],
+  leituraCorrente = false,
 ): Promise<void> {
   const hospitaisUnicos = [...new Set(hospitalIds)];
   if (hospitaisUnicos.length === 0) {
@@ -908,7 +909,7 @@ async function exigirColaboradorNoEscopo(
     resPerfil = await executor.execute(
       sql`SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas
           WHERE competencia = 'PERFIL' AND usuario_id = ${colaboradorId}
-          ORDER BY id DESC LIMIT 1`,
+          ORDER BY id DESC LIMIT 1 ${leituraCorrente ? sql`FOR UPDATE` : sql``}`,
     );
   } catch (err) {
     if (err instanceof TRPCError) throw err;
@@ -995,6 +996,12 @@ function extrairPlanoEquipe(res: unknown): any[] {
 /** Uma linha estável comum serializa inclusão, remoção e sincronização, inclusive sem PERFIL. */
 async function bloquearColaboradorEsteira(tx: any, targetUserId: number) {
   await tx.execute(sql`SELECT id FROM users WHERE id = ${targetUserId} FOR UPDATE`);
+}
+
+/** Ausência legada do operador é preservada; revisão removida nunca sobrevive ao snapshot. */
+async function exigirOperadorAtribuivel(tx: any, usuario: UsuarioHospital, setores: readonly SetorOperacionalFabrica[], hospitais: number[]) {
+  await bloquearColaboradorEsteira(tx, usuario.id);
+  await exigirSetorColaborador({ execute: (q: any) => tx.execute(sql`${q} FOR UPDATE`) }, usuario, setores, hospitais);
 }
 
 /** Plano completo sob lock. Overflow e toda autorização são resolvidos ANTES da primeira write. */
@@ -1475,10 +1482,18 @@ export const fabricaFaturamentoRouter = router({
         ).camposPersistencia,
       };
 
+      const validarResponsavelCadastro = async (tx: any) => {
+        if (responsavelInicialId) {
+          await bloquearColaboradorEsteira(tx, responsavelInicialId);
+          if (input.faturistaId) await exigirColaboradorNoEscopo(responsavelInicialId, [input.hospitalEstabelecimentoId], tx, [setorInicial], true);
+          else await exigirOperadorAtribuivel(tx, usuario, ["recepcao"], [input.hospitalEstabelecimentoId]);
+        }
+      };
       const numeroConta = values.numeroContaHospital;
       // Informar conta/guia não autoriza busca remota: sincronização é opt-in.
       if (!input.sincronizarItensDoBanco) {
         const cadastrarManual = async (tx: any) => {
+          await validarResponsavelCadastro(tx);
           const [inserted] = await tx.insert(fabricaContas).values(values);
           const id = Number((inserted as any).insertId);
           if (!Number.isSafeInteger(id) || id <= 0) throw new Error("INVALID_ACCOUNT_ID");
@@ -1487,14 +1502,14 @@ export const fabricaFaturamentoRouter = router({
             dataEntradaSetor: dataRecebNorm, dataSaidaSetor: nowStr, duracaoSegundos: 0, observacao: input.observacoes || "Cadastro manual sem importação bancária." });
           return { sucesso: true, id, itensSincronizados: null, mensagem: "Conta recepcionada manualmente, sem sincronização bancária." };
         };
-        return typeof db.transaction === "function" ? db.transaction(cadastrarManual) : cadastrarManual(db);
+        return db.transaction(cadastrarManual);
       }
       if (!numeroConta) throw new TRPCError({ code: "BAD_REQUEST", message: "Informe o número da conta hospitalar para sincronizar os itens do banco." });
       const busca = await executarBuscaContaBancoHospitalFabrica({
         db, usuario, hospitalEstabelecimentoId: input.hospitalEstabelecimentoId, numeroContaInput: numeroConta,
       });
       return cadastrarRecepcaoBanco({ db, usuario, usuarioNome, values, colecao: busca.colecao,
-        idempotencyKey: input.idempotencyKey, encaminhar: input.encaminharDiretoFaturamento, observacao: input.observacoes || "" });
+        idempotencyKey: input.idempotencyKey, encaminhar: input.encaminharDiretoFaturamento, observacao: input.observacoes || "", validarResponsavel: validarResponsavelCadastro });
     }),
 
   // ============================================================
@@ -2161,15 +2176,18 @@ export const fabricaFaturamentoRouter = router({
     .mutation(async ({ input, ctx }) => {
       const usuario = usuarioFabrica(ctx);
       await exigirAcessoFabrica(usuario);
-      const db = await obterDbFabrica();
+      const outer = await obterDbFabrica();
+      return outer.transaction(async (db: any) => {
+      const destinatarioId = input.responsavelId || usuario.id;
+      if (destinatarioId) await bloquearColaboradorEsteira(db, destinatarioId);
       const contaIds = [...new Set(input.contaIds)];
-      const contas = await db.select().from(fabricaContas).where(inArray(fabricaContas.id, contaIds));
+      const contas: Array<typeof fabricaContas.$inferSelect> = await db.select().from(fabricaContas).where(inArray(fabricaContas.id, contaIds)).for("update");
       if (contas.length !== contaIds.length) throw new TRPCError({ code: "NOT_FOUND", message: "Uma ou mais contas não foram encontradas." });
-      await autorizarLoteHospitalar(usuario, contas, "editar");
+      for (const hospitalId of new Set<number>(contas.map((c: any) => Number(c.hospitalEstabelecimentoId)))) await exigirHospitalProprietario(usuario, hospitalId, "editar", db);
       await exigirSetoresLoteColaborador(db, usuario, contas);
 
       const targetUserId = input.responsavelId || usuario.id;
-      await exigirColaboradorNoEscopo(targetUserId, contas.map((conta) => conta.hospitalEstabelecimentoId), db, contas.map((conta) => String(conta.setorAtual)));
+      await exigirColaboradorNoEscopo(targetUserId, contas.map((conta) => conta.hospitalEstabelecimentoId), db, contas.map((conta: any) => String(conta.setorAtual)), true);
       let targetUserName = ctx.user.name || `Usuário #${usuario.id}`;
       if (targetUserId !== usuario.id) {
         const [responsavel] = await db.select({ name: users.name }).from(users).where(eq(users.id, targetUserId)).limit(1);
@@ -2177,6 +2195,8 @@ export const fabricaFaturamentoRouter = router({
         targetUserName = responsavel.name || `Usuário #${targetUserId}`;
       }
 
+      // Revalidação corrente após awaits de nome, antes da primeira escrita.
+      if (destinatarioId) await exigirColaboradorNoEscopo(destinatarioId, contas.map((c: any) => c.hospitalEstabelecimentoId), db, contas.map((c: any) => String(c.setorAtual)), true);
       const nowStr = toMysqlDateTime();
       for (const conta of contas) {
         const updates: Record<string, any> = { statusSetor: "em_andamento", responsavelAtualId: targetUserId, responsavelAtualNome: targetUserName };
@@ -2184,12 +2204,13 @@ export const fabricaFaturamentoRouter = router({
         else if (conta.setorAtual === "auditoria_interna") { updates.auditorInternoId = targetUserId; updates.auditorInternoNome = targetUserName; }
         else if (conta.setorAtual === "limpeza_prontuario") { updates.limpezaPorId = targetUserId; updates.limpezaPorNome = targetUserName; }
         if (ehTipoAmbulatorialPS(conta.tipoAtendimento) && conta.setorAtual === "auditoria_externa") updates.auditorExternoNome = null;
-        await db.update(fabricaContas).set(updates).where(and(eq(fabricaContas.id, conta.id), eq(fabricaContas.hospitalEstabelecimentoId, conta.hospitalEstabelecimentoId)));
+        await atualizarTransicaoCondicional(db, conta, updates);
         await db.insert(fabricaHistoricoFluxo).values({ fabricaContaId: conta.id, hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId,
           setorOrigem: conta.setorAtual, setorDestino: conta.setorAtual, acao: "assumido", usuarioId: targetUserId, usuarioNome: targetUserName,
           dataEntradaSetor: nowStr, dataSaidaSetor: nowStr, duracaoSegundos: 0, observacao: `Conta assumida no setor ${conta.setorAtual}.` });
       }
       return { sucesso: true, mensagem: `${contas.length} conta(s) assumida(s).` };
+      });
     }),
 
   // ============================================================
@@ -2209,12 +2230,13 @@ export const fabricaFaturamentoRouter = router({
       await exigirAcessoFabrica(usuario);
       const dbOuter = await obterDbFabrica();
       return dbOuter.transaction(async (db: any) => {
+      if (input.responsavelDestinoId) await bloquearColaboradorEsteira(db, input.responsavelDestinoId);
       const contaIds = [...new Set(input.contaIds)];
       const contas: Array<typeof fabricaContas.$inferSelect> = await db.select().from(fabricaContas).where(inArray(fabricaContas.id, contaIds)).for("update");
       if (contas.length !== contaIds.length) throw new TRPCError({ code: "NOT_FOUND", message: "Uma ou mais contas não foram encontradas." });
       for (const hospitalId of new Set(contas.map((c: any) => Number(c.hospitalEstabelecimentoId)))) await exigirHospitalProprietario(usuario, hospitalId, "editar", db);
       await exigirSetoresLoteColaborador(db, usuario, contas);
-      if (input.responsavelDestinoId) await exigirColaboradorNoEscopo(input.responsavelDestinoId, contas.map((conta) => conta.hospitalEstabelecimentoId), db, [input.setorDestino]);
+      if (input.responsavelDestinoId) await exigirColaboradorNoEscopo(input.responsavelDestinoId, contas.map((conta) => conta.hospitalEstabelecimentoId), db, [input.setorDestino], true);
 
       const usuarioNome = ctx.user.name || `Usuário #${usuario.id}`;
       let respDestinoNome: string | null = null;
@@ -2263,6 +2285,16 @@ export const fabricaFaturamentoRouter = router({
         }
       }
       if (input.confirmacaoAuditoriaExterna && ambulatoriais.length !== contas.length) throw new TRPCError({ code: "BAD_REQUEST", message: "Aprovação externa ambulatorial não pode incluir contas hospitalares." });
+      const destinos = new Map<number, typeof contas>();
+      for (const conta of contas) {
+        const devolucao = input.setorDestino === "faturamento" && ["auditoria_interna", "auditoria_externa", "limpeza_prontuario"].includes(conta.setorAtual);
+        const id = input.responsavelDestinoId || (devolucao ? conta.faturistaId : null);
+        if (id) destinos.set(id, [...(destinos.get(id) || []), conta]);
+      }
+      for (const [id, lote] of [...destinos].sort(([a], [b]) => a - b)) {
+        await bloquearColaboradorEsteira(db, id);
+        await exigirColaboradorNoEscopo(id, lote.map(c => c.hospitalEstabelecimentoId), db, [input.setorDestino], true);
+      }
       // Todo o lote foi autorizado e validado antes da primeira escrita.
       for (const conta of contas) {
         const entradaAnterior = conta.entradaSetorAtualEm ? new Date(conta.entradaSetorAtualEm) : now;
@@ -3714,13 +3746,16 @@ export const fabricaFaturamentoRouter = router({
     .mutation(async ({ input, ctx }) => {
       const usuario = usuarioFabrica(ctx);
       await exigirAcessoFabrica(usuario);
-      const db = await obterDbFabrica();
+      const outer = await obterDbFabrica();
+      return outer.transaction(async (db: any) => {
+      const destinatarioId = input.responsavelId;
+      if (destinatarioId) await bloquearColaboradorEsteira(db, destinatarioId);
       const contaIds = [...new Set(input.contaIds)];
-      const contas = await db.select().from(fabricaContas).where(inArray(fabricaContas.id, contaIds));
+      const contas: Array<typeof fabricaContas.$inferSelect> = await db.select().from(fabricaContas).where(inArray(fabricaContas.id, contaIds)).for("update");
       if (contas.length !== contaIds.length) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Uma ou mais contas não foram encontradas." });
       }
-      await autorizarLoteHospitalar(usuario, contas, "editar");
+      for (const hospitalId of new Set<number>(contas.map((c: any) => Number(c.hospitalEstabelecimentoId)))) await exigirHospitalProprietario(usuario, hospitalId, "editar", db);
       await exigirSetoresLoteColaborador(db, usuario, contas);
 
       let targetUserName: string | null = null;
@@ -3729,7 +3764,8 @@ export const fabricaFaturamentoRouter = router({
           input.responsavelId,
           contas.map((c) => c.hospitalEstabelecimentoId),
           db,
-          contas.map((c) => String(c.setorAtual)),
+          contas.map((c: any) => String(c.setorAtual)),
+          true,
         );
         const [colab] = await db
           .select({ name: users.name })
@@ -3740,6 +3776,8 @@ export const fabricaFaturamentoRouter = router({
         targetUserName = colab.name || `Usuário #${input.responsavelId}`;
       }
 
+      // Revalidação corrente após awaits de nome, antes da primeira escrita.
+      if (destinatarioId) await exigirColaboradorNoEscopo(destinatarioId, contas.map((c: any) => c.hospitalEstabelecimentoId), db, contas.map((c: any) => String(c.setorAtual)), true);
       const nowStr = toMysqlDateTime();
       const usuarioNome = ctx.user.name || `Usuário #${usuario.id}`;
 
@@ -3766,15 +3804,7 @@ export const fabricaFaturamentoRouter = router({
             updates.limpezaPorNome = targetUserName;
           }
         }
-        await db
-          .update(fabricaContas)
-          .set(updates)
-          .where(
-            and(
-              eq(fabricaContas.id, conta.id),
-              eq(fabricaContas.hospitalEstabelecimentoId, conta.hospitalEstabelecimentoId)
-            )
-          );
+        await atualizarTransicaoCondicional(db, conta, updates);
         await db.insert(fabricaHistoricoFluxo).values({
           fabricaContaId: conta.id,
           hospitalEstabelecimentoId: conta.hospitalEstabelecimentoId,
@@ -3798,6 +3828,7 @@ export const fabricaFaturamentoRouter = router({
           ? `${contas.length} conta(s) direcionada(s) para ${targetUserName}.`
           : `${contas.length} conta(s) liberada(s) para a Fila Geral.`,
       };
+      });
     }),
 
   // ============================================================
@@ -4182,40 +4213,36 @@ export const fabricaFaturamentoRouter = router({
     ]);
 
     const listaUsuarios = extrairLinhasSql(usersRes);
-    const perfisRows = extrairLinhasSql(perfisRes);
     const listaHospitais = extrairLinhasSql(hospRes)
       .map((r: any) => Number(r.id))
       .filter((id) => Number.isFinite(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE);
 
-    // Elege estritamente a revisão mais recente por usuário ANTES do parse:
-    // revisão mais recente corrompida grava sentinela inativa e NUNCA ressuscita perfil antigo.
-    const mapaPerfis = indexarUltimosPerfisColaborador(perfisRows);
-
-    let totalUsuariosLiberados = 0;
-
-    for (const u of listaUsuarios) {
-      const uId = Number(u.id);
-      if (!uId || u.role === "admin") continue;
-      const perfil = mapaPerfis.get(uId);
-      if (!perfilEstaAtivoNaEsteira(perfil)) continue;
-
-      const liberado = await db.transaction(async (tx: any) => {
+    const totalUsuariosLiberados = await db.transaction(async (tx: any) => {
+      const planos: Array<{ uId: number; latest: PerfilColaboradorFabrica; plano: Awaited<ReturnType<typeof planejarPermissoesColaboradorEsteira>> }> = [];
+      // Snapshot de listagem não autoriza nem exclui candidato: latest corrente decide sob lock comum.
+      for (const u of [...listaUsuarios].sort((a, b) => Number(a.id) - Number(b.id))) {
+        const uId = Number(u.id);
+        if (!uId || u.role === "admin") continue;
         await bloquearColaboradorEsteira(tx, uId);
         const latestRes = await tx.execute(sql`SELECT id, usuario_id, usuario_nome, observacao FROM fabrica_metas WHERE competencia = 'PERFIL' AND usuario_id = ${uId} ORDER BY id DESC LIMIT 1 FOR UPDATE`);
-        const rows = extrairLinhasSql(latestRes);
-        const latest = rows.length === 1 ? parsePerfilObservacao(rows[0].observacao, uId, String(u.name || `Usuário #${uId}`)) : null;
-        if (!perfilEstaAtivoNaEsteira(latest)) return false;
+        const rows = extrairPlanoEquipe(latestRes);
+        let latest: PerfilColaboradorFabrica | null = null;
+        try {
+          if (rows.length === 1) latest = parsePerfilObservacao(rows[0].observacao, uId, String(u.name || `Usuário #${uId}`));
+        } catch { /* Revisão corrente corrupta é inativa; nunca fallback ao histórico. */ }
+        if (!perfilEstaAtivoNaEsteira(latest)) continue;
         const plano = await planejarPermissoesColaboradorEsteira(tx, usuario, uId, latest!.hospitaisPermitidos);
+        planos.push({ uId, latest: latest!, plano });
+      }
+      // Nenhum grant/Central é escrito antes de autorizar o pedido INTEIRO.
+      for (const { uId, latest, plano } of planos) {
         await sincronizarPermissoesColaboradorEsteira({
-          db: tx, targetUserId: uId,
-          hospitaisSelecionados: latest!.hospitaisPermitidos,
-          somenteViaSafatle: latest!.somenteViaSafatle ?? true,
-          isAdminTarget: false, plano,
+          db: tx, targetUserId: uId, hospitaisSelecionados: latest.hospitaisPermitidos,
+          somenteViaSafatle: latest.somenteViaSafatle ?? true, isAdminTarget: false, plano,
         });
-        return true;
-      });
-      if (liberado) totalUsuariosLiberados++;
-    }
+      }
+      return planos.length;
+    });
 
     return {
       sucesso: true,
@@ -4290,6 +4317,7 @@ export const fabricaFaturamentoRouter = router({
       }
 
       const executarNoBanco = async (db: any) => {
+        await exigirOperadorAtribuivel(db, usuario, ["faturamento", "recepcao", "auditoria_interna", "limpeza_prontuario"], [input.hospitalEstabelecimentoId]);
         const hospitalEstabId = input.hospitalEstabelecimentoId;
         const todosProcs = parseResult.procedimentos;
         const primeiroProcGeral = todosProcs[0];
@@ -5769,6 +5797,7 @@ export const fabricaFaturamentoRouter = router({
 
       const manifestoNovo = manifestoXmlSadt(parseResult, input.numeroLoteManual);
       return dbOuter.transaction(async (db: any) => {
+        await exigirOperadorAtribuivel(db, usuario, ["limpeza_prontuario", "recursos"], [input.hospitalEstabelecimentoId]);
         const hospitalEstabId = input.hospitalEstabelecimentoId;
         const todosProcs = parseResult.procedimentos;
         const primeiroProcGeral = todosProcs[0];
@@ -6501,6 +6530,13 @@ export const fabricaFaturamentoRouter = router({
           (input.acao === "devolver_faturamento"
             ? "Guia retirada do arquivo XML final do Lote SADT durante a limpeza — verificar pendência/autorização."
             : "Guia desvinculada do lote enviado e mantida na fila de Limpeza para próxima remessa SADT.");
+
+        if (input.acao === "devolver_faturamento") {
+          for (const id of [...new Set<number>(contas.map((c: any) => Number(c.faturistaId)).filter(Boolean))].sort((a, b) => a - b)) {
+            await bloquearColaboradorEsteira(db, id);
+            await exigirColaboradorNoEscopo(id, contas.filter((c: any) => Number(c.faturistaId) === id).map((c: any) => c.hospitalEstabelecimentoId), db, ["faturamento"], true);
+          }
+        }
 
         for (const conta of contas) {
           const loteAntigo = conta.numeroLote ? `#${conta.numeroLote}` : "anterior";

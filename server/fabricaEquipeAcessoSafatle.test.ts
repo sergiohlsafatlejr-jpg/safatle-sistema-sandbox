@@ -595,16 +595,18 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preserva
   it("P1·3: exigirColaboradorNoEscopo falha fechado em erro de banco/JSON corrompido sem executar UPDATE", async () => {
     let callCount = 0;
     const dbErroLeitura = {
+      transaction: vi.fn(async (fn: any): Promise<any> => fn(dbErroLeitura)),
       select: vi.fn(() => ({
         from: () => ({
-          where: () => Promise.resolve([
+          where: () => Object.assign(Promise.resolve([
             { id: 10, hospitalEstabelecimentoId: 20, setorAtual: "faturamento", tipoAtendimento: "internacao", statusSetor: "fila" },
-          ]),
+          ]), { for: async () => [{ id: 10, hospitalEstabelecimentoId: 20, setorAtual: "faturamento", tipoAtendimento: "internacao", statusSetor: "fila" }] }),
         }),
       })),
       update: vi.fn(),
       insert: vi.fn(),
-      execute: vi.fn(async () => {
+      execute: vi.fn(async (statement: SQL) => {
+        if (dialect.sqlToQuery(statement).sql.includes("FROM users")) return [[{ id: 88 }], []];
         callCount++;
         // 1ª chamada: perfil do chamador (vazio/legado); 2ª chamada: perfil do destinatário 88 falha no banco!
         if (callCount === 1) return [[], []];
@@ -623,9 +625,11 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preserva
     let callCount2 = 0;
     const dbCorrupto = {
       ...dbErroLeitura,
+      transaction: vi.fn(async (fn: any): Promise<any> => fn(dbCorrupto)),
       update: vi.fn(),
       insert: vi.fn(),
-      execute: vi.fn(async () => {
+      execute: vi.fn(async (statement: SQL) => {
+        if (dialect.sqlToQuery(statement).sql.includes("FROM users")) return [[{ id: 88 }], []];
         callCount2++;
         if (callCount2 === 1) return [[], []];
         return [[{ id: 9, usuario_id: 88, usuario_nome: "Alvo", observacao: "{corrupt" }], []];
@@ -646,6 +650,9 @@ describe("fabricaFaturamentoRouter: equipe ativa, modo somente SAFATLE, preserva
         const q = dialect.sqlToQuery(statement);
         const s = q.sql.replace(/\s+/g, " ").trim();
         sqlExecutados.push({ sql: s, params: q.params });
+        if (s.includes("FROM fabrica_metas") && s.includes("FOR UPDATE") && q.params[0] === 11) return [[{ id: 1, usuario_id: 11, observacao: JSON.stringify({cargoSetor:"Removido",setoresPermitidos:[],hospitaisPermitidos:[],verRelatoriosGerenciais:false,ativo:false}) }], []];
+        if (s.includes("FROM fabrica_metas") && s.includes("FOR UPDATE") && q.params[0] === 12) return [[], []];
+        if (s.includes("FROM fabrica_metas") && s.includes("FOR UPDATE") && q.params[0] === 13) return [[{ id: 5, usuario_id: 13, observacao: "{corrupt-json" }], []];
         if (s.includes("FROM fabrica_metas") && s.includes("FOR UPDATE")) return [[{
           id: 2, usuario_id: 10, observacao: JSON.stringify({ cargoSetor: "Faturista", setoresPermitidos: ["faturamento"], hospitaisPermitidos: [20], verRelatoriosGerenciais: false, ativo: true, somenteViaSafatle: true }),
         }], []];

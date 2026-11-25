@@ -137,6 +137,7 @@ function mockDb(observacao: string | null, otherProfiles: any[] = []) {
     return [rows, []];
   });
   const db = {
+    transaction: vi.fn(async (fn: any): Promise<any> => fn(db)),
     execute,
     select: vi.fn(() => ({ from: (table: any) => ({ where: async (condition: SQL) => {
       const q = dialect.sqlToQuery(condition);

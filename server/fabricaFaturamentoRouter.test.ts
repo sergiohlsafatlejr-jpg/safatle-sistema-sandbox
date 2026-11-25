@@ -54,6 +54,9 @@ function selectRows(rows: unknown[], expectedTable: MySqlTable) {
     const matching = (row: any) => {
       if (!condition) return true;
       const query = new MySqlDialect().sqlToQuery(condition);
+      if (query.sql === "(`fabrica_contas`.`id` = ? and `fabrica_contas`.`hospital_estabelecimento_id` = ?)") {
+        return row.id === query.params[0] && row.hospitalEstabelecimentoId === query.params[1];
+      }
       const match = /^`([^`]+)`\.`([^`]+)` (?:=|in) (\?|\([?, ]+\))$/i.exec(query.sql);
       if (!match || match[1] !== getTableName(table) || !fields[match[2]] || (match[3].match(/\?/g) || []).length !== query.params.length) {
         throw new Error(`SYNTHETIC_UNKNOWN_SQL ${query.sql}`);
@@ -71,7 +74,7 @@ function selectRows(rows: unknown[], expectedTable: MySqlTable) {
 }
 
 function dbForAccounts(accounts: unknown[], expectedTable: MySqlTable = fabricaContas) {
-  const update = vi.fn(() => ({ set: () => ({ where: vi.fn() }) }));
+  const update = vi.fn(() => ({ set: (values: any) => ({ where: vi.fn(async () => { (accounts as any[]).forEach(row => Object.assign(row, values)); return [{ affectedRows: accounts.length }]; }) }) }));
   const insert = vi.fn(() => ({ values: vi.fn() }));
   const db = {
     select: selectRows(accounts, expectedTable),
@@ -125,13 +128,11 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
       { id: 4, hospitalEstabelecimentoId: 31, setorAtual: "faturamento" },
     ]);
     vi.mocked(getDb).mockResolvedValue(db as any);
-    scope.autorizarLoteHospitalar.mockRejectedValue(new TRPCError({ code: "FORBIDDEN", message: "Lote não autorizado." }));
+    scope.exigirHospitalProprietario.mockImplementation(async (_u, id) => { if (id === 31) throw new TRPCError({ code: "FORBIDDEN", message: "Lote não autorizado." }); });
 
     await expect(caller().assumirConta({ contaIds: [3, 4] })).rejects.toMatchObject({ code: "FORBIDDEN" });
-    expect(scope.autorizarLoteHospitalar).toHaveBeenCalledWith(expect.objectContaining({ id: 71 }), expect.arrayContaining([
-      expect.objectContaining({ hospitalEstabelecimentoId: 20 }),
-      expect.objectContaining({ hospitalEstabelecimentoId: 31 }),
-    ]), "editar");
+    expect(scope.exigirHospitalProprietario).toHaveBeenCalledWith(expect.objectContaining({ id: 71 }), 20, "editar", db);
+    expect(scope.exigirHospitalProprietario).toHaveBeenCalledWith(expect.objectContaining({ id: 71 }), 31, "editar", db);
     expect(db.update).not.toHaveBeenCalled();
     expect(db.insert).not.toHaveBeenCalled();
   });
@@ -240,7 +241,7 @@ describe("Fábrica de Faturamento: escopo hospitalar e falha fechada", () => {
     vi.mocked(getDb).mockResolvedValue(db as any);
     vi.mocked(verificarPermissaoEstabelecimento).mockResolvedValue(false);
     await expect(caller().assumirConta({ contaIds: [3, 4] })).rejects.toMatchObject({ code: "FORBIDDEN" });
-    expect(db.execute).toHaveBeenCalledOnce();
+    expect(db.execute).toHaveBeenCalledTimes(2); // lock comum + perfil do operador
     expect(db.insert).not.toHaveBeenCalled();
     expect(db.update).not.toHaveBeenCalled();
   });
