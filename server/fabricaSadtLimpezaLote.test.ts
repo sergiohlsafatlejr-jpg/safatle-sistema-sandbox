@@ -188,7 +188,7 @@ function criarBancoMock(contasIniciais: any[], opcoes: { perfil?: any; resumoSql
     return {
       execute: vi.fn(async (query: any) => {
         const texto = dialect.sqlToQuery(query).sql;
-        if (texto.includes("competencia = 'PERFIL'")) return [[{ observacao: JSON.stringify(opcoes.perfil || perfilLimpeza) }], []];
+        if (texto.includes("competencia = 'PERFIL'")) return [[{ observacao: JSON.stringify(dialect.sqlToQuery(query).params[0] === 42 ? { ...perfilLimpeza, setoresPermitidos: ["faturamento"] } : opcoes.perfil || perfilLimpeza) }], []];
         if (texto.includes("FROM fabrica_contas fc") && opcoes.resumoSqlRows) return [opcoes.resumoSqlRows, []];
         return [[], []];
       }),

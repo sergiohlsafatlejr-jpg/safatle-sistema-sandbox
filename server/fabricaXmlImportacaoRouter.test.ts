@@ -162,7 +162,7 @@ describe("Fábrica: API de dois XMLs, proteção e transação", () => {
     deps.parseXML.mockResolvedValue({ success: true, procedimentos: [{ guiaNumero: conta.numeroGuia, numeroLote: conta.numeroLote, tipoDespesa: "medicamento", codigo: "SINTETICO", quantidade: 1, valorTotal: 801, valorUnitario: 801 }] });
     await expect(caller().importarXmlNaConta({ ...request, conteudoHonorariosBase64: undefined }))
       .resolves.toMatchObject({ sucesso: true, novoSetor: "auditoria_externa" });
-    expect(deps.convenio).toHaveBeenLastCalledWith(71, 30, 20, "editar", b.tx);
+    expect(deps.convenio).toHaveBeenLastCalledWith(71, 30, 20, "editar", b.tx, { permitirSomenteEsteira: true });
     expect(b.tx.select).toHaveBeenCalledWith({ convenioId: credenciaisPortais.convenioId, estabelecimentoId: credenciaisPortais.estabelecimentoId, ativo: credenciaisPortais.ativo, registroAns: credenciaisPortais.registroAns });
     expect(b.confirmados.find(r => r.tabela === "fabrica_contas")?.valor).toMatchObject({
       setorAtual: "auditoria_externa", statusSetor: "fila", auditorExternoNome: null,
@@ -220,7 +220,7 @@ describe("Fábrica: API de dois XMLs, proteção e transação", () => {
 
     await expect(caller().importarXmlNaConta({ ...request, conteudoHonorariosBase64: undefined }))
       .rejects.toMatchObject({ code: "FORBIDDEN" });
-    expect(deps.convenio).toHaveBeenLastCalledWith(71, 31, 20, "editar", undefined);
+    expect(deps.convenio).toHaveBeenLastCalledWith(71, 31, 20, "editar", undefined, { permitirSomenteEsteira: true });
     expect(deps.cofre).not.toHaveBeenCalled();
     expect(b.pendentes).toEqual([]);
     expect(b.confirmados).toEqual([]);

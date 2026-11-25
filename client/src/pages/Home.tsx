@@ -22,7 +22,7 @@ import { formatDateBR } from "@/lib/dateUtils";
 import { toast } from "sonner";
 export default function Home() {
   const [, setLocation] = useLocation();
-  const { estabelecimentoAtual } = useEstabelecimento();
+  const { estabelecimentoAtual, temAcessoModulo } = useEstabelecimento();
   const estabelecimentoId = estabelecimentoAtual?.id && estabelecimentoAtual.id > 0 ? estabelecimentoAtual.id : undefined;
 
   // Detectar erros de autenticação via query param e exibir mensagem amigável
@@ -38,12 +38,18 @@ export default function Home() {
     }
   }, []);
 
-  // Redirecionar para Painel Executivo quando Safatle está selecionado
+  // Redirecionar quando Safatle está selecionado conforme permissão do usuário
   useEffect(() => {
     if (estabelecimentoAtual?.id === SAFATLE_ESTABELECIMENTO_ID) {
-      setLocation("/painel-executivo");
+      if (temAcessoModulo("painelExecutivo")) {
+        setLocation("/painel-executivo");
+      } else if (temAcessoModulo("faturamento")) {
+        setLocation("/fabrica-faturamento");
+      } else {
+        setLocation("/");
+      }
     }
-  }, [estabelecimentoAtual?.id, setLocation]);
+  }, [estabelecimentoAtual?.id, setLocation, temAcessoModulo]);
   
   const { data: resumo, isLoading } = trpc.dashboard.resumo.useQuery({ estabelecimentoId });
   const { data: ultimasComparacoes } = trpc.dashboard.ultimasComparacoes.useQuery({ limit: 5, estabelecimentoId });

@@ -90,6 +90,9 @@ import {
   Search,
   Building2,
   UserCheck,
+  UserPlus,
+  UserMinus,
+  ShieldCheck,
   BarChart3,
   Target,
   ShieldAlert,
@@ -214,6 +217,14 @@ function formatDateStr(d: string | Date | null | undefined) {
 export default function FabricaFaturamento() {
   const utils = typeof trpc.useUtils === "function" ? trpc.useUtils() : null;
   const { user } = useAuth();
+  const invalidarCachesPermissoesEquipe = () => {
+    if (typeof utils?.permissoes?.invalidate === "function") {
+      void utils.permissoes.invalidate().catch(() => {});
+    }
+    if (typeof utils?.fabricaFaturamento?.dadosAuxiliares?.invalidate === "function") {
+      void utils.fabricaFaturamento.dadosAuxiliares.invalidate().catch(() => {});
+    }
+  };
   const [, setLocation] = useLocation();
   const searchString = useSearch();
   const urlParams = new URLSearchParams(searchString);
@@ -341,13 +352,38 @@ export default function FabricaFaturamento() {
   const fileXmlInputRef = useRef<HTMLInputElement>(null);
   const fileXmlHonorariosInputRef = useRef<HTMLInputElement>(null);
 
-  // Modal de Configuração de Perfil de Colaborador por Setor / Hospital
-  const [modalPerfilOpen, setModalPerfilOpen] = useState(false);
+  // Modal de Configuração / Inclusão de Perfil de Colaborador por Setor / Hospital
+  const [modalPerfilOpen, setModalPerfilOpenState] = useState(false);
+  const equipeEpoch = useRef(0);
+  const equipeSessao = useRef({ id: user?.id, epoch: 0 });
+  if (equipeSessao.current.id !== user?.id) {
+    equipeSessao.current = { id: user?.id, epoch: equipeSessao.current.epoch + 1 };
+    equipeEpoch.current++;
+  }
+  const setModalPerfilOpen = (open: boolean) => {
+    equipeEpoch.current++;
+    setModalPerfilOpenState(open);
+  };
   const [colabAlvoPerfil, setColabAlvoPerfil] = useState<any | null>(null);
+  const [usuarioAdicionarId, setUsuarioAdicionarId] = useState<number | null>(null);
+  const [buscaUsuarioAdicionar, setBuscaUsuarioAdicionar] = useState<string>("");
+  const [buscaEquipeAtiva, setBuscaEquipeAtiva] = useState<string>("");
   const [perfilCargoSetor, setPerfilCargoSetor] = useState<string>("Faturista");
   const [perfilSetores, setPerfilSetores] = useState<string[]>(["faturamento"]);
   const [perfilHospitais, setPerfilHospitais] = useState<number[]>([]);
   const [perfilVerRelatorios, setPerfilVerRelatorios] = useState<boolean>(false);
+  const [perfilSomenteViaSafatle, setPerfilSomenteViaSafatle] = useState<boolean>(true);
+
+  // Modal de Confirmação de Remoção de Colaborador da Esteira
+  const [modalRemoverColabOpen, setModalRemoverColabOpenState] = useState(false);
+  const setModalRemoverColabOpen = (open: boolean) => {
+    equipeEpoch.current++;
+    setModalRemoverColabOpenState(open);
+  };
+  const [colabAlvoRemover, setColabAlvoRemover] = useState<any | null>(null);
+  const [removerDevolverContas, setRemoverDevolverContas] = useState<boolean>(true);
+  const [removerLimparPermissoes, setRemoverLimparPermissoes] = useState<boolean>(true);
+  const [removerMotivo, setRemoverMotivo] = useState<string>("");
 
   // Modal de Devolução com Erro (Auditoria Interna / Externa -> Faturamento)
   const [modalErroOpen, setModalErroOpen] = useState(false);
@@ -400,6 +436,7 @@ export default function FabricaFaturamento() {
   const todosHospitaisEscopo = auxData?.todosHospitaisEscopo || hospitais;
   const listaConvenios = auxData?.convenios || [];
   const colaboradores = auxData?.colaboradores || [];
+  const usuariosDisponiveisParaEsteira = (auxData as any)?.usuariosDisponiveisParaEsteira || [];
   const meuPerfil = auxData?.meuPerfil;
   const acessoFabrica = useMemo(() => resolverAcessoFabrica(auxData, auxStatus), [auxData, auxStatus]);
   const { perfilValido, podeConsultarSetores, podeGerenciarEquipe, podeVerRelatorios, podeRecepcionar } = acessoFabrica;
@@ -426,6 +463,24 @@ export default function FabricaFaturamento() {
     setFiltroLoteSadtLimpeza(null);
     setFiltroLoteInternacaoLimpeza(null);
   }, [setorSelecionado, hospitalFiltro, convenioFiltro, competenciaEsteiraFiltro]);
+
+  const equipeAutorizadaAtual = useRef(podeGerenciarEquipe);
+  equipeAutorizadaAtual.current = podeGerenciarEquipe;
+  const ticketEquipe = () => ({ epoch: equipeEpoch.current, sessao: equipeSessao.current.epoch, usuario: equipeSessao.current.id });
+  const ticketEquipeAtual = (ticket: ReturnType<typeof ticketEquipe>) =>
+    ticket.epoch === equipeEpoch.current && ticket.sessao === equipeSessao.current.epoch &&
+    ticket.usuario === equipeSessao.current.id && ticket.usuario != null && equipeAutorizadaAtual.current;
+  useEffect(() => {
+    equipeEpoch.current++;
+    setModalPerfilOpenState(false);
+    setModalRemoverColabOpenState(false);
+    setColabAlvoPerfil(null);
+    setUsuarioAdicionarId(null);
+    setBuscaUsuarioAdicionar("");
+    setColabAlvoRemover(null);
+    setSelecionadas([]);
+  }, [user?.id]);
+  useEffect(() => () => { equipeEpoch.current++; }, []);
 
   // Sugestões de autocompletar pacientes recorrentes na Recepção
   const { data: sugestoesPacientes } = trpc.fabricaFaturamento.buscarPacientesSugestao.useQuery(
@@ -785,25 +840,66 @@ export default function FabricaFaturamento() {
       onError: (err) => toast.error(err.message),
     });
 
-  const salvarPerfilColaboradorMutation =
-    trpc.fabricaFaturamento.salvarPerfilColaborador.useMutation({
+  // Callbacks pertencem à operação capturada, não ao observer/modal atualmente aberto.
+  const salvarPerfilColaboradorMutation = trpc.fabricaFaturamento.salvarPerfilColaborador.useMutation({ retry: false });
+  const salvarPerfilEquipe = (input: Parameters<typeof salvarPerfilColaboradorMutation.mutate>[0]) => {
+    const ticket = ticketEquipe();
+    salvarPerfilColaboradorMutation.mutate(input, {
       onSuccess: (res) => {
+        if (!ticketEquipeAtual(ticket)) return;
         toast.success(res.mensagem);
-        setModalPerfilOpen(false);
+        setModalPerfilOpenState(false);
+        setColabAlvoPerfil(null);
+        setUsuarioAdicionarId(null);
+        setBuscaUsuarioAdicionar("");
         refetchAuxData();
       },
-      onError: (err) => toast.error(err.message),
+      onError: (err) => { if (ticketEquipeAtual(ticket)) toast.error(err.message); },
+      onSettled: () => { if (ticketEquipeAtual(ticket)) invalidarCachesPermissoesEquipe(); },
     });
+  };
 
-  const liberarAcessoEquipeMutation =
-    trpc.fabricaFaturamento.liberarAcessoEquipeRecepcao.useMutation({
+  const removerColaboradorEsteiraMutation = trpc.fabricaFaturamento.removerColaboradorEsteira.useMutation({ retry: false });
+  const removerPerfilEquipe = (input: Parameters<typeof removerColaboradorEsteiraMutation.mutate>[0]) => {
+    const ticket = ticketEquipe();
+    removerColaboradorEsteiraMutation.mutate(input, {
       onSuccess: (res) => {
+        if (!ticketEquipeAtual(ticket)) return;
+        toast.success(res.mensagem);
+        if (res.hospitaisPortalMantidos > 0) toast.info(`Observação: o usuário manteve acesso direto ao portal de ${res.hospitaisPortalMantidos} estabelecimento(s) configurado(s) em Gerenciar Permissões.`);
+        setModalRemoverColabOpenState(false);
+        setColabAlvoRemover(null);
+        setRemoverMotivo("");
+        refetchAuxData();
+        recarregarTudo();
+      },
+      onError: (err) => {
+        if (!ticketEquipeAtual(ticket)) return;
+        const code = (err as any)?.data?.code;
+        if (code === "BAD_REQUEST" || code === "FORBIDDEN" || code === "NOT_FOUND" || code === "CONFLICT" || code === "PRECONDITION_FAILED") {
+          toast.error(err.message);
+          return;
+        }
+        toast.error("Não foi possível confirmar a remoção do colaborador. O resultado pode ser incerto; aguarde a releitura da equipe antes de tentar novamente. Não houve repetição automática.");
+      },
+      onSettled: () => { if (ticketEquipeAtual(ticket)) invalidarCachesPermissoesEquipe(); },
+    });
+  };
+
+  const liberarAcessoEquipeMutation = trpc.fabricaFaturamento.liberarAcessoEquipeRecepcao.useMutation({ retry: false });
+  const sincronizarEquipe = () => {
+    const ticket = ticketEquipe();
+    liberarAcessoEquipeMutation.mutate(undefined, {
+      onSuccess: (res) => {
+        if (!ticketEquipeAtual(ticket)) return;
         toast.success(res.mensagem);
         refetchAuxData();
         recarregarTudo();
       },
-      onError: (err) => toast.error(err.message),
+      onError: (err) => { if (ticketEquipeAtual(ticket)) toast.error(err.message); },
+      onSettled: () => { if (ticketEquipeAtual(ticket)) invalidarCachesPermissoesEquipe(); },
     });
+  };
 
   const transicionarMutation = trpc.fabricaFaturamento.transicionarSetor.useMutation({
     onSuccess: (res) => {
@@ -4411,136 +4507,260 @@ export default function FabricaFaturamento() {
         {/* ====
             ABA 4: EQUIPE & PERMISSÕES POR SETOR / HOSPITAIS
            ==== */}
-        {abaPrincipal === "equipe" && podeGerenciarEquipe && (
-          <Card className="shadow-sm border-t-4 border-t-primary">
-            <CardHeader>
-              <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-                <div>
-                  <CardTitle className="flex items-center gap-2">
-                    <UserCheck className="h-5 w-5 text-primary" />
-                    Gestão de Colaboradores por Setor & Hospital — Fábrica Safatle
-                  </CardTitle>
-                  <CardDescription>
-                    Todos os usuários cadastrados no sistema aparecem abaixo. Ao clicar em{" "}
-                    <strong>Configurar / Liberar Acesso</strong> (ou no botão em lote ao lado), o sistema libera automaticamente a Central Safatle e os hospitais selecionados para o usuário acessar as contas encaminhadas pela Recepção.
-                  </CardDescription>
+        {abaPrincipal === "equipe" && podeGerenciarEquipe && (() => {
+          const termoEquipe = buscaEquipeAtiva.trim().toLowerCase();
+          const colaboradoresFiltradosEquipe = termoEquipe
+            ? colaboradores.filter(
+                (u: any) =>
+                  String(u.nome || "").toLowerCase().includes(termoEquipe) ||
+                  String(u.email || "").toLowerCase().includes(termoEquipe) ||
+                  String(u.cargoSetor || "").toLowerCase().includes(termoEquipe)
+              )
+            : colaboradores;
+
+          const abrirModalAdicionarColaborador = () => {
+            setColabAlvoPerfil(null);
+            setUsuarioAdicionarId(null);
+            setBuscaUsuarioAdicionar("");
+            setPerfilCargoSetor("Faturista");
+            setPerfilSetores(["faturamento"]);
+            setPerfilHospitais([]);
+            setPerfilVerRelatorios(false);
+            setPerfilSomenteViaSafatle(true);
+            setModalPerfilOpen(true);
+          };
+
+          return (
+            <Card className="shadow-sm border-t-4 border-t-primary">
+              <CardHeader>
+                <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                  <div>
+                    <CardTitle className="flex items-center gap-2">
+                      <UserCheck className="h-5 w-5 text-primary" />
+                      Equipe Ativa da Esteira por Setor & Hospital — Fábrica Safatle
+                    </CardTitle>
+                    <CardDescription>
+                      Apenas os colaboradores listados abaixo participam da Esteira de Faturamento, dos seletores de responsável/metas e da Reunião Matinal.
+                      Por padrão, o colaborador acessa <strong>exclusivamente via Central SAFATLE</strong> (sem exibir outros estabelecimentos no seletor).
+                    </CardDescription>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={sincronizarEquipe}
+                      disabled={liberarAcessoEquipeMutation.isPending || colaboradores.length === 0}
+                      className="gap-2"
+                      title="Reaplica o modo Somente SAFATLE e os hospitais de cada membro ativo da Esteira sem afetar outros usuários do sistema"
+                    >
+                      <RefreshCw className={`h-4 w-4 ${liberarAcessoEquipeMutation.isPending ? "animate-spin" : ""}`} />
+                      {liberarAcessoEquipeMutation.isPending
+                        ? "Sincronizando..."
+                        : "Sincronizar Equipe Ativa"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      onClick={abrirModalAdicionarColaborador}
+                      className="gap-2"
+                    >
+                      <UserPlus className="h-4 w-4" />
+                      Adicionar Colaborador à Esteira
+                    </Button>
+                  </div>
                 </div>
-                <Button
-                  size="sm"
-                  onClick={() => liberarAcessoEquipeMutation.mutate()}
-                  disabled={liberarAcessoEquipeMutation.isPending}
-                  className="gap-2 shrink-0"
-                >
-                  <UserCheck className="h-4 w-4" />
-                  {liberarAcessoEquipeMutation.isPending
-                    ? "Liberando..."
-                    : "Liberar Contas da Recepção p/ Todos os Usuários"}
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Colaborador</TableHead>
-                    <TableHead>Função / Cargo</TableHead>
-                    <TableHead>Setores Liberados na Fábrica</TableHead>
-                    <TableHead>Hospitais Atendidos</TableHead>
-                    <TableHead className="text-center">Contas em Curso</TableHead>
-                    <TableHead className="text-center">Relatórios Gerenciais</TableHead>
-                    <TableHead className="text-right">Configurar</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {colaboradores.map((u: any) => {
-                    const setoresLabels = (u.setoresPermitidos || []).map(
-                      (sid: string) =>
-                        SETORES_CONFIG.find((s) => s.id === sid)?.curto || sid
-                    );
-                    const hospLabels =
-                      !u.hospitaisPermitidos || u.hospitaisPermitidos.length === 0
-                        ? ["Todos os Hospitais"]
-                        : u.hospitaisPermitidos.map(
-                            (hid: number) =>
-                              todosHospitaisEscopo.find((h: any) => h.id === hid)?.nome ||
-                              `Hospital #${hid}`
-                          );
-                    return (
-                      <TableRow key={u.id}>
-                        <TableCell>
-                          <div className="font-semibold">{u.nome}</div>
-                          <div className="text-xs text-muted-foreground">{u.email}</div>
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant="outline">{u.cargoSetor || "Operacional"}</Badge>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex flex-wrap gap-1">
-                            {setoresLabels.map((lbl: string, idx: number) => (
-                              <Badge key={idx} variant="secondary" className="text-[10px]">
-                                {lbl}
-                              </Badge>
-                            ))}
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex flex-wrap gap-1">
-                            {hospLabels.map((hl: string, idx: number) => (
-                              <Badge
-                                key={idx}
-                                variant="outline"
-                                className="text-[10px] bg-slate-50"
-                              >
-                                {hl}
-                              </Badge>
-                            ))}
-                          </div>
-                        </TableCell>
-                        <TableCell className="text-center font-bold text-blue-700">
-                          {u.contasEmAndamento || 0}
-                        </TableCell>
-                        <TableCell className="text-center">
-                          {u.verRelatoriosGerenciais ? (
-                            <Badge className="bg-emerald-600 text-[10px]">Liberado</Badge>
-                          ) : (
-                            <Badge variant="outline" className="text-[10px]">
-                              Somente Meta Individual
-                            </Badge>
-                          )}
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => {
-                              setColabAlvoPerfil(u);
-                              setPerfilCargoSetor(u.cargoSetor || "Faturista");
-                              setPerfilSetores(
-                                Array.isArray(u.setoresPermitidos) &&
-                                  u.setoresPermitidos.length > 0
-                                  ? u.setoresPermitidos
-                                  : ["faturamento"]
-                              );
-                              setPerfilHospitais(
-                                Array.isArray(u.hospitaisPermitidos)
-                                  ? u.hospitaisPermitidos
-                                  : []
-                              );
-                              setPerfilVerRelatorios(Boolean(u.verRelatoriosGerenciais));
-                              setModalPerfilOpen(true);
-                            }}
-                          >
-                            Configurar / Liberar Acesso
-                          </Button>
-                        </TableCell>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <Badge variant="default" className="bg-primary/90">
+                      {colaboradores.length} ativo(s) na Esteira
+                    </Badge>
+                    <Badge variant="outline" className="text-muted-foreground">
+                      {usuariosDisponiveisParaEsteira.length} usuário(s) fora da Esteira
+                    </Badge>
+                  </div>
+                  <div className="relative w-full sm:w-72">
+                    <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-2.5" />
+                    <Input
+                      value={buscaEquipeAtiva}
+                      onChange={(e) => setBuscaEquipeAtiva(e.target.value)}
+                      placeholder="Filtrar equipe por nome, e-mail ou cargo..."
+                      className="h-8 pl-8 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {colaboradores.length === 0 ? (
+                  <div className="rounded-xl border border-dashed p-10 text-center space-y-3 bg-muted/20">
+                    <UserCheck className="h-10 w-10 text-muted-foreground mx-auto opacity-70" />
+                    <div>
+                      <div className="font-semibold text-sm">
+                        Nenhum colaborador adicionado à Esteira ainda
+                      </div>
+                      <p className="text-xs text-muted-foreground mt-1 max-w-md mx-auto">
+                        Adicione apenas as pessoas que realmente operam a Esteira de Faturamento. Usuários fora desta lista não aparecem nos responsáveis, metas ou Reunião Matinal.
+                      </p>
+                    </div>
+                    <Button size="sm" onClick={abrirModalAdicionarColaborador} className="gap-2">
+                      <UserPlus className="h-4 w-4" />
+                      Adicionar primeiro colaborador
+                    </Button>
+                  </div>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Colaborador</TableHead>
+                        <TableHead>Função / Cargo</TableHead>
+                        <TableHead>Setores Liberados na Fábrica</TableHead>
+                        <TableHead>Hospitais Atendidos</TableHead>
+                        <TableHead className="text-center">Acesso Estabelecimentos</TableHead>
+                        <TableHead className="text-center">Contas em Curso</TableHead>
+                        <TableHead className="text-center">Relatórios</TableHead>
+                        <TableHead className="text-right">Ações</TableHead>
                       </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
-        )}
+                    </TableHeader>
+                    <TableBody>
+                      {colaboradoresFiltradosEquipe.length === 0 ? (
+                        <TableRow>
+                          <TableCell colSpan={8} className="text-center py-8 text-xs text-muted-foreground">
+                            Nenhum colaborador encontrado para "{buscaEquipeAtiva}".
+                          </TableCell>
+                        </TableRow>
+                      ) : (
+                        colaboradoresFiltradosEquipe.map((u: any) => {
+                          const setoresLabels = (u.setoresPermitidos || []).map(
+                            (sid: string) =>
+                              SETORES_CONFIG.find((s) => s.id === sid)?.curto || sid
+                          );
+                          const hospLabels =
+                            !u.hospitaisPermitidos || u.hospitaisPermitidos.length === 0
+                              ? ["Todos os Hospitais"]
+                              : u.hospitaisPermitidos.map(
+                                  (hid: number) =>
+                                    todosHospitaisEscopo.find((h: any) => h.id === hid)?.nome ||
+                                    `Hospital #${hid}`
+                                );
+                          const somenteSafatle = u.somenteViaSafatle !== false;
+                          return (
+                            <TableRow key={u.id}>
+                              <TableCell>
+                                <div className="font-semibold">{u.nome}</div>
+                                <div className="text-xs text-muted-foreground">{u.email}</div>
+                              </TableCell>
+                              <TableCell>
+                                <Badge variant="outline">{u.cargoSetor || "Operacional"}</Badge>
+                              </TableCell>
+                              <TableCell>
+                                <div className="flex flex-wrap gap-1">
+                                  {setoresLabels.map((lbl: string, idx: number) => (
+                                    <Badge key={idx} variant="secondary" className="text-[10px]">
+                                      {lbl}
+                                    </Badge>
+                                  ))}
+                                </div>
+                              </TableCell>
+                              <TableCell>
+                                <div className="flex flex-wrap gap-1">
+                                  {hospLabels.map((hl: string, idx: number) => (
+                                    <Badge
+                                      key={idx}
+                                      variant="outline"
+                                      className="text-[10px] bg-slate-50"
+                                    >
+                                      {hl}
+                                    </Badge>
+                                  ))}
+                                </div>
+                              </TableCell>
+                              <TableCell className="text-center">
+                                {somenteSafatle ? (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[10px] bg-blue-50 text-blue-700 border-blue-200 gap-1"
+                                    title="Entra direto na SAFATLE e não vê outros hospitais no seletor"
+                                  >
+                                    <ShieldCheck className="h-3 w-3" />
+                                    Somente SAFATLE
+                                  </Badge>
+                                ) : (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[10px] bg-amber-50 text-amber-800 border-amber-200"
+                                    title="Pode alternar diretamente para os portais dos hospitais no seletor"
+                                  >
+                                    SAFATLE + Portais
+                                  </Badge>
+                                )}
+                              </TableCell>
+                              <TableCell className="text-center font-bold text-blue-700">
+                                {u.contasEmAndamento || 0}
+                              </TableCell>
+                              <TableCell className="text-center">
+                                {u.verRelatoriosGerenciais ? (
+                                  <Badge className="bg-emerald-600 text-[10px]">Liberado</Badge>
+                                ) : (
+                                  <Badge variant="outline" className="text-[10px]">
+                                    Meta Individual
+                                  </Badge>
+                                )}
+                              </TableCell>
+                              <TableCell className="text-right">
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => {
+                                      setColabAlvoPerfil(u);
+                                      setUsuarioAdicionarId(u.id);
+                                      setPerfilCargoSetor(u.cargoSetor || "Faturista");
+                                      setPerfilSetores(
+                                        Array.isArray(u.setoresPermitidos) &&
+                                          u.setoresPermitidos.length > 0
+                                          ? u.setoresPermitidos
+                                          : ["faturamento"]
+                                      );
+                                      setPerfilHospitais(
+                                        Array.isArray(u.hospitaisPermitidos)
+                                          ? u.hospitaisPermitidos
+                                          : []
+                                      );
+                                      setPerfilVerRelatorios(Boolean(u.verRelatoriosGerenciais));
+                                      setPerfilSomenteViaSafatle(u.somenteViaSafatle !== false);
+                                      setModalPerfilOpen(true);
+                                    }}
+                                  >
+                                    Configurar
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="text-red-600 border-red-200 hover:bg-red-50 hover:text-red-700 gap-1"
+                                    title="Remover usuário da Esteira de Faturamento"
+                                    onClick={() => {
+                                      setColabAlvoRemover(u);
+                                      setRemoverDevolverContas(true);
+                                      setRemoverLimparPermissoes(true);
+                                      setRemoverMotivo("");
+                                      setModalRemoverColabOpen(true);
+                                    }}
+                                  >
+                                    <UserMinus className="h-3.5 w-3.5" />
+                                    Remover
+                                  </Button>
+                                </div>
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })
+                      )}
+                    </TableBody>
+                  </Table>
+                )}
+              </CardContent>
+            </Card>
+          );
+        })()}
       </div>
 
       {/* ====
@@ -4712,21 +4932,95 @@ export default function FabricaFaturamento() {
       </Dialog>
 
       {/* ====
-          MODAL 5: CONFIGURAR PERFIL E SETORES DO COLABORADOR
+          MODAL 5: CONFIGURAR / ADICIONAR COLABORADOR NA ESTEIRA
          ==== */}
       <Dialog open={modalPerfilOpen && podeGerenciarEquipe} onOpenChange={setModalPerfilOpen}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <UserCheck className="h-5 w-5 text-primary" />
-              Permissões por Setor — {colabAlvoPerfil?.nome}
+              {colabAlvoPerfil ? (
+                <>
+                  <UserCheck className="h-5 w-5 text-primary" />
+                  Permissões por Setor — {colabAlvoPerfil.nome}
+                </>
+              ) : (
+                <>
+                  <UserPlus className="h-5 w-5 text-primary" />
+                  Adicionar Colaborador à Esteira
+                </>
+              )}
             </DialogTitle>
             <DialogDescription>
-              Configure quais setores da Esteira de Faturamento este colaborador pode acessar e operar, mantendo sua tela focada na sua etapa e meta.
+              Configure quais setores da Esteira de Faturamento este colaborador pode acessar e operar, mantendo sua tela focada na Central SAFATLE e nos hospitais atendidos.
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 py-2">
+            {!colabAlvoPerfil && (
+              <div className="space-y-2">
+                <Label>Selecionar Usuário do Sistema *</Label>
+                <div className="relative">
+                  <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-2.5" />
+                  <Input
+                    value={buscaUsuarioAdicionar}
+                    onChange={(e) => setBuscaUsuarioAdicionar(e.target.value)}
+                    placeholder="Buscar usuário por nome ou e-mail..."
+                    className="h-8 pl-8 text-xs"
+                  />
+                </div>
+                <div className="rounded-lg border max-h-40 overflow-y-auto divide-y">
+                  {(() => {
+                    const termo = buscaUsuarioAdicionar.trim().toLowerCase();
+                    const filtrados = usuariosDisponiveisParaEsteira.filter(
+                      (u: any) =>
+                        !termo ||
+                        String(u.nome || "").toLowerCase().includes(termo) ||
+                        String(u.email || "").toLowerCase().includes(termo)
+                    );
+                    if (filtrados.length === 0) {
+                      return (
+                        <div className="p-3 text-center text-xs text-muted-foreground">
+                          {usuariosDisponiveisParaEsteira.length === 0
+                            ? "Todos os usuários cadastrados já estão ativos na Esteira."
+                            : "Nenhum usuário encontrado para a busca."}
+                        </div>
+                      );
+                    }
+                    return filtrados.map((u: any) => {
+                      const selected = usuarioAdicionarId === u.id;
+                      return (
+                        <button
+                          key={u.id}
+                          type="button"
+                          onClick={() => setUsuarioAdicionarId(u.id)}
+                          className={`w-full text-left px-3 py-2 flex items-center justify-between gap-2 text-xs transition-colors ${
+                            selected
+                              ? "bg-primary/10 text-primary font-semibold"
+                              : "hover:bg-muted/60"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-medium">{u.nome}</div>
+                            <div className="truncate text-[11px] text-muted-foreground">
+                              {u.email}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {u.statusEsteira === "removido" && (
+                              <Badge variant="outline" className="text-[10px] text-amber-700 border-amber-300 bg-amber-50">
+                                Removido anteriormente
+                              </Badge>
+                            )}
+                            {selected && <CheckCircle2 className="h-4 w-4 text-primary" />}
+                          </div>
+                        </button>
+                      );
+                    });
+                  })()}
+                </div>
+              </div>
+            )}
+
             <div className="space-y-2">
               <Label>Função / Cargo na Esteira de Faturamento</Label>
               <Input
@@ -4773,7 +5067,7 @@ export default function FabricaFaturamento() {
 
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <Label>Hospitais Atendidos pelo Colaborador</Label>
+                <Label>Hospitais Atendidos na Esteira</Label>
                 <span className="text-[11px] text-muted-foreground">
                   Em branco = atende todos os hospitais autorizados
                 </span>
@@ -4808,6 +5102,23 @@ export default function FabricaFaturamento() {
               </div>
             </div>
 
+            <div className="rounded-lg border border-blue-200 bg-blue-50/60 dark:bg-blue-950/20 dark:border-blue-900 p-3 space-y-1">
+              <label className="flex items-start gap-2 text-xs font-semibold text-blue-950 dark:text-blue-100 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={perfilSomenteViaSafatle}
+                  onChange={(e) => setPerfilSomenteViaSafatle(e.target.checked)}
+                />
+                <span>
+                  Acesso exclusivo pela Central SAFATLE (ocultar demais estabelecimentos)
+                </span>
+              </label>
+              <p className="text-[11px] text-blue-800/90 dark:text-blue-200/80 pl-5">
+                Recomendado: ao fazer login, o colaborador entra automaticamente na SAFATLE e não vê outros hospitais nem &quot;Todos os Estabelecimentos&quot; no menu lateral. Dentro da Esteira e Contas Feitas, ele opera normalmente os hospitais selecionados acima.
+              </p>
+            </div>
+
             <label className="flex items-center gap-2 text-xs font-medium cursor-pointer pt-1">
               <input
                 type="checkbox"
@@ -4824,22 +5135,117 @@ export default function FabricaFaturamento() {
             </Button>
             <Button
               onClick={() => {
-                if (!colabAlvoPerfil) return;
+                const targetId = colabAlvoPerfil?.id || usuarioAdicionarId;
+                if (!targetId) {
+                  toast.error("Selecione o usuário que deseja adicionar à Esteira.");
+                  return;
+                }
                 if (perfilSetores.length === 0) {
                   toast.error("Selecione pelo menos 1 setor para o colaborador.");
                   return;
                 }
-                salvarPerfilColaboradorMutation.mutate({
-                  colaboradorId: colabAlvoPerfil.id,
+                salvarPerfilEquipe({
+                  colaboradorId: targetId,
                   cargoSetor: perfilCargoSetor.trim() || "Operacional",
                   setoresPermitidos: perfilSetores as any,
                   hospitaisPermitidos: perfilHospitais,
                   verRelatoriosGerenciais: perfilVerRelatorios,
+                  somenteViaSafatle: perfilSomenteViaSafatle,
                 });
               }}
               disabled={salvarPerfilColaboradorMutation.isPending}
             >
-              Salvar Permissões do Colaborador
+              {colabAlvoPerfil
+                ? "Salvar Permissões do Colaborador"
+                : "Adicionar à Esteira"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ====
+          MODAL 5B: CONFIRMAR REMOÇÃO DE COLABORADOR DA ESTEIRA
+         ==== */}
+      <Dialog open={modalRemoverColabOpen && podeGerenciarEquipe} onOpenChange={setModalRemoverColabOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-red-600">
+              <UserMinus className="h-5 w-5" />
+              Remover Colaborador da Esteira
+            </DialogTitle>
+            <DialogDescription>
+              Confirme a remoção de <strong>{colabAlvoRemover?.nome}</strong> ({colabAlvoRemover?.email}) da Esteira de Faturamento.
+              A conta do usuário no sistema continuará existindo — apenas o acesso à Esteira será revogado.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 py-2">
+            {(colabAlvoRemover?.contasEmAndamento || 0) > 0 && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  Este colaborador possui <strong>{colabAlvoRemover.contasEmAndamento} conta(s) em andamento</strong> sob sua responsabilidade.
+                </span>
+              </div>
+            )}
+
+            <label className="flex items-start gap-2 text-xs font-medium cursor-pointer p-2 rounded-lg border hover:bg-muted/40">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={removerDevolverContas}
+                onChange={(e) => setRemoverDevolverContas(e.target.checked)}
+              />
+              <span>
+                Devolver contas em andamento atribuídas a este colaborador para a Fila Geral do setor
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2 text-xs font-medium cursor-pointer p-2 rounded-lg border hover:bg-muted/40">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={removerLimparPermissoes}
+                onChange={(e) => setRemoverLimparPermissoes(e.target.checked)}
+              />
+              <span>
+                Limpar vínculos hospitalares criados exclusivamente pela Esteira (preserva acessos diretos a portais e módulos Safatle como Financeiro/RH/Contratos)
+              </span>
+            </label>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs">Motivo da remoção (opcional — auditoria)</Label>
+              <Input
+                value={removerMotivo}
+                onChange={(e) => setRemoverMotivo(e.target.value)}
+                placeholder="Ex: Usuário atua apenas no Financeiro / Hospital cliente..."
+                className="text-xs"
+              />
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setModalRemoverColabOpen(false)}>
+              Cancelar
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => {
+                if (!colabAlvoRemover) return;
+                removerPerfilEquipe({
+                  colaboradorId: colabAlvoRemover.id,
+                  devolverContasParaFila: removerDevolverContas,
+                  limparPermissoesEsteira: removerLimparPermissoes,
+                  motivo: removerMotivo.trim() || undefined,
+                });
+              }}
+              disabled={removerColaboradorEsteiraMutation.isPending}
+              className="gap-1.5"
+            >
+              <UserMinus className="h-4 w-4" />
+              {removerColaboradorEsteiraMutation.isPending
+                ? "Removendo..."
+                : "Confirmar Remoção"}
             </Button>
           </DialogFooter>
         </DialogContent>

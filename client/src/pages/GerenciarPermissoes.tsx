@@ -726,10 +726,21 @@ export default function GerenciarPermissoes() {
                               </div>
                             </TableCell>
                             <TableCell>
-                              <Badge className={`${grupoInfo.color} text-white`}>
-                                <Icon className="h-3 w-3 mr-1" />
-                                {grupoInfo.label}
-                              </Badge>
+                              <div className="flex flex-col gap-1 items-start">
+                                <Badge className={`${grupoInfo.color} text-white`}>
+                                  <Icon className="h-3 w-3 mr-1" />
+                                  {grupoInfo.label}
+                                </Badge>
+                                {(user as any).somenteEsteira === "sim" && (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[10px] bg-blue-50 text-blue-700 border-blue-200"
+                                    title="Vínculo operacional apenas via Central SAFATLE (oculto no seletor de estabelecimentos)"
+                                  >
+                                    Somente Esteira SAFATLE
+                                  </Badge>
+                                )}
+                              </div>
                             </TableCell>
                             <TableCell>
                               <div className="flex gap-1 flex-wrap">

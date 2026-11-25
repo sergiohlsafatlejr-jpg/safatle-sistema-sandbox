@@ -41,9 +41,13 @@ export async function exigirHospitalProprietario(
 ): Promise<void> {
   exigirUsuario(usuario);
   exigirIdHospital(hospitalId);
-  const permitido = connection === undefined
-    ? await verificarPermissaoEstabelecimento(usuario.id, hospitalId, acao)
-    : await verificarPermissaoEstabelecimento(usuario.id, hospitalId, acao, connection);
+  const permitido = await verificarPermissaoEstabelecimento(
+    usuario.id,
+    hospitalId,
+    acao,
+    connection,
+    { permitirSomenteEsteira: true },
+  );
   if (!permitido) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Sem permissão para esta operação no hospital de origem." });
   }
@@ -58,8 +62,12 @@ export function filtrarHospitaisPorPermissoes(
 ): number[] {
   exigirUsuario(usuario);
   const ids = hospitais.map(item => item.id).filter(id => Number.isSafeInteger(id) && id > 0 && id !== ESTABELECIMENTO_CENTRAL_SAFATLE);
+  const exigePortalDireto = acao === "excluir" || acao === "gerenciar";
   const permitidos = usuario.role === "admin" ? ids : ids.filter(id => permissoes.some(p =>
-    Number(p.userId) === usuario.id && Number(p.estabelecimentoId) === id && p[camposPermissao[acao]] === "sim",
+    Number(p.userId) === usuario.id &&
+    Number(p.estabelecimentoId) === id &&
+    p[camposPermissao[acao]] === "sim" &&
+    (!exigePortalDireto || p.somenteEsteira !== "sim"),
   ));
   return [...new Set(permitidos)].sort((a, b) => a - b);
 }

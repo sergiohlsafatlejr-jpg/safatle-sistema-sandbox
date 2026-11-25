@@ -1,0 +1,1 @@
+ALTER TABLE `permissoesEstabelecimento` ADD `somenteEsteira` enum('sim','nao') DEFAULT 'nao' NOT NULL;

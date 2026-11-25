@@ -2,7 +2,7 @@ import { TRPCError } from "@trpc/server";
 import { validarItensCalendarioFechamento, resolverJanelasDaCompetencia } from "../shared/fabricaCicloFechamento";
 import { persistirXmlItensAuditoriaTissEmTransacao } from "./catalogoBrasindiceSimproService";
 import { assertConsumidorXmlAtivo, type ControleConsumidorXml } from "./xmlImportacaoLoteControle";
-import { eq, and, desc, like, sql, gte, lte, lt, gt, or, inArray, count, isNull, isNotNull } from "drizzle-orm";
+import { eq, ne, and, desc, like, sql, gte, lte, lt, gt, or, inArray, count, isNull, isNotNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { createPool, Pool } from "mysql2/promise";
 import Decimal from "decimal.js";
@@ -7042,6 +7042,7 @@ export async function getPermissoesUsuario(userId: number) {
       podeEditar: permissoesEstabelecimento.podeEditar,
       podeExcluir: permissoesEstabelecimento.podeExcluir,
       podeGerenciar: permissoesEstabelecimento.podeGerenciar,
+      somenteEsteira: permissoesEstabelecimento.somenteEsteira,
       acessoDashboard: permissoesEstabelecimento.acessoDashboard,
       acessoArquivos: permissoesEstabelecimento.acessoArquivos,
       acessoComparacoes: permissoesEstabelecimento.acessoComparacoes,
@@ -7117,6 +7118,26 @@ export async function getEstabelecimentosPermitidos(userId: number): Promise<num
     .from(permissoesEstabelecimento)
     .where(and(
       eq(permissoesEstabelecimento.userId, userId),
+      eq(permissoesEstabelecimento.podeVisualizar, "sim"),
+      ne(permissoesEstabelecimento.somenteEsteira, "sim"),
+    ));
+
+  return permissoes.map(p => p.estabelecimentoId);
+}
+
+/**
+ * Busca os IDs de todos os estabelecimentos em que o usuário pode operar dados
+ * (incluindo hospitais vinculados exclusivamente para operação via Esteira SAFATLE).
+ */
+export async function getEstabelecimentosOperacionaisPermitidos(userId: number): Promise<number[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  const permissoes = await db
+    .select({ estabelecimentoId: permissoesEstabelecimento.estabelecimentoId })
+    .from(permissoesEstabelecimento)
+    .where(and(
+      eq(permissoesEstabelecimento.userId, userId),
       eq(permissoesEstabelecimento.podeVisualizar, "sim")
     ));
 
@@ -7147,6 +7168,7 @@ export async function getEstabelecimentosGerenciaveis(userId: number) {
     .where(and(
       eq(permissoesEstabelecimento.userId, userId),
       eq(permissoesEstabelecimento.podeGerenciar, "sim"),
+      ne(permissoesEstabelecimento.somenteEsteira, "sim"),
       eq(estabelecimentos.ativo, "sim"),
     ))
     .orderBy(estabelecimentos.nome);
@@ -7169,7 +7191,8 @@ export async function verificarSeGestor(userId: number): Promise<boolean> {
     .from(permissoesEstabelecimento)
     .where(and(
       eq(permissoesEstabelecimento.userId, userId),
-      eq(permissoesEstabelecimento.podeGerenciar, "sim")
+      eq(permissoesEstabelecimento.podeGerenciar, "sim"),
+      ne(permissoesEstabelecimento.somenteEsteira, "sim")
     ))
     .limit(1);
 
@@ -7195,11 +7218,21 @@ export async function getPermissaoUsuarioEstabelecimento(userId: number, estabel
 /**
  * Verifica se um usuário pode acessar um estabelecimento específico
  */
+export type OpcoesPermissaoEstabelecimento = {
+  /**
+   * Somente guardas explícitas da Esteira (Central SAFATLE) passam true.
+   * No canal padrão de portal direto, vínculos `somenteEsteira = 'sim'` são
+   * negados (fail-closed) para bloquear acesso direto a rotas/APIs hospitalares.
+   */
+  permitirSomenteEsteira?: boolean;
+};
+
 export async function verificarPermissaoEstabelecimento(
   userId: number,
   estabelecimentoId: number,
   tipoPermissao: "visualizar" | "editar" | "excluir" | "gerenciar" = "visualizar",
   connection?: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
+  options?: OpcoesPermissaoEstabelecimento,
 ): Promise<boolean> {
   const db = connection ?? await getDb();
   if (!db) return false;
@@ -7218,6 +7251,16 @@ export async function verificarPermissaoEstabelecimento(
     .limit(1);
 
   if (!permissao) return false;
+
+  if (permissao.somenteEsteira === "sim") {
+    if (!options?.permitirSomenteEsteira) {
+      return false;
+    }
+    // Vínculo somente-Esteira jamais autoriza exclusão ou gestão administrativa no hospital.
+    if (tipoPermissao === "excluir" || tipoPermissao === "gerenciar") {
+      return false;
+    }
+  }
 
   switch (tipoPermissao) {
     case "visualizar":
@@ -7281,6 +7324,7 @@ export async function upsertPermissaoEstabelecimento(
           podeEditar: data.podeEditar,
           podeExcluir: data.podeExcluir,
           podeGerenciar: data.podeGerenciar,
+          ...(data.somenteEsteira !== undefined ? { somenteEsteira: data.somenteEsteira } : {}),
           acessoDashboard: data.acessoDashboard,
           acessoArquivos: data.acessoArquivos,
           acessoComparacoes: data.acessoComparacoes,
@@ -7374,6 +7418,7 @@ export async function criarPermissaoEstabelecimento(data: {
   podeEditar?: boolean;
   podeExcluir?: boolean;
   podeGerenciar?: boolean;
+  somenteEsteira?: "sim" | "nao";
 }) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -7424,6 +7469,7 @@ export async function criarPermissaoEstabelecimento(data: {
       podeEditar: data.podeEditar ? "sim" : "nao",
       podeExcluir: data.podeExcluir ? "sim" : "nao",
       podeGerenciar: data.podeGerenciar ? "sim" : "nao",
+      somenteEsteira: data.somenteEsteira ?? "nao",
       ...permissoesTabela,
     });
 
@@ -7493,6 +7539,7 @@ export async function getUsuariosEstabelecimento(estabelecimentoId: number) {
       podeEditar: permissoesEstabelecimento.podeEditar,
       podeExcluir: permissoesEstabelecimento.podeExcluir,
       podeGerenciar: permissoesEstabelecimento.podeGerenciar,
+      somenteEsteira: permissoesEstabelecimento.somenteEsteira,
       acessoDashboard: permissoesEstabelecimento.acessoDashboard,
       acessoArquivos: permissoesEstabelecimento.acessoArquivos,
       acessoComparacoes: permissoesEstabelecimento.acessoComparacoes,
@@ -8468,6 +8515,9 @@ export async function verificarAcessoModulo(
 
   if (!permissao) return false;
 
+  // Vínculo exclusivo da Esteira (Central SAFATLE) não libera rotas/módulos diretos no portal do hospital.
+  if (permissao.somenteEsteira === "sim") return false;
+
   // Verificar permissão específica do módulo
   const moduloMap: Record<string, keyof typeof permissao | "acessoRecursosHumanos"> = {
     dashboard: "acessoDashboard",
@@ -8996,6 +9046,7 @@ export async function getEstabelecimentosUsuario(userId: number) {
       podeEditar: permissoesEstabelecimento.podeEditar,
       podeExcluir: permissoesEstabelecimento.podeExcluir,
       podeGerenciar: permissoesEstabelecimento.podeGerenciar,
+      somenteEsteira: permissoesEstabelecimento.somenteEsteira,
     })
     .from(permissoesEstabelecimento)
     .innerJoin(

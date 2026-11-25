@@ -120,6 +120,7 @@ type MenuItem = {
   estabelecimentoIds?: number[]; // Se definido, item só aparece para estes estabelecimentos
   setorFabrica?: string; // Se definido, filtra pelo perfil de setores da Esteira de Faturamento
   relatoriosFabrica?: boolean; // Se true, exige permissão de relatórios gerenciais na Esteira
+  requerEsteira?: "qualquer" | "setores"; // Oculta a Esteira para usuários removidos/sem acesso na Fábrica
   children?: MenuItem[]; // Sub-itens para menus expansíveis
 };
 
@@ -128,7 +129,7 @@ const menuItems: MenuItem[] = [
   { icon: Home, label: "Início", path: "/" },
 
   // Fábrica de Faturamento Safatle (Esteira 6 Setores)
-  { icon: Hospital, label: "Esteira Hospitalar (Internação)", path: "/fabrica-faturamento", modulo: "faturamento", children: [
+  { icon: Hospital, label: "Esteira Hospitalar (Internação)", path: "/fabrica-faturamento", modulo: "faturamento", requerEsteira: "qualquer", children: [
     { icon: Inbox, label: "1. Recepção de Contas", path: "/fabrica-faturamento?aba=recepcao&setor=recepcao", modulo: "faturamento", setorFabrica: "recepcao" },
     { icon: FileText, label: "2. Setor de Faturamento", path: "/fabrica-faturamento?aba=esteira&setor=faturamento", modulo: "faturamento", setorFabrica: "faturamento" },
     { icon: ClipboardCheck, label: "3. Auditoria Interna", path: "/fabrica-faturamento?aba=esteira&setor=auditoria_interna", modulo: "faturamento", setorFabrica: "auditoria_interna" },
@@ -140,7 +141,7 @@ const menuItems: MenuItem[] = [
   ]},
 
   // Esteira separada para guias SADT e Pronto Socorro.
-  { icon: Layers, label: "Esteira Ambulatorial & PS", path: "/esteira-ambulatorial", modulo: "faturamento" },
+  { icon: Layers, label: "Esteira Ambulatorial & PS", path: "/esteira-ambulatorial", modulo: "faturamento", requerEsteira: "setores" },
 
   // Módulo 7 - Gerenciamento
   { icon: Gauge, label: "Gerenciamento", path: "/dashboard", modulo: "dashboard", children: [
@@ -490,7 +491,7 @@ function DashboardLayoutContent({
   const sidebarRef = useRef<HTMLDivElement>(null);
   const activeMenuItem = menuItems.find(item => item.path === location);
   const isMobile = useIsMobile();
-  const { estabelecimentos, estabelecimentoAtual, setEstabelecimentoAtual, isGestor, temAcessoModulo, grupoServico } = useEstabelecimento();
+  const { estabelecimentos, estabelecimentoAtual, setEstabelecimentoAtual, isGestor, podeVerTodosEstabelecimentos, temAcessoModulo, grupoServico } = useEstabelecimento();
   const { data: fabricaAux, status: fabricaAuxStatus } = trpc.fabricaFaturamento.dadosAuxiliares.useQuery(undefined, {
     retry: false,
     staleTime: 30000,
@@ -563,7 +564,26 @@ function DashboardLayoutContent({
               >
                 <PanelLeft className="h-4 w-4 text-sidebar-foreground/70" />
               </button>
-              {!isCollapsed ? (
+              {estabelecimentos.length <= 1 ? (
+                !isCollapsed ? (
+                  <div
+                    className="flex items-center gap-2 min-w-0 rounded-lg px-2 py-1"
+                    title={estabelecimentoAtual?.nome || "Estabelecimento"}
+                  >
+                    <Building2 className="h-4 w-4 text-primary shrink-0" />
+                    <span className="font-semibold tracking-tight truncate text-sidebar-foreground text-sm">
+                      {estabelecimentoAtual?.nome || "SAFATLE"}
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    className="h-8 w-8 flex items-center justify-center rounded-lg"
+                    title={estabelecimentoAtual?.nome || "SAFATLE"}
+                  >
+                    <Building2 className="h-4 w-4 text-primary" />
+                  </div>
+                )
+              ) : !isCollapsed ? (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <button className="flex items-center gap-2 min-w-0 hover:bg-sidebar-accent rounded-lg px-2 py-1 transition-colors">
@@ -576,14 +596,18 @@ function DashboardLayoutContent({
                   <DropdownMenuContent align="start" className="w-64">
                     <DropdownMenuLabel>Estabelecimentos</DropdownMenuLabel>
                     <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      onClick={() => setEstabelecimentoAtual(TODOS_ESTABELECIMENTOS)}
-                      className={`cursor-pointer ${estabelecimentoAtual?.id === 0 ? "bg-primary/10 text-primary" : ""}`}
-                    >
-                      <Building2 className="mr-2 h-4 w-4" />
-                      <span className="truncate font-semibold">Todos os Estabelecimentos</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
+                    {podeVerTodosEstabelecimentos && (
+                      <>
+                        <DropdownMenuItem
+                          onClick={() => setEstabelecimentoAtual(TODOS_ESTABELECIMENTOS)}
+                          className={`cursor-pointer ${estabelecimentoAtual?.id === 0 ? "bg-primary/10 text-primary" : ""}`}
+                        >
+                          <Building2 className="mr-2 h-4 w-4" />
+                          <span className="truncate font-semibold">Todos os Estabelecimentos</span>
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                      </>
+                    )}
                     {estabelecimentos.map((est: Estabelecimento) => (
                       <DropdownMenuItem
                         key={est.id}
@@ -606,14 +630,18 @@ function DashboardLayoutContent({
                   <DropdownMenuContent align="start" className="w-64">
                     <DropdownMenuLabel>Estabelecimentos</DropdownMenuLabel>
                     <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      onClick={() => setEstabelecimentoAtual(TODOS_ESTABELECIMENTOS)}
-                      className={`cursor-pointer ${estabelecimentoAtual?.id === 0 ? "bg-primary/10 text-primary" : ""}`}
-                    >
-                      <Building2 className="mr-2 h-4 w-4" />
-                      <span className="truncate font-semibold">Todos os Estabelecimentos</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
+                    {podeVerTodosEstabelecimentos && (
+                      <>
+                        <DropdownMenuItem
+                          onClick={() => setEstabelecimentoAtual(TODOS_ESTABELECIMENTOS)}
+                          className={`cursor-pointer ${estabelecimentoAtual?.id === 0 ? "bg-primary/10 text-primary" : ""}`}
+                        >
+                          <Building2 className="mr-2 h-4 w-4" />
+                          <span className="truncate font-semibold">Todos os Estabelecimentos</span>
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                      </>
+                    )}
                     {estabelecimentos.map((est: Estabelecimento) => (
                       <DropdownMenuItem
                         key={est.id}
@@ -637,6 +665,16 @@ function DashboardLayoutContent({
                   // Verificar restrição por estabelecimento
                   if (item.estabelecimentoIds && estabelecimentoAtual) {
                     if (!item.estabelecimentoIds.includes(estabelecimentoAtual.id)) return false;
+                  }
+                  // Verificar se o usuário participa da Esteira de Faturamento
+                  if (
+                    item.requerEsteira === "qualquer" &&
+                    !(acessoFabrica.podeConsultarSetores || acessoFabrica.podeVerRelatorios || acessoFabrica.podeGerenciarEquipe)
+                  ) {
+                    return false;
+                  }
+                  if (item.requerEsteira === "setores" && !acessoFabrica.podeConsultarSetores) {
+                    return false;
                   }
                   // Se é um grupo sem módulo fixo, exibe se houver ao menos 1 subitem permitido
                   if (!item.modulo && !item.adminOnly) {

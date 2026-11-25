@@ -20,6 +20,65 @@ export interface PerfilColaboradorFabrica {
   hospitaisPermitidos: number[];
   verRelatoriosGerenciais: boolean;
   isGestorFabrica: boolean;
+  ativo?: boolean;
+  somenteViaSafatle?: boolean;
+}
+
+export function perfilEstaAtivoNaEsteira(
+  perfil: PerfilColaboradorFabrica | null | undefined,
+): boolean {
+  return Boolean(perfil && perfil.ativo !== false && perfil.setoresPermitidos.length > 0);
+}
+
+/**
+ * Elege exclusivamente a revisão mais recente (maior `id`) por `usuario_id`
+ * ANTES de interpretar o JSON. Se a revisão mais recente estiver corrompida ou
+ * inválida, grava uma sentinela inativa (`ativo: false`, setores vazios) e
+ * NUNCA ressuscita revisões históricas anteriores.
+ */
+export function indexarUltimosPerfisColaborador(
+  rows: ReadonlyArray<{
+    id?: unknown;
+    usuario_id?: unknown;
+    usuario_nome?: unknown;
+    observacao?: unknown;
+  }>,
+): Map<number, PerfilColaboradorFabrica> {
+  const mapa = new Map<number, PerfilColaboradorFabrica>();
+  const vistos = new Set<number>();
+
+  // Garante ordenação determinística por id DESC caso o chamador não tenha ordenado
+  const ordenados = [...rows].sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+
+  for (const row of ordenados) {
+    const uId = Number(row.usuario_id);
+    if (!idPositivoSeguro(uId) || vistos.has(uId)) continue;
+    // Marca visto ANTES do parse para bloquear qualquer fallback a revisões antigas
+    vistos.add(uId);
+
+    const nomeFallback =
+      typeof row.usuario_nome === "string" && row.usuario_nome.trim()
+        ? row.usuario_nome.trim()
+        : `Usuário #${uId}`;
+
+    try {
+      const obs = typeof row.observacao === "string" ? row.observacao : null;
+      mapa.set(uId, parsePerfilObservacao(obs, uId, nomeFallback));
+    } catch {
+      mapa.set(uId, {
+        usuarioId: uId,
+        usuarioNome: nomeFallback,
+        cargoSetor: "Perfil com revisão pendente",
+        setoresPermitidos: [],
+        hospitaisPermitidos: [],
+        verRelatoriosGerenciais: false,
+        isGestorFabrica: false,
+        ativo: false,
+      });
+    }
+  }
+
+  return mapa;
 }
 
 type DbComExecute = {
@@ -113,17 +172,31 @@ export function parsePerfilObservacao(
   if (typeof parsed.verRelatoriosGerenciais !== "boolean") {
     throw erroPerfilNaoValidado();
   }
+  if (parsed.ativo !== undefined && typeof parsed.ativo !== "boolean") {
+    throw erroPerfilNaoValidado();
+  }
+  if (parsed.somenteViaSafatle !== undefined && typeof parsed.somenteViaSafatle !== "boolean") {
+    throw erroPerfilNaoValidado();
+  }
 
-  return {
+  const removidoDaEsteira = parsed.ativo === false;
+  const perfil: PerfilColaboradorFabrica = {
     usuarioId,
     usuarioNome,
     cargoSetor,
-    setoresPermitidos,
-    hospitaisPermitidos,
-    verRelatoriosGerenciais: parsed.verRelatoriosGerenciais,
+    setoresPermitidos: removidoDaEsteira ? [] : setoresPermitidos,
+    hospitaisPermitidos: removidoDaEsteira ? [] : hospitaisPermitidos,
+    verRelatoriosGerenciais: removidoDaEsteira ? false : parsed.verRelatoriosGerenciais,
     // Gestão da equipe é separada: não neutraliza um perfil operacional salvo.
     isGestorFabrica: false,
   };
+  if (parsed.ativo !== undefined) {
+    perfil.ativo = parsed.ativo;
+  }
+  if (parsed.somenteViaSafatle !== undefined) {
+    perfil.somenteViaSafatle = parsed.somenteViaSafatle;
+  }
+  return perfil;
 }
 
 function nomePerfil(row: RegistroPerfilFabrica, fallback: string): string {

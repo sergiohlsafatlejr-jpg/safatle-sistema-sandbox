@@ -1041,6 +1041,9 @@ export const permissoesEstabelecimento = mysqlTable("permissoesEstabelecimento",
   podeEditar: mysqlEnum("podeEditar", ["sim", "nao"]).default("nao").notNull(),
   podeExcluir: mysqlEnum("podeExcluir", ["sim", "nao"]).default("nao").notNull(),
   podeGerenciar: mysqlEnum("podeGerenciar", ["sim", "nao"]).default("nao").notNull(), // Gerenciar usuários e permissões
+  // Quando "sim", o vínculo hospitalar existe apenas para operar contas via Central SAFATLE (Esteira),
+  // ficando oculto do seletor de estabelecimentos na entrada e no menu lateral.
+  somenteEsteira: mysqlEnum("somenteEsteira", ["sim", "nao"]).default("nao").notNull(),
   
   // Permissões por módulo (controle granular por funcionalidade)
   acessoDashboard: mysqlEnum("acessoDashboard", ["sim", "nao"]).default("sim").notNull(),

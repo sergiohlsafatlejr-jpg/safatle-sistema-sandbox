@@ -310,7 +310,7 @@ describe("Recepção manual — sincronização somente por opção explícita",
     expect(m.remote).not.toHaveBeenCalled();
     expect(m.disconnect).not.toHaveBeenCalled();
     expect(m.compare).not.toHaveBeenCalled();
-    expect(m.permission).toHaveBeenCalledWith(71, 20, "editar");
+    expect(m.permission).toHaveBeenCalledWith(71, 20, "editar", undefined, { permitirSomenteEsteira: true });
   });
 
   it.each([fabricaContas, fabricaHistoricoFluxo])("falha manual faz rollback de conta e histórico sem buscar banco", async fail => {
@@ -379,7 +379,7 @@ describe("Recepção manual — sincronização somente por opção explícita",
     expect(m.remote).toHaveBeenCalledOnce();
     expect(m.disconnect).toHaveBeenCalledOnce();
     expect(m.compare).toHaveBeenCalledWith(expect.objectContaining({ estabelecimentoId: 20, banco: f.db }));
-    expect(m.permission).toHaveBeenCalledWith(71, 20, "editar", f.db);
+    expect(m.permission).toHaveBeenCalledWith(71, 20, "editar", f.db, { permitirSomenteEsteira: true });
   });
 
   it.each([contasConvenioResumo, contasConvenioItens, fabricaHistoricoFluxo])("true mantém rollback completo se falhar escrita bancária", async fail => {
@@ -549,7 +549,7 @@ describe("PR208 corretiva — integridade do primeiro vínculo", () => {
     expect(cas[0].query.sql).toContain("numero_conta_hospital` <=>"); expect(cas[0].query.params).toContain(null);
     expect(cas[1].query.params).toContain("CONTA-A");
     expect(f.events.filter(e => e.type === "lock").map(e => e.table)).toEqual(expect.arrayContaining([estabelecimentos, fabricaContas, contasConvenioResumo]));
-    expect(m.permission).toHaveBeenCalledWith(71, 20, "editar", f.db);
+    expect(m.permission).toHaveBeenCalledWith(71, 20, "editar", f.db, { permitirSomenteEsteira: true });
   });
 
   it.each([contasConvenioResumo, contasConvenioItens, fabricaHistoricoFluxo])("falha inicial de snapshot/itens/histórico reverte tudo: %s", async fail => {

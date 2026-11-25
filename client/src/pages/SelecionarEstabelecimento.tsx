@@ -1,5 +1,5 @@
 import { AlertCircle, Building2, MapPin, FileText, LogIn, Newspaper, ExternalLink, Clock, Activity, TrendingUp, Shield } from "lucide-react";
-import { useState } from "react";
+import { useEffect } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { DisplayScaleControl } from "@/components/DisplayScaleControl";
@@ -49,6 +49,15 @@ export default function SelecionarEstabelecimento() {
 
 
 
+  // Se o usuário autenticado tem acesso de navegação a apenas 1 estabelecimento (ex.: Central SAFATLE),
+  // entra automaticamente nele sem exibir a tela de escolha.
+  useEffect(() => {
+    if (isAuthenticated && !isLoading && !authLoading && estabelecimentos.length === 1) {
+      setEstabelecimentoAtual(estabelecimentos[0]);
+      setLocation("/");
+    }
+  }, [isAuthenticated, isLoading, authLoading, estabelecimentos, setEstabelecimentoAtual, setLocation]);
+
   const handleSelecionar = (estabelecimento: Estabelecimento) => {
     if (!isAuthenticated) {
       setLocation("/login");
@@ -62,12 +71,16 @@ export default function SelecionarEstabelecimento() {
     setLocation("/login");
   };
 
-  if (isLoading || authLoading) {
+  if (isLoading || authLoading || (isAuthenticated && estabelecimentos.length === 1)) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-background to-secondary flex items-center justify-center">
         <div className="text-center">
           <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary mx-auto mb-4"></div>
-          <p className="text-muted-foreground">Carregando...</p>
+          <p className="text-muted-foreground">
+            {isAuthenticated && estabelecimentos.length === 1
+              ? `Entrando em ${estabelecimentos[0].nome}...`
+              : "Carregando..."}
+          </p>
         </div>
       </div>
     );

@@ -452,6 +452,26 @@ export default function EsteiraAmbulatorial() {
   const contasSelecionadasObj = contas.filter(c => selecionadas.includes(c.id));
   const totalValorSelecionado = somarValoresAutoritativos(contasSelecionadasObj.map(c => c.valorRegraAuditoria));
 
+  if (!acesso.perfilValido || !acesso.podeConsultarSetores) {
+    return (
+      <DashboardLayout>
+        <div className="max-w-xl mx-auto py-12">
+          <Card>
+            <CardContent className="p-8 text-center space-y-2">
+              <Layers className="h-10 w-10 text-muted-foreground mx-auto mb-2" />
+              <h2 className="text-lg font-semibold">Esteira Ambulatorial & Pronto Socorro</h2>
+              <p className="text-sm text-muted-foreground">
+                {auxQuery.status === "pending"
+                  ? "Validando seu perfil de acesso à Esteira..."
+                  : "Seu usuário não está habilitado em nenhum setor da Esteira de Faturamento."}
+              </p>
+            </CardContent>
+          </Card>
+        </div>
+      </DashboardLayout>
+    );
+  }
+
   return (
     <DashboardLayout>
       <div className="space-y-6">

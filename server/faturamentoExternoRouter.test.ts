@@ -2,11 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   verificarPermissaoEstabelecimento: vi.fn(),
+  verificarAcessoModulo: vi.fn(async () => true),
   listarFaturamentoExterno: vi.fn(),
   salvarFaturamentoExternoManual: vi.fn(),
 }));
 
-vi.mock("./db", () => ({ verificarPermissaoEstabelecimento: mocks.verificarPermissaoEstabelecimento }));
+vi.mock("./db", () => ({ verificarPermissaoEstabelecimento: mocks.verificarPermissaoEstabelecimento, verificarAcessoModulo: mocks.verificarAcessoModulo }));
 vi.mock("./faturamentoExterno", () => ({
   listarFaturamentoExterno: mocks.listarFaturamentoExterno,
   listarConveniosExternos: vi.fn(),
@@ -28,6 +29,7 @@ const contexto = {
 describe("autorização do faturamento externo", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.verificarAcessoModulo.mockResolvedValue(true);
     mocks.listarFaturamentoExterno.mockResolvedValue([]);
     mocks.salvarFaturamentoExternoManual.mockResolvedValue({ id: 1 });
   });
@@ -53,5 +55,11 @@ describe("autorização do faturamento externo", () => {
 
     expect(mocks.verificarPermissaoEstabelecimento).toHaveBeenCalledWith(77, 3, "editar");
     expect(mocks.salvarFaturamentoExternoManual).toHaveBeenCalledWith(expect.objectContaining({ estabelecimentoId: 3 }), 77, "Funcionário");
+  });
+  it("nega módulo mesmo com permissão hospitalar e não escreve lançamento", async () => {
+    mocks.verificarPermissaoEstabelecimento.mockResolvedValue(true);
+    mocks.verificarAcessoModulo.mockResolvedValue(false);
+    await expect(faturamentoExternoRouter.createCaller(contexto).salvarManual({ estabelecimentoId: 3, convenio: "Sintético", mesAno: "2026/08", valorFaturado: 100, valorRecebido: 90, valorGlosado: 10 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(mocks.salvarFaturamentoExternoManual).not.toHaveBeenCalled();
   });
 });

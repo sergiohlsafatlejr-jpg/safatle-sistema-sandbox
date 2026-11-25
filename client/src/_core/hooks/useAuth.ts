@@ -11,7 +11,24 @@ type UseAuthOptions = {
 export function useAuth(options?: UseAuthOptions) {
   const { redirectOnUnauthenticated = false, redirectPath } = options ?? {};
   const redirectStartedRef = useRef(false);
-  const utils = trpc.useUtils();
+  const lastUserIdRef = useRef<number | null>(null);
+  const utils = typeof trpc.useUtils === "function" ? trpc.useUtils() : null;
+
+  const limparCachesIdentidade = useCallback(async () => {
+    try {
+      localStorage.removeItem("hospital_estabelecimento_id");
+      localStorage.removeItem("manus-runtime-user-info");
+    } catch {
+      // Ambientes sem storage
+    }
+    if (!utils) return;
+    if (typeof utils.permissoes?.invalidate === "function") {
+      await utils.permissoes.invalidate().catch(() => {});
+    }
+    if (typeof utils.fabricaFaturamento?.invalidate === "function") {
+      await utils.fabricaFaturamento.invalidate().catch(() => {});
+    }
+  }, [utils]);
 
   const meQuery = trpc.auth.me.useQuery(undefined, {
     retry: false,
@@ -20,7 +37,7 @@ export function useAuth(options?: UseAuthOptions) {
 
   const logoutMutation = trpc.auth.logout.useMutation({
     onSuccess: () => {
-      utils.auth.me.setData(undefined, null);
+      utils?.auth?.me?.setData(undefined, null);
     },
   });
 
@@ -36,10 +53,13 @@ export function useAuth(options?: UseAuthOptions) {
       }
       throw error;
     } finally {
-      utils.auth.me.setData(undefined, null);
-      await utils.auth.me.invalidate();
+      utils?.auth?.me?.setData(undefined, null);
+      if (typeof utils?.auth?.me?.invalidate === "function") {
+        await utils.auth.me.invalidate().catch(() => {});
+      }
+      await limparCachesIdentidade();
     }
-  }, [logoutMutation, utils]);
+  }, [logoutMutation, utils, limparCachesIdentidade]);
 
   const state = useMemo(() => {
     localStorage.setItem(
@@ -59,6 +79,14 @@ export function useAuth(options?: UseAuthOptions) {
     logoutMutation.error,
     logoutMutation.isPending,
   ]);
+
+  useEffect(() => {
+    const currentId = state.user?.id ?? null;
+    if (lastUserIdRef.current !== null && lastUserIdRef.current !== currentId) {
+      void limparCachesIdentidade();
+    }
+    lastUserIdRef.current = currentId;
+  }, [state.user?.id, limparCachesIdentidade]);
 
   useEffect(() => {
     if (state.user) {

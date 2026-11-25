@@ -50,7 +50,8 @@ import { logger } from "../../_core/logger";
 import { getDb, verificarPermissaoEstabelecimento } from "../../db";
 import {
   obterPerfilPersonalizadoColaborador,
-  parsePerfilObservacao,
+  indexarUltimosPerfisColaborador,
+  perfilEstaAtivoNaEsteira,
   resolverEscopoLeituraFabrica,
   type PerfilColaboradorFabrica,
 } from "../../fabricaPerfilColaborador";
@@ -921,6 +922,7 @@ async function carregarContextoBrutoEsteira(
       FROM fabrica_metas
       WHERE competencia = 'PERFIL'
       ORDER BY id DESC
+      LIMIT 5000
     `),
   ]);
 
@@ -1106,50 +1108,23 @@ async function carregarContextoBrutoEsteira(
     metaSlaHoras: Number(m.meta_sla_horas) || 48,
   }));
 
-  const mapaPerfis = new Map<number, PerfilColaboradorFabrica>();
-  for (const p of extrairLinhasSql(perfisRes)) {
-    const uid = Number(p.usuario_id);
-    if (!uid || mapaPerfis.has(uid)) continue;
-    try {
-      mapaPerfis.set(
-        uid,
-        parsePerfilObservacao(p.observacao, uid, p.usuario_nome || `Usuário #${uid}`)
-      );
-    } catch {
-      mapaPerfis.set(uid, {
-        usuarioId: uid,
-        usuarioNome: String(p.usuario_nome || `Usuário #${uid}`),
-        cargoSetor: "Perfil com revisão pendente",
-        setoresPermitidos: [],
-        hospitaisPermitidos: [],
-        verRelatoriosGerenciais: false,
-        isGestorFabrica: false,
-      });
-    }
-  }
+  const mapaPerfis = indexarUltimosPerfisColaborador(extrairLinhasSql(perfisRes));
 
-  const colaboradores: ColaboradorCadastro[] = extrairLinhasSql(colaboradoresRes).map((u: any) => {
+  const colaboradores: ColaboradorCadastro[] = [];
+  for (const u of extrairLinhasSql(colaboradoresRes)) {
     const id = Number(u.id);
+    const perfil = mapaPerfis.get(id);
+    if (!perfilEstaAtivoNaEsteira(perfil)) continue;
     const nome = String(u.name || u.email || `Usuário #${id}`);
     const role = String(u.role || "user");
-    const isAdmin = role === "admin";
-    const perfil = mapaPerfis.get(id) ?? {
-      usuarioId: id,
-      usuarioNome: nome,
-      cargoSetor: isAdmin ? "Administrador" : "Equipe Operacional",
-      setoresPermitidos: [...TODOS_SETORES_OPERACIONAIS],
-      hospitaisPermitidos: [],
-      verRelatoriosGerenciais: isAdmin,
-      isGestorFabrica: isAdmin,
-    };
-    return {
+    colaboradores.push({
       id,
       nome,
       email: String(u.email || ""),
       role,
-      perfil,
-    };
-  });
+      perfil: perfil!,
+    });
+  }
 
   return {
     agora,
