@@ -622,7 +622,26 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
         primeiro.convenioNome,
         primeiro.registroAns || credEspecifica.registroAns
       );
-      const dispatch = await db.transaction(async (tx: any) => {
+      const chamarAdapter = () => {
+        dispatchIniciado = true;
+        return Promise.resolve(adapter.enviarLotesXml(
+          {
+            url: urlPortalValidada,
+            login: credEspecifica.login,
+            senha: senhaPlana,
+            estabelecimentoId: estabId,
+            convenioId: convId,
+            codigoPrestadorOperadora: credEspecifica.codigoPrestadorOperadora,
+            registroAns: credEspecifica.registroAns,
+            parametrosExtras: (credEspecifica.parametrosExtras as any) || null,
+          },
+          lotesParaAdapter,
+          { modoExecucao }
+        )).then(value => ({ value }), () => ({ value: null }));
+      };
+      // Refinamento de F2 apenas para lote REAL de internação. Não introduzir TX
+      // read-only nova no envio individual legado PR228 ou em grupos só SADT.
+      const dispatch = revisoesInternacao.size ? await db.transaction(async (tx: any) => {
         // Current reads com locks na fila/identidade e testemunha integral.
         // Não há COMMIT/await entre a última validação e a entrada no adapter.
         await autorizarGrupo(tx, true);
@@ -631,6 +650,8 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
           if (fila.length !== 1 || fila[0].statusEsteira !== "PROCESSANDO_ROBO" || ["fabricaContaId", "arquivoId", "numeroLote", "hashXml", "caminhoArquivoXml", "qtdGuias", "registroAns", "valorTotal"].some(key => fila[0][key] !== (lote as any)[key]) || JSON.stringify(fila[0].resumoGuiasJson) !== JSON.stringify(lote.resumoGuiasJson)) throw new Error("QUEUE_CHANGED_BEFORE_DISPATCH");
           if (lote.fabricaContaId) {
             const validado = await validarSadtFila(tx, lote, true);
+            if (revisoesInternacao.has(lote.id) && validado?.modo !== "internacao") throw new Error("INTERNACAO_MODE_CHANGED_BEFORE_DISPATCH");
+            if (revisoesSadt.has(lote.id) && validado?.modo !== "sadt") throw new Error("SADT_MODE_CHANGED_BEFORE_DISPATCH");
             if (validado?.modo === "internacao" && revisoesInternacao.get(lote.id) !== validado.revisao) throw new Error("INTERNACAO_REVISION_CHANGED_BEFORE_DISPATCH");
             if (validado?.modo === "sadt" && revisoesSadt.get(lote.id) !== validado.revisao) throw new Error("SADT_REVISION_CHANGED_BEFORE_DISPATCH");
           } else {
@@ -638,25 +659,10 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
             await exigirSetorColaborador(tx, executor, ["limpeza_prontuario", "recursos"], [estabId]);
           }
         }
-        dispatchIniciado = true;
-        const resultado = Promise.resolve(adapter.enviarLotesXml(
-        {
-          url: urlPortalValidada,
-          login: credEspecifica.login,
-          senha: senhaPlana,
-          estabelecimentoId: estabId,
-          convenioId: convId,
-          codigoPrestadorOperadora: credEspecifica.codigoPrestadorOperadora,
-          registroAns: credEspecifica.registroAns,
-          parametrosExtras: (credEspecifica.parametrosExtras as any) || null,
-        },
-        lotesParaAdapter,
-        { modoExecucao }
-        )).then(value => ({ value }), () => ({ value: null }));
         // Não assimilar a Promise na TX: locks protegem a fronteira de dispatch,
         // não uma sessão remota longa. ACK terá a revalidação/publicação existente.
-        return { resultado };
-      });
+        return { resultado: chamarAdapter() };
+      }) : { resultado: chamarAdapter() };
       const retorno = await dispatch.resultado;
       if (!retorno.value) throw new Error("ADAPTER_RESULT_UNCERTAIN");
       resultadoGrupo = retorno.value;

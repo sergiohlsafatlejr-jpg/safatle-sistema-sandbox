@@ -7100,7 +7100,7 @@ export const fabricaFaturamentoRouter = router({
         }
         await exigirConvenioDoEstabelecimento(usuario.id, Number(arquivo.convenioId), input.hospitalEstabelecimentoId, "visualizar", dbOuter);
         const arquivoRevisao = hashSadt(arquivo);
-        leiturasProtegidas.set(id, { arquivoRevisao, xmlBuffer: await lerXmlFabricaProtegido(arquivo) });
+        leiturasProtegidas.set(id, { arquivoRevisao, xmlBuffer: await lerXmlFabricaProtegido({ ...arquivo, estabelecimentoId: input.hospitalEstabelecimentoId }) });
       }
       return dbOuter.transaction(async (db: any) => {
         await exigirSetorColaborador(
