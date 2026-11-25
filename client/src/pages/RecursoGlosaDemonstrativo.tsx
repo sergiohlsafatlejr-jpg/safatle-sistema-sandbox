@@ -96,7 +96,7 @@ export default function RecursoGlosaDemonstrativo() {
   const queryClient = useQueryClient();
   // O marcador não pode expirar por coleta de cache enquanto a sessão existir.
   queryClient.setQueryDefaults(["pr235-reconciliacao-envio"], { gcTime: Infinity });
-  type ReconciliacaoEnvio = { escopo: string; detalheChave: string; lista: number; detalhe: number; verificada?: { lista: number; detalhe: number } };
+  type ReconciliacaoEnvio = { escopo: string; detalheChave: string; comDetalhe: boolean; lista: number; detalhe: number; verificada?: { lista: number; detalhe: number } };
   const chaveReconciliacao = ["pr235-reconciliacao-envio", user?.id, estabelecimentoId] as const;
   const [, atualizarReconciliacao] = useState(0);
   const reconciliacaoEnvio = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
@@ -265,7 +265,10 @@ export default function RecursoGlosaDemonstrativo() {
     { enabled: !!estabelecimentoId && !entradaBloqueada, placeholderData: undefined, refetchOnWindowFocus: false }
   );
 
-  const isScopeAtual = !incorporacaoPendente && !entradaBloqueada && !!estabelecimentoId && detailScope === scopeKey;
+  const escopoListaAtual = !incorporacaoPendente && !entradaBloqueada && !!estabelecimentoId;
+  const isScopeAtual = escopoListaAtual && detailScope === scopeKey;
+  const detalheAberto = agrupamento === "guia" ? !!expandedGuia : agrupamento === "item" ? !!expandedItem : !!expandedMotivo;
+  const escopoEnviarLotesAtual = detalheAberto ? isScopeAtual : escopoListaAtual;
   const { data: detalheGuia, dataUpdatedAt: detalheGuiaRevisao, refetch: refetchDetalheGuia, isLoading: detalheGuiaCarregando, isFetching: detalheGuiaAtualizando, isError: detalheGuiaComErro, isPlaceholderData: detalheGuiaPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalheGuiaDemonstrativo.useQuery(
     {
       estabelecimentoId,
@@ -868,7 +871,7 @@ export default function RecursoGlosaDemonstrativo() {
   });
   const assinaturaEnviarLotes = useRevisaoDemonstrativo([
     scopeKey, geracaoAcaoRender, user?.id, selectedGuiasVisiveis, selectedUniqueIds,
-    isScopeAtual, operacaoBloqueada, incorporacaoPendente,
+    escopoEnviarLotesAtual, isScopeAtual, detalheAberto, operacaoBloqueada, incorporacaoPendente,
     isLoading, listaVisivel, listaAtualizando, listaComErro, listaPlaceholder,
     itensGlosados, detalheGuia, detalheItem, detalheMotivo,
     listaRevisao, detalheGuiaRevisao, detalheItemRevisao, detalheMotivoRevisao,
@@ -903,6 +906,7 @@ export default function RecursoGlosaDemonstrativo() {
       datasFiltro: string[];
       escopo: string;
       detalheChave: string;
+      comDetalhe: boolean;
       listaRevisao: number;
       detalheRevisao: number;
     }) => clienteRecursar.faturamentoUnificado.enviarDemonstrativoParaLotes.mutate(input),
@@ -951,7 +955,7 @@ export default function RecursoGlosaDemonstrativo() {
       const erroDeterministico = code === "BAD_REQUEST" || code === "FORBIDDEN" || code === "UNAUTHORIZED" || code === "NOT_FOUND";
       if (!erroDeterministico) {
         queryClient.setQueryData<ReconciliacaoEnvio>(["pr235-reconciliacao-envio", origem.userId, origem.input.estabelecimentoId], {
-          escopo: origem.escopo, detalheChave: origem.detalheChave, lista: origem.listaRevisao, detalhe: origem.detalheRevisao,
+          escopo: origem.escopo, detalheChave: origem.detalheChave, comDetalhe: origem.comDetalhe, lista: origem.listaRevisao, detalhe: origem.detalheRevisao,
         });
         // Bloqueio síncrono de handlers antigos antes de qualquer render/await.
         enviarLotesModalValidoVigente.current = false;
@@ -980,22 +984,35 @@ export default function RecursoGlosaDemonstrativo() {
   });
   const relerEnvioIncerto = async () => {
     const pendente = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
-    if (!pendente || pendente.escopo !== scopeKey || pendente.detalheChave !== JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]) || !isScopeAtual || !renderVigente() || reconciliacaoEmCurso.current) return;
+    const detalheChaveAtual = JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]);
+    const escopoReleituraValido = pendente?.comDetalhe ? isScopeAtual : (escopoListaAtual && !detalheAberto);
+    if (!pendente || pendente.escopo !== scopeKey || pendente.detalheChave !== detalheChaveAtual || !escopoReleituraValido || !renderVigente() || reconciliacaoEmCurso.current) return;
     reconciliacaoEmCurso.current = true;
     const listaAntesDaLeitura = listaRevisao;
     const detalheAntesDaLeitura = agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao;
     const detalheRefetch = agrupamento === "guia" ? refetchDetalheGuia : agrupamento === "item" ? refetchDetalheItem : refetchDetalheMotivo;
     try {
       // refetch real retorna QueryObserverResult. Promise de invalidate resolvida não é prova.
-      const [listaLida, detalheLido] = await Promise.all([refetch({ throwOnError: true }), detalheRefetch({ throwOnError: true })]);
-      if (!renderVigente() || queryClient.getQueryData(chaveReconciliacao) !== pendente) return;
-      if (!listaLida.isSuccess || !detalheLido.isSuccess || listaLida.isFetching || detalheLido.isFetching ||
-          listaLida.isPlaceholderData || detalheLido.isPlaceholderData || listaLida.error || detalheLido.error ||
-          !listaLida.data || !detalheLido.data || listaLida.dataUpdatedAt <= Math.max(pendente.lista, listaAntesDaLeitura) || detalheLido.dataUpdatedAt <= Math.max(pendente.detalhe, detalheAntesDaLeitura)) {
-        toast.warning("Releitura não confirmou dados e revisões novos; o envio continua bloqueado.");
-        return;
+      if (pendente.comDetalhe) {
+        const [listaLida, detalheLido] = await Promise.all([refetch({ throwOnError: true }), detalheRefetch({ throwOnError: true })]);
+        if (!renderVigente() || queryClient.getQueryData(chaveReconciliacao) !== pendente) return;
+        if (!listaLida.isSuccess || !detalheLido.isSuccess || listaLida.isFetching || detalheLido.isFetching ||
+            listaLida.isPlaceholderData || detalheLido.isPlaceholderData || listaLida.error || detalheLido.error ||
+            !listaLida.data || !detalheLido.data || listaLida.dataUpdatedAt <= Math.max(pendente.lista, listaAntesDaLeitura) || detalheLido.dataUpdatedAt <= Math.max(pendente.detalhe, detalheAntesDaLeitura)) {
+          toast.warning("Releitura não confirmou dados e revisões novos; o envio continua bloqueado.");
+          return;
+        }
+        queryClient.setQueryData<ReconciliacaoEnvio>(chaveReconciliacao, { ...pendente, verificada: { lista: listaLida.dataUpdatedAt, detalhe: detalheLido.dataUpdatedAt } });
+      } else {
+        const listaLida = await refetch({ throwOnError: true });
+        if (!renderVigente() || queryClient.getQueryData(chaveReconciliacao) !== pendente) return;
+        if (!listaLida.isSuccess || listaLida.isFetching || listaLida.isPlaceholderData || listaLida.error ||
+            !listaLida.data || listaLida.dataUpdatedAt <= Math.max(pendente.lista, listaAntesDaLeitura)) {
+          toast.warning("Releitura não confirmou dados e revisões novos; o envio continua bloqueado.");
+          return;
+        }
+        queryClient.setQueryData<ReconciliacaoEnvio>(chaveReconciliacao, { ...pendente, verificada: { lista: listaLida.dataUpdatedAt, detalhe: 0 } });
       }
-      queryClient.setQueryData<ReconciliacaoEnvio>(chaveReconciliacao, { ...pendente, verificada: { lista: listaLida.dataUpdatedAt, detalhe: detalheLido.dataUpdatedAt } });
       setEnviarLotesConfirmacao(null);
       setSelectedGuias(new Set());
       setSelectedDetalheIds(new Set());
@@ -1009,12 +1026,19 @@ export default function RecursoGlosaDemonstrativo() {
   const liberarEnvioRevisado = () => {
     const pendente = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
     const detalheRevisao = agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao;
+    const detalheChaveAtual = JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]);
     // Revisar um fechamento antigo não consente a leitura vigente, nem após ABA.
     // O token/ref inclui revisões, identidade dos dados e flags de query no render atual.
-    if (tokenEnviarLotesVigente.current !== tokenEnviarLotes || !renderVigente() || !pendente?.verificada || pendente.escopo !== scopeKey || pendente.detalheChave !== JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]) || !isScopeAtual ||
-        listaAtualizando || listaComErro || listaPlaceholder || detalheGuiaAtualizando || detalheItemAtualizando || detalheMotivoAtualizando ||
-        detalheGuiaComErro || detalheItemComErro || detalheMotivoComErro || detalheGuiaPlaceholder || detalheItemPlaceholder || detalheMotivoPlaceholder ||
-        listaRevisao !== pendente.verificada.lista || detalheRevisao !== pendente.verificada.detalhe) return;
+    if (tokenEnviarLotesVigente.current !== tokenEnviarLotes || !renderVigente() || !pendente?.verificada || pendente.escopo !== scopeKey || pendente.detalheChave !== detalheChaveAtual ||
+        listaAtualizando || listaComErro || listaPlaceholder ||
+        listaRevisao !== pendente.verificada.lista) return;
+    if (pendente.comDetalhe) {
+      if (!isScopeAtual || detalheGuiaAtualizando || detalheItemAtualizando || detalheMotivoAtualizando ||
+          detalheGuiaComErro || detalheItemComErro || detalheMotivoComErro || detalheGuiaPlaceholder || detalheItemPlaceholder || detalheMotivoPlaceholder ||
+          detalheRevisao !== pendente.verificada.detalhe) return;
+    } else if (!escopoListaAtual || detalheAberto) {
+      return;
+    }
     queryClient.removeQueries({ queryKey: chaveReconciliacao, exact: true });
     // Nenhum consentimento/seleção anterior sobrevive à reconciliação.
     setEnviarLotesConfirmacao(null); setSelectedGuias(new Set()); setSelectedDetalheIds(new Set());
@@ -1048,7 +1072,7 @@ export default function RecursoGlosaDemonstrativo() {
     !!user?.id &&
     !operacaoBloqueada &&
     !incorporacaoPendente &&
-    isScopeAtual &&
+    escopoEnviarLotesAtual &&
     listaVisivel &&
     !isLoading &&
     !listaAtualizando &&
@@ -1062,6 +1086,7 @@ export default function RecursoGlosaDemonstrativo() {
 
   const enviarLotesItensHabilitado =
     enviarLotesBaseHabilitado &&
+    isScopeAtual &&
     acoesVigentesPermitidas.current &&
     selectedUniqueIds.length > 0 &&
     selectedUniqueIds.length <= MAX_ENVIAR_LOTES_ITENS_UI;
@@ -1166,8 +1191,9 @@ export default function RecursoGlosaDemonstrativo() {
       datasFiltro: [...datasPagtoSelecionadas],
       escopo: scopeKey,
       detalheChave: JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]),
+      comDetalhe: detalheAberto,
       listaRevisao,
-      detalheRevisao: agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao,
+      detalheRevisao: detalheAberto ? (agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao) : 0,
     });
   };
   const recursarHabilitado = acoesVigentesPermitidas.current && !mutacaoDetalhePendente &&
