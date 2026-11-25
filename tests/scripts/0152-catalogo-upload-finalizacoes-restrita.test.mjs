@@ -26,7 +26,11 @@ const priorTail = [
 const earlier = [...Array.from({ length: 104 }, (_, i) => ({ id: i + 1, hash: i < 3 ? `synthetic-legacy-${i}` : hash(`synthetic-${i}`), created_at: i + 1 })), { id: 105, ...m144 }];
 const fixtureBytes = JSON.stringify(stable(earlier));
 const baseline = [...clone(earlier), ...priorTail.map((m, idx) => ({ id: 106 + idx, ...m }))];
-let remapFixtureHash = true, gitState = {}, gitCalls = 0, fsCalls = 0;
+let remapFixtureHash = true, gitState = {}, gitCalls = 0, fsCalls = 0, artifactVariant = null;
+function variantBytes(relative, bytes, source) {
+  return artifactVariant?.relative === relative && artifactVariant.sources.includes(source)
+    ? artifactVariant.transform(bytes) : bytes;
+}
 crypto.createHash = (...args) => {
   const real = realHash(...args), chunks = [];
   return {
@@ -46,6 +50,7 @@ async function syntheticGit(command, args) {
   else if (args[0] === 'show') {
     const relative = args[1].slice(args[1].indexOf(':') + 1);
     stdout = await realRead(new URL(relative, root));
+    stdout = variantBytes(relative, stdout, 'head');
     if (gitState.changed === relative) stdout = Buffer.concat([stdout, Buffer.from('fixture-altered')]);
   } else throw new Error('unexpected Git command');
   return { stdout: Buffer.from(stdout), stderr: '' };
@@ -53,7 +58,11 @@ async function syntheticGit(command, args) {
 childProcess.execFile = Object.assign((command, args, _options, callback) => {
   syntheticGit(command, args).then(r => callback(null, r.stdout, ''), e => callback(e));
 }, { [promisify.custom]: syntheticGit });
-fs.readFile = async (...args) => { fsCalls++; return realRead(...args); };
+fs.readFile = async (...args) => {
+  fsCalls++; const bytes = await realRead(...args), name = String(args[0]);
+  return artifactVariant && name.endsWith(`/${artifactVariant.relative}`)
+    ? variantBytes(artifactVariant.relative, bytes, 'filesystem') : bytes;
+};
 syncBuiltinESMExports();
 const beforeImport = { gitCalls, fsCalls };
 const api = await import('../../scripts/migrations/0152-catalogo-upload-finalizacoes-restrita.mjs');
@@ -63,7 +72,8 @@ test.after(() => { crypto.createHash = realHash; childProcess.execFile = realExe
 const oldTests = await realRead(new URL('tests/scripts/0145-rpa-execucao-verificada.test.mjs', root), 'utf8');
 const pem = oldTests.match(/const pem = `([\s\S]*?)`;/)[1];
 const cert = new crypto.X509Certificate(pem), fingerprint = hash(cert.raw);
-const exactSqlFile = (await realRead(new URL('drizzle/0152_catalogo_upload_finalizacoes.sql', root), 'utf8')).replace(/\r\n/g, '\n');
+const exactSqlBytes = await realRead(new URL('drizzle/0152_catalogo_upload_finalizacoes.sql', root));
+const exactSqlFile = exactSqlBytes.toString('utf8');
 
 function buildBaseExistingCatalog() {
   const tables = [], columns = [], indexes = [], foreignKeys = [];
@@ -105,6 +115,8 @@ class Database {
     this.ledger = clone(options.customLedger ?? baseline);
     this.layout = clone(baseLayout);
     this.events = []; this.sessions = []; this.lockOwner = null; this.ddlStep = 0;
+    this.identityCalls = new Map();
+    this.mutationCalls = [];
   }
   sortedPhysical() {
     const p = clone(this.state);
@@ -124,7 +136,9 @@ class Database {
     const c = {
       tls,
       async getIdentity() {
-        check(); return {
+        check(); const call = (db.identityCalls.get(id) ?? 0) + 1; db.identityCalls.set(id, call);
+        await db.options.beforeIdentity?.({ db, id, call });
+        return {
           ...db.target, tlsVerified: true, tls,
           connectionId: db.options.reusedSession ? 'same' : `session-${id}`, ...(db.options.identity?.(id, db.ddlStep > 0) ?? {}),
         };
@@ -155,8 +169,9 @@ class Database {
         value = clone(value); db.options.rows?.(value, sql, id, db.ddlStep > 0, pending !== null);
         return { rows: value };
       },
-      async execute(sql, params = []) {
-        check(); db.events.push({ op: 'execute', id, sql, params: clone(params) });
+      async execute(sql, params = [], budget) {
+        db.mutationCalls.push({ op: 'execute', sql, budget });
+        check(); assertBudget(budget); db.events.push({ op: 'execute', id, sql, params: clone(params), budget });
         if (!sql.startsWith('INSERT INTO `__drizzle_migrations`')) {
           db.ddlStep += 1;
           if (db.options.failAtStep === db.ddlStep) throw new Error('SECRET DDL failure');
@@ -214,7 +229,7 @@ class Database {
         return { affectedRows: db.options.affectedRows ?? 1 };
       },
       async beginTransaction() { check(); assert.equal(pending, null); db.events.push({ op: 'begin', id }); pending = clone(db.ledger); if (db.options.failBegin) throw new Error('SECRET begin'); },
-      async commit() { check(); assert.notEqual(pending, null); db.events.push({ op: 'commit', id }); db.ledger = pending; pending = null; db.lockOwner = null; db.options.afterCommit?.(db); if (db.options.failCommit) throw new Error('SECRET commit'); },
+      async commit(budget) { db.mutationCalls.push({ op: 'commit', budget }); check(); assertBudget(budget); assert.notEqual(pending, null); db.events.push({ op: 'commit', id, budget }); db.ledger = pending; pending = null; db.lockOwner = null; db.options.afterCommit?.(db); if (db.options.failCommit) throw new Error('SECRET commit'); },
       async rollback() { check(); db.events.push({ op: 'rollback', id }); pending = null; db.lockOwner = null; },
       async close() { assert.equal(closed, false); db.events.push({ op: 'close', id }); closed = true; },
     };
@@ -266,6 +281,7 @@ async function fixture(options = {}) {
   };
   context.supervisorEvents = [];
   const consumed = new Set();
+  context.consumedClaims = consumed;
   const respond = request => {
     context.supervisorEvents.push(clone(request));
     return { decision: 'continue', requestSha256: hash(JSON.stringify(stable(request))), nonce: request.nonce,
@@ -297,6 +313,17 @@ async function run(c) {
 }
 const writes = db => db.events.filter(e => e.op === 'execute');
 function noMarker(db) { assert.equal(writes(db).some(e => e.sql.startsWith('INSERT')), false); }
+function assertBudget(budget) {
+  assert.equal(budget.kind, 'restricted-0152-dispatch-budget-v1');
+  assert.equal(budget.authorityEnvelope.kind, 'restricted-0152-authority-envelope-v1');
+  for (const value of [budget, budget.authorityEnvelope, budget.authorityEnvelope.request, budget.authorityEnvelope.response]) assert.ok(Object.isFrozen(value));
+  const { request, response } = budget.authorityEnvelope;
+  assert.equal(budget.checkpoint, request.checkpoint); assert.equal(budget.runId, request.runId);
+  assert.equal(response.requestSha256, hash(JSON.stringify(stable(request))));
+  assert.equal(budget.deadlineAt, Math.min(response.expiresAt, response.capturedAt + api.MAX_AUTHORITY_AGE_MS,
+    budget.windowExpiresAt, budget.preflightExpiresAt));
+  assert.ok(Date.now() < budget.deadlineAt, 'mock adapter não aceita budget vencido');
+}
 function sanitized(value) {
   const text = JSON.stringify(value);
   for (const bad of ['SECRET', 'db.example.invalid', 'synthetic_', fingerprint, 'session-']) assert.equal(text.includes(bad), false);
@@ -305,14 +332,14 @@ function sanitized(value) {
 
 // API real, sem mysql2/socket. Remapeamento SHA restrito à fixture sintética105 não prova ledger real.
 test('import inerte, SQL exata 2DDL/15cols e pins históricos', async () => {
-  assert.equal(hash(exactSqlFile), api.EXPECTED_SQL_SHA256);
+  assert.equal(hash(exactSqlBytes), api.EXPECTED_SQL_SHA256);
   assert.equal(api.MIGRATION_TIMESTAMP, 1795647948689);
   assert.equal(api.EXPECTED_PHYSICAL_CONTRACT.statements, 2);
   assert.equal(api.EXPECTED_PHYSICAL_CONTRACT.alteredTables, 0);
   assert.equal(api.EXPECTED_NEW_TABLES.catalogo_upload_finalizacoes.columns.length, 15);
   assert.deepEqual(exactSqlFile.split(/\s*-->\s*statement-breakpoint\s*/).map(s => hash(s.trim())), api.EXPECTED_STATEMENT_HASHES);
   for (const [relative, wanted] of Object.entries(api.EXPECTED_ARTIFACT_HASHES)) {
-    assert.equal(hash((await realRead(new URL(relative, root))).toString('utf8').replace(/\r\n/g, '\n')), wanted, relative);
+    assert.equal(hash(await realRead(new URL(relative, root))), wanted, relative);
   }
 });
 test('0151 import inerte e attestation recusa árvore0152 antes de conexão; pins antigos intactos', async () => {
@@ -465,5 +492,182 @@ test('COMMITACK perdido ou pósCOMMIT divergente:uncerto sem rollback compensat�
   for(const options of [{failCommit:true},{afterCommit:db=>{db.ledger[5].hash='b'.repeat(64);}},{afterCommit:db=>{db.state.columns.find(r=>r.COLUMN_NAME==='response_hash').COLUMN_TYPE='text';}}]) {
     const c=await fixture(options),{preflight,result}=await run(c); assert.equal(result.ok,false); assert.equal(result.journalOutcomeUncertain,true); assert.equal(result.uncertain,true); assert.equal(c.db.events.some(e=>e.op==='rollback'),false); assert.equal(c.db.ledger.length,113); sanitized(result);
     const n=writes(c.db).length; assert.equal((await api.applyRestricted0152({...c.options,preflight})).ok,false); assert.equal(writes(c.db).length,n);
+  }
+});
+
+// Regressões P1 preparadas: relógio determinístico e awaits sintéticos, nunca sleep/socket/driver real.
+// Writer é sessão3: open1, inspect2/3, DDL4/5, prova6/7, BEGIN8, prova9/10,
+// before-marker11, INSERT12, before-commit13, COMMIT14. Contadores não removem inspeções.
+const mutationCases = [
+  { checkpoint: 'before-ddl-1', ddl: 0, insert: false, identity: ({ id, call }) => id === 3 && call === 4 },
+  { checkpoint: 'before-ddl-2', ddl: 1, insert: false, identity: ({ id, call }) => id === 3 && call === 5 },
+  { checkpoint: 'insert-final-authority', ddl: 2, insert: false, identity: ({ id, call }) => id === 3 && call === 12 },
+  { checkpoint: 'commit-final-authority', ddl: 2, insert: true, identity: ({ id, call }) => id === 3 && call === 14 },
+];
+async function stoppedAtMutation(c, preflight, result, expected) {
+  assert.equal(result.ok, false); assert.equal(result.reason, 'stopped_no_retry'); sanitized(result);
+  assert.equal(writes(c.db).filter(e => !e.sql.startsWith('INSERT')).length, expected.ddl);
+  assert.equal(c.db.mutationCalls.filter(e => e.op === 'execute' && !e.sql.startsWith('INSERT')).length, expected.ddl,
+    'não mascarar despacho tardio recusado pelo mock adapter');
+  assert.equal(c.db.mutationCalls.some(e => e.op === 'execute' && e.sql.startsWith('INSERT')), expected.insert);
+  assert.equal(c.db.mutationCalls.some(e => e.op === 'commit'), false);
+  assert.equal(writes(c.db).some(e => e.sql.startsWith('INSERT')), expected.insert);
+  assert.equal(c.db.events.some(e => e.op === 'commit'), false); assert.equal(c.db.ledger.length, 112);
+  assert.deepEqual(c.db.ledger, baseline);
+  assert.equal(c.consumedClaims.size, 1, 'claim externo permanece consumido, inclusive se não houve envio');
+  assert.equal(c.supervisorEvents.filter(r => r.checkpoint === 'claim-once').length, 1);
+  const before = c.db.events.filter(e => ['execute', 'commit'].includes(e.op)).length;
+  assert.equal((await api.applyRestricted0152({ ...c.options, preflight })).reason, 'issued_single_use_preflight_required');
+  const next = await api.preflightRestricted0152(c.options);
+  if (next.ok) assert.equal((await api.applyRestricted0152({ ...c.options, preflight: next })).reason, 'exclusive_execution_required');
+  assert.equal(c.db.events.filter(e => ['execute', 'commit'].includes(e.op)).length, before);
+}
+for (const expected of mutationCases) {
+  test(`P1 identidade final atrasada até fim da janela: zero envio ${expected.checkpoint}, claim consumido`, async () => {
+    let now = Date.now(), delayed = false;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const c = await fixture();
+      c.db.options.beforeIdentity = async info => {
+        if (!delayed && expected.identity(info, c)) {
+          delayed = true; await Promise.resolve(); now = c.manifest.window.expiresAt;
+        }
+      };
+      const { preflight, result } = await run(c);
+      assert.equal(delayed, true, 'atraso atingiu identidade final correta');
+      assert.equal(c.supervisorEvents.some(r => r.checkpoint === expected.checkpoint), false,
+        'janela vencida durante identidade é recusada antes da autoridade final');
+      await stoppedAtMutation(c, preflight, result, expected);
+    } finally { clock.mock.restore(); }
+  });
+  test(`P1 resposta de autoridade atrasada até expiresAt: zero envio ${expected.checkpoint}`, async () => {
+    let now = Date.now(), expired = false;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const c = await fixture(), original = c.supervisor.finalAuthorityFresh;
+      c.supervisor.finalAuthorityFresh = async request => {
+        const response = await original(request);
+        if (request.checkpoint === expected.checkpoint) {
+          response.expiresAt = response.capturedAt + 1;
+          await Promise.resolve(); now = response.expiresAt; expired = true;
+        }
+        return response;
+      };
+      const { preflight, result } = await run(c); assert.equal(expired, true);
+      await stoppedAtMutation(c, preflight, result, expected);
+    } finally { clock.mock.restore(); }
+  });
+  test(`P1 nearExpiry 1ms vence após retorno/antes despacho: zero envio ${expected.checkpoint}`, async () => {
+    let now = Date.now(), sample = 0, arm = false;
+    // A primeira amostra após resposta ainda é válida; a próxima já é expiresAt.
+    const clock = mock.method(Date, 'now', () => arm ? (sample++ === 0 ? now : now + 1) : now);
+    try {
+      const c = await fixture(), original = c.supervisor.finalAuthorityFresh;
+      c.supervisor.finalAuthorityFresh = async request => {
+        const response = await original(request);
+        if (request.checkpoint === expected.checkpoint) {
+          response.expiresAt = response.capturedAt + 1; arm = true;
+        }
+        return response;
+      };
+      const { preflight, result } = await run(c);
+      assert.equal(arm, true); assert.ok(sample >= 2);
+      arm = false; now += 1;
+      await stoppedAtMutation(c, preflight, result, expected);
+    } finally { clock.mock.restore(); }
+  });
+  test(`P1 nearExpiry válido: identidade anterior, envelope/budget preservados ${expected.checkpoint}`, async () => {
+    let now = Date.now(), identitiesAtAuthority;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const c = await fixture(), original = c.supervisor.finalAuthorityFresh;
+      c.supervisor.finalAuthorityFresh = async request => {
+        const response = await original(request);
+        if (request.checkpoint === expected.checkpoint) {
+          identitiesAtAuthority = c.db.identityCalls.get(3);
+          response.expiresAt = response.capturedAt + 1;
+          // Identidade que surgisse DEPOIS desta autoridade venceria o lease (regressão original).
+          c.db.options.beforeIdentity = async ({ id }) => { if (id === 3) { await Promise.resolve(); now += 1; } };
+        }
+        return response;
+      };
+      const originalExecute = c.db.connect.bind(c.db);
+      c.options.createConnection = async () => {
+        const session = await originalExecute();
+        const execute = session.execute, commit = session.commit;
+        const checkFinal = budget => {
+          if (budget.checkpoint === expected.checkpoint) {
+            assert.equal(c.db.identityCalls.get(3), identitiesAtAuthority, 'nenhuma identidade/await entre autoridade final e despacho');
+            assert.equal(budget.authorityEnvelope.response.expiresAt, now + 1);
+            c.db.options.beforeIdentity = undefined;
+          }
+        };
+        session.execute = async (sql, params, budget) => { checkFinal(budget); return execute(sql, params, budget); };
+        session.commit = async budget => { checkFinal(budget); return commit(budget); };
+        return session;
+      };
+      const { result } = await run(c); assert.equal(result.ok, true); assert.ok(identitiesAtAuthority);
+      const event = c.db.events.find(e => e.budget?.checkpoint === expected.checkpoint);
+      assert.ok(event); assertBudget(event.budget);
+      assert.equal(event.budget.deadlineAt, event.budget.authorityEnvelope.response.expiresAt);
+    } finally { clock.mock.restore(); }
+  });
+  test(`P1 expiresAt durante validação síncrona: reamostra final bloqueia ${expected.checkpoint}`, async () => {
+    let now = Date.now(), sample = 0, arm = false;
+    // Resposta e início da guarda válidos; limite atingido depois dos hashes da guarda.
+    const clock = mock.method(Date, 'now', () => arm ? (sample++ < 2 ? now : now + 1) : now);
+    try {
+      const c = await fixture(), original = c.supervisor.finalAuthorityFresh;
+      c.supervisor.finalAuthorityFresh = async request => {
+        const response = await original(request);
+        if (request.checkpoint === expected.checkpoint) { response.expiresAt = response.capturedAt + 1; arm = true; }
+        return response;
+      };
+      const { preflight, result } = await run(c); assert.ok(sample >= 3);
+      arm = false; now += 1;
+      await stoppedAtMutation(c, preflight, result, expected);
+    } finally { clock.mock.restore(); }
+  });
+}
+test('P1 identidade final atinge limite máximo preflight/janela 300s: zero DDL1', async () => {
+  let now = Date.now(), delayed = false;
+  const clock = mock.method(Date, 'now', () => now);
+  try {
+    const c = await fixture(); c.manifest.window.expiresAt = now + api.MAX_PREFLIGHT_AGE_MS;
+    const preflight = await api.preflightRestricted0152(c.options); assert.equal(preflight.ok, true);
+    c.db.options.beforeIdentity = async ({ id, call }) => {
+      if (id === 3 && call === 4) { delayed = true; await Promise.resolve(); now = preflight.issuedAt + api.MAX_PREFLIGHT_AGE_MS; }
+    };
+    const result = await api.applyRestricted0152({ ...c.options, preflight });
+    assert.equal(delayed, true); assert.equal(result.ok, false); assert.equal(writes(c.db).length, 0);
+    assert.equal(c.consumedClaims.size, 1); sanitized(result);
+  } finally { clock.mock.restore(); }
+});
+for (const [name, transform] of [
+  ['CRLF', bytes => Buffer.from(bytes.toString('utf8').replace(/\r?\n/g, '\r\n'))],
+  ['newline extra', bytes => Buffer.concat([bytes, Buffer.from('\n')])],
+  ['newline removido', bytes => bytes.subarray(0, bytes.length - 1)],
+  ['corrupção byte', bytes => { const altered = Buffer.from(bytes); altered[0] ^= 1; return altered; }],
+]) {
+  test(`hash BRUTO SQL: ${name} no filesystem ou HEAD é recusado antes conexão`, async () => {
+    for (const sources of [['filesystem'], ['filesystem', 'head']]) {
+      const c = await fixture();
+      artifactVariant = { relative: 'drizzle/0152_catalogo_upload_finalizacoes.sql', sources, transform };
+      try {
+        assert.notEqual(hash(transform(exactSqlBytes)), api.EXPECTED_SQL_SHA256);
+        assert.deepEqual(await api.loadRestricted0152Attestation(), { ok: false, reason: 'local_attestation_failed' });
+        const result = await api.preflightRestricted0152(c.options);
+        assert.equal(result.ok, false); assert.equal(c.db.sessions.length, 0); assert.equal(writes(c.db).length, 0); sanitized(result);
+      } finally { artifactVariant = null; }
+    }
+  });
+}
+test('hash BRUTO estrito: CRLF de schema/snapshot/review rejeitado sem conexão', async () => {
+  for (const relative of ['drizzle/schema-catalogo-upload.ts', 'drizzle/meta/0152_snapshot.json', 'server/catalogoMatMedUploadFinalizacaoDb.ts']) {
+    const c = await fixture(); artifactVariant = { relative, sources: ['filesystem'], transform: bytes => Buffer.from(bytes.toString('utf8').replace(/\r?\n/g, '\r\n')) };
+    try {
+      const result = await api.preflightRestricted0152(c.options);
+      assert.equal(result.ok, false); assert.equal(c.db.sessions.length, 0); sanitized(result);
+    } finally { artifactVariant = null; }
   }
 });

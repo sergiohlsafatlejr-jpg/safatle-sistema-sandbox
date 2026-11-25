@@ -4,9 +4,11 @@
 
 **Somente preparação e revisão**, sob a reserva da [Issue #34, comentário 7177017804](https://github.com/sergiohlsafatlejr-jpg/safatle-sistema/issues/34#issuecomment-7177017804), na branch `feat/catalogo-upload-persistente-0152`. A composição de trabalho parte de `10452a02`, reunindo #248/#249/#250. A 0151 já aplicada/liberada é referência histórica imutável, nunca candidata à reaplicação.
 
+Esta correção técnica P1/PREP foi preparada sobre `a83320d08885d340dab9577a7570843ecadb7843` em clone separado e integrada à branch de preparação somente após o encerramento da primeira rodada de QA. O novo HEAD limpo é registrado no manifesto de congelamento e deve receber uma rodada nova; os resultados anteriores não qualificam automaticamente estes bytes. A integração modifica executor0152, teste0152 e este documento, sem alterar a SQL ou executar banco/produção.
+
 A confirmação de preparação da publicação conjunta não é autorização de banco, merge, push, deploy ou ativação. Não há aprovação humana da 0152 registrada por este documento, manifesto operacional, configuração de produção, credenciais, destino real ou supervisor publicado. Sergio continua sendo o único aprovador humano obrigatório. Revisão técnica automatizada não representa o aceite dele e não cria aprovador humano adicional.
 
-Esta entrega cria apenas o executor, sua suíte offline e este documento. Não altera schema, SQL, journal, snapshots, 0150/0151, adapter ou serviços. Não executa gates nem instancia driver. Testes e demais verificações ficam a cargo do parent sob serialização/heavylock; a existência da suíte **não significa PASS**.
+Esta entrega prepara apenas o executor (incluindo a factory TLS injetada nele), sua suíte offline e este documento. Não altera schema, SQL, journal, snapshots, 0150/0151, adapters ou serviços fora desse módulo restrito. A integração não executa gates nem instancia driver. Testes e demais verificações devem constar em evidências da revisão exata, sob serialização/heavylock; a existência da suíte **não significa PASS**.
 
 ## Artefatos exatos e contrato físico
 
@@ -14,7 +16,7 @@ Esta entrega cria apenas o executor, sua suíte offline e este documento. Não a
 |---|---|
 | Tag | `0152_catalogo_upload_finalizacoes` |
 | SQL gerada | `drizzle/0152_catalogo_upload_finalizacoes.sql` |
-| SHA-256 da SQL completa | `f764ea41cbb18dec4edce814862a238744c9d5c782378de360cbea277aae7e34` |
+| SHA-256 BRUTO dos bytes da SQL completa | `f764ea41cbb18dec4edce814862a238744c9d5c782378de360cbea277aae7e34` |
 | Marker / `when` | `1795647948689` |
 | DDLs | **2**, na ordem gerada: `CREATE TABLE` e `CREATE INDEX` |
 | SHA-256 da DDL 1, statement aparado | `bedf4a7c76dd3b5d483f66213e673c77dc5d99478654c8ff6bb32cb271cbd851` |
@@ -23,7 +25,7 @@ Esta entrega cria apenas o executor, sua suíte offline e este documento. Não a
 | SHA-256 do snapshot | `815e3e93c2408c5893e4d19fc4b9e536573735c404a97ef0a6d8d689d9a665d6` |
 | Ledger pré / pós | **112 → 113**, prefixo de 112 linhas integralmente preservado |
 
-A evidência da geração isolada é `generation-run2/INSPECAO-GERACAO.json` no diretório privado de relatórios. Foram usados bytes gerados por Drizzle, sem editar SQL ou snapshot. O executor apenas separa os dois statements no breakpoint e verifica seus hashes. A normalização de CRLF→LF segue o modelo 0151.
+A evidência da geração isolada é `generation-run2/INSPECAO-GERACAO.json` no diretório privado de relatórios. Foram usados bytes gerados por Drizzle, sem editar SQL ou snapshot. A attestation0152 exige igualdade **byte-a-byte** filesystem ↔ HEAD e SHA-256 **BRUTO** para todos os artefatos estritos e de revisão. CRLF, newline extra/removido ou corrupção são divergência, mesmo que HEAD e filesystem coincidam na alteração de um artefato estritamente pinado. Somente depois do pin bruto exato há normalização CRLF→LF para parsing dos dois statements e seus hashes aparados. Não se normaliza antes de calcular `fileSha256`, não se altera nenhum byte da SQL ou pin e não se transporta a política antiga0151 para esta attestation.
 
 A nova tabela é `catalogo_upload_finalizacoes`, inicialmente vazia, com exatamente estas 15 colunas em ordem:
 
@@ -63,7 +65,7 @@ O módulo `scripts/migrations/0152-catalogo-upload-finalizacoes-restrita.mjs` te
 
 | Interface | Função e bloqueios |
 |---|---|
-| `loadRestricted0152Attestation({ root? })` | Faz leitura local explícita, exige Git limpo e arquivos iguais ao HEAD, pins estritos, journal e cadeia de snapshots. Retorna falha sanitizada, nunca fallback. |
+| `loadRestricted0152Attestation({ root? })` | Faz leitura local explícita, exige Git limpo e bytes iguais ao HEAD, SHA-256 bruto/pins estritos, journal e cadeia de snapshots. Retorna falha sanitizada, nunca fallback. |
 | `reviewRestricted0152({ root? })` | Somente revisão local, sem banco ou manifesto; retorna `productionAuthorized: false`. Não emite token de aplicação. |
 | `assert0152LedgerBaseline(ledger)` | Validação pura do baseline fixo de 112 linhas. |
 | `assert0152CommittedLedger(baseline, observed)` | Validação pura de 113 linhas e prefixo integralmente imutável. |
@@ -73,11 +75,21 @@ O módulo `scripts/migrations/0152-catalogo-upload-finalizacoes-restrita.mjs` te
 
 `options` exige `createConnection`, `canonicalTarget`, `readIssueApprovalManifest`, `supervisor`, `runId` e, opcionalmente, `root`. O alvo canônico inclui referência, host, **porta**, databaseName, TiDB/version, fingerprint SHA-256 e PEM do certificado. Certificado deve ser válido e casar com hostname/fingerprint. O adapter exige métodos `query`, `execute`, `getIdentity`, `close`, `beginTransaction`, `commit`, `rollback`; identidade e objetos TLS/sessão são conferidos em toda inspeção. Sessão, objeto de conexão ou objeto TLS reutilizados são recusados.
 
+Nos despachos de mutação, o contrato injetado passa a ser `execute(sql, params, budget)` e `commit(budget)`. O adapter TLS preparado neste mesmo módulo revalida esse budget depois de `peer()` e antes de invocar `raw.query`/`raw.commit`, **sem await entre a guarda e a invocação**. Isso não é wrapper de produção, deadline/cancelamento de rede ou supervisor operacional implementado. Adapters externos futuros não podem ignorar o argumento, obter autoridade substituta, aumentar o prazo ou enfileirar envio fora dele.
+
 O manifesto futuro precisa vincular Sergio, Issue34, revisão exata, hashes de todos os arquivos atestados, SQL exata, alvo e contrato físico. Precisa trazer autorização `applyRestricted0152` / `only0152: true`, operador delegado, reserva exclusiva **`preparationOnly: false`** explicitamente atualizada, revisão e tag 0152; prova durável de backup/restauração/homologação ou exceção expressa própria da 0152 sem herança; janela exclusiva de até 300.000 ms aprovada por Sergio. **A reserva atual PREP/REVISÃO (`preparationOnly: true`) é recusada antes da primeira conexão.** Nenhum desses documentos é criado por este pacote.
 
 O preflight exige ausência da tabela nova, colunas/índices/FKs indevidos, layout e baseline ledger fixos, além do contrato físico da 0151 já aplicada em `bases_mat_med` (12 colunas) e `contrato_regras_auditoria` (32 colunas) e contagens independentes coincidentes. A ordem física das nove colunas acrescentadas por ALTER na 0151 é preservada; não é confundida com a ordem da declaração TypeScript no snapshot.
 
 Após as duas DDLs, uma sessão independente e o writer devem provar os 15 campos, índices, ausência de FKs, tabela nova vazia e predecessores/contagens imutáveis. Somente depois começa `BEGIN PESSIMISTIC`, com conferência do ledger sob `FOR UPDATE`, nova prova independente e checkpoint antes do INSERT. Há checkpoint final separado imediatamente antes do COMMIT, seguido de validação física e ledger em outra sessão independente.
+
+### Correção P1: identidade → autoridade final → guarda síncrona → despacho
+
+O achado auditor era real no núcleo preparado: `getIdentity()` consulta SQL e faz await; rodá-lo **depois** da autoridade final permitia vencer lease/janela antes do DDL/INSERT/COMMIT. Cada identidade final agora ocorre **antes** de `control(checkpoint)`. Os controles locais, TLS, janela, manifesto, pins e prova independente são mantidos; `control` devolve o envelope completo validado, em vez de descartar `expiresAt`.
+
+Depois de retornar o último await de autoridade, o núcleo constrói e verifica um budget imutável. A guarda revalida os vínculos do envelope, nonce/fonte/leitura fresca, idade menor que 30.000 ms, janela e idade do preflight, e reamostra o relógio depois dos hashes. Não há await entre a última guarda e `writer.execute`/`writer.commit`; os contadores de tentativa só são marcados depois da guarda. A resposta que chega já expirada, ou vence antes dessa guarda, provoca **zero despacho correspondente**, parada noRetry e claim consumido. Um lease de 1 ms ainda válido só pode despachar se a guarda também o encontrar válido; não há renovação local ou fallback.
+
+O risco de **DDL2** continua: a tabela pode já ter sido criada quando uma revogação, atraso, expiração ou falha bloqueia `CREATE INDEX`. Nesse caso não enviar DDL2 ou marker, não repetir DDL1, não compensar com DROP e manter o claim/tombstone. A preparação não oferece atomicidade entre as duas DDLs.
 
 ## Supervisor externo: boundary confiada, sem fallback
 
@@ -85,13 +97,28 @@ O contrato exige o mesmo objeto `options.supervisor` e métodos `review(request)
 
 Cada request contém tag, runId, revisão, SQL e fileSha256, alvo, hash canônico do manifesto, referência da reserva, checkpoint, nonce aleatório e requestedAt. Respostas de `review`/`finalAuthorityFresh` exigem `decision: 'continue'`, hash canônico do request, nonce/runId/manifestSha256/reservationReference coerentes, referência da fonte, capturedAt/expiresAt e taskReadAt/issueReadAt posteriores ao pedido. Validade máxima: 30 segundos, limitada à janela do manifesto. `false`, null, timeout/rejeição, nonce errado, fonte antiga ou decisão divergente param sem consultar autoridade anterior ou fabricar resposta positiva.
 
+`authority` preserva uma cópia profundamente congelada `{ kind: 'restricted-0152-authority-envelope-v1', request, response }`. Não é uma nova API pública de aprovação; é o envelope interno transmitido ao adapter dentro do budget:
+
+```js
+{
+  kind: 'restricted-0152-dispatch-budget-v1',
+  checkpoint, runId,
+  authorityEnvelope: { kind: 'restricted-0152-authority-envelope-v1', request, response },
+  preflightIssuedAt, preflightExpiresAt, // issuedAt + 300000
+  windowIssuedAt, windowExpiresAt,
+  deadlineAt, // min(response.expiresAt, capturedAt + 30000, windowExpiresAt, preflightExpiresAt)
+}
+```
+
+Todos os limites são exclusivos (`now < deadlineAt`). O futuro wrapper/driver de deadline limitado deve receber **esse mesmo objeto/budget**, usar o prazo mínimo sem reset a cada camada, revalidá-lo imediatamente antes do envio real e impedir dispatch tardio após qualquer await interno/queue. Deve também impor prazo/cancelamento ou isolamento de operações pendentes sem permitir retry de resultado incerto. A existência deste envelope e das guardas no núcleo/factory não demonstra essas capacidades operacionais; wrapper e supervisor de produção **não estão implementados/publicados/verificados** neste pacote.
+
 `claimOnce` recebe ainda `physicalTarget = { host, port, databaseName }` e `claimKey = SHA256(JSON canônico de physicalTarget)`. Referência, certificado, revisão, runId ou metadados não entram na chave e não podem reabrir o alvo físico. Deve consumir claims do alvo e run persistentes entre processos (`O_EXCL` + fsync ou equivalente), sem remoção/TTL mesmo se houver falha parcial. A resposta deve provar `consumed/durable/noRetry/noTtl: true`, claimKey/runId/hash do request e referência coerentes. O executor mantém também tombstone de tentativa no processo; **não substitui a persistência do supervisor**. Não há fábrica local permissiva ou liberação automática de claim.
 
 ## Incerteza e parada
 
 Resultados sanitizados distinguem DDL tentada (`ddlCount`) de contrato físico comprovado (`ddlVerifiedCount`). Não expõem alvo, SQL recebido, credenciais ou diagnóstico do driver. `noRetry: true` e `retryAllowed: false` são fixos. ACK de DDL sem prova física ou erro depois de efeito deixa incerteza e impede marker. Falha antes de tentar COMMIT pode tentar rollback apenas da transação do marker; não desfaz DDL. COMMIT enviado/ACK perdido ou prova pós-COMMIT divergente mantém `journalOutcomeUncertain: true`, sem rollback compensatório, reexecução ou nova tentativa automática. Reconciliação futura exige procedimento e autorização específicos.
 
-Callbacks injetados que nunca resolvem são uma dependência explícita do integrador: o supervisor/adapter operacional futuro precisa impor prazo e cancelamento/isolamento a cada operação. O núcleo não declara execução temporalmente limitada nem usa corrida global que permita comando tardio seguido de retry. A preparação offline não comprova homologação TiDB, backup, recuperação, TLS real ou aplicação de produção.
+Callbacks injetados que nunca resolvem são uma dependência explícita do integrador: o supervisor/adapter operacional futuro precisa impor prazo e cancelamento/isolamento a cada operação, vinculado ao mesmo budget final de mutação quando aplicável. Se um callback de autoridade resolver tarde, o núcleo recusa o envelope vencido antes de despachar. O núcleo não declara execução temporalmente limitada nem usa corrida global que permita comando tardio seguido de retry. A preparação offline não comprova homologação TiDB, backup, recuperação, TLS real ou aplicação de produção.
 
 ## Pins e pendências do HEAD final
 
@@ -109,9 +136,9 @@ Os pins de revisão abaixo não congelam bytes transitórios dos agentes. São c
 - `server/PR249F04.test.ts`.
 - `server/catalogoMatMedUploadChunks.test.ts`.
 
-Os dois novos arquivos `.mjs` são ignorados pela regra `*.mjs` atual do repositório. Não foi alterado `.gitignore` nem feito staging. Na futura revisão autorizada, o parent precisa incluí-los explicitamente no Git; sem inclusão no HEAD, a attestation recusa `git show` e nunca aceita arquivos apenas presentes no filesystem.
+Os dois arquivos `.mjs` já estão tracked no HEAD `a83320d08885d340dab9577a7570843ecadb7843` do clone, apesar do ignore global. Não foi alterado o ignore; o congelamento da integração inclui explicitamente ambos os arquivos tracked. Sem inclusão de qualquer artefato no HEAD final, a attestation recusa `git show` e nunca aceita arquivos apenas presentes no filesystem.
 
-Enquanto a composição está suja/uncommitted, attestation/review reais devem recusar; isso é bloqueio intencional, não algo a contornar. O HEAD de origem 10452a02 não pode ser apresentado como revisão final desses novos arquivos.
+Em qualquer árvore suja/uncommitted, attestation/review reais devem recusar; isso é bloqueio intencional, não algo a contornar. O HEAD congelado `a83320d08885d340dab9577a7570843ecadb7843` não pode ser apresentado como revisão final destes bytes corrigidos.
 
 ## Suíte offline a executar serialmente pelo parent
 
@@ -120,5 +147,9 @@ node --test tests/scripts/0152-catalogo-upload-finalizacoes-restrita.test.mjs
 ```
 
 A suíte chama a API real, usa mocks apenas de filesystem/Git/ledger/adapter/supervisor, preserva hash real dos artefatos e remapeia unicamente a fixture sintética de 105 linhas para o digest histórico. Isso testa política, não atesta conteúdo real do banco. Não importa mysql2 nem instancia driver/socket. Cobre import inerte; SQL2DDL e pins; negativa da0151 naárvore0152; revisão local; PREP atual negada; manifesto/revisão/janela/backup específicos; 112→113/prefixo112; layout/tails/marker; TLS/sessões independentes; callbacks e contexto single-use; supervisor fresh/false sem fallback; claim físico e falha parcial noRetry; contrato15cols/defaults/PK/UNIQUE/index/FKs/contagens; DDL parcial/ACK perdido; revogação/expiração; lock/INSERT; COMMITACK perdido e divergência pósCOMMIT.
+
+Os **19 testes originais são preservados**, com hashes de fixtures alterados para bytes brutos. Foram preparados novos casos determinísticos para as quatro mutações DDL1/DDL2/INSERT/COMMIT: identidade final assíncrona que termina na expiração da janela; resposta de autoridade que resolve em `expiresAt`; lease nearExpiry de 1 ms válido na validação da resposta mas expirado antes do despacho; e positivo de orçamento ainda válido sem nova identidade após autoridade. Os negativos verificam zero chamada de mutação ao adapter (contada antes da validação do mock, sem mascarar dispatch tardio), zero envio correspondente, ausência de COMMIT, prefixo112, claim consumido e não reutilização. Também há limite preflight/janela de 300s e negativos CRLF/newline extra/newline removido/corrupção da SQL, simulando filesystem divergente ou HEAD igualmente alterado, sempre antes da conexão. CRLF de schema/snapshot/arquivo de revisão também é recusado. **Todos estão PREPARADOS, não executados e sem declaração de PASS.**
+
+Para cada mutação há ainda negativo que mantém válidas as amostras da resposta e do início da guarda, mas atinge `expiresAt` na reamostra após os hashes da validação síncrona. Esse caso exige que a última verificação temporal não reutilize a amostra anterior e bloqueie a chamada ao adapter.
 
 Não reexecutar os positivos0151 nesta árvore nova: foram escritos para journal/schema históricos e sua recusa é correta. Evidências históricas0151 não autorizam reaplicação. Demais gates, revisão do HEAD final, homologação, aceite futuro de Sergio e eventual procedimento de produção permanecem pendentes e fora desta autorização de preparação.

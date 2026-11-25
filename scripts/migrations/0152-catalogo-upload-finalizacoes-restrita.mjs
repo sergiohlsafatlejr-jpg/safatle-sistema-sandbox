@@ -681,8 +681,8 @@ async function attest({ root = projectRoot } = {}) {
   need(String((await command(['status', '--porcelain=v1', '--untracked-files=all'])).stdout).trim() === '', 'git_not_clean');
   const fileSha256 = {}, buffers = {};
   for (const relative of [...Object.keys(EXPECTED_ARTIFACT_HASHES), ...REVIEWED_FILES]) {
-    const bytes = normalizeLf(await readFile(path.join(resolvedRoot, relative)));
-    const committed = normalizeLf(Buffer.from((await command(['show', `${revision}:${relative}`])).stdout));
+    const bytes = await readFile(path.join(resolvedRoot, relative));
+    const committed = Buffer.from((await command(['show', `${revision}:${relative}`])).stdout);
     need(bytes.equals(committed), 'artifact_not_in_revision');
     fileSha256[relative] = sha(bytes); buffers[relative] = bytes;
     need(!EXPECTED_ARTIFACT_HASHES[relative] || fileSha256[relative] === EXPECTED_ARTIFACT_HASHES[relative], 'immutable_artifact_changed');
@@ -702,7 +702,8 @@ async function attest({ root = projectRoot } = {}) {
     && same(Object.keys(snapCurr.tables).filter(t => !NEW_TABLES.includes(t)).sort(), Object.keys(snapPrev.tables).sort())
     && Object.entries(snapPrev.tables).every(([t, v]) => same(snapCurr.tables[t], v))
     && EXISTING_TABLES.every(t => Object.keys(snapPrev.tables?.[t]?.columns ?? {}).length === EXPECTED_BASELINE_TABLES[t].columns.length), 'snapshot_chain_invalid');
-  const statements = parseStatements(buffers[`drizzle/${MIGRATION_TAG}.sql`].toString('utf8'));
+  // Normalização só para parsing, depois de igualdade byte-a-byte com HEAD e pin SHA-256 BRUTO.
+  const statements = parseStatements(normalizeLf(buffers[`drizzle/${MIGRATION_TAG}.sql`]).toString('utf8'));
   need(statements.length === EXPECTED_STATEMENT_HASHES.length
     && statements.every((stmt, idx) => sha(stmt) === EXPECTED_STATEMENT_HASHES[idx] && /;\s*$/.test(stmt) && (stmt.match(/;/g) ?? []).length === 1),
     'statement_hashes_invalid');
@@ -732,19 +733,57 @@ function binding(options, a, target, manifest, checkpoint) {
     fileSha256: copy(a.fileSha256), canonicalTarget: copy(target), manifestSha256: sha(JSON.stringify(stable(manifest))),
     reservationReference: RESERVATION_REFERENCE, checkpoint, nonce: randomBytes(24).toString('hex'), requestedAt: Date.now() });
 }
-async function authority(options, a, target, manifest, checkpoint, method = 'finalAuthorityFresh') {
-  const s = supervisorOf(options), request = binding(options, a, target, manifest, checkpoint);
-  const r = await s[method](request), now = Date.now();
+function assertFreshAuthority(envelope, windowExpiresAt, now) {
+  const { request, response: r } = envelope;
   need(r && r.decision === 'continue' && r.requestSha256 === sha(JSON.stringify(stable(request)))
     && r.nonce === request.nonce && r.runId === request.runId && r.manifestSha256 === request.manifestSha256
     && r.reservationReference === RESERVATION_REFERENCE && ref(r.sourceReference)
     && Number.isSafeInteger(r.capturedAt) && Number.isSafeInteger(r.expiresAt)
     && request.requestedAt <= r.capturedAt && r.capturedAt <= now && now < r.expiresAt
-    && r.expiresAt <= r.capturedAt + MAX_AUTHORITY_AGE_MS && r.expiresAt <= manifest.window.expiresAt
+    && now - r.capturedAt < MAX_AUTHORITY_AGE_MS
+    && r.expiresAt <= r.capturedAt + MAX_AUTHORITY_AGE_MS && r.expiresAt <= windowExpiresAt
     && Number.isSafeInteger(r.taskReadAt) && Number.isSafeInteger(r.issueReadAt)
     && r.taskReadAt >= request.requestedAt && r.taskReadAt <= r.capturedAt
     && r.issueReadAt >= request.requestedAt && r.issueReadAt <= r.capturedAt, 'fresh_external_authority_required');
+}
+async function authority(options, a, target, manifest, checkpoint, method = 'finalAuthorityFresh') {
+  const s = supervisorOf(options), request = binding(options, a, target, manifest, checkpoint);
+  const envelope = deepFreeze({ kind: 'restricted-0152-authority-envelope-v1', request, response: copy(await s[method](request)) });
+  assertFreshAuthority(envelope, manifest.window.expiresAt, Date.now());
   // Boundary confiada: o supervisor verifica fonte original de Sergio e Issue34; eco local não é aprovação.
+  return envelope;
+}
+function assertDispatchBudget(budget) {
+  need(budget?.kind === 'restricted-0152-dispatch-budget-v1'
+    && budget.authorityEnvelope?.kind === 'restricted-0152-authority-envelope-v1'
+    && budget.checkpoint === budget.authorityEnvelope.request.checkpoint
+    && budget.runId === budget.authorityEnvelope.request.runId
+    && Number.isSafeInteger(budget.preflightIssuedAt) && Number.isSafeInteger(budget.preflightExpiresAt)
+    && budget.preflightExpiresAt === budget.preflightIssuedAt + MAX_PREFLIGHT_AGE_MS
+    && Number.isSafeInteger(budget.windowIssuedAt) && Number.isSafeInteger(budget.windowExpiresAt)
+    && budget.windowExpiresAt > budget.windowIssuedAt
+    && budget.windowExpiresAt - budget.windowIssuedAt <= MAX_PREFLIGHT_AGE_MS
+    && budget.deadlineAt === Math.min(budget.authorityEnvelope.response.expiresAt,
+      budget.authorityEnvelope.response.capturedAt + MAX_AUTHORITY_AGE_MS,
+      budget.windowExpiresAt, budget.preflightExpiresAt), 'dispatch_budget_invalid');
+  assertFreshAuthority(budget.authorityEnvelope, budget.windowExpiresAt, Date.now());
+  const now = Date.now(), r = budget.authorityEnvelope.response;
+  // Reamostrar depois dos hashes/vínculos: orçamento não pode vencer durante a própria validação.
+  need(now >= budget.windowIssuedAt && now < budget.windowExpiresAt
+    && now >= budget.preflightIssuedAt && now < budget.preflightExpiresAt
+    && now >= r.capturedAt && now - r.capturedAt < MAX_AUTHORITY_AGE_MS
+    && now < budget.deadlineAt, 'dispatch_budget_expired');
+}
+function dispatchBudget(state, envelope, checkpoint) {
+  const budget = deepFreeze({ kind: 'restricted-0152-dispatch-budget-v1', checkpoint,
+    runId: envelope.request.runId, authorityEnvelope: envelope,
+    preflightIssuedAt: state.issuedAt, preflightExpiresAt: state.issuedAt + MAX_PREFLIGHT_AGE_MS,
+    windowIssuedAt: state.manifest.window.issuedAt, windowExpiresAt: state.manifest.window.expiresAt,
+    deadlineAt: Math.min(envelope.response.expiresAt, envelope.response.capturedAt + MAX_AUTHORITY_AGE_MS,
+      state.manifest.window.expiresAt, state.issuedAt + MAX_PREFLIGHT_AGE_MS) });
+  // Última guarda síncrona: nenhum await pode entrar entre esta guarda e a chamada de mutação.
+  assertDispatchBudget(budget);
+  return budget;
 }
 async function claim(options, state) {
   const physicalTarget = { host: state.target.host, port: state.target.port, databaseName: state.target.databaseName };
@@ -1086,7 +1125,7 @@ export async function applyRestricted0152(options = {}) {
     need(same(targetOf(options.canonicalTarget), state.target), 'target_changed');
     need(same((await attest({ root: state.root })).publicValue, state.attested.publicValue), 'artifacts_changed');
     need(same(await approval(options, state.attested.publicValue, state.target), state.manifest), 'approval_changed');
-    await authority(options, state.attested.publicValue, state.target, state.manifest, checkpoint);
+    return authority(options, state.attested.publicValue, state.target, state.manifest, checkpoint);
   };
   const check = async (c, created, committed = false) => {
     const observed = await inspect(c, registry, created, state.baseline);
@@ -1105,9 +1144,12 @@ export async function applyRestricted0152(options = {}) {
     await control('apply-connect'); writer = await registry.open(); await check(writer, false);
     state.phase = 'ddl';
     for (const stmt of state.attested.statements) {
-      await control(`before-ddl-${state.ddlCount + 1}`); await registry.identity(writer);
+      const checkpoint = `before-ddl-${state.ddlCount + 1}`;
+      await registry.identity(writer);
+      const envelope = await control(checkpoint);
+      const budget = dispatchBudget(state, envelope, checkpoint);
       state.ddlCount += 1;
-      await writer.execute(stmt, []);
+      await writer.execute(stmt, [], budget);
     }
     state.phase = 'verify-ddl';
     await independent(); await check(writer, true);
@@ -1120,16 +1162,20 @@ export async function applyRestricted0152(options = {}) {
     await independent(); await check(writer, true);
     await control('before-marker'); await registry.identity(writer);
     need(same(rows(await writer.query(`${ledgerSql} FOR UPDATE`, [])), state.baseline.ledger), 'locked_ledger_changed');
-    await control('insert-final-authority'); await registry.identity(writer);
+    await registry.identity(writer);
+    const insertEnvelope = await control('insert-final-authority');
+    const insertBudget = dispatchBudget(state, insertEnvelope, 'insert-final-authority');
     state.markerAttempted = true;
-    const inserted = await writer.execute(insertSql, [EXPECTED_SQL_SHA256, MIGRATION_TIMESTAMP]);
+    const inserted = await writer.execute(insertSql, [EXPECTED_SQL_SHA256, MIGRATION_TIMESTAMP], insertBudget);
     need(inserted?.affectedRows === 1, 'marker_insert_invalid');
     assert0152CommittedLedger(state.baseline.ledger, rows(await writer.query(`${ledgerSql} FOR UPDATE`, [])));
     await control('before-commit'); await registry.identity(writer);
     assert0152CommittedLedger(state.baseline.ledger, rows(await writer.query(`${ledgerSql} FOR UPDATE`, [])));
-    await control('commit-final-authority'); await registry.identity(writer);
+    await registry.identity(writer);
+    const commitEnvelope = await control('commit-final-authority');
+    const commitBudget = dispatchBudget(state, commitEnvelope, 'commit-final-authority');
     state.phase = 'commit'; state.commitAttempted = true;
-    await writer.commit(); state.transaction = false;
+    await writer.commit(commitBudget); state.transaction = false;
     state.phase = 'verify-commit'; await independent(true); state.postCommitVerified = true;
     return report(true, 'complete', 'applied_and_independently_verified', state);
   } catch {
@@ -1175,9 +1221,13 @@ export function createInjectedMysql2TlsFactory({ mysql, connectionOptions } = {}
             };
           },
           async query(sql, params = []) { peer(); const [values] = await raw.query(sql, params); return { rows: values }; },
-          async execute(sql, params = []) { peer(); const [value] = await raw.query(sql, params); return { affectedRows: value?.affectedRows }; },
+          async execute(sql, params = [], budget) {
+            peer(); assertDispatchBudget(budget);
+            // Sem await após a guarda até invocar raw.query. Não implementa cancelamento do driver.
+            const [value] = await raw.query(sql, params); return { affectedRows: value?.affectedRows };
+          },
           async beginTransaction() { peer(); await raw.query('BEGIN PESSIMISTIC'); },
-          async commit() { peer(); await raw.commit(); },
+          async commit(budget) { peer(); assertDispatchBudget(budget); await raw.commit(); },
           async rollback() { peer(); await raw.rollback(); },
           async close() { await raw.end(); },
         };
