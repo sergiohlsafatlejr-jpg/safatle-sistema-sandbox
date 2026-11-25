@@ -24,8 +24,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const git = promisify(execFile);
 const table = 'permissoesEstabelecimento';
 // Artefatos imutáveis do HEAD de produto revisado; executor deve estar em revisão futura aprovada.
-export const PRODUCT_REVISION = "c2dc6505f043b47ccc8952799f9dbf4ed7e2da59";
-export const PRODUCT_TREE = "1f9061047c08e9019c8a9472642e814248942747";
+export const PRODUCT_REVISION = "83c0c68634efe757fbaf1eb8cb47da5d7f293375";
+export const PRODUCT_TREE = "4c4f15dc6cd0ab954848a46d911df1c851908c63";
 export const EXECUTOR_BASE_REVISION = "2b6a1d29f16a90e426a72237e75f9931b3ee4906";
 export const RESERVATION_REFERENCE = "https://github.com/sergiohlsafatlejr-jpg/safatle-sistema/issues/34#issuecomment-7141226321";
 const pins = Object.freeze({
@@ -116,7 +116,7 @@ async function attest() {
   // Produto é atestado em objetos Git independentes; não é mesclado nesta branch de procedimento.
   const productPin = JSON.parse(buffers['scripts/migrations/0150-product-pin.json']);
   need(productPin.kind === 'proposal-only-not-approval' && productPin.productRevision === PRODUCT_REVISION
-    && productPin.productTree === PRODUCT_TREE && productPin.mainAncestor === '5bd5dde0de67ebbe1d59f9b626b42e33410cd93b'
+    && productPin.productTree === PRODUCT_TREE && productPin.mainAncestor === '260f345a62a62f75eaf046e0c11db24d1bf5a308'
     && productPin.fileSha256 && Object.keys(productPin.fileSha256).length === 15, 'product_pin_invalid');
   need(String((await command(['rev-parse', `${PRODUCT_REVISION}^{tree}`])).stdout).trim() === PRODUCT_TREE, 'product_tree_invalid');
   await command(['merge-base', '--is-ancestor', productPin.mainAncestor, PRODUCT_REVISION]);
