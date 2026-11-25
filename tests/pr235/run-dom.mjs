@@ -1,4 +1,4 @@
-import fs from 'node:fs'; import {execFile} from 'node:child_process'; import {promisify} from 'node:util'; import {build} from 'esbuild'; import path from 'node:path';
+import fs from 'node:fs'; import {execFile} from 'node:child_process'; import {promisify} from 'node:util'; import {pathToFileURL} from 'node:url'; import {build} from 'esbuild'; import path from 'node:path';
 const run=promisify(execFile),root=process.cwd(),p=process.env.QA_OUTPUT_DIR||path.join(root,'dist/qa235'),r=p,mock=path.join(root,'tests/pr235/dom-boundaries.tsx');fs.mkdirSync(p,{recursive:true});
 await build({stdin:{contents:`import React from 'react';import {createRoot} from 'react-dom/client';import {QueryClient,QueryClientProvider} from '@tanstack/react-query';import Page from './client/src/pages/RecursoGlosaDemonstrativo';const root=createRoot(document.getElementById('root'));let key=0;const client=new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}});window.qaResetCache=()=>client.clear();window.qaRender=()=>root.render(<QueryClientProvider client={client}><Page key={key}/></QueryClientProvider>);window.qaRemount=()=>{key++;window.qaRender()};window.qaUnmount=()=>root.render(null);window.qaRender();`,resolveDir:root,loader:'tsx'},bundle:true,outfile:p+'/dom-bundle-reconcile.js',format:'iife',platform:'browser',jsx:'automatic',alias:{'@':root+'/client/src','@shared':root+'/shared'},plugins:[{name:'memory-only-boundaries',setup(b){b.onResolve({filter:/^(wouter|sonner)$/},()=>({path:mock}));b.onResolve({filter:/(@\/lib\/trpc|EstabelecimentoContext|_core\/hooks\/useAuth|LancamentoGlosaManualDialog|ContratoDossieModal|ImportarDecisoesGlosaDialog)/},()=>({path:mock}));}}]});
 const script=String.raw`
@@ -47,10 +47,43 @@ await staleReview('F6_stale_review_placeholder_ABA_cannot_unlock',()=>qa.placeho
 qa.version++;qaRender();await wait(80);button('Reler resultado incerto')?.click();await wait(120);button('Revisei a leitura nova; liberar nova seleção')?.click();await wait(100);await open();button(label).click();await wait(50);
 cases.push({name:'F6_new_readback_review_after_stale_handler_recovers_with_new_selection_modal',end:snap(),pass:qa.mutations.length===2&&qa.verifiedReadbacks===4});
 
+// Regressão: envio por escopo e por guias marcadas SEM expandir detalhe de linha.
+const baseList=qa.list;
+await reset();qa.list={...baseList,resumo:{...baseList.resumo,totalValorRecurso:100}};qaRender();await wait(80);
+const semDetalheBtns=[...document.querySelectorAll('button')].filter(b=>b.textContent.trim()==='Enviar para Lotes XML / Excel');
+const semDetalheOk=!document.querySelector('[data-detalhe-id]')&&semDetalheBtns.length===2&&semDetalheBtns.every(b=>!b.disabled);
+semDetalheBtns[0]?.click();await wait(40);button(label)?.click();await wait(30);qa.jobs[0]?.resolve();await wait(80);
+cases.push({name:'collapsed_scope_buttons_enabled_and_submits_without_expanding_row',semDetalheOk,btns:semDetalheBtns.map(b=>b.disabled),end:snap(),pass:semDetalheOk&&qa.mutations.length===1&&!qa.mutations[0].input.guias&&!!qa.navigation});
+
+await reset();qa.list={...baseList,resumo:{...baseList.resumo,totalValorRecurso:100}};qaRender();await wait(80);
+const chkCollapsed=document.querySelector('[aria-label="Selecionar guia 123456"]');chkCollapsed?.click();await wait(40);
+const guiaBtnCollapsed=button('Enviar para Lotes XML / Excel (1 guia)');
+const guiaCollapsedEnabled=!document.querySelector('[data-detalhe-id]')&&!!guiaBtnCollapsed&&!guiaBtnCollapsed.disabled;
+guiaBtnCollapsed?.click();await wait(40);button(label)?.click();await wait(30);qa.jobs[0]?.resolve();await wait(80);
+cases.push({name:'collapsed_checkbox_guias_enabled_and_submits_without_expanding_row',guiaCollapsedEnabled,end:snap(),pass:guiaCollapsedEnabled&&qa.mutations.length===1&&JSON.stringify(qa.mutations[0].input.guias)==='["123456"]'&&!!qa.navigation});
+
+await reset();qa.list={...baseList,resumo:{...baseList.resumo,totalValorRecurso:100}};qaRender();await wait(80);
+document.querySelector('[aria-label="Selecionar guia 123456"]')?.click();await wait(40);
+button('Enviar para Lotes XML / Excel (1 guia)')?.click();await wait(40);button(label)?.click();await wait(30);qa.jobs[0]?.reject();await wait(90);
+button('Reler resultado incerto')?.click();await wait(90);
+const blockedAfterEmpty=!button('Revisei a leitura nova; liberar nova seleção');
+qa.readbackMode='fresh';button('Reler resultado incerto')?.click();await wait(120);
+const reviewBtnCollapsed=button('Revisei a leitura nova; liberar nova seleção');
+const staleReviewCollapsed=handler(reviewBtnCollapsed);
+qa.version++;qaRender();await wait(60);staleReviewCollapsed?.({});await wait(60);
+const staleCollapsedBlocked=!!button('Reler resultado incerto');
+button('Reler resultado incerto')?.click();await wait(120);
+button('Revisei a leitura nova; liberar nova seleção')?.click();await wait(100);
+document.querySelector('[aria-label="Selecionar guia 123456"]')?.click();await wait(40);
+button('Enviar para Lotes XML / Excel (1 guia)')?.click();await wait(40);button(label)?.click();await wait(30);qa.jobs[1]?.resolve();await wait(80);
+cases.push({name:'collapsed_uncertain_commit_reconciles_without_expanding_detail',blockedAfterEmpty,staleCollapsedBlocked,verifiedReadbacks:qa.verifiedReadbacks,end:snap(),pass:blockedAfterEmpty&&staleCollapsedBlocked&&qa.verifiedReadbacks===2&&qa.mutations.length===2&&!!qa.navigation});
+qa.list=baseList;
+
 const result={component:'RecursoGlosaDemonstrativo real + ReactQuery real + Radix real',transport:'memory only; file://; no application server',cases,errors:qaErrors,passed:cases.filter(x=>x.pass).length,total:cases.length};const pre=document.createElement('pre');pre.id='qa-final';pre.textContent=JSON.stringify(result);document.body.appendChild(pre);}
 main().catch(e=>{const pre=document.createElement('pre');pre.id='qa-final';pre.textContent=JSON.stringify({setupError:String(e.stack),cases,errors:qaErrors});document.body.appendChild(pre)});
 `;
 const html='<!doctype html><meta charset="UTF-8"><div id="root"></div><script>window.qaErrors=[];window.addEventListener("error",e=>qaErrors.push(e.message+" "+e.error?.stack));window.addEventListener("unhandledrejection",e=>qaErrors.push(String(e.reason)));</script><script>'+fs.readFileSync(p+'/dom-bundle-reconcile.js','utf8').replace(/<\/script/gi,'<\\/script')+'</script><script>'+script+'</script>';
 fs.writeFileSync(p+'/dom235-final.html',html);
-const {stdout,stderr}=await run('/usr/bin/chromium',['--headless','--no-sandbox','--disable-gpu','--disable-background-networking','--disable-component-update','--disable-sync','--no-first-run','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND','--user-data-dir='+p+'/chromium235','--virtual-time-budget=20000','--dump-dom','file://'+p+'/dom235-final.html'],{encoding:'utf8',timeout:60000,maxBuffer:12e6});
+const chromeBin=process.env.CHROME_BIN||['/usr/bin/chromium','/usr/bin/google-chrome','C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe','C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe','C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'].find(c=>fs.existsSync(c))||'/usr/bin/chromium';
+const {stdout,stderr}=await run(chromeBin,['--headless','--no-sandbox','--disable-gpu','--disable-background-networking','--disable-component-update','--disable-sync','--no-first-run','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND','--user-data-dir='+p+'/chromium235','--virtual-time-budget=20000','--dump-dom',pathToFileURL(path.join(p,'dom235-final.html')).href],{encoding:'utf8',timeout:60000,maxBuffer:12e6});
 fs.writeFileSync(r+'/dom235-final.html',stdout);fs.writeFileSync(r+'/dom235-final-chromium.log',stderr);const m=stdout.match(/<pre id="qa-final">([\s\S]*?)<\/pre>/);const decode=s=>s.replace(/&quot;/g,'"').replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>');if(!m)throw Error('DOM result missing');const data=JSON.parse(decode(m[1]));fs.writeFileSync(r+'/dom235-final.json',JSON.stringify(data,null,2)+'\n');console.log(JSON.stringify({passed:data.passed,total:data.total,errors:data.errors,setupError:data.setupError}));if(data.setupError||data.errors.length||data.passed!==data.total)process.exitCode=1;
