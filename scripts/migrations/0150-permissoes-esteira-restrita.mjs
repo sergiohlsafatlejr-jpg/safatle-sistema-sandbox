@@ -19,6 +19,10 @@ export const REVIEWED_FILES = Object.freeze([
   'scripts/migrations/0150-product-pin.json',
   'scripts/migrations/0150-operador-restrito.mjs',
   'scripts/migrations/0150-operador-restrito.test.mjs',
+  // Entrada Parent supervisionada: proposta inerte, depende de futuro controle/aceite exato.
+  'scripts/migrations/0150-operador-parent-supervisionado.mjs',
+  'scripts/migrations/0150-operador-parent-supervisionado.test.mjs',
+  'docs/migrations/0150-operador-parent-supervisionado.md',
 ]);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const git = promisify(execFile);
