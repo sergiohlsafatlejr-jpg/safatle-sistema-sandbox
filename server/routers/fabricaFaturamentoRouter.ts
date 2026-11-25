@@ -6781,6 +6781,7 @@ export const fabricaFaturamentoRouter = router({
       );
 
       return dbOuter.transaction(async (db: any) => {
+        await exigirOperadorAtribuivel(db, usuario, ["faturamento", "recepcao", "auditoria_interna"], [input.hospitalEstabelecimentoId]);
         const hospitalEstabId = input.hospitalEstabelecimentoId;
         const todosProcs = parseResult.procedimentos;
         const primeiroProcGeral = todosProcs[0];
@@ -6791,7 +6792,8 @@ export const fabricaFaturamentoRouter = router({
             input.convenioId,
             hospitalEstabId,
             "editar",
-            db
+            db,
+            { permitirSomenteEsteira: true }
           );
         }
 
@@ -7633,11 +7635,12 @@ export const fabricaFaturamentoRouter = router({
         if (registros.length !== 1 || Number(arquivo.estabelecimentoId) !== input.hospitalEstabelecimentoId || !arquivo.convenioId || arquivo.tipoArquivo !== "xml" || arquivo.direcao !== "enviado" || arquivo.status !== "processado" || !String(arquivo.s3Url ?? "").startsWith("cofre-xml-fabrica://")) {
           throw new TRPCError({ code: "FORBIDDEN", message: "Arquivo XML não é protegido e autorizado integralmente no hospital selecionado." });
         }
-        await exigirConvenioDoEstabelecimento(usuario.id, Number(arquivo.convenioId), input.hospitalEstabelecimentoId, "visualizar", dbOuter);
+        await exigirConvenioDoEstabelecimento(usuario.id, Number(arquivo.convenioId), input.hospitalEstabelecimentoId, "visualizar", dbOuter, { permitirSomenteEsteira: true });
         const arquivoRevisao = hashSadt(arquivo);
         leiturasProtegidas.set(id, { arquivoRevisao, xmlBuffer: await lerXmlFabricaProtegido({ ...arquivo, estabelecimentoId: input.hospitalEstabelecimentoId }) });
       }
       return dbOuter.transaction(async (db: any) => {
+        await exigirOperadorAtribuivel(db, usuario, ["limpeza_prontuario", "recursos"], [input.hospitalEstabelecimentoId]);
         await exigirSetorColaborador(
           db,
           usuario,
@@ -7679,6 +7682,7 @@ export const fabricaFaturamentoRouter = router({
             input.hospitalEstabelecimentoId,
             "visualizar",
             db,
+            { permitirSomenteEsteira: true },
           );
 
           const lote = await carregarIntegridadeLoteInternacao(
@@ -7746,6 +7750,7 @@ export const fabricaFaturamentoRouter = router({
       await exigirAcessoFabrica(usuario);
       const dbOuter = await obterDbFabrica();
       return dbOuter.transaction(async (db: any) => {
+        await exigirOperadorAtribuivel(db, usuario, ["limpeza_prontuario", "recursos"], []);
         const contaIds = [...new Set(input.contaIds)].sort((a, b) => a - b);
         const contas = await db
           .select()
@@ -7805,7 +7810,8 @@ export const fabricaFaturamentoRouter = router({
           convIdUnico,
           Number(contasOrdenadas[0].hospitalEstabelecimentoId),
           "editar",
-          db
+          db,
+          { permitirSomenteEsteira: true }
         );
 
         const numeroLoteLimpo = input.numeroLote?.trim() || null;
@@ -7883,6 +7889,7 @@ export const fabricaFaturamentoRouter = router({
       );
 
       return dbOuter.transaction(async (db: any) => {
+        await exigirOperadorAtribuivel(db, usuario, ["limpeza_prontuario", "recursos"], [input.hospitalEstabelecimentoId]);
         const hospitalEstabId = input.hospitalEstabelecimentoId;
         const todosProcs = parseResult.procedimentos;
         const primeiroProcGeral = todosProcs[0];
@@ -7893,7 +7900,8 @@ export const fabricaFaturamentoRouter = router({
             input.convenioId,
             hospitalEstabId,
             "editar",
-            db
+            db,
+            { permitirSomenteEsteira: true }
           );
         }
 
@@ -8431,6 +8439,7 @@ export const fabricaFaturamentoRouter = router({
       await exigirAcessoFabrica(usuario);
       const dbOuter = await obterDbFabrica();
       return dbOuter.transaction(async (db: any) => {
+        await exigirOperadorAtribuivel(db, usuario, ["limpeza_prontuario", "recursos"], []);
         const contaIds = [...new Set(input.contaIds)].sort((a, b) => a - b);
         const contas = await db
           .select()
@@ -8472,6 +8481,12 @@ export const fabricaFaturamentoRouter = router({
             ? "Conta retirada do arquivo XML final do Lote de Internação durante a limpeza — verificar pendência."
             : "Conta desvinculada do lote enviado e mantida na fila de Limpeza para próximo lote de Internação.");
 
+        if (input.acao === "devolver_faturamento") {
+          for (const id of [...new Set<number>(contasOrdenadas.map((c: any) => Number(c.faturistaId)).filter(Boolean))].sort((a, b) => a - b)) {
+            await bloquearColaboradorEsteira(db, id);
+            await exigirColaboradorNoEscopo(id, contasOrdenadas.filter((c: any) => Number(c.faturistaId) === id).map((c: any) => c.hospitalEstabelecimentoId), db, ["faturamento"], true);
+          }
+        }
         for (const conta of contasOrdenadas) {
           const loteAntigo = conta.numeroLote ? `#${conta.numeroLote}` : "anterior";
           const valorMov = valorEfetivoContaInternacao(conta).toFixed(2);
@@ -8593,12 +8608,14 @@ export const fabricaFaturamentoRouter = router({
       await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
       const dbOuter = await obterDbFabrica();
       return dbOuter.transaction(async (db: any) => {
+        await exigirOperadorAtribuivel(db, usuario, ["limpeza_prontuario", "recursos"], [input.hospitalEstabelecimentoId]);
         await exigirConvenioDoEstabelecimento(
           usuario.id,
           input.convenioId,
           input.hospitalEstabelecimentoId,
           "editar",
-          db
+          db,
+          { permitirSomenteEsteira: true }
         );
 
         const contaIds = [...new Set(input.contaIds)].sort((a, b) => a - b);
