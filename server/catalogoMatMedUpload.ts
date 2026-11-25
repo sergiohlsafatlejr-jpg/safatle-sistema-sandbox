@@ -14,11 +14,12 @@ import {
 } from "../shared/catalogoMatMedUploadProtocol";
 import type {
   importarCatalogoBrasindiceSimproDeArquivo,
+  BancoCatalogoTiss,
   ResultadoImportacaoCatalogo,
 } from "./catalogoBrasindiceSimproService";
 import { validarDataReferenciaIso } from "./contratosPrecoAplicavel";
 import {
-  finalizacaoCatalogoIndisponivel,
+  erroFinalizacaoIndisponivel,
   respostaFinalizacaoIncerta,
   type CatalogoFinalizacaoClaim,
   type CatalogoFinalizacaoResposta,
@@ -428,17 +429,43 @@ function responderErroUpload(res: Response, err: unknown, fallback: string) {
 }
 
 export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoUploadDeps>): Router {
+  const getDb = depsOverride?.getDb ?? (async () => (await import("./db")).getDb());
+  // Composição real só ao usar o store. Não carrega adapter/schema/conexão na
+  // coleta ou no import da rota; DI do getter também vale para o adapter real.
+  let storePromise: Promise<CatalogoFinalizacaoStore> | undefined;
+  const obterStore = () => storePromise ??= import("./catalogoMatMedUploadFinalizacaoDb")
+    .then(({ criarFinalizacaoCatalogoDb }) => criarFinalizacaoCatalogoDb(getDb));
+  const finalizacaoDefault: CatalogoFinalizacaoStore = {
+    async assertAvailable() {
+      const store = await obterStore();
+      if (!store.obterMetadadosPersistidos || !store.concluirEmTransacao) throw erroFinalizacaoIndisponivel();
+      await store.assertAvailable();
+    },
+    async adquirir(claim) { return (await obterStore()).adquirir(claim); },
+    async concluir(claim, resposta) { await (await obterStore()).concluir(claim, resposta); },
+    async marcarIncerta(claim) { await (await obterStore()).marcarIncerta(claim); },
+    async obterMetadadosPersistidos(sessionId, userId) {
+      const store = await obterStore();
+      if (!store.obterMetadadosPersistidos) throw erroFinalizacaoIndisponivel();
+      return store.obterMetadadosPersistidos(sessionId, userId);
+    },
+    async concluirEmTransacao(tx, claim, resposta) {
+      const store = await obterStore();
+      if (!store.concluirEmTransacao) throw erroFinalizacaoIndisponivel();
+      await store.concluirEmTransacao(tx, claim, resposta);
+    },
+  };
   const deps: CatalogoUploadDeps = {
     authenticate: async (req) => (await import("./_core/sdk")).sdk.authenticateRequest(req),
     authorizeHospital: async (userId, estabId) =>
       (await import("./db")).verificarPermissaoEstabelecimento(userId, estabId, "editar"),
-    getDb: async () => (await import("./db")).getDb(),
+    getDb,
     storage: criarStorageBlocosCatalogo(),
     importarArquivo: async (db, params) =>
       (await import("./catalogoBrasindiceSimproService")).importarCatalogoBrasindiceSimproDeArquivo(db, params),
     chunkSize: CATALOGO_UPLOAD_CHUNK_BYTES,
     now: () => Date.now(),
-    finalizacao: finalizacaoCatalogoIndisponivel,
+    finalizacao: finalizacaoDefault,
     criarTemporario: criarTemporarioCatalogo,
     ...depsOverride,
   };
@@ -459,10 +486,17 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
     if (!SESSION_ID_RE.test(sessionId)) {
       throw Object.assign(new Error("Sessão de upload inválida."), { status: 404 });
     }
-    const raw = await deps.storage.get(metaKey(sessionId), MAX_META_BYTES);
+    // Identidade retida no banco não depende do TTL/disponibilidade do storage.
+    // Erro no lookup durável NÃO é ausência nem autoriza fallback/retry novo.
+    const persistida = await deps.finalizacao.obterMetadadosPersistidos?.(sessionId, userId);
+    const raw = persistida === null || persistida === undefined
+      ? await deps.storage.get(metaKey(sessionId), MAX_META_BYTES)
+      : Buffer.from(persistida, "utf8");
     let parsed: CatalogoUploadSessaoMeta;
     try {
+      if (raw.length > MAX_META_BYTES) throw new Error("META_LIMITE");
       parsed = JSON.parse(raw.toString("utf8")) as CatalogoUploadSessaoMeta;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("META_INVALIDA");
     } catch {
       throw Object.assign(new Error("Metadados da sessão de upload corrompidos."), { status: 409 });
     }
@@ -473,6 +507,35 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
       throw Object.assign(new Error("Sem permissão para acessar esta sessão de upload."), {
         status: 403,
       });
+    }
+    // Revalidar dados persistidos/storage antes de usar escopo, TTL ou manifesto;
+    // nenhum valor inválido pode ser coercido silenciosamente para base global.
+    try {
+      if (!Number.isSafeInteger(parsed.userId) || parsed.userId <= 0 ||
+          !(parsed.userName === null || typeof parsed.userName === "string") ||
+          !(parsed.estabelecimentoId === null ||
+            (Number.isSafeInteger(parsed.estabelecimentoId) && parsed.estabelecimentoId > 0)) ||
+          !(parsed.uf === null || typeof parsed.uf === "string") ||
+          !(parsed.aliquotaIcms === null ||
+            (typeof parsed.aliquotaIcms === "number" && Number.isFinite(parsed.aliquotaIcms))) ||
+          !Number.isSafeInteger(parsed.tamanhoBytes) || parsed.tamanhoBytes <= 0 ||
+          parsed.tamanhoBytes > CATALOGO_UPLOAD_MAX_FILE_BYTES ||
+          !Number.isSafeInteger(parsed.chunkSize) || parsed.chunkSize <= 0 ||
+          parsed.chunkSize > CATALOGO_UPLOAD_CHUNK_BYTES ||
+          !Number.isSafeInteger(parsed.totalChunks) ||
+          parsed.totalChunks !== Math.ceil(parsed.tamanhoBytes / parsed.chunkSize) ||
+          !Number.isSafeInteger(parsed.expiresAt) || parsed.expiresAt <= 0 ||
+          typeof parsed.nomeArquivo !== "string" || !parsed.nomeArquivo ||
+          sanitizarNomeArquivo(parsed.nomeArquivo) !== parsed.nomeArquivo ||
+          !EXTENSOES_PERMITIDAS.has(extname(parsed.nomeArquivo).toLowerCase())) {
+        throw new Error("META_INVALIDA");
+      }
+      const validada = validarMetadadosCatalogo(parsed as unknown as Record<string, unknown>);
+      for (const campo of Object.keys(validada) as Array<keyof typeof validada>) {
+        if (parsed[campo] !== validada[campo]) throw new Error("META_INVALIDA");
+      }
+    } catch {
+      throw Object.assign(new Error("Metadados da sessão de upload corrompidos."), { status: 409 });
     }
     if (!permitirConsultaExpirada && now() >= parsed.expiresAt) {
       throw Object.assign(new Error("A sessão de upload expirou. Inicie o envio novamente."), {
@@ -682,6 +745,8 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
           sessionId, userId: user.id, estabelecimentoId: sessao.estabelecimentoId,
           manifestHash, executionId: randomBytes(24).toString("hex"),
           expiresAt: sessao.expiresAt, now: now(),
+          metadataJson: JSON.stringify(sessao),
+          partsJson: JSON.stringify(partsOrdenados),
         };
         const decisao = await deps.finalizacao.adquirir(claim);
         if (decisao.estado === "replay") {
@@ -750,6 +815,7 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
         }
 
         importadorIniciado = true;
+        const claimImportacao = claim;
         const resultado = await deps.importarArquivo(db, {
           filePath: temporario.filePath,
           nomeArquivoOriginal: sessao.nomeArquivo,
@@ -764,9 +830,19 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
           importadoPorId: user.id,
           importadoPorNome: sessao.userName ?? undefined,
           autorizarGlobalAdmin: sessao.estabelecimentoId === null && user.role === "admin",
+          // Callback server-only: jamais copiar req.body para params do writer.
+          ...(deps.finalizacao.concluirEmTransacao ? {
+            finalizacaoTransacional: async (tx: BancoCatalogoTiss, resultadoTransacional: ResultadoImportacaoCatalogo) => {
+              await deps.finalizacao.concluirEmTransacao!(tx, claimImportacao, {
+                status: 200, body: resultadoTransacional,
+              });
+            },
+          } : {}),
         });
 
         persistenciaTerminalIniciada = true;
+        // No adapter real isto só confirma o ACK/terminal já persistido na tx;
+        // processing + HTTP 200 fora da tx deve ser rejeitado, nunca concluído.
         await deps.finalizacao.concluir(claim, { status: 200, body: resultado });
         terminalConfirmado = true;
         await temporario.cleanup().catch(() => undefined);

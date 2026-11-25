@@ -491,6 +491,13 @@
       "when": 1795612285702,
       "tag": "0151_cadastro_bases_mat_med",
       "breakpoints": true
+    },
+    {
+      "idx": 152,
+      "version": "5",
+      "when": 1795647948689,
+      "tag": "0152_catalogo_upload_finalizacoes",
+      "breakpoints": true
     }
   ]
 }

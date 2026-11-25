@@ -130,6 +130,12 @@ export interface ResultadoImportacaoCatalogo {
   formatoDetectado?: string;
 }
 
+/** Somente composição interna do servidor; não expor no input RPC/HTTP. */
+export type FinalizacaoTransacionalCatalogo = (
+  tx: BancoCatalogoTiss,
+  resultado: ResultadoImportacaoCatalogo,
+) => Promise<void>;
+
 export interface ItemCalculoReferencia {
   item: CatalogoBrasindiceSimpro;
   matchTipo: "codigo_exato" | "codigo_tuss" | "codigo_ean";
@@ -1807,6 +1813,7 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
     importadoPorId?: number;
     importadoPorNome?: string;
     autorizarGlobalAdmin?: boolean;
+    finalizacaoTransacional?: FinalizacaoTransacionalCatalogo;
   },
 ): Promise<ResultadoImportacaoCatalogo> {
 
@@ -1858,7 +1865,7 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
       const errosAmostra: LinhaErroImportacaoCatalogo[] = [];
 
       if (!db.transaction) throw new Error("TRANSACAO_IMPORTACAO_CATALOGO_OBRIGATORIA");
-      await db.transaction(async (tx) => {
+      return await db.transaction(async (tx) => {
         const anchorId = await adquirirAncoraCatalogoEmTransacao(
           tx,
           params.estabelecimentoId,
@@ -1928,17 +1935,20 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
             ignorados,
           },
         });
+        const resultado: ResultadoImportacaoCatalogo = {
+          inseridos,
+          atualizados,
+          ignorados,
+          totalLidas,
+          errosAmostra,
+          totalErros,
+          formatoDetectado: isZipContainer ? "simpro_zip_dbf" : "simpro_dbf",
+        };
+        // Falha no resultado/CAS/hash também aborta lotes e audit. Nada de
+        // HTTP 200 separado depois do COMMIT nem outra transação neste ponto.
+        await params.finalizacaoTransacional?.(tx, resultado);
+        return resultado;
       });
-
-      return {
-        inseridos,
-        atualizados,
-        ignorados,
-        totalLidas,
-        errosAmostra,
-        totalErros,
-        formatoDetectado: isZipContainer ? "simpro_zip_dbf" : "simpro_dbf",
-      };
     }
 
     const fileBuf = await fsp.readFile(targetPath);
@@ -1956,6 +1966,7 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
       importadoPorId: params.importadoPorId,
       importadoPorNome: params.importadoPorNome,
       autorizarGlobalAdmin: params.autorizarGlobalAdmin,
+      finalizacaoTransacional: params.finalizacaoTransacional,
     });
   } finally {
     await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1980,6 +1991,7 @@ export async function importarCatalogoBrasindiceSimpro(
     importadoPorId?: number;
     importadoPorNome?: string;
     autorizarGlobalAdmin?: boolean;
+    finalizacaoTransacional?: FinalizacaoTransacionalCatalogo;
   },
 ): Promise<ResultadoImportacaoCatalogo> {
 
@@ -2015,6 +2027,7 @@ export async function importarCatalogoBrasindiceSimpro(
         importadoPorId: params.importadoPorId,
         importadoPorNome: params.importadoPorNome,
         autorizarGlobalAdmin: params.autorizarGlobalAdmin,
+        finalizacaoTransacional: params.finalizacaoTransacional,
       });
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -2079,7 +2092,7 @@ export async function importarCatalogoBrasindiceSimpro(
     );
   }
   try {
-    await db.transaction(async tx => {
+    return await db.transaction(async tx => {
       const anchorId = await adquirirAncoraCatalogoEmTransacao(
         tx,
         params.estabelecimentoId,
@@ -2113,6 +2126,17 @@ export async function importarCatalogoBrasindiceSimpro(
           ignorados,
         },
       });
+      const resultado: ResultadoImportacaoCatalogo = {
+        inseridos,
+        atualizados,
+        ignorados,
+        totalLidas: parsed.totalLidas,
+        errosAmostra: parsed.errosAmostra,
+        totalErros: parsed.totalErros,
+        formatoDetectado: parsed.formatoDetectado,
+      };
+      await params.finalizacaoTransacional?.(tx, resultado);
+      return resultado;
     });
   } catch (error) {
     if (isMissingCatalogoTissTableError(error)) {
@@ -2122,16 +2146,6 @@ export async function importarCatalogoBrasindiceSimpro(
     }
     throw error;
   }
-
-  return {
-    inseridos,
-    atualizados,
-    ignorados,
-    totalLidas: parsed.totalLidas,
-    errosAmostra: parsed.errosAmostra,
-    totalErros: parsed.totalErros,
-    formatoDetectado: parsed.formatoDetectado,
-  };
 }
 
 export async function listarCatalogoBrasindiceSimpro(

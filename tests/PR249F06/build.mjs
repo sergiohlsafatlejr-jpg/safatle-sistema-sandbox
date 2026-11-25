@@ -14,7 +14,7 @@ const { build } = require("esbuild");
 const boundary = path.join(root, "tests/PR249F06/boundaries.tsx");
 const mocked = new Set([
   "@/lib/trpc", "@/components/DashboardLayout", "@/contexts/EstabelecimentoContext",
-  "@/components/CatalogoBrasindiceSimproSection", "sonner",
+  "@/components/CatalogoBrasindiceSimproSection", "@/components/CadastroBasesMatMedSection", "sonner",
   ...["button", "input", "card", "table", "select", "dialog", "label", "badge"].map(name => "@/components/ui/" + name),
 ]);
 fs.mkdirSync(out, { recursive: true });

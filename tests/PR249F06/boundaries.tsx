@@ -53,6 +53,8 @@ export const trpc = {
 export const toast = Object.fromEntries(["success", "error", "warning"].map(kind => [kind, (text: string) => state.toasts.push({ kind, text })]));
 export default function DashboardLayout({ children }: any) { return <main>{children}</main>; }
 export const CatalogoBrasindiceSimproSection = () => <aside>Catálogo sintético</aside>;
+// QA SOMENTE F06: fronteira irmã inerte; não homologa CRUD Bases nem backend.
+export const CadastroBasesMatMedSection = () => <aside data-qa-boundary="CadastroBasesMatMedSection">Cadastro Bases Mat/Med sintético — placeholder inerte QA F06, sem hooks/queries/DB/ações</aside>;
 
 export function installControlledFileReader() {
   const RealFileReader = window.FileReader;
