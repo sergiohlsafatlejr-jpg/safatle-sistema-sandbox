@@ -5,6 +5,16 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import * as XLSX from "xlsx";
+import {
+  validarCompatibilidadeModeloLayout,
+  type ModeloImportadorTabela,
+} from "../shared/modelosImportacaoTabela";
+import {
+  analisarStagingTabelaPreco,
+  type ColisaoAliasDetectada,
+  type DuplicadoMesmaVigencia,
+  type VigenciaDetectadaResumo,
+} from "./tabelasPrecoDelta";
 
 export type TipoTabelaPreco = "diarias" | "mat_med" | "taxas" | "procedimentos";
 export type CategoriaHospitalIpasgo = "A" | "B" | "C" | "D";
@@ -45,6 +55,11 @@ export interface ResultadoParsePlanilhaConvenio {
   totalLinhasLidas: number;
   itens: ItemTabelaPrecoImportado[];
   contagemPorTipo: Record<TipoTabelaPreco, number>;
+  vigenciasDetectadas: VigenciaDetectadaResumo[];
+  possuiMultiplasVigencias: boolean;
+  codigosComMultiplasVigencias: number;
+  duplicadosNaMesmaVigencia: DuplicadoMesmaVigencia[];
+  colisoesAliasNoStaging: ColisaoAliasDetectada[];
   erros: string[];
 }
 
@@ -352,16 +367,19 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
   buffer: Buffer;
   formatoArquivo: "excel" | "csv" | "dbf";
   tipoSelecionado: TipoTabelaPreco;
+  modeloImportador?: ModeloImportadorTabela;
   categoriaHospitalIpasgo?: CategoriaHospitalIpasgo;
   modalidadeProcedimentoIpasgo?: ModalidadeProcedimentoIpasgo;
   separarDiariasETaxas?: boolean;
   vigenciaPadrao?: string;
+  forcarVigenciaPadrao?: boolean;
 }): Promise<ResultadoParsePlanilhaConvenio> {
   const abas = await extrairMatrizesPorAba(params.buffer, params.formatoArquivo);
   const categoriaIpasgo: CategoriaHospitalIpasgo = params.categoriaHospitalIpasgo!;
   const modalidadeIpasgo: ModalidadeProcedimentoIpasgo =
     params.modalidadeProcedimentoIpasgo!;
   const separarDiariasTaxas = params.separarDiariasETaxas ?? true;
+  const forcarVigenciaPadrao = Boolean(params.forcarVigenciaPadrao);
 
   let abaEscolhida: {
     sheetName: string;
@@ -398,11 +416,22 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
   }
 
   const { sheetName, rows, headerIdx, headersNorm, layout } = abaEscolhida;
+  const compatModelo = validarCompatibilidadeModeloLayout(params.modeloImportador, layout);
+  if (!compatModelo.ok) {
+    throw new Error(compatModelo.motivo);
+  }
   if (layout === "ipasgo_servicos_hospitalares" && !["A", "B", "C", "D"].includes(categoriaIpasgo)) throw new Error("Confirme a categoria IPASGO");
   if (layout === "ipasgo_procedimentos_tge" && !["internacao", "ambulatorial"].includes(modalidadeIpasgo)) throw new Error("Confirme a modalidade IPASGO: internação ou ambulatorial");
+  if (forcarVigenciaPadrao && !params.vigenciaPadrao?.trim()) {
+    throw new Error("Informe a Vigência Padrão para unificar todas as linhas da planilha.");
+  }
   const fallbackVigencia = params.vigenciaPadrao
     ? parseDataVigenciaPlanilha(params.vigenciaPadrao)
     : extrairVigenciaDeBannerTexto(rows.slice(0, headerIdx + 1));
+  const resolverVigenciaLinha = (valorCelula: unknown): Date =>
+    forcarVigenciaPadrao
+      ? parseDataVigenciaPlanilha(undefined, fallbackVigencia)
+      : parseDataVigenciaPlanilha(valorCelula, fallbackVigencia);
 
   const colIndex = (predicadoOuNomes: string[] | ((h: string) => boolean)): number => {
     if (typeof predicadoOuNomes === "function") {
@@ -486,10 +515,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
         codigoAlternativo: codigoAlt,
         nome,
         valor: valorDec.toFixed(2),
-        vigenciaInicio: parseDataVigenciaPlanilha(
-          idxDtIni >= 0 ? row[idxDtIni] : undefined,
-          fallbackVigencia,
-        ),
+        vigenciaInicio: resolverVigenciaLinha(idxDtIni >= 0 ? row[idxDtIni] : undefined),
         porte: null,
         numeroAuxiliares: null,
         tipoBeneficiario: `Categoria ${categoriaIpasgo}`,
@@ -570,10 +596,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
         codigoAlternativo: codigoAlt,
         nome,
         valor: valorEscolhido.toFixed(2),
-        vigenciaInicio: parseDataVigenciaPlanilha(
-          idxDtIni >= 0 ? row[idxDtIni] : undefined,
-          fallbackVigencia,
-        ),
+        vigenciaInicio: resolverVigenciaLinha(idxDtIni >= 0 ? row[idxDtIni] : undefined),
         porte: porteRaw || null,
         numeroAuxiliares: auxParsed ? Math.max(0, Math.round(auxParsed.toNumber())) : null,
         tipoBeneficiario:
@@ -622,10 +645,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
         codigoAlternativo: codigoAlt,
         nome,
         valor: valorDec.toFixed(2),
-        vigenciaInicio: parseDataVigenciaPlanilha(
-          idxVig >= 0 ? row[idxVig] : undefined,
-          fallbackVigencia,
-        ),
+        vigenciaInicio: resolverVigenciaLinha(idxVig >= 0 ? row[idxVig] : undefined),
         porte: null,
         numeroAuxiliares: null,
         tipoBeneficiario: null,
@@ -668,10 +688,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
         codigoAlternativo: null,
         nome,
         valor: valorDec.toFixed(2),
-        vigenciaInicio: parseDataVigenciaPlanilha(
-          idxVig >= 0 ? row[idxVig] : undefined,
-          fallbackVigencia,
-        ),
+        vigenciaInicio: resolverVigenciaLinha(idxVig >= 0 ? row[idxVig] : undefined),
         porte: null,
         numeroAuxiliares: null,
         tipoBeneficiario: null,
@@ -688,6 +705,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
       const idxVal = colIndex((h) => h.includes("valor_unit_procedimento") || h === "valor");
       const idxAnest = colIndex((h) => h.includes("valor_unit_anestesia"));
       const idxAux = colIndex(["qtd_auxiliares", "numero_auxiliares"]);
+      const idxVig = colIndex(["data_vigencia", "inicio_vigencia", "vigencia_inicio", "dt_inicio", "vigencia"]);
 
       const codigo = idxCod >= 0 ? limparCodigo(row[idxCod]) : "";
       const nome = idxDesc >= 0 ? String(row[idxDesc] ?? "").trim() : "";
@@ -704,7 +722,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
         codigoAlternativo: null,
         nome,
         valor: valorDec.toFixed(2),
-        vigenciaInicio: parseDataVigenciaPlanilha(undefined, fallbackVigencia),
+        vigenciaInicio: resolverVigenciaLinha(idxVig >= 0 ? row[idxVig] : undefined),
         porte: null,
         numeroAuxiliares: auxDec ? Math.max(0, Math.round(auxDec.toNumber())) : null,
         tipoBeneficiario: null,
@@ -723,6 +741,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
       const idxApres = colIndex(["apresentacao"]);
       const idxFab = colIndex(["fabricante"]);
       const idxVal = colIndex(["valor_unitario"]);
+      const idxVig = colIndex(["data_vigencia", "inicio_vigencia", "vigencia_inicio", "dt_inicio", "vigencia"]);
 
       const codigo = limparCodigo(row[idxCod]);
       const nome = String(row[idxDesc] ?? "").trim();
@@ -743,7 +762,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
         codigoAlternativo: null,
         nome,
         valor: valorDec.toFixed(2),
-        vigenciaInicio: parseDataVigenciaPlanilha(undefined, fallbackVigencia),
+        vigenciaInicio: resolverVigenciaLinha(idxVig >= 0 ? row[idxVig] : undefined),
         porte: null,
         numeroAuxiliares: null,
         tipoBeneficiario: null,
@@ -826,10 +845,7 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
       codigoAlternativo: codigoAlt && codigoAlt !== codigo ? codigoAlt : null,
       nome,
       valor: valorDec.toFixed(2),
-      vigenciaInicio: parseDataVigenciaPlanilha(
-        idxVig >= 0 ? row[idxVig] : undefined,
-        fallbackVigencia,
-      ),
+      vigenciaInicio: resolverVigenciaLinha(idxVig >= 0 ? row[idxVig] : undefined),
       porte: idxPorte >= 0 && row[idxPorte] ? limparCodigo(row[idxPorte]) || null : null,
       numeroAuxiliares: auxVal ? Math.max(0, Math.round(auxVal.toNumber())) : null,
       tipoBeneficiario: null,
@@ -846,6 +862,8 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
     );
   }
 
+  const analiseStaging = analisarStagingTabelaPreco(itens);
+
   return {
     layoutDetectado: layout,
     layoutDescricao: LAYOUT_DESCRICOES[layout],
@@ -856,6 +874,11 @@ export async function parsePlanilhaTabelaPrecoConvenio(params: {
     totalLinhasLidas,
     itens,
     contagemPorTipo,
+    vigenciasDetectadas: analiseStaging.vigenciasDetectadas,
+    possuiMultiplasVigencias: analiseStaging.possuiMultiplasVigencias,
+    codigosComMultiplasVigencias: analiseStaging.codigosComMultiplasVigencias,
+    duplicadosNaMesmaVigencia: analiseStaging.duplicadosNaMesmaVigencia,
+    colisoesAliasNoStaging: analiseStaging.colisoesAliasNoStaging,
     erros,
   };
 }

@@ -3,6 +3,11 @@ import { trpc } from "@/lib/trpc";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
 import { formatDateBR } from "@/lib/dateUtils";
+import {
+  enviarArquivoCatalogoMatMed,
+  type CatalogoUploadProgresso,
+} from "@/lib/catalogoMatMedUpload";
+import { Progress } from "@/components/ui/progress";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -135,6 +140,8 @@ export function CatalogoBrasindiceSimproSection() {
   const [impVigenciaFim, setImpVigenciaFim] = useState<string>("");
   const [impArquivo, setImpArquivo] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState<boolean>(false);
+  const [uploadProgresso, setUploadProgresso] = useState<CatalogoUploadProgresso | null>(null);
+  const [ultimoErroImport, setUltimoErroImport] = useState<string | null>(null);
   const [ultimoResultadoImport, setUltimoResultadoImport] = useState<{
     inseridos: number;
     atualizados: number;
@@ -250,10 +257,20 @@ export function CatalogoBrasindiceSimproSection() {
 
   const handleSelecionarArquivoImport = (file: File | null) => {
     setImpArquivo(file);
+    setUltimoErroImport(null);
     if (!file) return;
     const lower = file.name.toLowerCase();
 
-    if (lower.includes("simpro") || lower.includes("msg_banco") || lower.endsWith(".dbf") || lower.endsWith(".zip")) {
+    if (lower.includes("brasindice") || lower.includes("brasíndice") || lower.endsWith(".txt")) {
+      setImpFonte("brasindice");
+      if (lower.includes("mat")) setImpTipoItem("material");
+      else if (lower.includes("sol")) setImpTipoItem("dieta");
+      else setImpTipoItem("medicamento");
+      const mEd = file.name.match(/edi[cç][aã]o\s*(\d{3,5})/i) || file.name.match(/\b(\d{4})\b/);
+      if (mEd && !impEdicao) {
+        setImpEdicao(mEd[1]);
+      }
+    } else if (lower.includes("simpro") || lower.includes("msg_banco") || lower.endsWith(".dbf") || lower.endsWith(".zip")) {
       setImpFonte("simpro");
       setImpTipoItem("material");
       const mData = file.name.match(/(\d{2})(\d{2})(\d{2,4})/);
@@ -263,15 +280,6 @@ export function CatalogoBrasindiceSimproSection() {
         const yyyy = mData[3].length === 2 ? `20${mData[3]}` : mData[3];
         setImpEdicao(`${yyyy}-${mm}-${dd}`);
         setImpVigenciaInicio(`${yyyy}-${mm}-${dd}`);
-      }
-    } else if (lower.includes("brasindice") || lower.includes("brasíndice") || lower.endsWith(".txt")) {
-      setImpFonte("brasindice");
-      if (lower.includes("mat")) setImpTipoItem("material");
-      else if (lower.includes("sol")) setImpTipoItem("dieta");
-      else setImpTipoItem("medicamento");
-      const mEd = file.name.match(/edi[cç][aã]o\s*(\d{3,5})/i) || file.name.match(/\b(\d{4})\b/);
-      if (mEd && !impEdicao) {
-        setImpEdicao(mEd[1]);
       }
     }
   };
@@ -297,36 +305,22 @@ export function CatalogoBrasindiceSimproSection() {
     }
 
     setIsUploading(true);
+    setUploadProgresso(null);
+    setUltimoErroImport(null);
     setUltimoResultadoImport(null);
     try {
-      const formData = new FormData();
-      formData.append("file", impArquivo);
-      formData.append("fonte", impFonte);
-      formData.append("edicao", impEdicao.trim());
-      formData.append("vigenciaInicio", impVigenciaInicio);
-      if (impVigenciaFim) formData.append("vigenciaFim", impVigenciaFim);
-      formData.append("tipoItemPadrao", impTipoItem);
-      if (escopoFinal !== null) {
-        formData.append("estabelecimentoId", String(escopoFinal));
-      }
-      if (impFonte === "brasindice") {
-        formData.append("uf", impUf);
-        if (impAliquotaIcms.trim()) {
-          formData.append("aliquotaIcms", impAliquotaIcms.trim().replace(",", "."));
-        }
-      } else {
-        formData.append("uf", "BR");
-      }
-
-      const resp = await fetch("/api/catalogo-matmed/upload", {
-        method: "POST",
-        body: formData,
-        credentials: "include",
+      const json = await enviarArquivoCatalogoMatMed({
+        file: impArquivo,
+        fonte: impFonte,
+        edicao: impEdicao.trim(),
+        vigenciaInicio: impVigenciaInicio,
+        vigenciaFim: impVigenciaFim || undefined,
+        tipoItemPadrao: impTipoItem,
+        estabelecimentoId: escopoFinal,
+        uf: impFonte === "brasindice" ? impUf : "BR",
+        aliquotaIcms: impFonte === "brasindice" ? impAliquotaIcms : undefined,
+        onProgress: (progresso) => setUploadProgresso(progresso),
       });
-      const json = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(json?.error || `Falha na importação (HTTP ${resp.status})`);
-      }
 
       setUltimoResultadoImport(json);
       toast.success(
@@ -339,9 +333,12 @@ export function CatalogoBrasindiceSimproSection() {
       refetchLista();
       refetchResumo();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Erro ao processar arquivo");
+      const msg = err instanceof Error ? err.message : "Erro ao processar arquivo";
+      setUltimoErroImport(msg);
+      toast.error(msg);
     } finally {
       setIsUploading(false);
+      setUploadProgresso(null);
     }
   };
 
@@ -955,11 +952,29 @@ export function CatalogoBrasindiceSimproSection() {
           {isUploading && (
             <Alert>
               <RefreshCw className="h-4 w-4 animate-spin" />
-              <AlertTitle>Processando catálogo oficial em lote...</AlertTitle>
-              <AlertDescription className="text-xs">
-                Arquivos grandes como o <code>MSG_BANCO_COMPLETO.dbf/.zip</code> (~262 mil itens)
-                podem levar de 30 a 90 segundos. Aguarde até a conclusão.
+              <AlertTitle>
+                {uploadProgresso?.fase === "enviando"
+                  ? `Enviando arquivo em blocos (${uploadProgresso.blocoAtual}/${uploadProgresso.totalBlocos} — ${uploadProgresso.percentual}%)...`
+                  : "Processando e gravando catálogo oficial..."}
+              </AlertTitle>
+              <AlertDescription className="text-xs space-y-2 mt-1">
+                {uploadProgresso && (
+                  <Progress value={uploadProgresso.percentual} className="h-2" />
+                )}
+                <p>
+                  {uploadProgresso?.fase === "enviando"
+                    ? `Transferindo ${(uploadProgresso.bytesEnviados / (1024 * 1024)).toFixed(1)} MB de ${(uploadProgresso.totalBytes / (1024 * 1024)).toFixed(1)} MB em blocos de 4 MB.`
+                    : "Arquivos grandes como o MSG_BANCO_COMPLETO.dbf/.zip (~262 mil itens) podem levar de 30 a 90 segundos. Aguarde até a conclusão."}
+                </p>
               </AlertDescription>
+            </Alert>
+          )}
+
+          {ultimoErroImport && !isUploading && (
+            <Alert variant="destructive">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertTitle>Falha na importação do catálogo</AlertTitle>
+              <AlertDescription className="text-xs mt-1">{ultimoErroImport}</AlertDescription>
             </Alert>
           )}
 

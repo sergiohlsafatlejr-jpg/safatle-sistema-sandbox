@@ -247,12 +247,16 @@ const COLUNAS_ALIASES: Record<string, string[]> = {
     "codigo_simpro",
     "cod_brasindice",
     "codigo_brasindice",
+    "cod_bras",
     "cod_tnumm",
     "codigo_tnumm",
     "cd_usuario",
     "cd_fracao",
     "cd_produto",
     "cd_medicamento",
+    "cod_med",
+    "cod_medicamento",
+    "codigo_medicamento",
     "cod_item",
     "codigo_item",
     "cod_produto",
@@ -291,14 +295,29 @@ const COLUNAS_ALIASES: Record<string, string[]> = {
   valorPf: [
     "valor_pf",
     "pf",
+    "pfb",
+    "pfa",
     "pc_em_fab",
     "preco_pf",
+    "preco_pfb",
     "preco_fabrica",
+    "preco_fabrica_19",
+    "preco_fabrica_18",
+    "preco_fabrica_20",
+    "pf_22",
+    "pf_21",
+    "pf_20_5",
+    "pf_20",
+    "pf_19_5",
     "pf_19",
     "pf_18",
     "pf_17",
     "pf_12",
     "pf0",
+    "pfb_19",
+    "pfb_18",
+    "pfb_17",
+    "pfb_20",
     "valor_fabrica",
     "preco",
     "valor",
@@ -310,19 +329,28 @@ const COLUNAS_ALIASES: Record<string, string[]> = {
     "pc_em_ven",
     "preco_pmc",
     "preco_maximo_consumidor",
+    "pmc_22",
+    "pmc_21",
+    "pmc_20_5",
+    "pmc_20",
+    "pmc_19_5",
     "pmc_19",
     "pmc_18",
     "pmc_17",
     "pmc0",
   ],
-  valorPmvg: ["valor_pmvg", "pmvg", "preco_pmvg", "pmvg_18", "pmvg0"],
+  valorPmvg: ["valor_pmvg", "pmvg", "preco_pmvg", "pmvg_19", "pmvg_18", "pmvg_17", "pmvg0"],
   valorUnitarioPf: [
     "valor_unitario_pf",
     "pc_fr_fab",
     "pf_unitario",
     "pf_unit",
+    "pfb_unitario",
+    "pfb_unit",
     "preco_unitario_pf",
+    "preco_unit_fabrica",
     "valor_unitario",
+    "valor_unit",
     "preco_unitario",
     "vl_unitario",
   ],
@@ -394,14 +422,22 @@ function inferirTabelaTissPadrao(
 }
 
 function detectarDelimitadorCsv(amostra: string): string {
-  const primeiraLinha = amostra.split(/\r?\n/).find((l) => l.trim().length > 0) ?? "";
+  const linhasAmostra = amostra
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && l !== "\x1a")
+    .slice(0, 12);
+  if (!linhasAmostra.length) return ";";
   const candidatos = [";", "\t", "|", ","];
   let melhor = ";";
-  let maiorContagem = -1;
+  let maiorPontuacao = -1;
   for (const delim of candidatos) {
-    const contagem = primeiraLinha.split(delim).length - 1;
-    if (contagem > maiorContagem) {
-      maiorContagem = contagem;
+    let total = 0;
+    for (const linha of linhasAmostra) {
+      total += linha.split(delim).length - 1;
+    }
+    if (total > maiorPontuacao) {
+      maiorPontuacao = total;
       melhor = delim;
     }
   }
@@ -416,21 +452,30 @@ function decodificarTextoBuffer(buffer: Buffer): string {
   return utf8;
 }
 
-/**
- * Detecta se uma matriz de células corresponde ao arquivo TXT Delimitado oficial
- * do Brasíndice Eletrônico (15 a 18 colunas sem linha de cabeçalho, com PFB/PMC na col 8).
- */
-export function ehMatrizTxtOficialBrasindice(linhas: string[][]): boolean {
-  const primeira = linhas.find((r) => r.length >= 14 && r.some((c) => c.trim().length > 0));
-  if (!primeira) return false;
-  const col8 = String(primeira[8] ?? "")
+const TIPOS_PRECO_TXT_BRASINDICE = new Set(["PFB", "PMC", "PF", "PMVG", "PFA"]);
+
+function ehLinhaDadosTxtBrasindice(row: unknown[]): boolean {
+  if (!row || row.length < 11) return false;
+  const col8 = String(row[8] ?? "")
     .trim()
     .toUpperCase();
-  const col0 = String(primeira[0] ?? "").trim();
-  return (
-    ["PFB", "PMC", "PF", "PMVG"].includes(col8) &&
-    /^\d{1,5}$/.test(col0)
-  );
+  const col0 = String(row[0] ?? "").trim();
+  return TIPOS_PRECO_TXT_BRASINDICE.has(col8) && /^\d{1,6}$/.test(col0);
+}
+
+/**
+ * Detecta se uma matriz de células corresponde ao arquivo TXT Delimitado oficial
+ * do Brasíndice Eletrônico (11 a 18 colunas, com ou sem cabeçalho, PFB/PMC/PF/PMVG na col 8).
+ */
+export function ehMatrizTxtOficialBrasindice(linhas: string[][]): boolean {
+  let verificadas = 0;
+  for (const row of linhas) {
+    if (!row || row.every((c) => !String(c ?? "").trim())) continue;
+    if (ehLinhaDadosTxtBrasindice(row)) return true;
+    verificadas += 1;
+    if (verificadas >= 10) break;
+  }
+  return false;
 }
 
 /**
@@ -458,7 +503,26 @@ export function parseLinhasTxtOficialBrasindice(
 
   linhas.forEach((cols, idx) => {
     const linhaNumero = idx + 1;
-    if (!cols || cols.length === 0 || cols.every((c) => !String(c ?? "").trim())) {
+    if (
+      !cols ||
+      cols.length === 0 ||
+      cols.every((c) => {
+        const s = String(c ?? "").replace(/\x1a/g, "").trim();
+        return !s;
+      })
+    ) {
+      return;
+    }
+    // Ignora linha de cabeçalho ou banner caso o arquivo TXT traga cabeçalho na linha 1
+    const col0Raw = String(cols[0] ?? "").trim();
+    const col8Raw = String(cols[8] ?? "")
+      .trim()
+      .toUpperCase();
+    if (
+      idx < 5 &&
+      !ehLinhaDadosTxtBrasindice(cols) &&
+      (!/^\d+$/.test(col0Raw) || !TIPOS_PRECO_TXT_BRASINDICE.has(col8Raw))
+    ) {
       return;
     }
     if (cols.length < 10) {
@@ -472,7 +536,7 @@ export function parseLinhasTxtOficialBrasindice(
       return;
     }
 
-    const codLab = String(cols[0] ?? "").trim();
+    const codLab = col0Raw;
     const laboratorio = String(cols[1] ?? "").trim();
     const codMed = String(cols[2] ?? "").trim();
     const nomeMed = String(cols[3] ?? "").trim();
@@ -481,9 +545,7 @@ export function parseLinhasTxtOficialBrasindice(
     const precoEmb = parseDecimalFlexible(cols[6]);
     const fatorParsed = parseDecimalFlexible(cols[7]);
     const fator = fatorParsed && fatorParsed.gt(0) ? fatorParsed : new Decimal(1);
-    const tipoPreco = String(cols[8] ?? "")
-      .trim()
-      .toUpperCase();
+    const tipoPreco = col8Raw;
     const precoUnit = parseDecimalFlexible(cols[9]);
     const pisCofins = String(cols[12] ?? "").trim() || null;
 
@@ -524,13 +586,20 @@ export function parseLinhasTxtOficialBrasindice(
       return;
     }
 
-    const unitCalc = precoUnit ?? (precoEmb ? precoEmb.div(fator) : undefined);
-    const embCalc = precoEmb ?? (unitCalc ? unitCalc.mul(fator) : undefined);
+    const unitCalc =
+      precoUnit && precoUnit.gt(0)
+        ? precoUnit
+        : precoEmb && precoEmb.gt(0)
+          ? precoEmb.div(fator)
+          : undefined;
+    const embCalc =
+      precoEmb && precoEmb.gt(0)
+        ? precoEmb
+        : unitCalc
+          ? unitCalc.mul(fator)
+          : undefined;
+    // Itens oficiais com preço 0.00 (preço livre / descontinuado / PMC zerado em item restrito hospitalar) são ignorados
     if (!unitCalc || unitCalc.lte(0)) {
-      totalErros += 1;
-      if (errosAmostra.length < 25) {
-        errosAmostra.push({ linha: linhaNumero, motivo: `Item ${codigo} sem preço válido` });
-      }
       return;
     }
 
@@ -755,21 +824,55 @@ function lerLinhasBrutasDeArquivo(
 
   if (ext.endsWith(".xlsx") || ext.endsWith(".xls") || ext.endsWith(".ods") || isZipExcel || isOleExcel) {
     const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true });
-    const rows: Record<string, unknown>[] = [];
+    const aliasesReconhecidos = new Set([
+      ...COLUNAS_ALIASES.codigo,
+      ...COLUNAS_ALIASES.codigoTuss,
+      ...COLUNAS_ALIASES.descricao,
+      ...COLUNAS_ALIASES.valorPf,
+      ...COLUNAS_ALIASES.valorPmc,
+      ...COLUNAS_ALIASES.valorPmvg,
+      ...COLUNAS_ALIASES.valorUnitarioPf,
+    ]);
     for (const sheetName of workbook.SheetNames) {
       const sheet = workbook.Sheets[sheetName];
       if (!sheet) continue;
+      const matriz = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+        header: 1,
+        raw: false,
+        defval: "",
+        blankrows: true,
+      });
+      if (!matriz.length) continue;
+
+      const matrizStr = matriz.map((row) => (row || []).map((c) => String(c ?? "")));
+      if (ehMatrizTxtOficialBrasindice(matrizStr)) {
+        return { tipo: "brasindice_txt", rows: matrizStr };
+      }
+
+      // Localiza a linha real de cabeçalho caso haja linhas de título/banner no topo da planilha
+      let headerRowIdx = 0;
+      const maxScan = Math.min(20, matrizStr.length);
+      for (let r = 0; r < maxScan; r++) {
+        const matches = matrizStr[r]
+          .map(normalizarNomeColuna)
+          .filter((h) => h && aliasesReconhecidos.has(h)).length;
+        if (matches >= 2) {
+          headerRowIdx = r;
+          break;
+        }
+      }
+
       const sheetRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+        range: headerRowIdx,
         raw: false,
         defval: "",
         blankrows: false,
       });
       if (sheetRows.length > 0) {
-        rows.push(...sheetRows);
-        break;
+        return { tipo: "objetos", rows: sheetRows };
       }
     }
-    return { tipo: "objetos", rows };
+    return { tipo: "objetos", rows: [] };
   }
 
   const texto = decodificarTextoBuffer(buffer);
@@ -1200,6 +1303,17 @@ async function persistirLoteCatalogoMerge(
       ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
       : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
 
+  const ufsLote = [...new Set(lote.map((item) => normalizarIdentidadeCatalogo(item.uf || "BR")))];
+  const edicoesLote = [...new Set(lote.map((item) => normalizarIdentidadeCatalogo(item.edicao)))];
+  const codigosLote = [...new Set(lote.map((item) => normalizarIdentidadeCatalogo(item.codigo)))];
+  const filtroLote = and(
+    escopoCondicao,
+    inArray(catalogoBrasindiceSimpro.uf, ufsLote),
+    inArray(catalogoBrasindiceSimpro.edicao, edicoesLote),
+    inArray(catalogoBrasindiceSimpro.codigo, codigosLote),
+    eq(catalogoBrasindiceSimpro.fonte, params.fonte),
+  );
+
   const qExistentes = db
     .select({
       id: catalogoBrasindiceSimpro.id,
@@ -1218,12 +1332,7 @@ async function persistirLoteCatalogoMerge(
       registroAnvisa: catalogoBrasindiceSimpro.registroAnvisa,
     })
     .from(catalogoBrasindiceSimpro)
-    .where(
-      and(
-        escopoCondicao,
-        eq(catalogoBrasindiceSimpro.fonte, params.fonte),
-      ),
-    );
+    .where(filtroLote);
   const existentes = (await (typeof qExistentes.for === "function"
     ? qExistentes.for("update")
     : qExistentes)) as Array<{
@@ -1347,7 +1456,7 @@ async function persistirLoteCatalogoMerge(
   const qReadback = db
     .select()
     .from(catalogoBrasindiceSimpro)
-    .where(and(escopoCondicao, eq(catalogoBrasindiceSimpro.fonte, params.fonte)));
+    .where(filtroLote);
   const lidos = (await (typeof qReadback.for === "function"
     ? qReadback.for("update")
     : qReadback)) as CatalogoBrasindiceSimpro[];
@@ -1557,7 +1666,10 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
           }
           totalLidas += records.length;
           if (totalErros > 0) {
-            throw new Error("Edição inválida: nenhuma linha será publicada.");
+            const primeiroErro = errosAmostra[0]
+              ? ` Ex.: Linha ${errosAmostra[0].linha}: ${errosAmostra[0].motivo}.`
+              : "";
+            throw new Error(`Edição inválida: nenhuma linha será publicada.${primeiroErro}`);
           }
 
           const { unicos, mescladosOuDuplicados } = mergeCatalogoItemsInMemory(normalizadosChunk);
@@ -1726,7 +1838,17 @@ export async function importarCatalogoBrasindiceSimpro(
     throw new Error("Importação global bloqueada sem autorização explícita de administrador (F07).");
   }
   if (!db.transaction) throw new Error("TRANSACAO_IMPORTACAO_CATALOGO_OBRIGATORIA");
-  if (parsed.totalErros) throw new Error("Edição inválida: nenhuma linha será publicada.");
+  if (parsed.totalErros) {
+    const primeiroErro = parsed.errosAmostra[0]
+      ? ` Ex.: Linha ${parsed.errosAmostra[0].linha}: ${parsed.errosAmostra[0].motivo}.`
+      : "";
+    throw new Error(`Edição inválida: nenhuma linha será publicada.${primeiroErro}`);
+  }
+  if (!itensUnicos.length) {
+    throw new Error(
+      `Nenhum item válido com código, descrição e preço positivo foi encontrado no arquivo (formato: ${parsed.formatoDetectado ?? "desconhecido"}). Verifique se o arquivo é o TXT Delimitado oficial do Brasíndice ou planilha com colunas Código, Descrição e PF/PMC.`,
+    );
+  }
   try {
     await db.transaction(async tx => {
       const anchorId = await adquirirAncoraCatalogoEmTransacao(
