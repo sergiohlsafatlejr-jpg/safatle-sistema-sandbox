@@ -1375,7 +1375,14 @@ export async function drenarFilaLotesXmlImportacao(options?: {
             signal.addEventListener("abort", finish, { once: true });
             if (signal.aborted) finish();
           });
-          if (signal.aborted) break;
+          if (signal.aborted) {
+            // O abort posterior à falha transitória é o diagnóstico final.
+            // Não repetir aquisição nem solicitar continuação após o delay.
+            estado = "interrompido";
+            categoria = "LOTE_PROCESSAMENTO_CANCELADO";
+            pendenteContinuacao = false;
+            break;
+          }
         }
       }
       if (maxDurationMs > 0 && Date.now() - startedAt >= maxDurationMs) {
@@ -1387,7 +1394,9 @@ export async function drenarFilaLotesXmlImportacao(options?: {
   } finally {
     activeDrains.delete(controller);
     processing = false;
-    if (!workerAbortController?.signal.aborted) {
+    // Avisos independentes ficam preservados para uma nova drenagem válida;
+    // este caller cancelado não pode consumi-los nem disparar outro escopo.
+    if (!signal.aborted && !workerAbortController?.signal.aborted) {
       const nextEntry = pendingScopedDispatches.entries().next();
       if (!nextEntry.done) {
         const [k, v] = nextEntry.value;
@@ -1399,7 +1408,7 @@ export async function drenarFilaLotesXmlImportacao(options?: {
       }
     }
   }
-  if (!workerAbortController?.signal.aborted && xmlDispatchEnabled()) {
+  if (!signal.aborted && !workerAbortController?.signal.aborted && xmlDispatchEnabled()) {
     if (proximoEscopoPendente) {
       dispararProcessamentoLoteXml(proximoEscopoPendente);
     } else if (deveReexecutarGlobal) {
