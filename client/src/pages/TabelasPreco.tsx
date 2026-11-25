@@ -39,6 +39,7 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { CatalogoBrasindiceSimproSection } from "@/components/CatalogoBrasindiceSimproSection";
+import { CadastroBasesMatMedSection } from "@/components/CadastroBasesMatMedSection";
 import { formatDateBR, formatDateTimeBR } from "@/lib/dateUtils";
 import {
   LISTA_MODELOS_IMPORTADOR,
@@ -233,7 +234,7 @@ type SnapshotPreview = {
 };
 
 export default function TabelasPreco() {
-  const [modoVisao, setModoVisaoState] = useState<"convenio" | "catalogo">("convenio");
+  const [modoVisao, setModoVisaoState] = useState<"convenio" | "catalogo" | "bases">("convenio");
   const [convenioId, setConvenioIdState] = useState<number | undefined>();
   const [tipoSelecionado, setTipoSelecionadoState] = useState<TipoTabela>("diarias");
   const [procedimentoFonte, setProcedimentoFonteState] = useState<ProcedimentoFonte>("site");
@@ -1066,6 +1067,14 @@ export default function TabelasPreco() {
               >
                 Base Global (Brasíndice / Simpro)
               </Button>
+              <Button
+                type="button"
+                variant={modoVisao === "bases" ? "default" : "ghost"}
+                size="sm"
+                onClick={() => setModoVisao("bases")}
+              >
+                Cadastro Base MAT/MED
+              </Button>
             </div>
             {modoVisao === "convenio" && (
               <>
@@ -1088,6 +1097,8 @@ export default function TabelasPreco() {
 
         {modoVisao === "catalogo" ? (
           <CatalogoBrasindiceSimproSection />
+        ) : modoVisao === "bases" ? (
+          <CadastroBasesMatMedSection />
         ) : (
           <>
             {/* Seletor de Convênio + Parametrização de Tipo de Tabela */}

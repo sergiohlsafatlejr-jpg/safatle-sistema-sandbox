@@ -3,7 +3,20 @@ import Decimal from "decimal.js";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { catalogoBrasindiceSimpro } from "../../drizzle/schema";
-import { protectedProcedure, router } from "../_core/trpc";
+import {
+  alternarAtivoBaseMatMedSchema,
+  atualizarBaseMatMedSchema,
+  baseMatMedFonteValues,
+  criarBaseMatMedSchema,
+} from "../../shared/basesMatMed";
+import { adminProcedure, protectedProcedure, router } from "../_core/trpc";
+import {
+  alternarAtivoBaseMatMed,
+  atualizarBaseMatMed,
+  criarBaseMatMed,
+  listarBasesMatMed,
+  restaurarBasesPadraoMatMed,
+} from "../basesMatMedService";
 import {
   ALIQUOTAS_ICMS_UF_PADRAO,
   buscarReferenciasMatMedPorItens,
@@ -66,6 +79,132 @@ export const catalogoMatMedRouter = router({
 
   aliquotasPadraoUf: protectedProcedure.query(() => {
     return ALIQUOTAS_ICMS_UF_PADRAO;
+  }),
+
+  listarBases: protectedProcedure
+    .input(
+      z
+        .object({
+          fonte: z.enum(baseMatMedFonteValues).optional(),
+          somenteAtivas: z.boolean().optional(),
+        })
+        .strict()
+        .optional(),
+    )
+    .query(async ({ input }) => {
+      const db = await getDb();
+      if (!db) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Banco de dados indisponível",
+        });
+      }
+      return listarBasesMatMed(db, input);
+    }),
+
+  criarBase: adminProcedure
+    .input(criarBaseMatMedSchema)
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Banco de dados indisponível",
+        });
+      }
+      try {
+        return await criarBaseMatMed(db, {
+          ...input,
+          atualizadoPorId: ctx.user.id,
+          atualizadoPorNome: ctx.user.name ?? ctx.user.email ?? null,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Erro ao cadastrar Base MAT/MED";
+        throw new TRPCError({
+          code: /ainda não migrada/i.test(message) ? "PRECONDITION_FAILED" : "BAD_REQUEST",
+          message,
+        });
+      }
+    }),
+
+  atualizarBase: adminProcedure
+    .input(atualizarBaseMatMedSchema)
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Banco de dados indisponível",
+        });
+      }
+      try {
+        return await atualizarBaseMatMed(db, {
+          ...input,
+          atualizadoPorId: ctx.user.id,
+          atualizadoPorNome: ctx.user.name ?? ctx.user.email ?? null,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Erro ao atualizar Base MAT/MED";
+        throw new TRPCError({
+          code: /não encontrada/i.test(message)
+            ? "NOT_FOUND"
+            : /ainda não migrada/i.test(message)
+              ? "PRECONDITION_FAILED"
+              : "BAD_REQUEST",
+          message,
+        });
+      }
+    }),
+
+  alternarAtivoBase: adminProcedure
+    .input(alternarAtivoBaseMatMedSchema)
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Banco de dados indisponível",
+        });
+      }
+      try {
+        return await alternarAtivoBaseMatMed(db, {
+          ...input,
+          atualizadoPorId: ctx.user.id,
+          atualizadoPorNome: ctx.user.name ?? ctx.user.email ?? null,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Erro ao alterar status da Base MAT/MED";
+        throw new TRPCError({
+          code: /não encontrada/i.test(message)
+            ? "NOT_FOUND"
+            : /ainda não migrada/i.test(message)
+              ? "PRECONDITION_FAILED"
+              : "BAD_REQUEST",
+          message,
+        });
+      }
+    }),
+
+  restaurarBasesPadrao: adminProcedure.mutation(async ({ ctx }) => {
+    const db = await getDb();
+    if (!db) {
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message: "Banco de dados indisponível",
+      });
+    }
+    try {
+      return await restaurarBasesPadraoMatMed(db, {
+        atualizadoPorId: ctx.user.id,
+        atualizadoPorNome: ctx.user.name ?? ctx.user.email ?? null,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Erro ao carregar bases padrão";
+      throw new TRPCError({
+        code: /ainda não migrada/i.test(message) ? "PRECONDITION_FAILED" : "BAD_REQUEST",
+        message,
+      });
+    }
   }),
 
   listar: protectedProcedure
