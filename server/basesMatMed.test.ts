@@ -1,0 +1,842 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { TRPCError } from "@trpc/server";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
+import {
+  auditLog,
+  baseMatMedFonteEnum,
+  baseMatMedTipoPrecoEnum,
+  basesMatMed,
+  catalogoBrasindiceSimpro,
+  contratoFonteBasePrecoEnum,
+  contratoRegrasAuditoria,
+  contratoRestritoBasePrecoEnum,
+  contratosConvenios,
+  convenios,
+  estabelecimentos,
+} from "../drizzle/schema";
+import {
+  BASES_MAT_MED_PADRAO,
+  baseMatMedFonteValues,
+  baseMatMedTipoPrecoValues,
+  criarBaseMatMedSchema,
+  formatarFormulaBaseMatMed,
+} from "../shared/basesMatMed";
+import {
+  contratoFonteBasePrecoValues,
+  contratoRestritoBasePrecoValues,
+  regrasContrato220Schema,
+} from "../shared/contratoRegras220";
+import {
+  alternarAtivoBaseMatMed,
+  atualizarBaseMatMed,
+  criarBaseMatMed,
+  listarBasesMatMed,
+  restaurarBasesPadraoMatMed,
+} from "./basesMatMedService";
+import {
+  avaliarItemXmlContraRegraContratual,
+  baseContratoPorFonte,
+  clonarRegrasParaNovaVigencia,
+  construirRegraPadrao,
+  resolverReferenciasMatMedParaItens,
+  salvarRegrasAuditoriaContrato,
+} from "./contratoRegrasAuditoriaService";
+
+const mockRouterState = vi.hoisted(() => ({
+  db: vi.fn(),
+  perm: vi.fn(),
+  access: vi.fn(),
+}));
+
+vi.mock("./db", () => ({
+  getDb: mockRouterState.db,
+  verificarPermissaoEstabelecimento: mockRouterState.perm,
+}));
+vi.mock("./recursoGlosaPermissions", () => ({
+  exigirConvenioDoEstabelecimento: mockRouterState.access,
+}));
+
+import { catalogoMatMedRouter } from "./routers/catalogoMatMedRouter";
+
+function criarDbBasesMock(init?: {
+  bases?: any[];
+  contratos?: any[];
+  convenios?: any[];
+  estabelecimentos?: any[];
+  regrasSalvas?: any[];
+  catalogo?: any[];
+  missingBasesTable?: boolean;
+}) {
+  const state = {
+    bases: (init?.bases ?? []).map((b, i) => ({
+      id: b.id ?? i + 1,
+      padraoSistema: "nao",
+      ativo: "sim",
+      descricao: null,
+      atualizadoPorId: null,
+      atualizadoPorNome: null,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+      ...b,
+    })),
+    contratos: init?.contratos ?? [],
+    convenios: (init?.convenios ?? [{ id: 2, estabelecimentoId: 1, nome: "CONV", tipoTabelaMatMed: "hibrida" }]).map(
+      (c) => ({ tipoTabelaMatMed: "hibrida", ...c }),
+    ),
+    estabelecimentos: init?.estabelecimentos ?? [{ id: 1, uf: "GO" }],
+    regrasSalvas: init?.regrasSalvas ?? [],
+    catalogo: init?.catalogo ?? [],
+    auditorias: [] as any[],
+  };
+
+  let nextBaseId = Math.max(0, ...state.bases.map((b) => Number(b.id) || 0)) + 1;
+  let nextRegraId = Math.max(0, ...state.regrasSalvas.map((r) => Number(r.id) || 0)) + 1;
+
+  const dialect = new MySqlDialect();
+  const evalWhere = (rows: any[], cond: any): any[] => {
+    if (!cond) return rows;
+    const { sql, params } = dialect.sqlToQuery(cond);
+    // For compound OR queries (like catalogo lookup with escopo/codigo/tuss/ean), return all active rows and let service filter
+    if (/\bor\b/i.test(sql)) {
+      return rows;
+    }
+    const readCol = (row: any, col: string) => {
+      const camel = col.replace(/_([a-z])/g, (_: string, c: string) => c.toUpperCase());
+      return row[camel] !== undefined ? row[camel] : row[col];
+    };
+    let idx = 0;
+    const predicates: Array<(row: any) => boolean> = [];
+    const tokenRegex = /`([a-zA-Z0-9_]+)`\s*(=|in)\s*(\((?:\?(?:,\s*\?)*)\)|\?)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRegex.exec(sql)) !== null) {
+      const col = m[1];
+      const op = m[2].toLowerCase();
+      const rhs = m[3];
+      if (op === "=") {
+        const expected = params[idx++];
+        predicates.push((row) => readCol(row, col) === expected);
+      } else {
+        const count = (rhs.match(/\?/g) ?? []).length;
+        const expectedList = params.slice(idx, idx + count);
+        idx += count;
+        predicates.push((row) => expectedList.includes(readCol(row, col)));
+      }
+    }
+    if (predicates.length === 0) return rows;
+    return rows.filter((row) => predicates.every((fn) => fn(row)));
+  };
+
+  const getRows = (table: any): any[] => {
+    if (table === basesMatMed) {
+      if (init?.missingBasesTable) {
+        const err: any = new Error("Table 'bases_mat_med' doesn't exist");
+        err.code = "ER_NO_SUCH_TABLE";
+        throw err;
+      }
+      return state.bases;
+    }
+    if (table === contratosConvenios) return state.contratos;
+    if (table === convenios) return state.convenios;
+    if (table === estabelecimentos) return state.estabelecimentos;
+    if (table === contratoRegrasAuditoria) return state.regrasSalvas;
+    if (table === catalogoBrasindiceSimpro) return state.catalogo;
+    return [];
+  };
+
+  const makeChain = (table: any, cond?: any) => {
+    const resolveRows = () => evalWhere(getRows(table), cond);
+    const chain: any = {
+      where: (w: any) => makeChain(table, w),
+      orderBy: () => chain,
+      limit: (n: number) => {
+        const limitedChain: any = {
+          for: async () => resolveRows().slice(0, n),
+          then: (res: any, rej: any) => Promise.resolve(resolveRows().slice(0, n)).then(res, rej),
+        };
+        return limitedChain;
+      },
+      for: async () => resolveRows(),
+      then: (res: any, rej: any) => Promise.resolve(resolveRows()).then(res, rej),
+    };
+    return chain;
+  };
+
+  const db: any = {
+    state,
+    select: () => ({
+      from: (table: any) => makeChain(table),
+    }),
+    insert: (table: any) => ({
+      values: async (val: any) => {
+        if (table === basesMatMed) {
+          if (init?.missingBasesTable) {
+            const err: any = new Error("Table 'bases_mat_med' doesn't exist");
+            err.code = "ER_NO_SUCH_TABLE";
+            throw err;
+          }
+          const row = {
+            id: nextBaseId++,
+            createdAt: new Date("2026-01-01T00:00:00Z"),
+            updatedAt: new Date("2026-01-01T00:00:00Z"),
+            ...val,
+          };
+          state.bases.push(row);
+          return [{ affectedRows: 1, insertId: row.id }];
+        }
+        if (table === contratoRegrasAuditoria) {
+          const row = {
+            id: nextRegraId++,
+            createdAt: new Date("2026-01-01T00:00:00Z"),
+            updatedAt: new Date("2026-01-01T00:00:00Z"),
+            ...val,
+          };
+          state.regrasSalvas.push(row);
+          return [{ affectedRows: 1, insertId: row.id }];
+        }
+        if (table === auditLog) {
+          state.auditorias.push(val);
+          return [{ affectedRows: 1 }];
+        }
+        return [{ affectedRows: 1 }];
+      },
+    }),
+    update: (table: any) => ({
+      set: (patch: any) => ({
+        where: async (cond: any) => {
+          const rows = evalWhere(getRows(table), cond);
+          for (const row of rows) {
+            Object.assign(row, patch, { updatedAt: new Date("2026-01-02T00:00:00Z") });
+          }
+          return [{ affectedRows: rows.length }];
+        },
+      }),
+    }),
+    transaction: async (fn: any) => fn(db),
+  };
+
+  return db;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mockRouterState.perm.mockResolvedValue(true);
+  mockRouterState.access.mockResolvedValue(undefined);
+});
+
+describe("Cadastro Global de Bases MAT/MED — schemas, CRUD e permissões", () => {
+  it("mantém paridade exata entre enums Drizzle e Zod compartilhados", () => {
+    expect([...baseMatMedFonteValues]).toEqual([...baseMatMedFonteEnum]);
+    expect([...baseMatMedTipoPrecoValues]).toEqual([...baseMatMedTipoPrecoEnum]);
+    expect([...contratoFonteBasePrecoValues]).toEqual([...contratoFonteBasePrecoEnum]);
+    expect([...contratoRestritoBasePrecoValues]).toEqual([...contratoRestritoBasePrecoEnum]);
+  });
+
+  it("valida consistência entre fonte e basePreco no schema de criação", () => {
+    for (const seed of BASES_MAT_MED_PADRAO) {
+      expect(criarBaseMatMedSchema.safeParse(seed).success).toBe(true);
+    }
+    expect(
+      criarBaseMatMedSchema.safeParse({
+        nome: "Tabela Própria Inválida",
+        fonte: "tabela_propria",
+        basePreco: "pf",
+        percentualPadrao: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      criarBaseMatMedSchema.safeParse({
+        nome: "Brasíndice Inválido",
+        fonte: "brasindice",
+        basePreco: "nao_aplica",
+        percentualPadrao: 30,
+      }).success,
+    ).toBe(false);
+    expect(
+      formatarFormulaBaseMatMed({ fonte: "brasindice", basePreco: "pf", percentualPadrao: 30 }),
+    ).toBe("PF +30%");
+    expect(
+      formatarFormulaBaseMatMed({ fonte: "brasindice", basePreco: "pmc", percentualPadrao: 0 }),
+    ).toBe("PMC");
+    expect(
+      formatarFormulaBaseMatMed({ fonte: "simpro", basePreco: "pf", percentualPadrao: 0 }),
+    ).toBe("PF");
+    expect(
+      formatarFormulaBaseMatMed({
+        fonte: "tabela_propria",
+        basePreco: "nao_aplica",
+        percentualPadrao: 0,
+      }),
+    ).toBe("Tabela Própria");
+  });
+
+  it("restaura as 4 bases padrão idempotentemente e permite criar, editar e desativar com auditoria", async () => {
+    const db = criarDbBasesMock();
+
+    const r1 = await restaurarBasesPadraoMatMed(db, {
+      atualizadoPorId: 1,
+      atualizadoPorNome: "Sergio",
+    });
+    expect(r1.inseridas).toBe(4);
+
+    const r2 = await restaurarBasesPadraoMatMed(db, {
+      atualizadoPorId: 1,
+      atualizadoPorNome: "Sergio",
+    });
+    expect(r2.inseridas).toBe(0);
+
+    const listadas = await listarBasesMatMed(db, { somenteAtivas: true });
+    expect(listadas.migrationPendente).toBe(false);
+    expect(listadas.bases.map((b) => b.nome)).toEqual(
+      expect.arrayContaining([
+        "Brasíndice — PF + 30%",
+        "Brasíndice — PMC",
+        "Simpro — PF",
+        "Tabela Própria Acordada",
+      ]),
+    );
+
+    const criada = await criarBaseMatMed(db, {
+      nome: "Brasíndice — PF - 10%",
+      fonte: "brasindice",
+      basePreco: "pf",
+      percentualPadrao: -10,
+      descricao: "Deflator de 10% sobre PF",
+      atualizadoPorId: 1,
+      atualizadoPorNome: "Sergio",
+    });
+    expect(criada.percentualPadrao).toBe(-10);
+
+    await expect(
+      criarBaseMatMed(db, {
+        nome: "Brasíndice — PF - 10%",
+        fonte: "brasindice",
+        basePreco: "pf",
+        percentualPadrao: -10,
+        atualizadoPorId: 1,
+      }),
+    ).rejects.toThrow(/Já existe uma Base MAT\/MED/);
+
+    const editada = await atualizarBaseMatMed(db, {
+      id: criada.id,
+      nome: "Brasíndice — PF - 12%",
+      fonte: "brasindice",
+      basePreco: "pf",
+      percentualPadrao: -12,
+      descricao: "Atualizado",
+      atualizadoPorId: 1,
+    });
+    expect(editada.percentualPadrao).toBe(-12);
+
+    const desativada = await alternarAtivoBaseMatMed(db, {
+      id: criada.id,
+      ativo: "nao",
+      atualizadoPorId: 1,
+    });
+    expect(desativada.ativo).toBe("nao");
+
+    const soAtivas = await listarBasesMatMed(db, { somenteAtivas: true });
+    expect(soAtivas.bases.some((b) => b.id === criada.id)).toBe(false);
+    expect(db.state.auditorias.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("degrada com segurança quando a migração 0151 ainda não foi aplicada", async () => {
+    const db = criarDbBasesMock({ missingBasesTable: true });
+    const res = await listarBasesMatMed(db);
+    expect(res).toEqual({ bases: [], migrationPendente: true });
+  });
+
+  it("router protege escrita global apenas para admin e permite leitura autenticada", async () => {
+    const db = criarDbBasesMock({
+      bases: [
+        {
+          id: 1,
+          nome: "Brasíndice — PF + 30%",
+          fonte: "brasindice",
+          basePreco: "pf",
+          percentualPadrao: "30.00",
+          padraoSistema: "sim",
+        },
+      ],
+    });
+    mockRouterState.db.mockResolvedValue(db);
+
+    const callerUser = catalogoMatMedRouter.createCaller({
+      user: { id: 10, role: "user", name: "Operador", openId: "u10" },
+      req: {},
+      res: {},
+    } as any);
+    const callerAdmin = catalogoMatMedRouter.createCaller({
+      user: { id: 1, role: "admin", name: "Sergio", openId: "u1" },
+      req: {},
+      res: {},
+    } as any);
+
+    const lista = await callerUser.listarBases({ somenteAtivas: true });
+    expect(lista.bases).toHaveLength(1);
+
+    await expect(
+      callerUser.criarBase({
+        nome: "Simpro — PF + 15%",
+        fonte: "simpro",
+        basePreco: "pf",
+        percentualPadrao: 15,
+      }),
+    ).rejects.toBeInstanceOf(TRPCError);
+
+    const criada = await callerAdmin.criarBase({
+      nome: "Simpro — PF + 15%",
+      fonte: "simpro",
+      basePreco: "pf",
+      percentualPadrao: 15,
+    });
+    expect(criada.nome).toBe("Simpro — PF + 15%");
+    expect(criada.percentualPadrao).toBe(15);
+  });
+});
+
+describe("Motor de preços do contrato — Brasíndice, Simpro, Restrito Hospitalar e Tabela Própria", () => {
+  it("aplica bases e percentuais independentes na mesma vigência (Brasíndice PF + 30% e Simpro PF 0%)", async () => {
+    const db = criarDbBasesMock({
+      estabelecimentos: [{ id: 1, uf: "GO" }],
+      catalogo: [
+        {
+          id: 101,
+          estabelecimentoId: null,
+          fonte: "brasindice",
+          uf: "GO",
+          aliquotaIcms: "19.00",
+          tipoItem: "medicamento",
+          edicao: "1102",
+          codigo: "MED001",
+          codigoTuss: "MED001",
+          codigoEan: null,
+          codigoTissTabela: "20",
+          descricao: "Medicamento Comum 500mg",
+          fatorFracionamento: "1.000000",
+          valorPf: "100.0000",
+          valorUnitarioPf: "100.0000",
+          valorPmc: "145.0000",
+          valorUnitarioPmc: "145.0000",
+          restritoHospitalar: "nao",
+          vigenciaInicio: new Date("2026-01-01"),
+          vigenciaFim: null,
+          ativo: "sim",
+        },
+        {
+          id: 102,
+          estabelecimentoId: null,
+          fonte: "simpro",
+          uf: "BR",
+          aliquotaIcms: null,
+          tipoItem: "material",
+          edicao: "2026-10-30",
+          codigo: "MAT001",
+          codigoTuss: "MAT001",
+          codigoEan: null,
+          codigoTissTabela: "18",
+          descricao: "Cateter Venoso",
+          fatorFracionamento: "1.000000",
+          valorPf: "50.0000",
+          valorUnitarioPf: "50.0000",
+          valorPmc: "80.0000",
+          valorUnitarioPmc: "80.0000",
+          restritoHospitalar: "nao",
+          vigenciaInicio: new Date("2026-01-01"),
+          vigenciaFim: null,
+          ativo: "sim",
+        },
+      ],
+    });
+
+    const regra = {
+      ...construirRegraPadrao({
+        contratoId: 10,
+        estabelecimentoId: 1,
+        convenioId: 2,
+        tipoTabelaMatMed: "brasindice_simpro",
+      }),
+      matMedBasePreco: "pf" as const,
+      brasindiceBasePreco: "pf" as const,
+      brasindiceMargemDeflator: 30,
+      simproBasePreco: "pf" as const,
+      simproMargemDeflator: 0,
+    };
+
+    const mapa = await resolverReferenciasMatMedParaItens(db, {
+      estabelecimentoId: 1,
+      regra,
+      itens: [
+        { codigoItem: "MED001", dataExecucao: "2026-05-10", codigoTabela: "20", tipoItem: "medicamento" },
+        { codigoItem: "MAT001", dataExecucao: "2026-05-10", codigoTabela: "18", tipoItem: "material" },
+      ],
+    });
+
+    const refMed = mapa.get("MED001::2026-05-10::brasindice");
+    const refMat = mapa.get("MAT001::2026-05-10::simpro");
+
+    expect(refMed?.baseUtilizada).toBe("pf");
+    expect(refMed?.valorUnitarioBase).toBe(130);
+    expect(refMed?.fonteTexto).toContain("PF +30%");
+
+    expect(refMat?.baseUtilizada).toBe("pf");
+    expect(refMat?.valorUnitarioBase).toBe(50);
+    expect(refMat?.fonteTexto).toContain("PF 0%");
+  });
+
+  it("aplica Brasíndice PMC para medicamentos comuns, PF + 30% para Restrito Hospitalar e Simpro PF no mesmo contrato", async () => {
+    const db = criarDbBasesMock({
+      estabelecimentos: [{ id: 1, uf: "GO" }],
+      catalogo: [
+        {
+          id: 201,
+          estabelecimentoId: null,
+          fonte: "brasindice",
+          uf: "GO",
+          aliquotaIcms: "19.00",
+          tipoItem: "medicamento",
+          edicao: "1102",
+          codigo: "MED_COMUM",
+          codigoTuss: "MED_COMUM",
+          codigoTissTabela: "20",
+          descricao: "Antibiótico Oral",
+          fatorFracionamento: "1.000000",
+          valorPf: "100.0000",
+          valorUnitarioPf: "100.0000",
+          valorPmc: "140.0000",
+          valorUnitarioPmc: "140.0000",
+          restritoHospitalar: "nao",
+          vigenciaInicio: new Date("2026-01-01"),
+          vigenciaFim: null,
+          ativo: "sim",
+        },
+        {
+          id: 202,
+          estabelecimentoId: null,
+          fonte: "brasindice",
+          uf: "GO",
+          aliquotaIcms: "19.00",
+          tipoItem: "medicamento",
+          edicao: "1102",
+          codigo: "MED_RESTRITO",
+          codigoTuss: "MED_RESTRITO",
+          codigoTissTabela: "20",
+          descricao: "Fentanil Inj (Restrito Hospitalar)",
+          fatorFracionamento: "1.000000",
+          valorPf: "100.0000",
+          valorUnitarioPf: "100.0000",
+          valorPmc: null,
+          valorUnitarioPmc: null,
+          restritoHospitalar: "sim",
+          vigenciaInicio: new Date("2026-01-01"),
+          vigenciaFim: null,
+          ativo: "sim",
+        },
+        {
+          id: 203,
+          estabelecimentoId: null,
+          fonte: "simpro",
+          uf: "BR",
+          tipoItem: "material",
+          edicao: "2026-10-30",
+          codigo: "MAT_SIMPRO",
+          codigoTuss: "MAT_SIMPRO",
+          codigoTissTabela: "18",
+          descricao: "Seringa 10ml",
+          fatorFracionamento: "1.000000",
+          valorPf: "20.0000",
+          valorUnitarioPf: "20.0000",
+          valorPmc: "35.0000",
+          valorUnitarioPmc: "35.0000",
+          restritoHospitalar: "nao",
+          vigenciaInicio: new Date("2026-01-01"),
+          vigenciaFim: null,
+          ativo: "sim",
+        },
+      ],
+    });
+
+    const regra = {
+      ...construirRegraPadrao({
+        contratoId: 11,
+        estabelecimentoId: 1,
+        convenioId: 2,
+        tipoTabelaMatMed: "brasindice_simpro",
+      }),
+      matMedBasePreco: "pmc" as const,
+      brasindiceBasePreco: "pmc" as const,
+      brasindiceMargemDeflator: 0,
+      brasindiceRestritoBasePreco: "pf" as const,
+      brasindiceRestritoMargemDeflator: 30,
+      simproBasePreco: "pf" as const,
+      simproMargemDeflator: 0,
+    };
+
+    const mapa = await resolverReferenciasMatMedParaItens(db, {
+      estabelecimentoId: 1,
+      regra,
+      itens: [
+        { codigoItem: "MED_COMUM", dataExecucao: "2026-05-10", codigoTabela: "20", tipoItem: "medicamento" },
+        { codigoItem: "MED_RESTRITO", dataExecucao: "2026-05-10", codigoTabela: "20", tipoItem: "medicamento" },
+        { codigoItem: "MAT_SIMPRO", dataExecucao: "2026-05-10", codigoTabela: "18", tipoItem: "material" },
+      ],
+    });
+
+    expect(mapa.get("MED_COMUM::2026-05-10::brasindice")?.valorUnitarioBase).toBe(140);
+    expect(mapa.get("MED_COMUM::2026-05-10::brasindice")?.baseUtilizada).toBe("pmc");
+
+    const refRestrito = mapa.get("MED_RESTRITO::2026-05-10::brasindice");
+    expect(refRestrito?.valorUnitarioBase).toBe(130);
+    expect(refRestrito?.baseUtilizada).toBe("pf");
+    expect(refRestrito?.fonteTexto).toContain("[Restrito Hosp.]");
+
+    const refSimpro = mapa.get("MAT_SIMPRO::2026-05-10::simpro");
+    expect(refSimpro?.valorUnitarioBase).toBe(20);
+    expect(refSimpro?.baseUtilizada).toBe("pf");
+  });
+
+  it("respeita Tabela Própria Acordada para Simpro enquanto mantém Brasíndice PF + 30%", async () => {
+    const db = criarDbBasesMock({
+      estabelecimentos: [{ id: 1, uf: "GO" }],
+      catalogo: [
+        {
+          id: 301,
+          estabelecimentoId: null,
+          fonte: "brasindice",
+          uf: "GO",
+          aliquotaIcms: "19.00",
+          tipoItem: "medicamento",
+          edicao: "1102",
+          codigo: "MED_B",
+          codigoTuss: "MED_B",
+          codigoTissTabela: "20",
+          descricao: "Dipirona",
+          fatorFracionamento: "1.000000",
+          valorPf: "10.0000",
+          valorUnitarioPf: "10.0000",
+          restritoHospitalar: "nao",
+          vigenciaInicio: new Date("2026-01-01"),
+          vigenciaFim: null,
+          ativo: "sim",
+        },
+        {
+          id: 302,
+          estabelecimentoId: null,
+          fonte: "simpro",
+          uf: "BR",
+          tipoItem: "material",
+          edicao: "2026-10-30",
+          codigo: "MAT_S",
+          codigoTuss: "MAT_S",
+          codigoTissTabela: "18",
+          descricao: "Luva Cirúrgica",
+          fatorFracionamento: "1.000000",
+          valorPf: "15.0000",
+          valorUnitarioPf: "15.0000",
+          restritoHospitalar: "nao",
+          vigenciaInicio: new Date("2026-01-01"),
+          vigenciaFim: null,
+          ativo: "sim",
+        },
+      ],
+    });
+
+    const regra = {
+      ...construirRegraPadrao({
+        contratoId: 12,
+        estabelecimentoId: 1,
+        convenioId: 2,
+        tipoTabelaMatMed: "brasindice_simpro",
+      }),
+      matMedBasePreco: "pf" as const,
+      brasindiceBasePreco: "pf" as const,
+      brasindiceMargemDeflator: 30,
+      simproBasePreco: "tabela_propria" as const,
+      simproMargemDeflator: 0,
+    };
+
+    expect(baseContratoPorFonte("simpro", regra)).toBe("tabela_propria");
+
+    const mapa = await resolverReferenciasMatMedParaItens(db, {
+      estabelecimentoId: 1,
+      regra,
+      itens: [
+        { codigoItem: "MED_B", dataExecucao: "2026-05-10", codigoTabela: "20", tipoItem: "medicamento" },
+        { codigoItem: "MAT_S", dataExecucao: "2026-05-10", codigoTabela: "18", tipoItem: "material" },
+      ],
+    });
+
+    expect(mapa.get("MED_B::2026-05-10::brasindice")?.valorUnitarioBase).toBe(13);
+    expect(mapa.get("MAT_S::2026-05-10::simpro")).toBeUndefined();
+
+    const avaliacaoMat = avaliarItemXmlContraRegraContratual({
+      codigoItem: "MAT_S",
+      descricaoItem: "Luva Cirúrgica",
+      quantidade: 2,
+      valorUnitarioXml: 12,
+      valorTotalXml: 24,
+      dataExecucao: "2026-05-10",
+      tipoItem: "material",
+      metadadosTiss: { codigoTabela: "18" },
+      tabelaPortal: {
+        origem: "tabela_portal",
+        valorUnitarioBase: 12,
+        descricao: "Luva Cirúrgica (Acordada)",
+        fonteTexto: "Tabela Própria Convênio",
+      },
+      regra,
+    });
+    expect(avaliacaoMat.origemPreco).toBe("tabela_portal");
+    expect(avaliacaoMat.valorTotalContrato).toBe(24);
+    expect(avaliacaoMat.statusCobranca).toBe("conforme");
+  });
+
+  it("salva vínculo com Bases MAT/MED cadastradas, valida compatibilidade de fonte e clona para nova vigência", async () => {
+    const db = criarDbBasesMock({
+      bases: [
+        { id: 1, nome: "Brasíndice — PF + 30%", fonte: "brasindice", basePreco: "pf", percentualPadrao: "30.00" },
+        { id: 2, nome: "Brasíndice — PMC", fonte: "brasindice", basePreco: "pmc", percentualPadrao: "0.00" },
+        { id: 3, nome: "Simpro — PF", fonte: "simpro", basePreco: "pf", percentualPadrao: "0.00" },
+        { id: 4, nome: "Tabela Própria Acordada", fonte: "tabela_propria", basePreco: "nao_aplica", percentualPadrao: "0.00" },
+      ],
+      contratos: [
+        { id: 50, estabelecimentoId: 1, convenioId: 2, status: "ativo" },
+        { id: 51, estabelecimentoId: 1, convenioId: 2, status: "ativo" },
+      ],
+    });
+
+    // Rejeita vincular base Simpro no campo Brasíndice
+    await expect(
+      salvarRegrasAuditoriaContrato(db, {
+        contratoId: 50,
+        matMedBasePreco: "pf",
+        brasindiceBaseMatMedId: 3,
+        brasindiceBasePreco: "pf",
+        brasindiceMargemDeflator: 0,
+        simproMargemDeflator: 0,
+        tnummMargemDeflator: 0,
+        priorizarTabelaFixaSobreCatalogo: "sim",
+        prazoEnvioDias: 60,
+        alertaPreventivoPercentual: 80,
+        permiteAcrescimoUrgencia: "nao",
+        percentualAcrescimoUrgencia: 30,
+        horaInicioNoturno: "22:00",
+        horaFimNoturno: "07:00",
+        horarioEspecialFds: "sim",
+        aplicaAcrescimoEm: "honorarios_e_sadt",
+      }),
+    ).rejects.toThrow(/fonte incompatível/);
+
+    // Rejeita vincular base PMC como fallback de Restrito Hospitalar
+    await expect(
+      salvarRegrasAuditoriaContrato(db, {
+        contratoId: 50,
+        matMedBasePreco: "pmc",
+        brasindiceBaseMatMedId: 2,
+        brasindiceBasePreco: "pmc",
+        brasindiceMargemDeflator: 0,
+        brasindiceRestritoBaseMatMedId: 2,
+        brasindiceRestritoBasePreco: "pf",
+        brasindiceRestritoMargemDeflator: 30,
+        simproBaseMatMedId: 3,
+        simproBasePreco: "pf",
+        simproMargemDeflator: 0,
+        tnummMargemDeflator: 0,
+        priorizarTabelaFixaSobreCatalogo: "sim",
+        prazoEnvioDias: 60,
+        alertaPreventivoPercentual: 80,
+        permiteAcrescimoUrgencia: "nao",
+        percentualAcrescimoUrgencia: 30,
+        horaInicioNoturno: "22:00",
+        horaFimNoturno: "07:00",
+        horarioEspecialFds: "sim",
+        aplicaAcrescimoEm: "honorarios_e_sadt",
+      }),
+    ).rejects.toThrow(/não pode usar PMC/);
+
+    // Salva combinação válida: Brasíndice PMC + Restrito PF +28% (exceção na vigência) + Simpro PF
+    const salva = await salvarRegrasAuditoriaContrato(db, {
+      contratoId: 50,
+      matMedBasePreco: "pmc",
+      brasindiceBaseMatMedId: 2,
+      brasindiceBasePreco: "pmc",
+      brasindiceMargemDeflator: 0,
+      brasindiceRestritoBaseMatMedId: 1,
+      brasindiceRestritoBasePreco: "pf",
+      brasindiceRestritoMargemDeflator: 28,
+      simproBaseMatMedId: 3,
+      simproBasePreco: "pf",
+      simproMargemDeflator: 0,
+      tnummBaseMatMedId: 4,
+      tnummBasePreco: "tabela_propria",
+      tnummMargemDeflator: 0,
+      priorizarTabelaFixaSobreCatalogo: "sim",
+      prazoEnvioDias: 60,
+      alertaPreventivoPercentual: 80,
+      permiteAcrescimoUrgencia: "nao",
+      percentualAcrescimoUrgencia: 30,
+      horaInicioNoturno: "22:00",
+      horaFimNoturno: "07:00",
+      horarioEspecialFds: "sim",
+      aplicaAcrescimoEm: "honorarios_e_sadt",
+      atualizadoPorId: 1,
+      atualizadoPorNome: "Sergio",
+    });
+
+    expect(salva.brasindiceBaseMatMedId).toBe(2);
+    expect(salva.brasindiceBasePreco).toBe("pmc");
+    expect(salva.brasindiceRestritoBaseMatMedId).toBe(1);
+    expect(salva.brasindiceRestritoBasePreco).toBe("pf");
+    expect(salva.brasindiceRestritoMargemDeflator).toBe(28);
+    expect(salva.simproBaseMatMedId).toBe(3);
+    expect(salva.simproBasePreco).toBe("pf");
+    expect(salva.tnummBaseMatMedId).toBe(4);
+    expect(salva.tnummBasePreco).toBe("tabela_propria");
+
+    // Clona para nova vigência e confirma que todos os campos novos foram preservados
+    const clone = await clonarRegrasParaNovaVigencia(db, {
+      contratoOrigemId: 50,
+      contratoDestinoId: 51,
+      estabelecimentoId: 1,
+      convenioId: 2,
+      atualizadoPorId: 1,
+      atualizadoPorNome: "Sergio",
+    });
+    expect(clone.copiadas).toBe(true);
+    expect(clone.regra?.brasindiceBaseMatMedId).toBe(2);
+    expect(clone.regra?.brasindiceRestritoBaseMatMedId).toBe(1);
+    expect(clone.regra?.brasindiceRestritoMargemDeflator).toBe(28);
+    expect(clone.regra?.simproBaseMatMedId).toBe(3);
+    expect(clone.regra?.tnummBasePreco).toBe("tabela_propria");
+
+    // Schema aceita o objeto salvo
+    expect(
+      regrasContrato220Schema.safeParse({
+        contratoId: 51,
+        estabelecimentoId: 1,
+        matMedBasePreco: clone.regra!.matMedBasePreco,
+        brasindiceBaseMatMedId: clone.regra!.brasindiceBaseMatMedId,
+        brasindiceBasePreco: clone.regra!.brasindiceBasePreco,
+        brasindiceMargemDeflator: clone.regra!.brasindiceMargemDeflator,
+        brasindiceRestritoBaseMatMedId: clone.regra!.brasindiceRestritoBaseMatMedId,
+        brasindiceRestritoBasePreco: clone.regra!.brasindiceRestritoBasePreco,
+        brasindiceRestritoMargemDeflator: clone.regra!.brasindiceRestritoMargemDeflator,
+        simproBaseMatMedId: clone.regra!.simproBaseMatMedId,
+        simproBasePreco: clone.regra!.simproBasePreco,
+        simproMargemDeflator: clone.regra!.simproMargemDeflator,
+        tnummBaseMatMedId: clone.regra!.tnummBaseMatMedId,
+        tnummBasePreco: clone.regra!.tnummBasePreco,
+        tnummMargemDeflator: clone.regra!.tnummMargemDeflator,
+        priorizarTabelaFixaSobreCatalogo: clone.regra!.priorizarTabelaFixaSobreCatalogo,
+        prazoEnvioDias: clone.regra!.prazoEnvioDias,
+        alertaPreventivoPercentual: clone.regra!.alertaPreventivoPercentual,
+        permiteAcrescimoUrgencia: clone.regra!.permiteAcrescimoUrgencia,
+        percentualAcrescimoUrgencia: clone.regra!.percentualAcrescimoUrgencia,
+        horaInicioNoturno: clone.regra!.horaInicioNoturno,
+        horaFimNoturno: clone.regra!.horaFimNoturno,
+        horarioEspecialFds: clone.regra!.horarioEspecialFds,
+        aplicaAcrescimoEm: clone.regra!.aplicaAcrescimoEm,
+        observacoesRegra: clone.regra!.observacoesRegra,
+      }).success,
+    ).toBe(true);
+  });
+});

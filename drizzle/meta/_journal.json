@@ -484,6 +484,13 @@
       "when": 1795544416742,
       "tag": "0150_permissoes_escopo_esteira",
       "breakpoints": true
+    },
+    {
+      "idx": 151,
+      "version": "5",
+      "when": 1795612285702,
+      "tag": "0151_cadastro_bases_mat_med",
+      "breakpoints": true
     }
   ]
 }
