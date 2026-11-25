@@ -147,11 +147,20 @@ export async function replicarJustificativaItensMarcadosDemonstrativo(
     const ignorados = { foraDoRecorte: targets.filter(id => !rows.some(r => Number(r.id) === id && Number(r.convenio_id) === sourceConvenio)).length,
       fonte: 0, aceitos: 0, pagosOuConflito: 0, vinculados: 0, somenteLeitura: 0, estadoDesconhecido: 0,
       mesmaJustificativa: 0, justificativaExistente: 0 };
-    const prova = sqlGlosaAcatadaDemonstrativo();
     const ler = async (r: Linha, comProva: boolean, original?: Linha) => {
+      // Escopo PK na fonte derivada go_ac: evita full-table scan de demonstrativo
+      // a cada item, preservando 100% das testemunhas o/c_outro e o bind do recorte.
+      const prova = comProva
+        ? sqlGlosaAcatadaDemonstrativo(
+            normalizarRecorteRecursoGlosaDemonstrativo({
+              estabelecimentoId: parsed.estabelecimentoId,
+              recebimentoIds: [Number(r.id)],
+            }),
+          )
+        : null;
       const [result] = await tx.execute(sql`
-        SELECT d.* ${comProva ? sql`, ${sql.raw(prova.colunas)}` : sql``}
-        FROM demonstrativo d ${comProva ? sql.raw(prova.join) : sql``}
+        SELECT d.* ${prova ? sql`, ${sql.raw(prova.colunas)}` : sql``}
+        FROM demonstrativo d ${prova ? sql.raw(prova.join) : sql``}
         WHERE ${filtro} ${decisao(original)} AND d.id = ${r.id} AND d.convenio_id = ${sourceConvenio} FOR UPDATE
       `);
       const read = linhasGlosaAcatada(result);

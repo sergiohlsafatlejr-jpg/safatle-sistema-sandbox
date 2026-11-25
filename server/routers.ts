@@ -2418,12 +2418,13 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
-        await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
+        const autorizado = await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
         await db.updateRecursoGlosa(
           input.id,
           ctx.user.id,
           input.data,
-          input.descricao
+          input.descricao,
+          { estabelecimentoId: autorizado.estabelecimentoId, convenioId: autorizado.convenioId },
         );
         return { success: true };
       }),
@@ -2486,7 +2487,7 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
-        await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
+        const autorizado = await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
         await db.updateRecursoGlosa(
           input.id,
           ctx.user.id,
@@ -2495,13 +2496,8 @@ export const appRouter = router({
             dataEnvioRecurso: new Date(),
             protocoloRecurso: input.protocoloRecurso,
           },
-          "Recurso enviado ao convênio"
-        );
-
-        // Atualizar status dos procedimentos vinculados ao recurso para "enviado"
-        await db.atualizarStatusProcedimentosPorRecurso(
-          input.id,
-          "recurso_enviado"
+          "Recurso enviado ao convênio",
+          { estabelecimentoId: autorizado.estabelecimentoId, convenioId: autorizado.convenioId },
         );
 
         return { success: true };
@@ -2517,7 +2513,7 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
-        await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
+        const autorizado = await exigirAcessoRecurso(ctx.user.id, input.id, "editar");
         await db.updateRecursoGlosa(
           input.id,
           ctx.user.id,
@@ -2527,7 +2523,8 @@ export const appRouter = router({
             respostaConvenio: input.respostaConvenio,
             valorRecuperado: input.valorRecuperado,
           },
-          `Resposta do convênio: ${input.status}`
+          `Resposta do convênio: ${input.status}`,
+          { estabelecimentoId: autorizado.estabelecimentoId, convenioId: autorizado.convenioId },
         );
 
         // Registrar no histórico de contestações para aprendizado da IA
@@ -2554,17 +2551,6 @@ export const appRouter = router({
                   ? "parcial"
                   : "nao",
           });
-
-          // Atualizar status dos procedimentos vinculados ao recurso
-          const novoStatusProcedimento =
-            input.status === "deferido" || input.status === "deferido_parcial"
-            ? "recurso_deferido"
-            : "recurso_indeferido";
-
-          await db.atualizarStatusProcedimentosPorRecurso(
-            input.id,
-            novoStatusProcedimento
-          );
         }
 
         return { success: true };
@@ -2574,14 +2560,15 @@ export const appRouter = router({
     atualizarPagamentoItem: protectedProcedure
       .input(pagamentoRecursoManualSchema)
       .mutation(async ({ input, ctx }) => {
-        await exigirAcessoRecurso(ctx.user.id, input.recursoId, "editar");
+        const autorizado = await exigirAcessoRecurso(ctx.user.id, input.recursoId, "editar");
         const updateData = dadosPagamentoManual(input);
 
         await db.updateRecursoGlosa(
           input.recursoId,
           ctx.user.id,
           updateData,
-          "Atualização de pagamento do recurso"
+          "Atualização de pagamento do recurso",
+          { estabelecimentoId: autorizado.estabelecimentoId, convenioId: autorizado.convenioId },
         );
 
         // Recalcular o total do lote após atualização do item
@@ -3191,19 +3178,24 @@ export const appRouter = router({
         if (!database || !input?.estabelecimentoId) return [];
         const [rows] = await database.execute(
           sql.raw(`
-          SELECT DISTINCT data_pagamento as dataPagamento, COUNT(*) as qtd
+          SELECT DISTINCT DATE_FORMAT(data_pagamento, '%Y-%m-%d') as dataPagamento, COUNT(*) as qtd
           FROM demonstrativo
           WHERE estabelecimentoId = ${input.estabelecimentoId}
             AND recurso_status = 'recurso_criado'
             AND recurso_id IS NULL
+            AND COALESCE(glosa_aceita, 0) = 0
+            AND COALESCE(classificacao_glosa, 'pendente') NOT IN ('aceitar', 'auto_aceitar')
             AND valor_glosa > 0
             AND data_pagamento IS NOT NULL
-          GROUP BY data_pagamento
-          ORDER BY data_pagamento DESC
+          GROUP BY DATE_FORMAT(data_pagamento, '%Y-%m-%d')
+          ORDER BY dataPagamento DESC
         `)
         );
-        return (rows as any[]).map(r => ({
-          dataPagamento: r.dataPagamento,
+        return (rows as unknown as any[]).map(r => ({
+          dataPagamento:
+            r.dataPagamento instanceof Date
+              ? r.dataPagamento.toISOString().slice(0, 10)
+              : String(r.dataPagamento).slice(0, 10),
           qtd: Number(r.qtd),
         }));
       }),
