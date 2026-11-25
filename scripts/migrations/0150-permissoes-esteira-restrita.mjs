@@ -16,12 +16,17 @@ export const REVIEWED_FILES = Object.freeze([
   'scripts/migrations/0150-permissoes-esteira-restrita.mjs',
   'scripts/migrations/0150-permissoes-esteira-restrita.test.mjs',
   'docs/migrations/0150-permissoes-esteira-restrita.md',
+  'scripts/migrations/0150-product-pin.json',
+  'scripts/migrations/0150-operador-restrito.mjs',
+  'scripts/migrations/0150-operador-restrito.test.mjs',
 ]);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const git = promisify(execFile);
 const table = 'permissoesEstabelecimento';
 // Artefatos imutáveis do HEAD de produto revisado; executor deve estar em revisão futura aprovada.
-export const PRODUCT_REVISION = "2e6a45604407575162b681e790e9bd9dd25a23a0";
+export const PRODUCT_REVISION = "c2dc6505f043b47ccc8952799f9dbf4ed7e2da59";
+export const PRODUCT_TREE = "1f9061047c08e9019c8a9472642e814248942747";
+export const EXECUTOR_BASE_REVISION = "2b6a1d29f16a90e426a72237e75f9931b3ee4906";
 export const RESERVATION_REFERENCE = "https://github.com/sergiohlsafatlejr-jpg/safatle-sistema/issues/34#issuecomment-7141226321";
 const pins = Object.freeze({
   "scripts/migrations/0149-tabelas-convenios-restrita.mjs": "043e256f359305bbae7296321eaa69956fd9022d30bb03ea4457cb6f12a154da",
@@ -95,7 +100,7 @@ async function attest() {
   const command = args => git('git', args, { cwd: root, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
   const revision = String((await command(['rev-parse', 'HEAD'])).stdout).trim();
   need(/^[a-f0-9]{40}$/.test(revision), 'revision_invalid');
-  await command(['merge-base', '--is-ancestor', PRODUCT_REVISION, revision]);
+  await command(['merge-base', '--is-ancestor', EXECUTOR_BASE_REVISION, revision]);
   // Inclui untracked; novos scripts ainda não versionados impedem uso operacional.
   need(String((await command(['status', '--porcelain=v1', '--untracked-files=all'])).stdout).trim() === '', 'git_not_clean');
   const fileSha256 = {}, buffers = {};
@@ -108,6 +113,20 @@ async function attest() {
   }
   need(String((await command(['rev-parse', 'HEAD'])).stdout).trim() === revision
     && String((await command(['status', '--porcelain=v1', '--untracked-files=all'])).stdout).trim() === '', 'git_changed');
+  // Produto é atestado em objetos Git independentes; não é mesclado nesta branch de procedimento.
+  const productPin = JSON.parse(buffers['scripts/migrations/0150-product-pin.json']);
+  need(productPin.kind === 'proposal-only-not-approval' && productPin.productRevision === PRODUCT_REVISION
+    && productPin.productTree === PRODUCT_TREE && productPin.mainAncestor === '5bd5dde0de67ebbe1d59f9b626b42e33410cd93b'
+    && productPin.fileSha256 && Object.keys(productPin.fileSha256).length === 15, 'product_pin_invalid');
+  need(String((await command(['rev-parse', `${PRODUCT_REVISION}^{tree}`])).stdout).trim() === PRODUCT_TREE, 'product_tree_invalid');
+  await command(['merge-base', '--is-ancestor', productPin.mainAncestor, PRODUCT_REVISION]);
+  for (const [relative, expectedHash] of Object.entries(productPin.fileSha256)) {
+    need(/^(server|client|shared|tests)\/[A-Za-z0-9._/-]+$/.test(relative) && digest(expectedHash), 'product_file_invalid');
+    need(sha((await command(['show', `${PRODUCT_REVISION}:${relative}`])).stdout) === expectedHash, 'product_bytes_invalid');
+  }
+  // Todos imutáveis devem coincidir tanto na revisão de produto quanto no procedimento.
+  for (const [relative, expectedHash] of Object.entries(pins))
+    need(sha((await command(['show', `${PRODUCT_REVISION}:${relative}`])).stdout) === expectedHash, 'product_immutable_changed');
   const journal = JSON.parse(buffers['drizzle/meta/_journal.json']);
   const entries = journal.entries.filter(e => e.idx === 150 || e.tag === MIGRATION_TAG);
   need(entries.length === 1 && entries[0].idx === 150 && entries[0].when === MIGRATION_TIMESTAMP

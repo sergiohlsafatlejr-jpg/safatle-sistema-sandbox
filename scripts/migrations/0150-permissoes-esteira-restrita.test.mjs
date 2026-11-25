@@ -34,12 +34,14 @@ async function syntheticGit(command, args) {
   if (gitState.fail) throw new Error('SECRET Git diagnostic');
   let stdout;
   if (args[0] === 'merge-base') { if(gitState.unrelated) throw new Error('not descendant'); stdout=''; }
-  else if (args[0] === 'rev-parse') stdout = `${gitState.revision ?? revision}\n`;
+  else if (args[0] === 'rev-parse') stdout = args[1]?.endsWith('^{tree}') ? `${gitState.wrongProductTree ? 'b'.repeat(40) : '1f9061047c08e9019c8a9472642e814248942747'}\n` : `${gitState.revision ?? revision}\n`;
   else if (args[0] === 'status') stdout = gitState.dirty ? '?? untracked-sensitive-file\n' : '';
   else if (args[0] === 'show') {
     const relative = args[1].slice(args[1].indexOf(':') + 1);
-    stdout = await realRead(new URL(relative, root));
-    if (gitState.changed === relative) stdout = Buffer.concat([stdout, Buffer.from('fixture-altered')]);
+    stdout = args[1].startsWith('c2dc6505f043b47ccc8952799f9dbf4ed7e2da59:')
+      ? await new Promise((resolve, reject) => realExec('git', ['show', args[1]], { cwd: root, encoding: 'buffer' }, (error, stdout) => error ? reject(error) : resolve(stdout)))
+      : await realRead(new URL(relative, root));
+    if (gitState.changed === relative || (gitState.productChanged === relative && args[1].startsWith('c2dc6505f043b47ccc8952799f9dbf4ed7e2da59:'))) stdout = Buffer.concat([stdout, Buffer.from('fixture-altered')]);
   } else throw new Error('unexpected Git command');
   return { stdout: Buffer.from(stdout), stderr: '' };
 }
@@ -162,3 +164,7 @@ test('revogação pósDDL e troca callbacks não permitem marker',async()=>{cons
 test('exceção futura específica0150; fábrica não conecta ao construir e rejeita TLS inseguro',async()=>{const c=await fixture();c.manifest.backupExceptionOrProof={kind:'exception',migrationTag:api.MIGRATION_TAG,approvedBy:'Sergio',confirmed:true,confirmationReference:'synthetic-exception',riskReference:'synthetic-risk',exceptionAuthorized:true,waivedRequirements:['backup','recovery','homologation']};assert.equal((await run(c)).r.ok,true);let n=0;const mysql={createConnection:()=>{n++;throw new Error('must not connect')}};assert.throws(()=>api.createInjectedMysql2TlsFactory({mysql,connectionOptions:{host:'db.example.invalid',database:'qa'}}));api.createInjectedMysql2TlsFactory({mysql,connectionOptions:{host:'db.example.invalid',database:'qa',ssl:{ca:'synthetic-ca',servername:'db.example.invalid',rejectUnauthorized:true,verifyIdentity:true}}});assert.equal(n,0)});
 test('catálogo usa ordem global determinística entre tabelas e ordinais',async()=>{const c=await fixture();const p=await api.preflightRestricted0150(c.options);assert.equal(p.ok,true);for(const e of c.db.events.filter(e=>e.op==='read')){if(e.sql.includes('0150 columns'))assert.match(e.sql,/ORDER BY `TABLE_NAME`, `ORDINAL_POSITION`$/);if(e.sql.includes('0150 indexes'))assert.match(e.sql,/ORDER BY `TABLE_NAME`, `INDEX_NAME`, `SEQ_IN_INDEX`$/)}});
 test('timestamp e idx exatos do journal correspondem ao marker pinado',async()=>{const j=JSON.parse(await realRead(new URL('drizzle/meta/_journal.json',root),'utf8'));const entries=j.entries.filter(e=>e.idx===150||e.tag===api.MIGRATION_TAG);assert.equal(entries.length,1);assert.equal(entries[0].idx,150);assert.equal(entries[0].when,1795544416742);assert.equal(api.MIGRATION_TIMESTAMP,entries[0].when);const c=await fixture();const {r}=await run(c);assert.equal(r.ok,true);assert.deepEqual(writes(c.db)[1].params,[api.EXPECTED_SQL_SHA256,entries[0].when])});
+
+test('PIN-01 produto exato237 proposto autoriza apenas preflight sintético após manifesto inteiro',async()=>{const c=await fixture();assert.equal(api.PRODUCT_REVISION,'c2dc6505f043b47ccc8952799f9dbf4ed7e2da59');assert.equal(api.PRODUCT_TREE,'1f9061047c08e9019c8a9472642e814248942747');assert.equal(api.EXECUTOR_BASE_REVISION,'2b6a1d29f16a90e426a72237e75f9931b3ee4906');const p=await api.preflightRestricted0150(c.options);assert.equal(p.ok,true);assert.equal(c.db.sessions.length,2);assert.equal(writes(c.db).length,0)});
+test('PIN-02 produto antigo/peer/aleatório nega antes de qualquer conexão',async()=>{for(const pin of ['2e6a45604407575162b681e790e9bd9dd25a23a0','5b635f04885666edf477639e0a65a0fff5f787df','06281d1513a7c8c0d707e5fd619e1549e05cbeaa','f'.repeat(40)]){const c=await fixture();c.manifest.productRevision=pin;c.manifest.authorization.productRevision=pin;await denied(c);assert.equal(c.db.sessions.length,0)}});
+test('PIN-03 tree e bytesGit de produto errados negam antes conexão',async()=>{for(const state of [{wrongProductTree:true},{productChanged:'server/routers/fabricaFaturamentoRouter.ts'},{productChanged:'drizzle/0150_permissoes_escopo_esteira.sql'}]){const c=await fixture();gitState=state;try{await denied(c);assert.equal(c.db.sessions.length,0)}finally{gitState={}}}});
