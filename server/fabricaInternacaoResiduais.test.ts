@@ -525,8 +525,8 @@ it.each(['faturamento','limpeza','envio','zip','agrupar'])('INTEGRATION237 convÃ
  const {b,args}=await fixture({conta:{setorAtual:mode==='faturamento'?'faturamento':'limpeza_prontuario'}});
  mocks.verificarPermissaoEstabelecimento.mockImplementation(async(_u:number,_h:number,_a:string,conn:any,canal:any)=>!!conn&&canal?.permitirSomenteEsteira===true);
  let result:any;
- if(mode==='faturamento')result=await caller().importarLoteInternacaoFaturamentoXml(importArgs(xml(guide())));
- else if(mode==='limpeza')result=await clean(xml(guide()));
+ if(mode==='faturamento')result=await caller().importarLoteInternacaoFaturamentoXml(importArgs(xml(guide('300501','1','11.00'))));
+ else if(mode==='limpeza')result=await clean(xml(guide('300501','1','11.00')));
  else if(mode==='envio')result=await caller().enviarLoteInternacaoConvenio(args as any);
  else if(mode==='zip')result=await caller().baixarZipLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,arquivoXmlFinalIds:[901]});
  else result=await caller().agruparContasLoteInternacaoLimpeza({contaIds:[1],numeroLote:'88450'});
