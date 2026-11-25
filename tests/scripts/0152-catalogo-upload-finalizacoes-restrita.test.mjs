@@ -671,3 +671,226 @@ test('hash BRUTO estrito: CRLF de schema/snapshot/review rejeitado sem conexão'
     } finally { artifactVariant = null; }
   }
 });
+
+// Regressões diretas P2/P1 da factory real: mysql/socket inteiramente falsos, sem rede/driver.
+// Certificado B público e sintético, gerado offline; nenhuma chave privada é incorporada.
+const factoryPeerBPem = `-----BEGIN CERTIFICATE-----
+MIIDJzCCAg+gAwIBAgIBAjANBgkqhkiG9w0BAQsFADAdMRswGQYDVQQDDBJkYi5l
+eGFtcGxlLmludmFsaWQwHhcNMjYxMTI1MjMzNDQ3WhcNMzYxMTIyMjMzNDQ3WjAd
+MRswGQYDVQQDDBJkYi5leGFtcGxlLmludmFsaWQwggEiMA0GCSqGSIb3DQEBAQUA
+A4IBDwAwggEKAoIBAQCgv83+mB+3JyTsc4OrMQZF/acdCK4TAy40G8Tox83PP+Xs
+I3n8PKSSV+j6HhDp8fZ1LzOhkcaVF75faG7dlyCOD2ghc0+8hDRAWAs/wDMQyHch
+sZfJ/hXV66PwBeu35ZIvcZ5Xh4l6m2zGebIPd5oH1NREytLY9Lt+xQ1YW0tUGgPn
+JTxJxZER9G8D+4tYbZ20PHjiRbbML3lxbZfxqdTS/bnxomvBm0rk2SVY4S8jsTvt
+SfeIUwLNlBcZTSPPnnmce3j5m2VOoSgwWKpldo80wLmjhdqbk7WbeRcnS/HBU98J
+BSw//9NRKZ8zirBwmpwJkPcF70BHoGR4Zfv7wd5rAgMBAAGjcjBwMB0GA1UdDgQW
+BBT8U1gK2GGXnnm1L/QcqRQq2NkX1jAfBgNVHSMEGDAWgBT8U1gK2GGXnnm1L/Qc
+qRQq2NkX1jAPBgNVHRMBAf8EBTADAQH/MB0GA1UdEQQWMBSCEmRiLmV4YW1wbGUu
+aW52YWxpZDANBgkqhkiG9w0BAQsFAAOCAQEAVo6i/EP2+j9Bhz9YGAzjSnPop7rq
+WUjkORMzDjLoAZ2kC4g2zQqK5YO5lH0bb+EG2b4R1OjQdoABKcTIB7TlhzyZH4pY
+bIL1S1+L5bdhKJ/cAjevGMGWf+APrYnFvc7Tg50DS0MwQRAIEVsisW2NSGzPM57L
+A2XrpCATQbzsO3FXfF1g8Zh+PB7zx8RS1bzryAr5Mwk+K4Wy6uZHRS+9GkZQ2zj3
+KhY4kGP6TTg/whoy5f4ikmM2ntl97ZaCWtwoJ3kQhZsoyDH1gqnYBas/pUmN6dMw
+jnqiEqZirWVJmPViq/joALvyaQzFzsW2SbC0hXc1PEzpkEau1iiN82nCSw==
+-----END CERTIFICATE-----`;
+const factoryPeerB = new crypto.X509Certificate(factoryPeerBPem);
+const factoryIdentitySql = '/* 0152 adapter identity */ SELECT DATABASE() AS `database_name`, VERSION() AS `server_version`, CONNECTION_ID() AS `connection_id`';
+
+// Só é chamada quando estes testes forem autorizados/executados. Usa a fixture positiva
+// existente, não fabrica/clona/reassina budget: conserva a referência original do evento.
+async function captureFactoryDispatches(leaseMs = 25000) {
+  const c = await fixture(), original = c.supervisor.finalAuthorityFresh;
+  c.supervisor.finalAuthorityFresh = async request => {
+    const response = await original(request);
+    if (mutationCases.some(e => e.checkpoint === request.checkpoint)) {
+      response.expiresAt = Math.min(response.capturedAt + leaseMs, c.manifest.window.expiresAt);
+    }
+    return response;
+  };
+  const { result } = await run(c);
+  assert.equal(result.ok, true); assert.equal(result.noRetry, true); assert.equal(result.retryAllowed, false);
+  const events = new Map(mutationCases.map(({ checkpoint }) => {
+    const event = c.db.events.find(e => e.budget?.checkpoint === checkpoint);
+    assert.ok(event, `budget real capturado no evento ${checkpoint}`);
+    const call = c.db.mutationCalls.find(e => e.budget?.checkpoint === checkpoint);
+    assert.strictEqual(event.budget, call.budget, 'preservar o objeto original enviado pelo núcleo');
+    assertBudget(event.budget);
+    return [checkpoint, event];
+  }));
+  return { target: c.options.canonicalTarget, events };
+}
+async function directFakeTlsFactory(target) {
+  const state = { peer: cert.toLegacyObject(), peerReads: 0, identityCalls: 0, rawCalls: [], onPeer: undefined, closed: false };
+  const socket = {
+    encrypted: true, authorized: true, authorizationError: undefined,
+    getPeerCertificate(detailed) {
+      assert.equal(detailed, true); state.peerReads += 1; state.onPeer?.(); return state.peer;
+    },
+  };
+  const raw = {
+    connection: { stream: socket },
+    async query(sql, params = []) {
+      assert.equal(state.closed, false);
+      if (sql === factoryIdentitySql) {
+        state.identityCalls += 1;
+        return [[{ database_name: target.databaseName, server_version: target.serverVersion, connection_id: 'synthetic-direct-factory' }], []];
+      }
+      // Contagem na entrada do raw, sem budget guard no fake que possa mascarar envio tardio.
+      state.rawCalls.push({ op: 'query', sql, params: clone(params), at: Date.now() });
+      return [{ affectedRows: 1 }, []];
+    },
+    async commit() { assert.equal(state.closed, false); state.rawCalls.push({ op: 'commit', at: Date.now() }); },
+    async rollback() { throw new Error('rollback não pertence ao despacho direto desta fixture'); },
+    async end() { state.closed = true; },
+  };
+  let connections = 0;
+  const factory = api.createInjectedMysql2TlsFactory({
+    mysql: { async createConnection(options) {
+      connections += 1;
+      assert.equal(options.host, target.host); assert.equal(options.port, target.port);
+      assert.equal(options.database, target.databaseName); assert.equal(options.multipleStatements, false);
+      assert.equal(options.ssl.rejectUnauthorized, true); assert.equal(options.ssl.verifyIdentity, true);
+      return raw;
+    } },
+    connectionOptions: {
+      host: target.host, port: target.port, database: target.databaseName,
+      ssl: { ca: pem, servername: target.host, rejectUnauthorized: true, verifyIdentity: true },
+    },
+  });
+  assert.equal(connections, 0, 'construir a factory é inerte');
+  const session = await factory.createConnection(); assert.equal(connections, 1);
+  const identity = await session.getIdentity();
+  assert.equal(identity.certificateFingerprint, fingerprint); assert.equal(identity.databaseName, target.databaseName);
+  assert.equal(identity.tlsVerified, true); assert.equal(state.identityCalls, 1); assert.deepEqual(state.rawCalls, []);
+  return { session, state, identity };
+}
+function directFactoryDispatch(session, event, budget = event.budget) {
+  return event.op === 'commit' ? session.commit(budget) : session.execute(event.sql, event.params, budget);
+}
+function assertNoDirectRaw(state) {
+  assert.deepEqual(state.rawCalls, [], 'zero raw.query de mutação / raw.commit após identidade');
+  assert.equal(state.identityCalls, 1, 'não adicionar identidade/await após pin final');
+}
+function hookExactShaDigest(bytes, onDigest) {
+  const priorHash = crypto.createHash;
+  const hashing = mock.method(crypto, 'createHash', (...args) => {
+    const inner = priorHash(...args), chunks = [];
+    return {
+      update(value, encoding) {
+        chunks.push(Buffer.isBuffer(value) ? Buffer.from(value) : Buffer.from(value, encoding));
+        inner.update(value, encoding); return this;
+      },
+      digest(encoding) {
+        const value = inner.digest(encoding);
+        if (args[0] === 'sha256' && encoding === 'hex' && Buffer.concat(chunks).equals(bytes)) onDigest();
+        return value;
+      },
+    };
+  });
+  syncBuiltinESMExports();
+  return () => { hashing.mock.restore(); syncBuiltinESMExports(); };
+}
+
+for (const { checkpoint } of mutationCases) {
+  test(`factory DIRETA budget ausente/inválido: zero raw ${checkpoint}`, async () => {
+    let now = Date.now(), direct;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const captured = await captureFactoryDispatches(), event = captured.events.get(checkpoint);
+      direct = await directFakeTlsFactory(captured.target);
+      // Passar undefined explicitamente aqui, sem usar o default do helper.
+      const missing = () => event.op === 'commit' ? direct.session.commit() : direct.session.execute(event.sql, event.params);
+      await assert.rejects(missing, /dispatch_budget_invalid/);
+      await assert.rejects(() => directFactoryDispatch(direct.session, event, {}), /dispatch_budget_invalid/);
+      assertNoDirectRaw(direct.state);
+    } finally { try { await direct?.session.close(); } finally { clock.mock.restore(); } }
+  });
+  test(`factory DIRETA budget expirado: zero raw ${checkpoint}`, async () => {
+    let now = Date.now(), direct;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const captured = await captureFactoryDispatches(), event = captured.events.get(checkpoint);
+      direct = await directFakeTlsFactory(captured.target);
+      now = event.budget.deadlineAt;
+      await assert.rejects(() => directFactoryDispatch(direct.session, event), /fresh_external_authority_required/);
+      assertNoDirectRaw(direct.state);
+    } finally { try { await direct?.session.close(); } finally { clock.mock.restore(); } }
+  });
+  test(`factory DIRETA peer consome último 1ms: zero raw ${checkpoint}`, async () => {
+    let now = Date.now(), direct, consumed = false;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const captured = await captureFactoryDispatches(1), event = captured.events.get(checkpoint);
+      direct = await directFakeTlsFactory(captured.target);
+      assert.equal(event.budget.deadlineAt, now + 1);
+      direct.state.onPeer = () => { consumed = true; now += 1; };
+      await assert.rejects(() => directFactoryDispatch(direct.session, event), /fresh_external_authority_required/);
+      assert.equal(consumed, true); assert.equal(now, event.budget.deadlineAt); assertNoDirectRaw(direct.state);
+    } finally { try { await direct?.session.close(); } finally { clock.mock.restore(); } }
+  });
+  test(`factory DIRETA hash do peer consome último 1ms: zero raw ${checkpoint}`, async () => {
+    let now = Date.now(), direct, restoreHash, hashes = 0;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const captured = await captureFactoryDispatches(1), event = captured.events.get(checkpoint);
+      direct = await directFakeTlsFactory(captured.target);
+      assert.equal(event.budget.deadlineAt, now + 1);
+      restoreHash = hookExactShaDigest(cert.raw, () => { hashes += 1; now += 1; });
+      await assert.rejects(() => directFactoryDispatch(direct.session, event), /fresh_external_authority_required/);
+      assert.equal(hashes, 1); assert.equal(now, event.budget.deadlineAt); assertNoDirectRaw(direct.state);
+    } finally { restoreHash?.(); try { await direct?.session.close(); } finally { clock.mock.restore(); } }
+  });
+  test(`factory DIRETA hash/vínculos vencem após amostra inicial: reamostra bloqueia raw ${checkpoint}`, async () => {
+    let now = Date.now(), direct, restoreHash, hashes = 0;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const captured = await captureFactoryDispatches(1), event = captured.events.get(checkpoint);
+      direct = await directFakeTlsFactory(captured.target);
+      assert.equal(event.budget.deadlineAt, now + 1);
+      const requestBytes = Buffer.from(JSON.stringify(stable(event.budget.authorityEnvelope.request)));
+      // assertFreshAuthority já recebeu a amostra válida; o hash real avança o relógio.
+      restoreHash = hookExactShaDigest(requestBytes, () => { hashes += 1; now += 1; });
+      await assert.rejects(() => directFactoryDispatch(direct.session, event), /dispatch_budget_expired/);
+      assert.equal(hashes, 1); assert.equal(now, event.budget.deadlineAt); assertNoDirectRaw(direct.state);
+    } finally { restoreHash?.(); try { await direct?.session.close(); } finally { clock.mock.restore(); } }
+  });
+  test(`factory DIRETA budget positivo 1ms: pin/guarda/raw sem await ${checkpoint}`, async () => {
+    let now = Date.now(), direct, microtaskRan = false;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const captured = await captureFactoryDispatches(1), event = captured.events.get(checkpoint);
+      direct = await directFakeTlsFactory(captured.target);
+      assert.equal(event.budget.deadlineAt, now + 1);
+      direct.state.onPeer = () => queueMicrotask(() => {
+        microtaskRan = true; now += 1; direct.state.peer = factoryPeerB.toLegacyObject();
+      });
+      const result = await directFactoryDispatch(direct.session, event);
+      assert.equal(direct.state.rawCalls.length, 1); assert.equal(direct.state.identityCalls, 1);
+      const sent = direct.state.rawCalls[0];
+      assert.equal(sent.op, event.op === 'commit' ? 'commit' : 'query');
+      assert.ok(sent.at < event.budget.deadlineAt, 'raw invocado antes da microtask e do deadline');
+      assert.equal(microtaskRan, true); assert.equal(now, event.budget.deadlineAt);
+      if (event.op === 'execute') {
+        assert.deepEqual(result, { affectedRows: 1 }); assert.equal(sent.sql, event.sql); assert.deepEqual(sent.params, event.params);
+      }
+    } finally { try { await direct?.session.close(); } finally { clock.mock.restore(); } }
+  });
+  test(`factory DIRETA certA→certB válido mesmo host/hash diferente entre identidade e despacho: zero raw ${checkpoint}`, async () => {
+    let now = Date.now(), direct;
+    const clock = mock.method(Date, 'now', () => now);
+    try {
+      const captured = await captureFactoryDispatches(), event = captured.events.get(checkpoint);
+      for (const candidate of [cert, factoryPeerB]) {
+        assert.equal(candidate.checkHost(captured.target.host), captured.target.host);
+        assert.ok(Date.parse(candidate.validFrom) <= now && now <= Date.parse(candidate.validTo));
+      }
+      assert.notEqual(hash(factoryPeerB.raw), fingerprint);
+      direct = await directFakeTlsFactory(captured.target);
+      assert.equal(direct.identity.certificateFingerprint, fingerprint);
+      direct.state.peer = factoryPeerB.toLegacyObject();
+      assert.ok(now < event.budget.deadlineAt, 'budget permanece válido: recusa deve ser pelo pin, não tempo');
+      await assert.rejects(() => directFactoryDispatch(direct.session, event), /tls_peer_changed/);
+      assertNoDirectRaw(direct.state);
+    } finally { try { await direct?.session.close(); } finally { clock.mock.restore(); } }
+  });
+}

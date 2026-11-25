@@ -1222,12 +1222,12 @@ export function createInjectedMysql2TlsFactory({ mysql, connectionOptions } = {}
           },
           async query(sql, params = []) { peer(); const [values] = await raw.query(sql, params); return { rows: values }; },
           async execute(sql, params = [], budget) {
-            peer(); assertDispatchBudget(budget);
+            need(peer() === fingerprint, 'tls_peer_changed'); assertDispatchBudget(budget);
             // Sem await após a guarda até invocar raw.query. Não implementa cancelamento do driver.
             const [value] = await raw.query(sql, params); return { affectedRows: value?.affectedRows };
           },
           async beginTransaction() { peer(); await raw.query('BEGIN PESSIMISTIC'); },
-          async commit(budget) { peer(); assertDispatchBudget(budget); await raw.commit(); },
+          async commit(budget) { need(peer() === fingerprint, 'tls_peer_changed'); assertDispatchBudget(budget); await raw.commit(); },
           async rollback() { peer(); await raw.rollback(); },
           async close() { await raw.end(); },
         };
