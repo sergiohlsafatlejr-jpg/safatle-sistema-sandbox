@@ -46,7 +46,7 @@ export async function resolverSnapshotLeituraBanco(db: any, usuario: any, input:
     || owner.arquivoXmlFinalId || owner.arquivoXmlFaturamentoId) {
     throw new TRPCError({ code: "CONFLICT", message: "O snapshot solicitado não é o bancário vigente desta conta." });
   }
-  await exigirConvenioDoEstabelecimento(usuario.id, snapshot.convenioId, input.estabelecimentoId, "visualizar", db);
+  await exigirConvenioDoEstabelecimento(usuario.id, snapshot.convenioId, input.estabelecimentoId, "visualizar", db, { permitirSomenteEsteira: true });
   return { snapshot, itemConditions: filtrosSnapshotBanco(snapshot), resumoConditions: [eq(contasConvenioResumo.id, snapshot.id), eq(contasConvenioResumo.origem, "BANCO_CLIENTE")] };
 }
 

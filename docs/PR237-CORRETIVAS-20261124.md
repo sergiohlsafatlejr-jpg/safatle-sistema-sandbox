@@ -14,7 +14,7 @@ O salvamento e a sincronização também planejam/autorizaram os hospitais selec
 
 Vínculos diretos hospitalares `somenteEsteira=nao` não recebem qualquer UPDATE: todos os bits anteriores, inclusive `nao`/null, permanecem intactos. A inclusão na equipe não é consentimento para ampliar o Portal. Novos grants operacionais e o acesso corporativo à Central mantêm sua finalidade original.
 
-Convênio próprio positivo usa guarda operacional local ao router da Esteira. A permissão de edição hospitalar operacional é exigida, o cadastro é relido e o proprietário é validado. A guarda compartilhada conserva o default Portal; o canal Esteira exige opt-in interno explícito e não se aplica a excluir/gerenciar. O getter existente continua a reler o cadastro na conexão da transação. A validação de identidade ANS permanece vigente.
+Convênio próprio positivo usa canal operacional explícito no router e consumidores de auditoria, banco e limpeza da Esteira. A permissão de edição hospitalar operacional é exigida, o cadastro é relido e o proprietário é validado. A guarda compartilhada conserva o default Portal; o canal Esteira exige opt-in interno explícito e não se aplica a excluir/gerenciar. O getter existente continua a reler o cadastro na conexão da transação. A validação de identidade ANS permanece vigente.
 
 Callbacks de equipe capturam geração do modal e sessão autenticada antes do envio. Cancelar/reabrir/trocar identidade/desmontar invalida efeitos antigos: sucesso, erro, fechamento, limpeza e invalidação de cache não podem atuar em novo contexto. Não há retry automático de COMMIT incerto.
 

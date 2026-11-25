@@ -17,7 +17,7 @@ export async function autorizarContaBanco(tx: any, usuario: UsuarioHospital, con
   await exigirSetoresLoteColaborador(tx, usuario, [conta]);
   const convenioAlvoId = conta.convenioId ?? convenioIdFallback ?? null;
   if (!convenioAlvoId) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Defina o convênio canônico do hospital antes de sincronizar." });
-  const convenio = await exigirConvenioDoEstabelecimento(usuario.id, Number(convenioAlvoId), Number(conta.hospitalEstabelecimentoId), "editar", tx);
+  const convenio = await exigirConvenioDoEstabelecimento(usuario.id, Number(convenioAlvoId), Number(conta.hospitalEstabelecimentoId), "editar", tx, { permitirSomenteEsteira: true });
   exigirConvenioCanonicoAtivoBanco(convenio, conta.hospitalEstabelecimentoId);
   const summaries = conta.contaConvenioResumoId ? await tx.select().from(contasConvenioResumo).where(eq(contasConvenioResumo.id, conta.contaConvenioResumoId)).for("update") : [];
   if (conta.contaConvenioResumoId && (summaries.length !== 1 || Number(summaries[0].estabelecimentoId) !== Number(conta.hospitalEstabelecimentoId)
@@ -59,7 +59,7 @@ async function reconciliarTentativaBanco(tx: any, conta: any, params: PedidoRepl
     || replay.result.expectedVersion !== versaoContaBanco(conta)) {
     throw new TRPCError({ code: "CONFLICT", message: "Chave já utilizada com pedido distinto ou conta alterada após a sincronização." });
   }
-  const convenio = await exigirConvenioDoEstabelecimento(params.usuario.id, Number(conta.convenioId), Number(conta.hospitalEstabelecimentoId), "editar", tx);
+  const convenio = await exigirConvenioDoEstabelecimento(params.usuario.id, Number(conta.convenioId), Number(conta.hospitalEstabelecimentoId), "editar", tx, { permitirSomenteEsteira: true });
   exigirConvenioCanonicoAtivoBanco(convenio, conta.hospitalEstabelecimentoId);
   const snapshots = await tx.select().from(contasConvenioResumo).where(eq(contasConvenioResumo.id, conta.contaConvenioResumoId)).for("update");
   if (snapshots.length !== 1 || replay.snapshotHash !== hashBanco(snapshots[0])) {
@@ -181,7 +181,7 @@ export async function cadastrarRecepcaoBanco(params: {
     await exigirHospitalProprietario(usuario, values.hospitalEstabelecimentoId, "editar", tx);
     await exigirSetorColaborador(tx, usuario, ["recepcao"], [values.hospitalEstabelecimentoId]);
     if (values.convenioId) {
-      const convenio = await exigirConvenioDoEstabelecimento(usuario.id, values.convenioId, values.hospitalEstabelecimentoId, "editar", tx);
+      const convenio = await exigirConvenioDoEstabelecimento(usuario.id, values.convenioId, values.hospitalEstabelecimentoId, "editar", tx, { permitirSomenteEsteira: true });
       exigirConvenioCanonicoAtivoBanco(convenio, values.hospitalEstabelecimentoId);
     }
     const historicoChave = await tx.select().from(fabricaHistoricoFluxo).where(and(eq(fabricaHistoricoFluxo.hospitalEstabelecimentoId, values.hospitalEstabelecimentoId),

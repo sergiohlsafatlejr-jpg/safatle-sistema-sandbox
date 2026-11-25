@@ -29,7 +29,7 @@ const totais = (l: Lote) => ({ totalGuias: l.contas.length, totalItens: l.itens.
 async function autorizar(db: Db, usuario: UsuarioHospital, identidade: IdentidadeLoteAmbulatorialLimpeza, permissao: "visualizar" | "editar") {
   await exigirHospitalProprietario(usuario, identidade.hospitalEstabelecimentoId, permissao, db);
   await exigirSetorColaborador(db, usuario, ["limpeza_prontuario"], [identidade.hospitalEstabelecimentoId]);
-  await exigirConvenioDoEstabelecimento(usuario.id, identidade.convenioId, identidade.hospitalEstabelecimentoId, permissao, db);
+  await exigirConvenioDoEstabelecimento(usuario.id, identidade.convenioId, identidade.hospitalEstabelecimentoId, permissao, db, { permitirSomenteEsteira: true });
 }
 
 function auditoriaIntegra(l: Lote): boolean {

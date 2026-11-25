@@ -39,7 +39,7 @@ function ansCanonico(valor: unknown): string | null {
 /** Cadastro autorizado + credenciais efetivas; divergência nunca faz fallback por nome. */
 export async function ansConvenioAutorizado(db: any, usuarioId: number, conta: any, permissao: "editar" | "visualizar" = "editar"): Promise<string | null> {
   if (!conta.convenioId) throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione o convênio canônico da guia." });
-  const conv = await exigirConvenioDoEstabelecimento(usuarioId, Number(conta.convenioId), Number(conta.hospitalEstabelecimentoId), permissao, db);
+  const conv = await exigirConvenioDoEstabelecimento(usuarioId, Number(conta.convenioId), Number(conta.hospitalEstabelecimentoId), permissao, db, { permitirSomenteEsteira: true });
   const rows = await db.select({ convenioId: credenciaisPortais.convenioId, estabelecimentoId: credenciaisPortais.estabelecimentoId, ativo: credenciaisPortais.ativo, registroAns: credenciaisPortais.registroAns }).from(credenciaisPortais).where(eq(credenciaisPortais.convenioId, Number(conv.id)));
   const ativas = rows.filter((c: any) => c.ativo !== "nao" && (c.estabelecimentoId == null || Number(c.estabelecimentoId) === Number(conta.hospitalEstabelecimentoId)));
   const locais = ativas.filter((c: any) => Number(c.estabelecimentoId) === Number(conta.hospitalEstabelecimentoId));
