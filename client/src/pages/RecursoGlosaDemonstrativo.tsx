@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, useRef, useCallback, Fragment } from "react";
 import { trpc } from "@/lib/trpc";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { Card, CardContent } from "@/components/ui/card";
@@ -92,7 +92,16 @@ export default function RecursoGlosaDemonstrativo() {
   const modoConferencia = entrada.filtro !== "legado" && filtroDecisao !== "legado";
   // URL inválida não é autorização para abrir silenciosamente o modo operacional.
   const entradaBloqueada = !!entrada.aviso;
-  const operacaoBloqueada = modoConferencia || entradaBloqueada || !estabelecimentoId;
+  // Persiste durante remount/ABA na mesma sessão QueryClient, sem confundir invalidação com leitura.
+  const queryClient = useQueryClient();
+  // O marcador não pode expirar por coleta de cache enquanto a sessão existir.
+  queryClient.setQueryDefaults(["pr235-reconciliacao-envio"], { gcTime: Infinity });
+  type ReconciliacaoEnvio = { escopo: string; detalheChave: string; lista: number; detalhe: number; verificada?: { lista: number; detalhe: number } };
+  const chaveReconciliacao = ["pr235-reconciliacao-envio", user?.id, estabelecimentoId] as const;
+  const [, atualizarReconciliacao] = useState(0);
+  const reconciliacaoEnvio = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
+  const reconciliacaoEmCurso = useRef(false);
+  const operacaoBloqueada = modoConferencia || entradaBloqueada || !estabelecimentoId || !!reconciliacaoEnvio;
   const [decisaoSalva, setDecisaoApresentacao] = useState<DecisaoDemonstrativo>("todos");
   const decisao = incorporacaoPendente ? "todos" : decisaoSalva;
   const [importacaoAberta, setImportacaoAberta] = useState<string | null>(null);
@@ -892,6 +901,10 @@ export default function RecursoGlosaDemonstrativo() {
       userId: number;
       convenioFiltroId?: number;
       datasFiltro: string[];
+      escopo: string;
+      detalheChave: string;
+      listaRevisao: number;
+      detalheRevisao: number;
     }) => clienteRecursar.faturamentoUnificado.enviarDemonstrativoParaLotes.mutate(input),
     onSuccess: (res, origem) => {
       if (
@@ -934,6 +947,16 @@ export default function RecursoGlosaDemonstrativo() {
       }
     },
     onError: (err, origem) => {
+      const code = (err as { data?: { code?: string } } | null)?.data?.code;
+      const erroDeterministico = code === "BAD_REQUEST" || code === "FORBIDDEN" || code === "UNAUTHORIZED" || code === "NOT_FOUND";
+      if (!erroDeterministico) {
+        queryClient.setQueryData<ReconciliacaoEnvio>(["pr235-reconciliacao-envio", origem.userId, origem.input.estabelecimentoId], {
+          escopo: origem.escopo, detalheChave: origem.detalheChave, lista: origem.listaRevisao, detalhe: origem.detalheRevisao,
+        });
+        // Bloqueio síncrono de handlers antigos antes de qualquer render/await.
+        enviarLotesModalValidoVigente.current = false;
+        if (paginaMontada.current) atualizarReconciliacao(value => value + 1);
+      }
       if (
         tokenEnviarLotesVigente.current !== origem.token ||
         userIdVigente.current !== origem.userId ||
@@ -942,8 +965,7 @@ export default function RecursoGlosaDemonstrativo() {
         return;
       }
       setEnviarLotesConfirmacao(null);
-      const code = (err as { data?: { code?: string } } | null)?.data?.code;
-      const erroDeterministico = code === "BAD_REQUEST" || code === "FORBIDDEN" || code === "UNAUTHORIZED" || code === "NOT_FOUND";
+
       const mensagem = erroDeterministico && err instanceof Error && err.message
         ? err.message
         : ERRO_COMMIT_INCERTO_ENVIAR_LOTES;
@@ -956,6 +978,48 @@ export default function RecursoGlosaDemonstrativo() {
       enviarLotesEmCurso.current = false;
     },
   });
+  const relerEnvioIncerto = async () => {
+    const pendente = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
+    if (!pendente || pendente.escopo !== scopeKey || pendente.detalheChave !== JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]) || !isScopeAtual || !renderVigente() || reconciliacaoEmCurso.current) return;
+    reconciliacaoEmCurso.current = true;
+    const listaAntesDaLeitura = listaRevisao;
+    const detalheAntesDaLeitura = agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao;
+    const detalheRefetch = agrupamento === "guia" ? refetchDetalheGuia : agrupamento === "item" ? refetchDetalheItem : refetchDetalheMotivo;
+    try {
+      // refetch real retorna QueryObserverResult. Promise de invalidate resolvida não é prova.
+      const [listaLida, detalheLido] = await Promise.all([refetch({ throwOnError: true }), detalheRefetch({ throwOnError: true })]);
+      if (!renderVigente() || queryClient.getQueryData(chaveReconciliacao) !== pendente) return;
+      if (!listaLida.isSuccess || !detalheLido.isSuccess || listaLida.isFetching || detalheLido.isFetching ||
+          listaLida.isPlaceholderData || detalheLido.isPlaceholderData || listaLida.error || detalheLido.error ||
+          !listaLida.data || !detalheLido.data || listaLida.dataUpdatedAt <= Math.max(pendente.lista, listaAntesDaLeitura) || detalheLido.dataUpdatedAt <= Math.max(pendente.detalhe, detalheAntesDaLeitura)) {
+        toast.warning("Releitura não confirmou dados e revisões novos; o envio continua bloqueado.");
+        return;
+      }
+      queryClient.setQueryData<ReconciliacaoEnvio>(chaveReconciliacao, { ...pendente, verificada: { lista: listaLida.dataUpdatedAt, detalhe: detalheLido.dataUpdatedAt } });
+      setEnviarLotesConfirmacao(null);
+      setSelectedGuias(new Set());
+      setSelectedDetalheIds(new Set());
+      atualizarReconciliacao(value => value + 1);
+    } catch {
+      if (renderVigente()) toast.warning("Falha de releitura; o envio continua bloqueado sem repetir a mutation.");
+    } finally {
+      reconciliacaoEmCurso.current = false;
+    }
+  };
+  const liberarEnvioRevisado = () => {
+    const pendente = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
+    const detalheRevisao = agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao;
+    // Revisar um fechamento antigo não consente a leitura vigente, nem após ABA.
+    // O token/ref inclui revisões, identidade dos dados e flags de query no render atual.
+    if (tokenEnviarLotesVigente.current !== tokenEnviarLotes || !renderVigente() || !pendente?.verificada || pendente.escopo !== scopeKey || pendente.detalheChave !== JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]) || !isScopeAtual ||
+        listaAtualizando || listaComErro || listaPlaceholder || detalheGuiaAtualizando || detalheItemAtualizando || detalheMotivoAtualizando ||
+        detalheGuiaComErro || detalheItemComErro || detalheMotivoComErro || detalheGuiaPlaceholder || detalheItemPlaceholder || detalheMotivoPlaceholder ||
+        listaRevisao !== pendente.verificada.lista || detalheRevisao !== pendente.verificada.detalhe) return;
+    queryClient.removeQueries({ queryKey: chaveReconciliacao, exact: true });
+    // Nenhum consentimento/seleção anterior sobrevive à reconciliação.
+    setEnviarLotesConfirmacao(null); setSelectedGuias(new Set()); setSelectedDetalheIds(new Set());
+    atualizarReconciliacao(value => value + 1);
+  };
   const previewAceiteAutomatico = useMemo(
     () => resumirCodigosAceiteAutomatico(selectedVisibleRows, aceiteAutoEscopoConvenio),
     [selectedVisibleRows, aceiteAutoEscopoConvenio],
@@ -1061,6 +1125,7 @@ export default function RecursoGlosaDemonstrativo() {
       enviarLotesConfirmacao.token !== tokenEnviarLotes ||
       enviarLotesConfirmacao.userId !== user.id ||
       enviarLotesEmCurso.current ||
+      !!queryClient.getQueryData(chaveReconciliacao) ||
       enviarParaLotesMutation.isPending
     ) {
       return;
@@ -1099,6 +1164,10 @@ export default function RecursoGlosaDemonstrativo() {
       input,
       convenioFiltroId: convenioIdNumero,
       datasFiltro: [...datasPagtoSelecionadas],
+      escopo: scopeKey,
+      detalheChave: JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]),
+      listaRevisao,
+      detalheRevisao: agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao,
     });
   };
   const recursarHabilitado = acoesVigentesPermitidas.current && !mutacaoDetalhePendente &&
@@ -1322,6 +1391,11 @@ export default function RecursoGlosaDemonstrativo() {
         <p>Itens marcados como aceitos (manual, automático ou pela decisão da análise) representam <strong>não recorrer</strong>: têm o valor somado em <strong>Aceite</strong> e <strong>Vlr Aceita</strong>, mas isso não significa dinheiro pago. Você pode marcar itens específicos para Aceite Automático ou clicar em <strong>Recursar marcados</strong> para marcar pendentes como <strong>A recursar</strong> e desfazer aceite dos elegíveis. <strong>Replicar justificativa</strong> copia somente um texto já salvo para os outros marcados da mesma operadora; não muda a classificação. São ações separadas, não estornam pagamentos, não usam IA e não criam nem enviam recurso no portal. <strong>Glosa acatada</strong> significa pagamento ao hospital informado pelo servidor, inclusive recuperação na orientação legada reconhecida, separado da decisão da análise. O item pago é marcado como <strong>Recurso acatado</strong>; sua origem não comprova conciliação bancária.</p>
       </div>
 
+      {reconciliacaoEnvio && <div role="alert" className="rounded border p-3 space-y-2">
+        <p>Resultado de envio incerto: novas operações estão bloqueadas. Volte ao recorte e detalhe originais, faça releitura independente e revise os dados antes de uma nova confirmação. Invalidação de cache não comprova o resultado.</p>
+        <Button variant="outline" onClick={() => void relerEnvioIncerto()}>Reler resultado incerto</Button>
+        {reconciliacaoEnvio.verificada && <Button variant="outline" onClick={liberarEnvioRevisado}>Revisei a leitura nova; liberar nova seleção</Button>}
+      </div>}
       {/* Filtros */}
       <Card>
         <CardContent className="pt-4">

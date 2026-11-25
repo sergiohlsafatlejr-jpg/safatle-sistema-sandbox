@@ -23,7 +23,8 @@ vi.mock("./recursoLoteEnvioService", async importOriginal => {
     await importOriginal<typeof import("./recursoLoteEnvioService")>();
   return { ...original, confirmarEnvioLote: mocks.confirmar };
 });
-vi.mock("./db", () => ({
+vi.mock("./db", async importOriginal => ({
+  ...await importOriginal<typeof import("./db")>(),
   atualizarLoteRecurso: mocks.atualizar,
   enviarLoteRecurso: mocks.enviar,
   getRecursosLoteParaExportacao: mocks.exportar,
@@ -185,7 +186,8 @@ describe("recursos: confirmação de envio explícita e autorização", () => {
         valorRecebido: "5.10",
         dataPagamento: new Date("2026-10-20T15:00:00Z"),
       },
-      "Atualização de pagamento do recurso"
+      "Atualização de pagamento do recurso",
+      { estabelecimentoId: 9, convenioId: 7 }
     );
     expect(mocks.recalcular).toHaveBeenCalledWith(12);
   });
