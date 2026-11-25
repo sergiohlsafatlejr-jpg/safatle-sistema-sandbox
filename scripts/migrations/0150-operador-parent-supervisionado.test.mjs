@@ -139,3 +139,71 @@ test('PARENT-16 finite simulated IPC fresh atomic response; no static replay',as
  await fs.writeFile(sub+'/temporary.json',canonical(r),{mode:0o600});await fs.rename(sub+'/temporary.json',sub+'/'+f.c.runId+'-1.response.json');
  assert.deepEqual(await pending,p.manifest);await assert.rejects(()=>read(),/checkpoint_timeout/);
 });
+
+// B1: somente consume isolado; não valida certificado/alvo real nem publica controle.
+function b1Publication(runId='synthetic-b1-first') {
+ return {control:{targetPort:4000,runId,manifestSha256:sha('synthetic-b1-manifest')},
+  manifest:{canonicalTarget:{reference:'synthetic-target',host:'test.invalid',databaseName:'synthetic',serverProduct:'tidb',serverVersion:'TiDB synthetic',certificateFingerprint:'a'.repeat(64)}}};
+}
+async function b1Directory(action) {
+ const sub=await fs.mkdtemp(dir+'/b1-');await fs.chmod(sub,0o700);
+ try {await action(sub);} finally {await fs.rm(sub,{recursive:true,force:true});}
+}
+async function b1ProcessReentry(sub,p) {
+ const cp=await import('node:child_process');
+ const script=`import assert from 'node:assert/strict';const adapter=await import(${JSON.stringify('data:text/javascript;base64,'+Buffer.from(helpers).toString('base64'))});await assert.rejects(()=>adapter.consume(${JSON.stringify(sub)},${canonical(p)}),{code:'EEXIST'});console.log('B1_EEXIST_NO_RETRY');`;
+ assert.match(cp.execFileSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8'}),/B1_EEXIST_NO_RETRY/);
+}
+for(const [name,mutate] of [
+ ['reference',p=>p.manifest.canonicalTarget.reference='synthetic-target-renamed'],
+ ['serverVersion',p=>p.manifest.canonicalTarget.serverVersion='TiDB synthetic next'],
+ ['certificateFingerprint',p=>p.manifest.canonicalTarget.certificateFingerprint='c'.repeat(64)],
+ ['all metadata',p=>Object.assign(p.manifest.canonicalTarget,{reference:'synthetic-target-renamed',serverVersion:'TiDB synthetic next',certificateFingerprint:'c'.repeat(64)})],
+ ['new run and metadata',p=>{p.control.manifestSha256=sha('synthetic-new-manifest');p.manifest.canonicalTarget.reference='synthetic-new-presentation';}],
+ ['review repin and metadata',p=>{p.control.manifestSha256=sha('synthetic-repinned-review');p.manifest.gitRevision='e'.repeat(40);p.manifest.gitTree='f'.repeat(40);p.manifest.canonicalTarget.serverVersion='TiDB synthetic reviewed';}],
+ ['new run only',()=>{}]
+])test('B1-01 process reentry blocks same physical identity after '+name,async()=>b1Directory(async sub=>{
+ const first=b1Publication();await adapter.consume(sub,first);
+ const next=b1Publication('synthetic-b1-next');mutate(next);
+ await b1ProcessReentry(sub,next);assert.equal((await fs.readdir(sub)).filter(x=>x.endsWith('.claim')).length,2);
+}));
+for(const [name,mutate] of [
+ ['host',p=>p.manifest.canonicalTarget.host='other.invalid'],
+ ['databaseName',p=>p.manifest.canonicalTarget.databaseName='other_synthetic'],
+ ['port',p=>p.control.targetPort=4001]
+])test('B1-02 distinct physical '+name+' permits separate consume',async()=>b1Directory(async sub=>{
+ await adapter.consume(sub,b1Publication());const different=b1Publication('synthetic-b1-distinct');mutate(different);
+ await adapter.consume(sub,different);assert.equal((await fs.readdir(sub)).filter(x=>x.endsWith('.claim')).length,4);
+ await b1ProcessReentry(sub,different);
+}));
+test('B1-03 claim key is only physical identity and content preserves technical metadata',async()=>b1Directory(async sub=>{
+ const p=b1Publication();await adapter.consume(sub,p);const physicalTarget={host:'test.invalid',port:4000,databaseName:'synthetic'};
+ const target=sha(canonical(physicalTarget));const names=await fs.readdir(sub);
+ assert.ok(names.includes(`target-${target}.claim`));
+ const content=JSON.parse(await fs.readFile(sub+`/target-${target}.claim`,'utf8'));
+ assert.deepEqual(content.physicalTarget,physicalTarget);assert.deepEqual(content.canonicalTarget,p.manifest.canonicalTarget);
+ assert.equal(content.manifestSha256,p.control.manifestSha256);assert.equal(content.kind,'consumed-in-flight-no-retry-v1');
+}));
+test('B1-04 second claim failure preserves physical tombstone across changed metadata and run',async()=>b1Directory(async sub=>{
+ const p=b1Publication();await fs.writeFile(sub+'/run-'+p.control.runId+'.claim','partial',{mode:0o600});
+ await assert.rejects(()=>adapter.consume(sub,p),{code:'EEXIST'});
+ const next=b1Publication('synthetic-b1-next');next.manifest.canonicalTarget.reference='synthetic-renamed-after-partial';
+ await b1ProcessReentry(sub,next);assert.equal((await fs.readdir(sub)).filter(x=>x.startsWith('target-')).length,1);
+}));
+test('B1-05 failed partial first write remains blocking without reset or retry',async()=>b1Directory(async sub=>{
+ const old=fs.open;let writes=0;
+ fs.open=async function(file,...args) {
+  const handle=await old.call(this,file,...args);
+  if(!String(file).startsWith(sub+'/target-'))return handle;
+  return new Proxy(handle,{get(object,key){
+   if(key==='writeFile')return async()=>{writes++;await object.writeFile('synthetic-partial');throw Error('synthetic_first_write_failed');};
+   const value=Reflect.get(object,key,object);return typeof value==='function'?value.bind(object):value;
+  }});
+ };syncBuiltinESMExports();
+ try {await assert.rejects(()=>adapter.consume(sub,b1Publication()),/synthetic_first_write_failed/);}
+ finally {fs.open=old;syncBuiltinESMExports();}
+ assert.equal(writes,1);const names=await fs.readdir(sub);assert.equal(names.length,1);assert.ok(names[0].startsWith('target-'));
+ assert.equal(await fs.readFile(sub+'/'+names[0],'utf8'),'synthetic-partial');
+ const next=b1Publication('synthetic-b1-next');next.manifest.canonicalTarget.certificateFingerprint='c'.repeat(64);next.control.manifestSha256=sha('synthetic-new-manifest');
+ await b1ProcessReentry(sub,next);assert.deepEqual(await fs.readdir(sub),names);
+}));

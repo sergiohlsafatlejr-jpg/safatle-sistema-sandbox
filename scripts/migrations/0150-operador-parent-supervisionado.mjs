@@ -169,9 +169,11 @@ async function createExclusive(dir,name,value) {
   const directory = await open(dir,constants.O_RDONLY | constants.O_DIRECTORY); try { await directory.sync(); } finally { await directory.close(); }
 }
 async function consume(dir,p) {
-  // Un seul target et run persistants. Jamais supprimer/réinitialiser automatiquement, même si second claim échoue.
-  const target = sha(canonical0150({target:p.manifest.canonicalTarget,port:p.control.targetPort}));
-  const value = {kind:'consumed-in-flight-no-retry-v1',runId:p.control.runId,manifestSha256:p.control.manifestSha256,target};
+  // Host já validado canônico; metadados/revisão/new run jamais reabrem a identidade física.
+  const physicalTarget = {host:p.manifest.canonicalTarget.host,port:p.control.targetPort,databaseName:p.manifest.canonicalTarget.databaseName};
+  const target = sha(canonical0150(physicalTarget));
+  const value = {kind:'consumed-in-flight-no-retry-v1',runId:p.control.runId,manifestSha256:p.control.manifestSha256,target,
+    physicalTarget,canonicalTarget:p.manifest.canonicalTarget};
   await createExclusive(dir,`target-${target}.claim`,value);
   await createExclusive(dir,`run-${p.control.runId}.claim`,value);
 }
