@@ -29,6 +29,24 @@ qa.readbackMode='error';button('Reler resultado incerto')?.click();await wait(10
 qa.readbackMode='fresh';button('Reler resultado incerto')?.click();await wait(120);const fresh=snap();stale?.({});cases.push({name:'F6_fresh_readback_alone_not_consent',end:snap(),pass:!!button('Revisei a leitura nova; liberar nova seleção')&&qa.mutations.length===1});
 button('Revisei a leitura nova; liberar nova seleção')?.click();await wait(100);stale?.({});const freshHandler=await open();button(label).click();await wait(50);cases.push({name:'F6_new_review_selection_confirmation_permits_legitimate_retry',fresh,end:snap(),pass:qa.verifiedReadbacks===2&&qa.mutations.length===2});
 
+// Regressões peer: o handler retido não pode consentir uma geração de leitura nova.
+async function staleReview(name,change,restore){
+ await reset();await open();button(label).click();await wait(30);qa.jobs[0]?.reject();await wait(90);qa.readbackMode='fresh';button('Reler resultado incerto')?.click();await wait(120);
+ const reviewHandler=handler(button('Revisei a leitura nova; liberar nova seleção'));if(!reviewHandler)throw Error('fresh review handler missing');
+ change();qaRender();await wait(80);reviewHandler?.({});await wait(100);
+ if(restore){restore();qaRender();await wait(80);reviewHandler?.({});await wait(100);}
+ const afterStaleReview=snap();let attempted=false;try{await open();button(label).click();attempted=true;}catch(e){}await wait(50);
+ cases.push({name,afterStaleReview,end:snap(),attempted,pass:!!button('Reler resultado incerto')&&qa.mutations.length===1});
+}
+await staleReview('PEER_F6_stale_review_handler_after_new_query_revision_cannot_unlock_or_retry',()=>qa.version++);
+await staleReview('F6_stale_review_refetch_flags_ABA_cannot_unlock',()=>qa.fetching=true,()=>qa.fetching=false);
+await staleReview('F6_stale_review_query_identity_cannot_unlock',()=>qa.list={...qa.list,items:[...qa.list.items]});
+await staleReview('F6_stale_review_error_ABA_cannot_unlock',()=>qa.error=true,()=>qa.error=false);
+await staleReview('F6_stale_review_placeholder_ABA_cannot_unlock',()=>qa.placeholder=true,()=>qa.placeholder=false);
+// O handler antigo não libera, mas uma nova releitura+revisão explícita pode recuperar legitimamente.
+qa.version++;qaRender();await wait(80);button('Reler resultado incerto')?.click();await wait(120);button('Revisei a leitura nova; liberar nova seleção')?.click();await wait(100);await open();button(label).click();await wait(50);
+cases.push({name:'F6_new_readback_review_after_stale_handler_recovers_with_new_selection_modal',end:snap(),pass:qa.mutations.length===2&&qa.verifiedReadbacks===4});
+
 const result={component:'RecursoGlosaDemonstrativo real + ReactQuery real + Radix real',transport:'memory only; file://; no application server',cases,errors:qaErrors,passed:cases.filter(x=>x.pass).length,total:cases.length};const pre=document.createElement('pre');pre.id='qa-final';pre.textContent=JSON.stringify(result);document.body.appendChild(pre);}
 main().catch(e=>{const pre=document.createElement('pre');pre.id='qa-final';pre.textContent=JSON.stringify({setupError:String(e.stack),cases,errors:qaErrors});document.body.appendChild(pre)});
 `;

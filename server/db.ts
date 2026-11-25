@@ -2195,10 +2195,17 @@ export async function updateRecursoGlosa(
     if (!(atual.status in transicoes) || (novoStatus !== atual.status && !transicoes[atual.status].includes(novoStatus))) {
       throw new TRPCError({ code: "CONFLICT", message: "Transição de recurso não permitida a partir do estado atual" });
     }
-    if (atual.loteId !== null && novoStatus !== atual.status) {
+    const inicial = atual.status === "rascunho" || atual.status === "pendente_envio";
+    // A reserva pertence ao fluxo do lote; a resposta individual pós-envio não.
+    if (inicial && atual.loteId !== null && novoStatus !== atual.status) {
       throw new TRPCError({ code: "CONFLICT", message: "Recurso em lote deve usar o fluxo de confirmação do lote" });
     }
-    const inicial = atual.status === "rascunho" || atual.status === "pendente_envio";
+    // Mesmo-status não é autorização para uma segunda declaração de envio.
+    // Edição genérica pode conservar a evidência, nunca substituí-la/apagá-la.
+    if (!inicial && (("dataEnvioRecurso" in patch && !igual(patch.dataEnvioRecurso, atual.dataEnvioRecurso)) ||
+        ("protocoloRecurso" in patch && !igual(patch.protocoloRecurso, atual.protocoloRecurso)))) {
+      throw new TRPCError({ code: "CONFLICT", message: "Evidência de envio já registrado não pode ser reescrita por declaração ou edição genérica" });
+    }
     if (inicial && (atual.dataEnvioRecurso !== null || atual.valorRecebido !== null || atual.valorRecuperado !== null || atual.dataResposta !== null || atual.dataPagamento !== null || (atual.protocoloRecurso ?? "").trim() !== "")) {
       throw new TRPCError({ code: "CONFLICT", message: "Recurso inicial contém evidência de envio/resposta/pagamento; revise antes de operar" });
     }

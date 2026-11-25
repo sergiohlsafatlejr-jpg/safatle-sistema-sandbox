@@ -1009,7 +1009,9 @@ export default function RecursoGlosaDemonstrativo() {
   const liberarEnvioRevisado = () => {
     const pendente = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
     const detalheRevisao = agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao;
-    if (!renderVigente() || !pendente?.verificada || pendente.escopo !== scopeKey || pendente.detalheChave !== JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]) || !isScopeAtual ||
+    // Revisar um fechamento antigo não consente a leitura vigente, nem após ABA.
+    // O token/ref inclui revisões, identidade dos dados e flags de query no render atual.
+    if (tokenEnviarLotesVigente.current !== tokenEnviarLotes || !renderVigente() || !pendente?.verificada || pendente.escopo !== scopeKey || pendente.detalheChave !== JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]) || !isScopeAtual ||
         listaAtualizando || listaComErro || listaPlaceholder || detalheGuiaAtualizando || detalheItemAtualizando || detalheMotivoAtualizando ||
         detalheGuiaComErro || detalheItemComErro || detalheMotivoComErro || detalheGuiaPlaceholder || detalheItemPlaceholder || detalheMotivoPlaceholder ||
         listaRevisao !== pendente.verificada.lista || detalheRevisao !== pendente.verificada.detalhe) return;

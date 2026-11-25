@@ -16,7 +16,7 @@ function fake(extra: Record<string, unknown> = {}, options: { refs?: any[]; affe
   const refs = [...(options.refs ?? [])], queries: any[] = [], writes: any[] = [], history: any[] = [];
   let commits = 0, rollbacks = 0, refReads = 0;
   const tx: any = {
-    select: () => { let table: any; const chain: any = { from: (t: any) => { table = t; return chain; }, where: (q: any) => { queries.push(dialect.sqlToQuery(q)); return chain; }, limit: () => chain, for: (lock: string) => { queries.push({ lock }); return chain; }, then: (resolve: any, reject: any) => Promise.resolve(table?.status ? [{ ...row }] : refs.map(x => ({ ...x }))).then(resolve, reject) }; return chain; },
+    select: () => { let table: any; const chain: any = { from: (t: any) => { table = t; return chain; }, where: (q: any) => { queries.push(dialect.sqlToQuery(q)); return chain; }, limit: () => chain, orderBy: () => chain, for: (lock: string) => { queries.push({ lock }); return chain; }, then: (resolve: any, reject: any) => Promise.resolve(table?.status ? [{ ...row }] : refs.map(x => ({ ...x }))).then(resolve, reject) }; return chain; },
     execute: async (q: any) => { const c = dialect.sqlToQuery(q); queries.push(c); if (/FROM demonstrativo/.test(c.sql)) { refReads++; if (options.lateRef && refReads === 2) refs.push({ id: 2, estabelecimentoId: 99, convenio_id: 8, numero_guia: "QA-GUIA", codigo_item: "QA-ITEM" }); return [refs.slice(0, 2).map(x => ({ ...x }))]; } if (/UPDATE demonstrativo/.test(c.sql)) { const [status, id] = c.params; const ref = refs.find(x => x.id === id); if (!ref) return [{ affectedRows: 0 }]; ref.recurso_status = status; return [{ affectedRows: 1 }]; } throw Error("Unexpected synthetic SQL"); },
     update: () => ({ set: (data: any) => ({ where: async (q: any) => { writes.push({ data, where: dialect.sqlToQuery(q) }); if (!options.lie && options.affected !== 0) Object.assign(row, data); return [{ affectedRows: options.affected ?? 1 }]; } }) }),
     insert: () => ({ values: async (v: any) => { if (options.historyFail) throw Error("synthetic history failure"); history.push(v); return [{ affectedRows: 1 }]; } }),
@@ -71,5 +71,78 @@ describe("PR235 F5 — endpoints reais usando writer real", () => {
     expect(f.row.status).toBe("cancelado"); expect(f.writes).toHaveLength(0);
     // Prova que não foi só parsing: o writer entrou na TX real fake.
     expect(f.stats().rollbacks).toBe(1);
+  });
+});
+
+// Controles peer preservados literalmente nas expectativas; DB/permissões são as únicas fronteiras fake.
+describe("PR235 refinement — blockers peer nos endpoints reais", () => {
+  const ctx = { user: { id: 1, role: "admin", name: "QA" }, req: {}, res: {} } as TrpcContext;
+  const caller = () => {
+    process.env.DATABASE_URL = "mysql://root@127.0.0.1:14000/qa_only";
+    return appRouter.createCaller(ctx).recursos;
+  };
+  it("peer resposta de recurso enviado em lote não perde funcionalidade", async () => {
+    const f = fake({ status: "enviado", loteId: 88, dataEnvioRecurso: new Date("2026-10-30T12:00:00Z"), protocoloRecurso: "QA" });
+    let error: any;
+    try { await caller().registrarResposta({ id: 9011, status: "deferido", respostaConvenio: "RESPOSTA QA", valorRecuperado: "1.00" }); } catch (e) { error = e; }
+    expect({ message: error?.message, status: f.row.status }).toEqual({ message: undefined, status: "deferido" });
+    expect(f.stats()).toEqual({ commits: 1, rollbacks: 0 });
+    expect(f.row.valorRecuperado).toBe("1.00");
+  });
+  it("peer envio já registrado não deve reescrever protocolo/data por nova declaração genérica", async () => {
+    const old = new Date("2026-10-30T12:00:00Z");
+    const f = fake({ status: "enviado", dataEnvioRecurso: old, protocoloRecurso: "QA-ORIGINAL" });
+    await caller().enviar({ id: 9011, protocoloRecurso: "QA-NOVO" }).catch(() => undefined);
+    expect({ protocolo: f.row.protocoloRecurso, data: f.row.dataEnvioRecurso }).toEqual({ protocolo: "QA-ORIGINAL", data: old });
+    expect(f.writes).toHaveLength(0);
+    expect(f.stats()).toEqual({ commits: 0, rollbacks: 1 });
+  });
+  it.each(["deferido", "deferido_parcial", "indeferido"] as const)("resposta individual %s preserva lote/envio e propaga referência exclusiva", async status => {
+    for (const origem of ["enviado", "em_analise"]) {
+      const old = new Date("2026-10-30T12:00:00Z");
+      const f = fake({ status: origem, loteId: 88, dataEnvioRecurso: old, protocoloRecurso: "QA-ORIGINAL" }, { refs: [{ id: 1, estabelecimentoId: 7, convenio_id: 8, numero_guia: "QA-GUIA", codigo_item: "QA-ITEM", recurso_status: "recurso_enviado" }] });
+      await caller().registrarResposta({ id: 9011, status, respostaConvenio: "RESPOSTA QA", valorRecuperado: "0.00" });
+      expect(f.row).toMatchObject({ status, loteId: 88, protocoloRecurso: "QA-ORIGINAL", dataEnvioRecurso: old, valorRecuperado: "0.00" });
+      expect(f.refs[0].recurso_status).toBe(status === "indeferido" ? "recurso_indeferido" : "recurso_deferido");
+      expect(f.stats()).toEqual({ commits: 1, rollbacks: 0 });
+      expect(f.writes[0].where.sql).toMatch(/loteId/);
+      expect(f.history.some(x => x.statusAnterior === origem && x.statusNovo === status)).toBe(true);
+    }
+  });
+  it("lote pendente continua recusando envio real com data válida sem contornar sua confirmação", async () => {
+    const f = fake({ status: "pendente_envio", loteId: 88 });
+    await expect(caller().enviar({ id: 9011, protocoloRecurso: "QA" })).rejects.toThrow("fluxo de confirmação do lote");
+    expect(f.row.status).toBe("pendente_envio"); expect(f.writes).toHaveLength(0);
+  });
+  it("resposta em lote continua exigindo exclusividade global do vínculo", async () => {
+    const f = fake({ status: "enviado", loteId: 88 }, { refs: [{ id: 1, estabelecimentoId: 7, convenio_id: 8, numero_guia: "QA-GUIA", codigo_item: "QA-ITEM" }, { id: 2, estabelecimentoId: 99 }] });
+    await expect(caller().registrarResposta({ id: 9011, status: "deferido", respostaConvenio: "QA" })).rejects.toThrow("não é exclusivo");
+    expect(f.row.status).toBe("enviado"); expect(f.writes).toHaveLength(0);
+  });
+  it.each([
+    { dataEnvioRecurso: new Date("2026-10-31T12:00:00Z") },
+    { dataEnvioRecurso: null },
+    { protocoloRecurso: "QA-NOVO" },
+    { protocoloRecurso: null },
+  ])("writer real recusa substituição/apagamento de evidência %j", async patch => {
+    const old = new Date("2026-10-30T12:00:00Z");
+    const f = fake({ status: "enviado", dataEnvioRecurso: old, protocoloRecurso: "QA-ORIGINAL" });
+    await expect(run(f, patch)).rejects.toThrow("não pode ser reescrita");
+    expect(f.row).toMatchObject({ dataEnvioRecurso: old, protocoloRecurso: "QA-ORIGINAL" });
+    expect(f.writes).toHaveLength(0);
+  });
+  it("mesma evidência é idempotente no writer e edição administrativa legítima permanece possível", async () => {
+    const old = new Date("2026-10-30T12:00:00Z");
+    const f = fake({ status: "enviado", dataEnvioRecurso: old, protocoloRecurso: "QA-ORIGINAL" });
+    await run(f, { status: "enviado", dataEnvioRecurso: new Date(old), protocoloRecurso: "QA-ORIGINAL" });
+    expect(f.writes).toHaveLength(0);
+    await caller().update({ id: 9011, data: { prioridade: "alta", justificativaRecurso: "DEFESA QA REVISADA" } });
+    expect(f.row).toMatchObject({ prioridade: "alta", justificativaRecurso: "DEFESA QA REVISADA", dataEnvioRecurso: old, protocoloRecurso: "QA-ORIGINAL" });
+  });
+  it("endpoint enviar recusa nova data mesmo com protocolo igual", async () => {
+    const old = new Date("2026-10-30T12:00:00Z");
+    const f = fake({ status: "enviado", dataEnvioRecurso: old, protocoloRecurso: "QA-ORIGINAL" });
+    await expect(caller().enviar({ id: 9011, protocoloRecurso: "QA-ORIGINAL" })).rejects.toThrow("não pode ser reescrita");
+    expect(f.row.dataEnvioRecurso).toEqual(old); expect(f.writes).toHaveLength(0);
   });
 });
