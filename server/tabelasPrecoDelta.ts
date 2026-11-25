@@ -5,12 +5,22 @@ import { normalizarDataExecucao } from "./contratosPrecoAplicavel";
 export interface LinhaAtivaTabelaPrecoExistente {
   id: number;
   tipo: string;
+  convenioId?: number | string;
+  estabelecimentoId?: number | string | null;
   procedimentoFonte?: string | null;
   codigo: string;
   codigoAlternativo?: string | null;
+  nome?: string;
   vigenciaInicio: Date | string;
   valor?: string | number | null;
   tipoBeneficiario?: string | null;
+  porte?: string | null;
+  numeroAuxiliares?: number | string | null;
+  valorPorteAnestesico?: string | number | null;
+  unidade?: string | null;
+  observacao?: string | null;
+  createdAt?: Date | string;
+  updatedAt?: Date | string;
 }
 
 export interface VigenciaDetectadaResumo {
@@ -177,32 +187,73 @@ export function analisarStagingTabelaPreco(
   };
 }
 
-function mesmaLinhaAtiva(
+/** Payload de negócio efetivamente inserido. Defaults gerados (id/timestamps)
+ * não entram no no-op, exceto quando fornecidos explicitamente pelo chamador;
+ * ativo é controlado pelo writer. Undefined em coluna nullable materializa NULL;
+ * ausência de coluna na leitura, por outro lado, nunca confirma igualdade.
+ */
+export const CAMPOS_PAYLOAD_TABELA_PRECO = [
+  "convenioId", "estabelecimentoId", "tipo", "procedimentoFonte", "codigo",
+  "codigoAlternativo", "nome", "valor", "vigenciaInicio", "porte",
+  "numeroAuxiliares", "tipoBeneficiario", "valorPorteAnestesico", "unidade", "observacao",
+] as const;
+
+function timestampPrecoIgual(novo: unknown, anterior: unknown): boolean {
+  // TIMESTAMP do schema tem precisão de segundos. Strings SQL sem zona são
+  // UTC, como no readback existente de atualização. O delta agrupa por dia,
+  // mas não deve ignorar divergência do timestamp efetivamente persistido.
+  const segundo = (valor: unknown) => {
+    if (!normalizarDataExecucao(valor)) return undefined;
+    const iso = String(valor).replace(" ", "T");
+    const comZona = /(?:Z|[+-]\d{2}:\d{2})$/.test(iso) ? iso : `${iso}${iso.length === 10 ? "T00:00:00" : ""}Z`;
+    const data = valor instanceof Date ? valor : new Date(comZona);
+    return Number.isFinite(data.getTime()) ? Math.floor(data.getTime() / 1000) : undefined;
+  };
+  const esperado = segundo(novo);
+  return esperado !== undefined && segundo(anterior) === esperado;
+}
+
+export function payloadTabelaPrecoIgual(
   item: InsertTabelaPreco,
   existente: LinhaAtivaTabelaPrecoExistente,
 ): boolean {
-  const codNovo = item.codigo.trim();
-  const codAnt = String(existente.codigo ?? "").trim();
-  if (codNovo !== codAnt) return false;
-
-  const aliasNovo = item.codigoAlternativo?.trim() || null;
-  const aliasAnt = existente.codigoAlternativo ? String(existente.codigoAlternativo).trim() || null : null;
-  if (aliasNovo !== aliasAnt) return false;
-
-  if (item.tipo !== existente.tipo) return false;
-
-  const benefNovo = item.tipoBeneficiario ?? null;
-  const benefAnt = existente.tipoBeneficiario ?? null;
-  if (benefNovo !== benefAnt) return false;
-
-  if (existente.valor === null || existente.valor === undefined || String(existente.valor).trim() === "") {
-    return false;
-  }
-  try {
-    return new Decimal(String(existente.valor)).eq(String(item.valor));
-  } catch {
-    return false;
-  }
+  const negocioIgual = CAMPOS_PAYLOAD_TABELA_PRECO.every(campo => {
+    if (!Object.prototype.hasOwnProperty.call(existente, campo)) return false;
+    const novo = item[campo] ?? null;
+    const anterior = existente[campo];
+    if (novo === null || anterior === null || anterior === undefined) {
+      return novo === null && anterior === null;
+    }
+    if (campo === "valor" || campo === "valorPorteAnestesico") {
+      const decimalValido = (v: unknown) =>
+        (typeof v === "string" && v.trim() !== "") || typeof v === "number" || Decimal.isDecimal(v);
+      if (!decimalValido(novo) || !decimalValido(anterior)) return false;
+      try {
+        const a = new Decimal(anterior as Decimal.Value);
+        const b = new Decimal(novo as Decimal.Value);
+        return a.isFinite() && b.isFinite() && a.eq(b);
+      } catch { return false; }
+    }
+    if (["convenioId", "estabelecimentoId", "numeroAuxiliares"].includes(campo)) {
+      const inteiroValido = (v: unknown) =>
+        (typeof v === "number" || (typeof v === "string" && /^-?\d+$/.test(v.trim()))) &&
+        Number.isSafeInteger(Number(v));
+      return inteiroValido(novo) && inteiroValido(anterior) && Number(novo) === Number(anterior);
+    }
+    if (campo === "vigenciaInicio") {
+      return timestampPrecoIgual(novo, anterior);
+    }
+    // Texto é literal: vazio não é NULL, nem "00025" é "25". Não ocultar
+    // alterações por trim/coerção que o insert não aplica ao payload.
+    return novo === anterior;
+  });
+  return negocioIgual && (["id", "createdAt", "updatedAt"] as const).every(campo => {
+    const novo = item[campo];
+    if (novo === undefined) return true;
+    const anterior = existente[campo];
+    if (campo === "id") return Number.isSafeInteger(Number(anterior)) && Number(anterior) === novo;
+    return timestampPrecoIgual(novo, anterior);
+  });
 }
 
 export function analisarDeltaTabelaPreco(
@@ -286,7 +337,7 @@ export function analisarDeltaTabelaPreco(
     if (
       opcoes.modoIncremental &&
       mesmosDia.length === 1 &&
-      mesmaLinhaAtiva(item, mesmosDia[0])
+      payloadTabelaPrecoIgual(item, mesmosDia[0])
     ) {
       inalterados.push(item);
       continue;

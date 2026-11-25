@@ -1,11 +1,10 @@
 import express from "express";
 import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DBFFile } from "dbffile";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CATALOGO_UPLOAD_BASE_PATH,
   CATALOGO_UPLOAD_MAX_FILE_BYTES,
@@ -14,6 +13,16 @@ import {
   criarCatalogoMatMedUploadRouter,
   type CatalogoBlocosStorage,
 } from "./catalogoMatMedUpload";
+import { criarFinalizacaoFakePR249F04 } from "./testing/PR249F04FinalizacaoFake";
+import { comRouter, fetchDireto } from "./testing/PR249RouterDireto";
+
+// A coleta e as factories injetadas não podem carregar dependências reais.
+vi.mock("./_core/sdk", () => { throw new Error("PR249_CHUNKS_IMPORT_REAL_SDK_PROIBIDO"); });
+vi.mock("./_core/env", () => { throw new Error("PR249_CHUNKS_IMPORT_REAL_ENV_PROIBIDO"); });
+vi.mock("./_core/localDevStorage", () => { throw new Error("PR249_CHUNKS_IMPORT_REAL_STORAGE_PROIBIDO"); });
+vi.mock("./storage", () => { throw new Error("PR249_CHUNKS_IMPORT_REAL_STORAGE_PROIBIDO"); });
+vi.mock("./db", () => { throw new Error("PR249_CHUNKS_IMPORT_REAL_DB_PROIBIDO"); });
+vi.mock("./catalogoBrasindiceSimproService", () => { throw new Error("PR249_CHUNKS_IMPORT_REAL_IMPORTER_PROIBIDO"); });
 
 function criarStorageMemoria(): CatalogoBlocosStorage & { map: Map<string, Buffer> } {
   const map = new Map<string, Buffer>();
@@ -33,21 +42,6 @@ function criarStorageMemoria(): CatalogoBlocosStorage & { map: Map<string, Buffe
       return Buffer.from(buf);
     },
   };
-}
-
-async function comServidor<T>(
-  app: express.Express,
-  fn: (baseUrl: string) => Promise<T>,
-): Promise<T> {
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const addr = server.address();
-  const port = typeof addr === "object" && addr ? addr.port : 0;
-  try {
-    return await fn(`http://127.0.0.1:${port}`);
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
 }
 
 function sha256(buf: Buffer): string {
@@ -90,6 +84,7 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
           getDb: async () => ({ ok: true }),
           storage,
           chunkSize,
+          finalizacao: criarFinalizacaoFakePR249F04().store,
           importarArquivo: async (_db, params) => {
             bytesRecebidosNoImportador = await fsp.readFile(params.filePath);
             paramsRecebidos = params;
@@ -106,9 +101,9 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
         }),
       );
 
-      await comServidor(app, async (baseUrl) => {
+      await comRouter(app, async (contexto) => {
         // 1. Iniciar sessão
-        const resInit = await fetch(`${baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/iniciar`, {
+        const resInit = await fetchDireto(contexto, `${contexto.baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/iniciar`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
@@ -135,8 +130,9 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
         for (let i = 0; i < sessao.totalChunks; i++) {
           const slice = originalBuf.subarray(i * chunkSize, (i + 1) * chunkSize);
           const hash = sha256(slice);
-          const resPut = await fetch(
-            `${baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/${sessao.sessionId}/blocos/${i}`,
+          const resPut = await fetchDireto(
+            contexto,
+            `${contexto.baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/${sessao.sessionId}/blocos/${i}`,
             {
               method: "PUT",
               headers: {
@@ -151,8 +147,9 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
         }
 
         // 3. Finalizar e importar
-        const resFin = await fetch(
-          `${baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/${sessao.sessionId}/finalizar`,
+        const resFin = await fetchDireto(
+          contexto,
+          `${contexto.baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/${sessao.sessionId}/finalizar`,
           {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -189,6 +186,7 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
         getDb: async () => ({ ok: true }),
         storage,
         chunkSize: 16,
+        finalizacao: criarFinalizacaoFakePR249F04().store,
         importarArquivo: async () => ({
           inseridos: 0,
           atualizados: 0,
@@ -200,9 +198,9 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
       }),
     );
 
-    await comServidor(app, async (baseUrl) => {
+    await comRouter(app, async (contexto) => {
       // Não-admin tentando Base Global -> 403
-      const resNaoAdmin = await fetch(`${baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/iniciar`, {
+      const resNaoAdmin = await fetchDireto(contexto, `${contexto.baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/iniciar`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -219,7 +217,7 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
 
       // Admin tentando arquivo > 250 MB -> 413
       activeUser = { id: 1, role: "admin", name: "Admin" };
-      const resGrande = await fetch(`${baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/iniciar`, {
+      const resGrande = await fetchDireto(contexto, `${contexto.baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/iniciar`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -235,7 +233,7 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
       expect(resGrande.status).toBe(413);
 
       // Sessão válida de 20 bytes (blocos de 16 + 4)
-      const resOk = await fetch(`${baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/iniciar`, {
+      const resOk = await fetchDireto(contexto, `${contexto.baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/iniciar`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -252,8 +250,9 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
       const { sessionId } = (await resOk.json()) as { sessionId: string };
 
       // SHA-256 incorreto no bloco 0 -> 422
-      const resBadSha = await fetch(
-        `${baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/${sessionId}/blocos/0`,
+      const resBadSha = await fetchDireto(
+        contexto,
+        `${contexto.baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/${sessionId}/blocos/0`,
         {
           method: "PUT",
           headers: {
@@ -268,8 +267,9 @@ describe("Upload em blocos do Catálogo Simpro / Brasíndice (evita HTTP 413 no 
       // Outro usuário tentando enviar bloco na mesma sessão -> 403
       activeUser = { id: 999, role: "admin", name: "Outro Admin" };
       const payload = Buffer.alloc(16, 65);
-      const resOutroUser = await fetch(
-        `${baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/${sessionId}/blocos/0`,
+      const resOutroUser = await fetchDireto(
+        contexto,
+        `${contexto.baseUrl}${CATALOGO_UPLOAD_BASE_PATH}/${sessionId}/blocos/0`,
         {
           method: "PUT",
           headers: {
