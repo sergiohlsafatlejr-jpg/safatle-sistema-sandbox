@@ -764,4 +764,313 @@ describe("PROD-248-01 — Decisão canônica MAT/MED nos consumidores reais (Est
       expect.objectContaining({ id: 32, valor: "30.00" }),
     ]);
   });
+
+  it.each(["somente_brasindice", "somente_simpro"] as const)(
+    "PROD-248-07 (%s): validarGuiaAmbulatorial preserva Tabela Própria para procedimentos/consultas (divergência 100 vs 150) e aplica acréscimo legítimo de urgência sem consultar catálogo",
+    async (modo) => {
+      const precosPortal: PrecoAplicavel[] = [
+        {
+          id: 501,
+          convenioId: 2,
+          estabelecimentoId: 1,
+          codigo: "10101012",
+          nome: "Consulta em Pronto-Socorro",
+          tipo: "procedimentos",
+          valor: "100.00",
+          vigenciaInicio: new Date("2026-01-01Z"),
+          ativo: "sim",
+          porte: null,
+        },
+        {
+          id: 502,
+          convenioId: 2,
+          estabelecimentoId: 1,
+          codigo: "MED_AUSENTE_CAT",
+          nome: "Medicamento Sem Catálogo (NÃO pode fazer fallback)",
+          tipo: "mat_med",
+          valor: "60.00",
+          vigenciaInicio: new Date("2026-01-01Z"),
+          ativo: "sim",
+          porte: null,
+        },
+      ];
+      const catalogo = [
+        {
+          id: 601,
+          estabelecimentoId: null,
+          fonte: modo === "somente_brasindice" ? "brasindice" : "simpro",
+          uf: modo === "somente_brasindice" ? "GO" : "BR",
+          aliquotaIcms: modo === "somente_brasindice" ? "19.00" : null,
+          tipoItem: modo === "somente_brasindice" ? "medicamento" : "material",
+          edicao: "2026-05",
+          codigo: "MATMED_OK",
+          codigoTuss: "MATMED_OK",
+          codigoTissTabela: modo === "somente_brasindice" ? "20" : "18",
+          descricao: "Item Catálogo Oficial",
+          fatorFracionamento: "1.000000",
+          valorPf: "80.0000",
+          valorUnitarioPf: "80.0000",
+          restritoHospitalar: "nao",
+          vigenciaInicio: new Date("2026-01-01"),
+          vigenciaFim: null,
+          ativo: "sim",
+        },
+      ];
+      const itensDemo = [
+        itemDemo({
+          id: 50,
+          codigo: "10101012",
+          codigoTabela: "22",
+          tipo: "procedimentos",
+          valorPago: "70.00",
+          valorGlosa: "30.00",
+        }),
+      ];
+
+      const db = criarDbConsumidoresMock({
+        estabelecimentoId: 1,
+        convenioId: 2,
+        contratoId: 20,
+        tipoTabelaMatMed: modo,
+        regraRow: {
+          matMedBasePreco: "pf",
+          brasindiceBasePreco: "pf",
+          brasindiceMargemDeflator: "0.00",
+          simproBasePreco: "pf",
+          simproMargemDeflator: "0.00",
+          permiteAcrescimoUrgencia: "sim",
+          percentualAcrescimoUrgencia: "30.00",
+          horaInicioNoturno: "22:00",
+          horaFimNoturno: "07:00",
+          horarioEspecialFds: "sim",
+          aplicaAcrescimoEm: "honorarios_e_sadt",
+        },
+        catalogo,
+        precosPortal,
+        itensDemonstrativo: itensDemo,
+      });
+
+      let consultasCatalogo = 0;
+      const origSelect = db.select;
+      db.select = () => {
+        const res = origSelect();
+        const origFrom = res.from;
+        return {
+          from: (table: any) => {
+            if (table === catalogoBrasindiceSimpro) consultasCatalogo += 1;
+            return origFrom(table);
+          },
+        };
+      };
+
+      const ctxEsteira = {
+        hospitalEstabId: 1,
+        convenioId: 2,
+        convenioNome: "CONV_TESTE",
+        exigirSenhaSadt: false,
+        regraAuditoria: null,
+        mapaPrecosPorCodigo: mapaPrecos(precosPortal),
+        regrasAtivas: [],
+      };
+
+      // 1) Procedimento TISS 22 sem tipoDespesa (contratado 100 vs cobrado 150) -> divergente com impacto 50 e ZERO leitura do catálogo
+      const resDivergente = await validarGuiaAmbulatorial(
+        db,
+        ctxEsteira,
+        guiaBase([
+          {
+            codigo: "10101012",
+            descricao: "Consulta Eletiva",
+            quantidade: 1,
+            valorUnitario: 150,
+            valorTotal: 150,
+            dataExecucao: "2026-05-12", // terça-feira
+            dataRegistroTransacao: "2026-05-20",
+            codigoTabela: "22",
+            tipoDespesa: null,
+            crmMedico: "12345",
+            caraterAtendimento: "1",
+            horaInicial: "10:00",
+          },
+        ]),
+      );
+      expect(consultasCatalogo).toBe(0);
+      expect(resDivergente.statusAuditoriaRegras).toBe("divergente");
+      const errosPreco = resDivergente.erros.filter(
+        (e) => e.camada === "TABELA_PRECO" && e.tipoErro === "preco_divergente",
+      );
+      expect(errosPreco).toHaveLength(1);
+      expect(errosPreco[0]).toMatchObject({
+        severidade: "critico",
+        codigoItem: "10101012",
+        impactoFinanceiro: 50,
+        valorEsperado: "R$ 100.00",
+        valorEncontrado: "R$ 150.00",
+      });
+
+      // 2) Procedimento TISS 22 com acréscimo legítimo de urgência (+30% -> R$ 130):
+      //    2A) Faturado a R$ 130 -> 100% conforme (sem falso positivo)
+      const resUrgenciaConforme = await validarGuiaAmbulatorial(
+        db,
+        ctxEsteira,
+        guiaBase([
+          {
+            codigo: "10101012",
+            descricao: "Consulta PS Noturna",
+            quantidade: 1,
+            valorUnitario: 130,
+            valorTotal: 130,
+            dataExecucao: "2026-05-12",
+            dataRegistroTransacao: "2026-05-20",
+            codigoTabela: "22",
+            tipoDespesa: "procedimento",
+            crmMedico: "12345",
+            caraterAtendimento: "2",
+            horaInicial: "23:15",
+            reducaoAcrescimo: 1.3,
+          },
+        ]),
+      );
+      expect(consultasCatalogo).toBe(0);
+      expect(resUrgenciaConforme.statusAuditoriaRegras).toBe("conforme");
+      expect(resUrgenciaConforme.erros).toHaveLength(0);
+
+      //    2B) Faturado a R$ 100 (omitiu +30% de urgência) -> alerta de oportunidade R$ 30 contra teto R$ 130
+      const resUrgenciaOmitida = await validarGuiaAmbulatorial(
+        db,
+        ctxEsteira,
+        guiaBase([
+          {
+            codigo: "10101012",
+            descricao: "Consulta PS Noturna",
+            quantidade: 1,
+            valorUnitario: 100,
+            valorTotal: 100,
+            dataExecucao: "2026-05-12",
+            dataRegistroTransacao: "2026-05-20",
+            codigoTabela: "22",
+            tipoDespesa: null,
+            crmMedico: "12345",
+            caraterAtendimento: "2",
+            horaInicial: "23:15",
+            reducaoAcrescimo: 1,
+          },
+        ]),
+      );
+      expect(consultasCatalogo).toBe(0);
+      expect(resUrgenciaOmitida.statusAuditoriaRegras).toBe("divergente");
+      const errosUrgOmitida = resUrgenciaOmitida.erros.filter((e) => e.camada === "TABELA_PRECO");
+      expect(errosUrgOmitida).toHaveLength(1);
+      expect(errosUrgOmitida[0]).toMatchObject({
+        tipoErro: "preco_divergente",
+        severidade: "alerta",
+        impactoFinanceiro: 30,
+        valorEsperado: "R$ 130.00",
+        valorEncontrado: "R$ 100.00",
+      });
+
+      //    2C) Faturado a R$ 150 (acima do teto de urgência R$ 130) -> crítico de R$ 20
+      const resUrgenciaAcima = await validarGuiaAmbulatorial(
+        db,
+        ctxEsteira,
+        guiaBase([
+          {
+            codigo: "10101012",
+            descricao: "Consulta PS Noturna",
+            quantidade: 1,
+            valorUnitario: 150,
+            valorTotal: 150,
+            dataExecucao: "2026-05-12",
+            dataRegistroTransacao: "2026-05-20",
+            codigoTabela: "22",
+            tipoDespesa: "procedimento",
+            crmMedico: "12345",
+            caraterAtendimento: "2",
+            horaInicial: "23:15",
+            reducaoAcrescimo: 1.5,
+          },
+        ]),
+      );
+      expect(consultasCatalogo).toBe(0);
+      expect(resUrgenciaAcima.statusAuditoriaRegras).toBe("divergente");
+      const errosUrgAcima = resUrgenciaAcima.erros.filter((e) => e.camada === "TABELA_PRECO");
+      expect(errosUrgAcima).toHaveLength(1);
+      expect(errosUrgAcima[0]).toMatchObject({
+        tipoErro: "preco_divergente",
+        severidade: "critico",
+        impactoFinanceiro: 20,
+        valorEsperado: "R$ 130.00",
+        valorEncontrado: "R$ 150.00",
+      });
+
+      // 3) Controle negativo: item MAT/MED real presente no catálogo NÃO recebe +30% de urgência,
+      //    e item MAT/MED ausente do catálogo continua fail-closed sem fallback para Tabela Própria!
+      const resMatMedCat = await validarGuiaAmbulatorial(
+        db,
+        ctxEsteira,
+        guiaBase([
+          {
+            codigo: "MATMED_OK",
+            descricao: "Item Catálogo Oficial",
+            quantidade: 1,
+            valorUnitario: 104, // tentou cobrar +30% sobre 80 -> DEVE acusar divergência de R$ 24!
+            valorTotal: 104,
+            dataExecucao: "2026-05-12",
+            dataRegistroTransacao: "2026-05-20",
+            codigoTabela: modo === "somente_brasindice" ? "20" : "18",
+            tipoDespesa: modo === "somente_brasindice" ? "medicamento" : "material",
+            caraterAtendimento: "2",
+            horaInicial: "23:15",
+          },
+        ]),
+      );
+      expect(consultasCatalogo).toBeGreaterThan(0);
+      expect(resMatMedCat.statusAuditoriaRegras).toBe("divergente");
+      const errosMatMed = resMatMedCat.erros.filter((e) => e.camada === "TABELA_PRECO");
+      expect(errosMatMed).toHaveLength(1);
+      expect(errosMatMed[0]).toMatchObject({
+        severidade: "critico",
+        impactoFinanceiro: 24,
+        valorEsperado: "R$ 80.00",
+        valorEncontrado: "R$ 104.00",
+      });
+
+      await expect(
+        validarGuiaAmbulatorial(
+          db,
+          ctxEsteira,
+          guiaBase([
+            {
+              codigo: "MED_AUSENTE_CAT",
+              descricao: "Medicamento Sem Catálogo",
+              quantidade: 1,
+              valorUnitario: 60,
+              valorTotal: 60,
+              dataExecucao: "2026-05-12",
+              dataRegistroTransacao: "2026-05-20",
+              codigoTabela: null,
+              tipoDespesa: null,
+            },
+          ]),
+        ),
+      ).rejects.toThrow(/Não foi possível concluir a validação ambulatorial/);
+
+      // 4) Paridade no Demonstrativo (lote e individual): procedimento TISS 22 preserva Tabela Própria (100.00)
+      const lote = await enriquecerGlosaContratualDemonstrativo(db, 1, itensDemo);
+      expect(lote[0]).toMatchObject({
+        classificacaoContrato: "glosa_indevida",
+        valorContratadoTotal: 100,
+        valorRecursoSugeridoContrato: 30,
+      });
+      const ind = await aplicarSugestaoContratualDemonstrativo(db, {
+        estabelecimentoId: 1,
+        userId: 99,
+        recebimentoIds: [50],
+      });
+      expect(ind.aplicados).toBe(1);
+      expect(db.state.updatesDemonstrativo).toEqual([
+        expect.objectContaining({ id: 50, valor: "30.00" }),
+      ]);
+    },
+  );
 });

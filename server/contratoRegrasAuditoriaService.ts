@@ -474,22 +474,45 @@ function itemEhMatMed(params: {
   return (
     tipo === "medicamento" ||
     tipo === "material" ||
+    tipo === "mat_med" ||
     tipo === "opme" ||
     tipo === "dieta" ||
     tipo === "gas" ||
     tipo.includes("medic") ||
-    tipo.includes("mater")
+    tipo.includes("mater") ||
+    tipo.includes("mat_med") ||
+    tipo.includes("mat/med") ||
+    tipo.includes("opme")
   );
+}
+
+function itemPertenceAoUniversoMatMed(params: {
+  codigoTabela?: string | null;
+  tipoItem?: string | null;
+  ehMatMedExplicito?: boolean;
+  possuiCatalogoMatMed?: boolean;
+}): boolean {
+  if (params.ehMatMedExplicito === true) return true;
+  if (params.ehMatMedExplicito === false) return false;
+  if (params.possuiCatalogoMatMed) return true;
+  if (inferirFontePorCodigoTabelaTiss(params.codigoTabela, params.tipoItem) !== undefined) {
+    return true;
+  }
+  return itemEhMatMed({ codigoTabela: params.codigoTabela, tipoItem: params.tipoItem });
 }
 
 function itemElegivelPorEscopoAcrescimo(params: {
   codigoItem?: string | null;
   codigoTabela?: string | null;
   tipoItem?: string | null;
+  ehMatMedExplicito?: boolean;
   aplicaAcrescimoEm: ContratoAplicaAcrescimo;
 }): boolean {
   // Materiais e medicamentos são remunerados via Brasíndice/Simpro, nunca por adicional de 30% de urgência médica
-  if (itemEhMatMed({ codigoTabela: params.codigoTabela, tipoItem: params.tipoItem })) {
+  if (
+    params.ehMatMedExplicito === true ||
+    itemEhMatMed({ codigoTabela: params.codigoTabela, tipoItem: params.tipoItem })
+  ) {
     return false;
   }
   const codigoLimpo = String(params.codigoItem ?? "").replace(/\D/g, "");
@@ -508,6 +531,7 @@ export function verificarElegibilidadeAcrescimoUrgencia(
     codigoItem?: string | null;
     codigoTabela?: string | null;
     tipoItem?: string | null;
+    ehMatMedExplicito?: boolean;
     dataExecucao?: string | null;
     metadados?: MetadadosXmlTissItem | null;
   },
@@ -527,6 +551,7 @@ export function verificarElegibilidadeAcrescimoUrgencia(
     codigoItem: params.codigoItem,
     codigoTabela: params.codigoTabela ?? params.metadados?.codigoTabela,
     tipoItem: params.tipoItem ?? params.metadados?.tipoItem,
+    ehMatMedExplicito: params.ehMatMedExplicito,
     aplicaAcrescimoEm: regra.aplicaAcrescimoEm,
   });
   if (!escopoOk) {
@@ -653,8 +678,17 @@ function parsearChaveReferenciaMatMed(chave: string): {
 function resolverFonteAlvoItem(
   modo: TipoTabelaMatMedConvenio | undefined,
   codigoTabela?: string | null,
-  tipoItem?: string | null
+  tipoItem?: string | null,
+  ehMatMedExplicito?: boolean
 ): CatalogoFonte | undefined {
+  const ehMatMed = itemPertenceAoUniversoMatMed({
+    codigoTabela,
+    tipoItem,
+    ehMatMedExplicito,
+  });
+  if (!ehMatMed) {
+    return undefined;
+  }
   if (modo === "somente_simpro") return "simpro";
   if (modo === "somente_brasindice") return "brasindice";
   return inferirFontePorCodigoTabelaTiss(codigoTabela, tipoItem);
@@ -717,7 +751,7 @@ export function itemRestritoRoteadoTabelaPropria(
   const dataIso = normalizarDataExecucao(params.dataExecucao);
   if (!cod || !dataIso) return false;
   const modoMapa = modoPorMapaReferencias.get(mapa);
-  const fontePref = resolverFonteAlvoItem(modoMapa, params.codigoTabela, params.tipoItem);
+  const fontePref = resolverFonteAlvoItem(modoMapa, params.codigoTabela, params.tipoItem, true);
   if (fontePref && fontePref !== "brasindice") {
     return false;
   }
@@ -743,11 +777,18 @@ export function podeConsultarTabelaPropriaParaItem(params: {
   codigoTabela?: string | null;
   tipoItem?: string | null;
   restritoRoteadoTabelaPropria?: boolean;
+  ehMatMedExplicito?: boolean;
 }): boolean {
+  const ehMatMed = itemPertenceAoUniversoMatMed({
+    codigoTabela: params.codigoTabela,
+    tipoItem: params.tipoItem,
+    ehMatMedExplicito: params.ehMatMedExplicito,
+  });
+  if (!ehMatMed) return true;
   const modo = params.regra.tipoTabelaMatMed ?? "hibrida";
   if (modo === "tabela_propria" || modo === "hibrida") return true;
   if (params.restritoRoteadoTabelaPropria) return true;
-  const fonteInferida = resolverFonteAlvoItem(modo, params.codigoTabela, params.tipoItem);
+  const fonteInferida = resolverFonteAlvoItem(modo, params.codigoTabela, params.tipoItem, true);
   if (fonteInferida && baseContratoPorFonte(fonteInferida, params.regra) === "tabela_propria") {
     return true;
   }
@@ -767,6 +808,21 @@ export function decidirFonteMatMedItem(params: {
   tipoItem?: string | null;
   ehMatMedExplicito?: boolean;
 }): DecisaoFonteMatMedResultado {
+  const ehMatMed = itemPertenceAoUniversoMatMed({
+    codigoTabela: params.codigoTabela,
+    tipoItem: params.tipoItem,
+    ehMatMedExplicito: params.ehMatMedExplicito,
+    possuiCatalogoMatMed: Boolean(params.catalogoMatMed),
+  });
+  if (!ehMatMed) {
+    return {
+      origemEscolhida: params.tabelaPortal ? "tabela_portal" : "nenhuma",
+      referencia: params.tabelaPortal,
+      exigeCatalogoSemFallback: false,
+      direcionadoTabelaPropria: false,
+    };
+  }
+
   const modo = params.regra.tipoTabelaMatMed ?? "hibrida";
   if (modo === "tabela_propria") {
     return {
@@ -780,9 +836,9 @@ export function decidirFonteMatMedItem(params: {
   const fonteInferidaExplicitamente = resolverFonteAlvoItem(
     modo,
     params.codigoTabela,
-    params.tipoItem
+    params.tipoItem,
+    true
   );
-  const fonteEfetiva = fonteInferidaExplicitamente ?? params.catalogoMatMed?.catalogoFonte;
 
   if (
     fonteInferidaExplicitamente &&
@@ -842,30 +898,18 @@ export function decidirFonteMatMedItem(params: {
   const catalogoPermitido = filtrarCatalogo(params.catalogoMatMed);
 
   if (modo === "brasindice_simpro" || modo === "somente_brasindice" || modo === "somente_simpro") {
-    const ehMatMed =
-      Boolean(params.ehMatMedExplicito) ||
-      fonteEfetiva !== undefined ||
-      Boolean(params.catalogoMatMed);
-    if (ehMatMed) {
-      if (catalogoPermitido) {
-        return {
-          origemEscolhida: "catalogo_matmed",
-          referencia: catalogoPermitido,
-          exigeCatalogoSemFallback: false,
-          direcionadoTabelaPropria: false,
-        };
-      }
+    if (catalogoPermitido) {
       return {
-        origemEscolhida: "nenhuma",
-        referencia: undefined,
-        exigeCatalogoSemFallback: true,
+        origemEscolhida: "catalogo_matmed",
+        referencia: catalogoPermitido,
+        exigeCatalogoSemFallback: false,
         direcionadoTabelaPropria: false,
       };
     }
     return {
-      origemEscolhida: params.tabelaPortal ? "tabela_portal" : "nenhuma",
-      referencia: params.tabelaPortal,
-      exigeCatalogoSemFallback: false,
+      origemEscolhida: "nenhuma",
+      referencia: undefined,
+      exigeCatalogoSemFallback: true,
       direcionadoTabelaPropria: false,
     };
   }
@@ -946,7 +990,7 @@ export async function resolverReferenciasMatMedParaItens(
       const dataIso = normalizarDataExecucao(it.dataExecucao);
       const cod = String(it.codigoItem ?? "").trim();
       if (!cod || !dataIso) return null;
-      const fontePref = resolverFonteAlvoItem(modoMatMed, it.codigoTabela, it.tipoItem);
+      const fontePref = resolverFonteAlvoItem(modoMatMed, it.codigoTabela, it.tipoItem, true);
       // Nunca consulta catálogo para itens cuja fonte explícita está configurada como Tabela Própria ou Não aplica
       // (evita contaminação cruzada em códigos coincidentes entre Simpro e Brasíndice).
       if (fontePref && !fontesAtivasSet.has(fontePref)) {
@@ -1064,7 +1108,7 @@ export function buscarReferenciaMatMedNoMapa(
   const dataIso = normalizarDataExecucao(params.dataExecucao);
   if (!cod || !dataIso) return undefined;
   const modoMapa = modoPorMapaReferencias.get(mapa);
-  const fontePref = resolverFonteAlvoItem(modoMapa, params.codigoTabela, params.tipoItem);
+  const fontePref = resolverFonteAlvoItem(modoMapa, params.codigoTabela, params.tipoItem, true);
   if (fontePref) {
     const exata = mapa.get(`${cod}::${dataIso}::${fontePref}`);
     if (exata) return exata;
@@ -1083,6 +1127,7 @@ function selecionarFonteBaseItem(params: {
   regra: RegraAuditoriaContratoConfig;
   codigoTabela?: string | null;
   tipoItem?: string | null;
+  ehMatMedExplicito?: boolean;
 }): ReferenciaPrecoResolvida | undefined {
   return decidirFonteMatMedItem(params).referencia;
 }
@@ -1099,6 +1144,7 @@ export function avaliarItemXmlContraRegraContratual(params: {
   tabelaPortal?: ReferenciaPrecoResolvida;
   catalogoMatMed?: ReferenciaPrecoResolvida;
   restritoRoteadoTabelaPropria?: boolean;
+  ehMatMedExplicito?: boolean;
   metadadosTiss?: MetadadosXmlTissItem | null;
   regra: RegraAuditoriaContratoConfig;
   dataEnvioFallback?: string | null;
@@ -1113,6 +1159,7 @@ export function avaliarItemXmlContraRegraContratual(params: {
     regra: params.regra,
     codigoTabela: params.metadadosTiss?.codigoTabela,
     tipoItem: params.tipoItem ?? params.metadadosTiss?.tipoItem,
+    ehMatMedExplicito: params.ehMatMedExplicito,
   });
 
   const elegibilidadeUrgencia = verificarElegibilidadeAcrescimoUrgencia(
@@ -1120,6 +1167,7 @@ export function avaliarItemXmlContraRegraContratual(params: {
       codigoItem: params.codigoItem,
       codigoTabela: params.metadadosTiss?.codigoTabela,
       tipoItem: params.tipoItem ?? params.metadadosTiss?.tipoItem,
+      ehMatMedExplicito: params.ehMatMedExplicito,
       dataExecucao: params.dataExecucao,
       metadados: params.metadadosTiss,
     },
@@ -1313,6 +1361,7 @@ export function avaliarGlosaContraRegraContratual(params: {
   tabelaPortal?: ReferenciaPrecoResolvida;
   catalogoMatMed?: ReferenciaPrecoResolvida;
   restritoRoteadoTabelaPropria?: boolean;
+  ehMatMedExplicito?: boolean;
   metadadosTiss?: MetadadosXmlTissItem | null;
   regra: RegraAuditoriaContratoConfig;
 }): AvaliacaoGlosaContratualResultado {
@@ -1329,6 +1378,7 @@ export function avaliarGlosaContraRegraContratual(params: {
     regra: params.regra,
     codigoTabela: params.metadadosTiss?.codigoTabela,
     tipoItem: params.metadadosTiss?.tipoItem,
+    ehMatMedExplicito: params.ehMatMedExplicito,
   });
 
   const elegibilidadeUrgencia = verificarElegibilidadeAcrescimoUrgencia(
@@ -1336,6 +1386,7 @@ export function avaliarGlosaContraRegraContratual(params: {
       codigoItem: params.codigoItem,
       codigoTabela: params.metadadosTiss?.codigoTabela,
       tipoItem: params.metadadosTiss?.tipoItem,
+      ehMatMedExplicito: params.ehMatMedExplicito,
       dataExecucao: params.dataExecucao,
       metadados: params.metadadosTiss,
     },

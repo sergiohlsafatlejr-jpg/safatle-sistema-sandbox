@@ -35,6 +35,7 @@ import {
   restaurarBasesPadraoMatMed,
 } from "./basesMatMedService";
 import {
+  avaliarGlosaContraRegraContratual,
   avaliarItemXmlContraRegraContratual,
   baseContratoPorFonte,
   buscarReferenciaMatMedNoMapa,
@@ -42,6 +43,7 @@ import {
   construirRegraPadrao,
   decidirFonteMatMedItem,
   itemRestritoRoteadoTabelaPropria,
+  podeConsultarTabelaPropriaParaItem,
   resolverReferenciasMatMedParaItens,
   salvarRegrasAuditoriaContrato,
 } from "./contratoRegrasAuditoriaService";
@@ -1196,4 +1198,222 @@ describe("Motor de preços do contrato — Brasíndice, Simpro, Restrito Hospita
     expect(decisaoMat.origemEscolhida).toBe("tabela_portal");
     expect(decisaoMat.referencia?.valorUnitarioBase).toBe(42);
   });
+
+  it.each(["somente_brasindice", "somente_simpro"] as const)(
+    "PROD-248-07 (%s): limita decisão MAT/MED ao universo MAT/MED, preservando Tabela Própria e acréscimo legítimo de urgência em procedimentos",
+    (modo) => {
+      const regra = {
+        ...construirRegraPadrao({
+          contratoId: 91,
+          estabelecimentoId: 1,
+          convenioId: 2,
+          tipoTabelaMatMed: modo,
+        }),
+        matMedBasePreco: "pf" as const,
+        brasindiceBasePreco: "pf" as const,
+        brasindiceMargemDeflator: 0,
+        simproBasePreco: "pf" as const,
+        simproMargemDeflator: 0,
+        permiteAcrescimoUrgencia: "sim" as const,
+        percentualAcrescimoUrgencia: 30,
+        aplicaAcrescimoEm: "honorarios_e_sadt" as const,
+      };
+
+      const tabelaProc = {
+        origem: "tabela_portal" as const,
+        valorUnitarioBase: 100,
+        descricao: "Consulta em Pronto-Socorro",
+        fonteTexto: "Tabela Própria Convênio",
+      };
+
+      // 1) Procedimento TISS 22 (tipoItem nulo e explícito) mantém Tabela Própria e acusa divergência (100 vs 150)
+      expect(
+        podeConsultarTabelaPropriaParaItem({
+          regra,
+          codigoTabela: "22",
+          tipoItem: null,
+        }),
+      ).toBe(true);
+      const decisaoProc = decidirFonteMatMedItem({
+        tabelaPortal: tabelaProc,
+        regra,
+        codigoTabela: "22",
+        tipoItem: null,
+      });
+      expect(decisaoProc.origemEscolhida).toBe("tabela_portal");
+      expect(decisaoProc.exigeCatalogoSemFallback).toBe(false);
+      expect(decisaoProc.referencia?.valorUnitarioBase).toBe(100);
+
+      for (const tipoItem of [null, "procedimento"] as const) {
+        const avalDivergente = avaliarItemXmlContraRegraContratual({
+          codigoItem: "10101012",
+          descricaoItem: "Consulta Eletiva",
+          quantidade: 1,
+          valorUnitarioXml: 150,
+          valorTotalXml: 150,
+          dataExecucao: "2026-05-12", // terça-feira
+          tipoItem,
+          tabelaPortal: tabelaProc,
+          metadadosTiss: {
+            codigoTabela: "22",
+            tipoItem,
+            caraterAtendimento: "1",
+            horaInicial: "10:00",
+          },
+          regra,
+        });
+        expect(avalDivergente.origemPreco).toBe("tabela_portal");
+        expect(avalDivergente.valorUnitarioContrato).toBe(100);
+        expect(avalDivergente.valorTotalContrato).toBe(100);
+        expect(avalDivergente.diferencaTotal).toBe(50);
+        expect(avalDivergente.statusCobranca).toBe("acima_contrato");
+      }
+
+      // 2) Diárias e taxas também preservam Tabela Própria sem cair em catálogo
+      const avalDiaria = avaliarItemXmlContraRegraContratual({
+        codigoItem: "60000554",
+        descricaoItem: "Diária Apartamento",
+        quantidade: 1,
+        valorUnitarioXml: 300,
+        valorTotalXml: 300,
+        dataExecucao: "2026-05-12",
+        tipoItem: "diarias",
+        tabelaPortal: {
+          origem: "tabela_portal",
+          valorUnitarioBase: 250,
+          descricao: "Diária Apartamento",
+          fonteTexto: "Tabela Própria",
+        },
+        regra,
+      });
+      expect(avalDiaria.origemPreco).toBe("tabela_portal");
+      expect(avalDiaria.valorUnitarioContrato).toBe(250);
+      expect(avalDiaria.diferencaTotal).toBe(50);
+      expect(avalDiaria.statusCobranca).toBe("acima_contrato");
+
+      // 3) Acréscimo legítimo de urgência (+30%) sobre procedimento em somente_brasindice / somente_simpro
+      const avalUrgConforme = avaliarItemXmlContraRegraContratual({
+        codigoItem: "10101012",
+        descricaoItem: "Consulta PS Noturna",
+        quantidade: 1,
+        valorUnitarioXml: 130,
+        valorTotalXml: 130,
+        dataExecucao: "2026-05-12",
+        tipoItem: null,
+        tabelaPortal: tabelaProc,
+        metadadosTiss: {
+          codigoTabela: "22",
+          caraterAtendimento: "2",
+          horaInicial: "23:15",
+          reducaoAcrescimo: 1.3,
+        },
+        regra,
+      });
+      expect(avalUrgConforme.origemPreco).toBe("tabela_portal");
+      expect(avalUrgConforme.acrescimoUrgenciaElegivel).toBe(true);
+      expect(avalUrgConforme.acrescimoUrgenciaAplicado).toBe(true);
+      expect(avalUrgConforme.valorUnitarioContrato).toBe(130);
+      expect(avalUrgConforme.diferencaTotal).toBe(0);
+      expect(avalUrgConforme.statusCobranca).toBe("conforme");
+
+      const avalUrgOmitida = avaliarItemXmlContraRegraContratual({
+        codigoItem: "10101012",
+        descricaoItem: "Consulta PS Noturna",
+        quantidade: 1,
+        valorUnitarioXml: 100,
+        valorTotalXml: 100,
+        dataExecucao: "2026-05-12",
+        tipoItem: "procedimento",
+        tabelaPortal: tabelaProc,
+        metadadosTiss: {
+          codigoTabela: "22",
+          caraterAtendimento: "2",
+          horaInicial: "23:15",
+          reducaoAcrescimo: 1,
+        },
+        regra,
+      });
+      expect(avalUrgOmitida.origemPreco).toBe("tabela_portal");
+      expect(avalUrgOmitida.oportunidadeAcrescimoUrgencia).toBe(true);
+      expect(avalUrgOmitida.valorOportunidadeAcrescimo).toBe(30);
+      expect(avalUrgOmitida.valorUnitarioContrato).toBe(130);
+      expect(avalUrgOmitida.statusCobranca).toBe("subfaturado");
+
+      // 4) Defesa de glosa em procedimento (incluindo urgência) também preserva Tabela Própria
+      const glosaProc = avaliarGlosaContraRegraContratual({
+        codigoItem: "10101012",
+        descricaoItem: "Consulta PS Noturna",
+        numeroGuia: "G-248-07",
+        quantidade: 1,
+        valorFaturado: 130,
+        valorPago: 100,
+        valorGlosa: 30,
+        dataExecucao: "2026-05-12",
+        motivoGlosa: "Glosa de acréscimo de urgência/horário especial",
+        refContrato: "Contrato 91",
+        docRef: "",
+        prazoRecursoGlosa: "30 dias",
+        tabelaPortal: tabelaProc,
+        metadadosTiss: {
+          codigoTabela: "22",
+          caraterAtendimento: "2",
+          horaInicial: "23:15",
+        },
+        regra,
+      });
+      expect(glosaProc.classificacaoContrato).toBe("glosa_indevida_abaixo_contrato");
+      expect(glosaProc.fundamentoRegraTipo).toBe("acrescimo_urgencia");
+      expect(glosaProc.valorContratadoTabela).toBe(130);
+      expect(glosaProc.valorRecursoSugerido).toBe(30);
+
+      // 5) Controle negativo: item realmente MAT/MED continua fail-closed (sem fallback silencioso) e sem acréscimo de urgência
+      expect(
+        podeConsultarTabelaPropriaParaItem({
+          regra,
+          codigoTabela: "20",
+          tipoItem: "medicamento",
+        }),
+      ).toBe(false);
+      const decisaoMatMedSemCatalogo = decidirFonteMatMedItem({
+        tabelaPortal: {
+          origem: "tabela_portal",
+          valorUnitarioBase: 60,
+          descricao: "Medicamento Próprio",
+          fonteTexto: "Tabela Própria",
+        },
+        regra,
+        codigoTabela: "20",
+        tipoItem: "medicamento",
+      });
+      expect(decisaoMatMedSemCatalogo.origemEscolhida).toBe("nenhuma");
+      expect(decisaoMatMedSemCatalogo.exigeCatalogoSemFallback).toBe(true);
+
+      const avalMatMedUrg = avaliarItemXmlContraRegraContratual({
+        codigoItem: "MED_900",
+        descricaoItem: "Medicamento Urgência",
+        quantidade: 1,
+        valorUnitarioXml: 80,
+        valorTotalXml: 80,
+        dataExecucao: "2026-05-12",
+        tipoItem: "medicamento",
+        catalogoMatMed: {
+          origem: "catalogo_matmed",
+          valorUnitarioBase: 80,
+          descricao: "Medicamento Urgência",
+          fonteTexto: modo === "somente_brasindice" ? "Brasíndice Ed. 1102" : "Simpro Ed. 2026",
+          catalogoFonte: modo === "somente_brasindice" ? "brasindice" : "simpro",
+        },
+        metadadosTiss: {
+          codigoTabela: "20",
+          caraterAtendimento: "2",
+          horaInicial: "23:15",
+        },
+        regra,
+      });
+      expect(avalMatMedUrg.origemPreco).toBe("catalogo_matmed");
+      expect(avalMatMedUrg.acrescimoUrgenciaElegivel).toBe(false);
+      expect(avalMatMedUrg.valorUnitarioContrato).toBe(80);
+      expect(avalMatMedUrg.statusCobranca).toBe("conforme");
+    },
+  );
 });

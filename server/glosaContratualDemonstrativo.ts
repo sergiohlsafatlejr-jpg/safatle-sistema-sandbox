@@ -404,6 +404,7 @@ async function compararItensEmLote<T extends ItemGlosaDemonstrativo>(
       });
       const permitePropria = podeConsultarTabelaPropriaParaItem({
         regra, codigoTabela: c.codigoTabela, tipoItem: c.tipoItem, restritoRoteadoTabelaPropria: restritoPropria,
+        ehMatMedExplicito: true,
       });
       const precoPortal = permitePropria ? selecionarPreco(c, linhas) : undefined;
       const decisao = decidirFonteMatMedItem({
@@ -527,6 +528,7 @@ async function compararItens<T extends ItemGlosaDemonstrativo>(
       }
       const permitePropria = podeConsultarTabelaPropriaParaItem({
         regra, codigoTabela: codigoTabelaItem, tipoItem, restritoRoteadoTabelaPropria: restritoPropria,
+        ehMatMedExplicito: true,
       });
       const precoPortal = permitePropria
         ? selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, convenioId, codigo, data)

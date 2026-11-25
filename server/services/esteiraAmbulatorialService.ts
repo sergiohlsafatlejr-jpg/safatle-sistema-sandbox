@@ -409,6 +409,7 @@ export async function validarGuiaAmbulatorial(
     regra: RegraAuditoriaContratoConfig;
     catRef: ReturnType<typeof buscarReferenciaMatMedNoMapa>;
     restritoPropria: boolean;
+    ehMatMed: boolean;
   }> = [];
   for (const proc of guia.procedimentos) {
     const codBruto = String(proc.codigo || "").trim(), codNorm = normalizarCodigoProcedimento(codBruto);
@@ -439,6 +440,7 @@ export async function validarGuiaAmbulatorial(
       codigoTabela: codigoTabelaProc,
       tipoItem: tipoDespesaProc,
       restritoRoteadoTabelaPropria: restritoPropria,
+      ehMatMedExplicito: true,
     });
     const precoSelecionado = !permitePropria ? undefined : selecionarPrecosAplicaveis(candidatos, {
       estabelecimentoId: contexto.hospitalEstabId, convenioId: contexto.convenioId,
@@ -464,13 +466,13 @@ export async function validarGuiaAmbulatorial(
       });
       if (decisao.exigeCatalogoSemFallback) throw falhaValidacaoAmbulatorial();
     }
-    candidatosPorProc.push({ proc, codBruto, codNorm, dataReferencia, precoContratado, regra, catRef, restritoPropria });
+    candidatosPorProc.push({ proc, codBruto, codNorm, dataReferencia, precoContratado, regra, catRef, restritoPropria, ehMatMed });
   }
   const hojeIso = new Date().toISOString().slice(0, 10);
   const codigosComErroPrecoTabela = new Set<string>();
   let prazoGuiaVerificado = false;
 
-  for (const { proc, codBruto, codNorm, dataReferencia, precoContratado, regra: regraEfetiva, catRef, restritoPropria } of candidatosPorProc) {
+  for (const { proc, codBruto, codNorm, dataReferencia, precoContratado, regra: regraEfetiva, catRef, restritoPropria, ehMatMed } of candidatosPorProc) {
     const qtd = Number(proc.quantidade);
     if (!Number.isFinite(qtd) || qtd <= 0) throw falhaValidacaoAmbulatorial();
     const vuXml =
@@ -523,6 +525,7 @@ export async function validarGuiaAmbulatorial(
         : undefined,
       catalogoMatMed: catRef,
       restritoRoteadoTabelaPropria: restritoPropria,
+      ehMatMedExplicito: ehMatMed,
       metadadosTiss: {
         codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null,
         tipoItem: proc.tipoDespesa ?? null,
