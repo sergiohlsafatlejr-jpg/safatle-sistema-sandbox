@@ -5,6 +5,9 @@ import { arquivos, fabricaContas, fabricaHistoricoFluxo, contasConvenioResumo, c
 import { parseXML, type ParseResult, type ParsedProcedimento } from "./parsers";
 import { lerXmlFabricaProtegido } from "./fabricaXmlSeguro";
 import { registrosAnsEquivalentes } from "./convenioAnsCatalogo";
+import type { TipoAmbulatorialPS } from "../shared/fabricaEscopoAtendimento";
+import { LIMITES_LIMPEZA_AMBULATORIAL } from "../shared/fabricaLimpezaAmbulatorial";
+import Decimal from "decimal.js";
 
 export function conflitoSadt(message = "A composição/revisão SADT mudou. Atualize a tela e reconcilie novamente."): never {
   throw new TRPCError({ code: "CONFLICT", message });
@@ -87,17 +90,55 @@ export type EvidenciaSadt = { versao: 1; xmlHash: string; manifesto: ManifestoXm
 function jsonObject(value: any): any { try { return typeof value === "string" ? JSON.parse(value) : value; } catch { return null; } }
 export function evidenciaSnapshotSadt(snapshot: any): EvidenciaSadt | undefined { return jsonObject(snapshot?.detalhesRisco)?.sadt; }
 export function revisaoContaSadt(conta: any, snapshot: any): string { return hashSadt({ conta, snapshot }); }
-export async function carregarIntegridadeSadt(db: any, input: { hospitalEstabelecimentoId: number; convenioId: number; numeroLote: string; arquivoXmlFinalId: number }, options: { exigirElegivel?: boolean; exigirEvidencia?: boolean } = {}) {
+type IdentidadeArquivoSadt = { hospitalEstabelecimentoId: number; convenioId: number; numeroLote: string; arquivoXmlFinalId: number };
+export async function carregarIntegridadeSadt(db: any, input: IdentidadeArquivoSadt, options: { exigirElegivel?: boolean; exigirEvidencia?: boolean } = {}) {
+  return carregarIntegridadeXmlAmbulatorial(db, input, options, "ambulatorio_sadt");
+}
+/** PS permanece PS. Apenas a nova entrada aceita PS com original SP-SADT integral.
+ * Evidência SADT existente nunca é ignorada. No import ambulatorial sem evidência,
+ * prova integral do original será guardada no histórico, não no snapshot aprovado
+ * externamente: alterar snapshot invalidaria revisaoDocumentalExterna.
+ */
+export async function carregarIntegridadeAmbulatorialLimpeza(db: any, input: IdentidadeArquivoSadt & { tipoAtendimento: TipoAmbulatorialPS }) {
+  return carregarIntegridadeXmlAmbulatorial(db, input, { exigirEvidencia: false }, input.tipoAtendimento, true);
+}
+/** Prova exclusiva da limpeza: não usa parseFloat, coerção vazia nem defaults do parser legado. */
+function decimalExplicitoLimpeza(value: unknown, positivo: boolean): Decimal {
+  if (value && typeof value === "object" && Object.keys(value).some(key => key !== "_" && key !== "$")) conflitoSadt("Item XML com quantidade/valor composto ou duplicado para limpeza.");
+  const scalar = value && typeof value === "object" && !Array.isArray(value) && "_" in value
+    ? (value as { _: unknown })._ : value;
+  if ((typeof scalar !== "string" && typeof scalar !== "number") || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(String(scalar).trim())) conflitoSadt("Item XML sem quantidade/valor explícito decimal homologável para limpeza.");
+  const decimal = new Decimal(String(scalar).trim());
+  if (!decimal.isFinite() || (positivo ? decimal.lte(0) : decimal.lt(0))) conflitoSadt("Item XML sem quantidade positiva/valor não negativo homologável para limpeza.");
+  return decimal;
+}
+function valoresOriginaisLimpeza(p: ParsedProcedimento) {
+  const extras = p.dadosExtras;
+  if (!extras || typeof extras !== "object" || Array.isArray(extras)) conflitoSadt("Item XML sem valores originais explícitos para limpeza.");
+  // Alias só é aceito quando o campo principal não existe. Zero/abc/vazio jamais caem no alias ou em 1.
+  const executada = Object.prototype.hasOwnProperty.call(extras, "quantidadeExecutada");
+  const alias = Object.prototype.hasOwnProperty.call(extras, "quantidade");
+  const qtd = decimalExplicitoLimpeza(executada ? extras.quantidadeExecutada : extras.quantidade, true);
+  if (executada && alias && !qtd.eq(decimalExplicitoLimpeza(extras.quantidade, true))) conflitoSadt("Quantidades originais conflitantes no item XML para limpeza.");
+  return { qtd: qtd.toFixed(), vu: decimalExplicitoLimpeza(extras.valorUnitario, false).toFixed(),
+    vt: decimalExplicitoLimpeza(extras.valorTotal, false).toFixed() };
+}
+async function carregarIntegridadeXmlAmbulatorial(db: any, input: IdentidadeArquivoSadt, options: { exigirElegivel?: boolean; exigirEvidencia?: boolean }, tipo: TipoAmbulatorialPS, limitado = false) {
   const arquivoRows = await db.select().from(arquivos).where(eq(arquivos.id, input.arquivoXmlFinalId)).for("update");
   const arquivo = arquivoRows[0];
   if (arquivoRows.length !== 1 || Number(arquivo.estabelecimentoId) !== input.hospitalEstabelecimentoId || Number(arquivo.convenioId) !== input.convenioId || arquivo.tipoArquivo !== "xml" || arquivo.direcao !== "enviado" || arquivo.status !== "processado" || !arquivo.s3Key || !String(arquivo.s3Url).startsWith("cofre-xml-fabrica://")) conflitoSadt("Arquivo XML SADT não é original protegido, processado e proprietário do hospital/convênio.");
   // Seleção por arquivo SEM filtrar tipo/setor/lote: nenhuma guia discrepante pode desaparecer da composição.
-  const contas = await db.select().from(fabricaContas).where(eq(fabricaContas.arquivoXmlFinalId, input.arquivoXmlFinalId)).for("update");
+  const contaQuery = db.select().from(fabricaContas).where(eq(fabricaContas.arquivoXmlFinalId, input.arquivoXmlFinalId));
+  const contas = await (limitado ? contaQuery.limit(LIMITES_LIMPEZA_AMBULATORIAL.guias + 1) : contaQuery).for("update");
+  if (limitado && contas.length > LIMITES_LIMPEZA_AMBULATORIAL.guias) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Lote excede o limite de 500 guias. Nenhum lote parcial é permitido." });
   if (!contas.length) conflitoSadt("Arquivo sem composição vigente de guias.");
   const ids = contas.map((c: any) => Number(c.contaConvenioResumoId));
   if (ids.some((id: number) => !Number.isSafeInteger(id) || id <= 0) || new Set(ids).size !== ids.length) conflitoSadt("Snapshots ativos ausentes ou ambíguos.");
-  const snapshots = await db.select().from(contasConvenioResumo).where(eq(contasConvenioResumo.arquivoHospitalId, input.arquivoXmlFinalId)).for("update");
-  const itens = await db.select().from(contasConvenioItens).where(eq(contasConvenioItens.arquivoId, input.arquivoXmlFinalId)).for("update");
+  const snapQuery = db.select().from(contasConvenioResumo).where(eq(contasConvenioResumo.arquivoHospitalId, input.arquivoXmlFinalId));
+  const snapshots = await (limitado ? snapQuery.limit(LIMITES_LIMPEZA_AMBULATORIAL.guias + 1) : snapQuery).for("update");
+  const itemQuery = db.select().from(contasConvenioItens).where(eq(contasConvenioItens.arquivoId, input.arquivoXmlFinalId));
+  const itens = await (limitado ? itemQuery.limit(LIMITES_LIMPEZA_AMBULATORIAL.itens + 1) : itemQuery).for("update");
+  if (limitado && (snapshots.length > LIMITES_LIMPEZA_AMBULATORIAL.guias || itens.length > LIMITES_LIMPEZA_AMBULATORIAL.itens)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Lote excede o limite de snapshots/20.000 itens. Nenhum lote parcial é permitido." });
   const xml = await lerXmlFabricaProtegido(arquivo);
   if (arquivo.tamanho !== xml.length) conflitoSadt("Tamanho do original XML não corresponde ao arquivo.");
   const parsedXml = await parseXML(xml);
@@ -110,23 +151,32 @@ export async function carregarIntegridadeSadt(db: any, input: { hospitalEstabele
   for (const c of contas) {
     const s = snapshots.find((s: any) => Number(s.id) === Number(c.contaConvenioResumoId));
     const g = manifesto.guias.find(g => g.numeroGuia === c.numeroGuia)!;
-    if (c.tipoAtendimento !== "ambulatorio_sadt" || Number(c.hospitalEstabelecimentoId) !== input.hospitalEstabelecimentoId || Number(c.convenioId) !== input.convenioId || c.numeroLote !== input.numeroLote || !s || s.origem !== "XML" || Number(s.estabelecimentoId) !== input.hospitalEstabelecimentoId || Number(s.convenioId) !== input.convenioId || s.numeroConta !== c.numeroGuia || s.numeroLote !== c.numeroLote || s.competencia !== g.competencia || Number(s.totalItens) !== g.qtdItens || Number(c.totalItensXml) !== g.qtdItens) conflitoSadt("Identidade/tipo/competência/snapshot SADT divergente do XML.");
+    if (c.tipoAtendimento !== tipo || Number(c.hospitalEstabelecimentoId) !== input.hospitalEstabelecimentoId || Number(c.convenioId) !== input.convenioId || c.numeroLote !== input.numeroLote || !s || s.origem !== "XML" || Number(s.estabelecimentoId) !== input.hospitalEstabelecimentoId || Number(s.convenioId) !== input.convenioId || s.numeroConta !== c.numeroGuia || s.numeroLote !== c.numeroLote || s.competencia !== g.competencia || Number(s.totalItens) !== g.qtdItens || Number(c.totalItensXml) !== g.qtdItens) conflitoSadt("Identidade/tipo/competência/snapshot SADT divergente do XML.");
     const items = itens.filter((i: any) => i.numeroConta === c.numeroGuia);
     if (items.length !== g.qtdItens || items.some((i: any) => i.origem !== "XML" || Number(i.estabelecimentoId) !== input.hospitalEstabelecimentoId || Number(i.convenioId) !== input.convenioId || i.numeroGuia !== c.numeroGuia || i.numeroLote !== c.numeroLote || i.competencia !== s.competencia)) conflitoSadt("Itens não correspondem ao snapshot completo da guia.");
     const normalizeItem = (i: { codigo: string; tabela: string; qtd: unknown; vu: unknown; vt: unknown; data: unknown }) => {
-      const qtd = Number(i.qtd), vu = Number(i.vu), vt = Number(i.vt);
       const data = new Date(i.data as string | Date);
+      if (limitado) {
+        const qtd = decimalExplicitoLimpeza(i.qtd, true), vu = decimalExplicitoLimpeza(i.vu, false), vt = decimalExplicitoLimpeza(i.vt, false);
+        if (!Number.isFinite(data.getTime())) conflitoSadt("Item XML sem data homologável.");
+        return JSON.stringify({ codigo: i.codigo, tabela: i.tabela, qtd: qtd.toFixed(4), vu: vu.toFixed(4), vt: vt.toFixed(2), dia: data.toISOString().slice(0, 10) });
+      }
+      const qtd = Number(i.qtd), vu = Number(i.vu), vt = Number(i.vt);
       if (![qtd, vu, vt].every(Number.isFinite) || qtd <= 0 || vu < 0 || vt < 0 || !Number.isFinite(data.getTime())) conflitoSadt("Item XML sem quantidade/valor/data homologáveis.");
       return JSON.stringify({ codigo: i.codigo, tabela: i.tabela, qtd: qtd.toFixed(4), vu: vu.toFixed(4), vt: vt.toFixed(2), dia: data.toISOString().slice(0, 10) });
     };
     const xmlItems = parsedXml.procedimentos.filter(p => p.guiaNumero === c.numeroGuia).map(p => {
+      if (limitado) return normalizeItem({ codigo: p.codigo, tabela: codigoTabelaSadt(p), ...valoresOriginaisLimpeza(p), data: p.dataExecucao });
       const qtd = Number(p.quantidade) || 1, vu = Number(p.valorUnitario) || 0;
       return normalizeItem({ codigo: p.codigo, tabela: codigoTabelaSadt(p), qtd, vu, vt: Number(p.valorTotal) || qtd * vu, data: p.dataExecucao });
     }).sort();
     const dbItems = items.map((i: any) => normalizeItem({ codigo: i.codigoItem, tabela: i.codigoTabela, qtd: i.quantidade, vu: i.valorUnitario, vt: i.valorTotal, data: i.dataExecucao })).sort();
-    const total = items.reduce((n: number, i: any) => n + Number(i.valorTotal), 0).toFixed(2);
-    if (hashSadt(xmlItems) !== hashSadt(dbItems) || Number(s.valorTotal).toFixed(2) !== total || Number(c.valorFaturadoFinal || c.valorFaturadoInicial).toFixed(2) !== total) conflitoSadt("Conteúdo/valores dos itens e snapshot não correspondem ao XML original.");
-    if (options.exigirEvidencia !== false && hashSadt(evidenciaSnapshotSadt(s) || null) !== hashSadt(evidencia)) conflitoSadt("Evidência de conciliação/revisão não corresponde ao arquivo e IDs reais. Reconcilie o XML.");
+    const total = limitado ? items.reduce((n: Decimal, i: any) => n.plus(String(i.valorTotal)), new Decimal(0)).toFixed(2)
+      : items.reduce((n: number, i: any) => n + Number(i.valorTotal), 0).toFixed(2);
+    const valorConta = limitado ? c.valorFaturadoFinal ?? c.valorFaturadoInicial : c.valorFaturadoFinal || c.valorFaturadoInicial;
+    if (hashSadt(xmlItems) !== hashSadt(dbItems) || (limitado ? new Decimal(String(s.valorTotal)).toFixed(2) : Number(s.valorTotal).toFixed(2)) !== total
+      || (limitado ? new Decimal(String(valorConta)).toFixed(2) : Number(valorConta).toFixed(2)) !== total) conflitoSadt("Conteúdo/valores dos itens e snapshot não correspondem ao XML original.");
+    if ((options.exigirEvidencia !== false || (limitado && detalhesSnapshotSadt(s).sadt != null)) && hashSadt(evidenciaSnapshotSadt(s) || null) !== hashSadt(evidencia)) conflitoSadt("Evidência de conciliação/revisão não corresponde ao arquivo e IDs reais. Reconcilie o XML.");
     if (options.exigirElegivel && (c.setorAtual !== "limpeza_prontuario" || c.statusSetor !== "concluido" || !["conforme", "revisado"].includes(c.statusAuditoriaRegras) || Number(c.totalDivergenciasRegras) !== 0 || s.statusAnalise !== c.statusAuditoriaRegras || Number(s.totalDivergencias) !== 0 || items.some((i: any) => !["conforme", "revisado"].includes(i.statusAnalise) || (i.divergencias != null && (!Array.isArray(i.divergencias) || i.divergencias.length > 0))))) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Revise contas, snapshots e itens SADT coerentemente antes de confirmar envio. Justificativa no envio não homologa divergências." });
   }
   if (itens.length !== manifesto.guias.reduce((n, g) => n + g.qtdItens, 0) || Number(arquivo.totalItens) !== itens.length || Number(arquivo.itensProcessados) !== itens.length) conflitoSadt("Contagem integral de itens do arquivo XML diverge.");

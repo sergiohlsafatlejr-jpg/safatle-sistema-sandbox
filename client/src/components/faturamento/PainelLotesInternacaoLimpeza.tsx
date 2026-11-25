@@ -173,11 +173,16 @@ export default function PainelLotesInternacaoLimpeza({
   const submitZipLockRef = useRef(false);
   const [uploadSubmitting, setUploadSubmitting] = useState(false);
 
+  const [paginaLotes, setPaginaLotes] = useState(0);
+  useEffect(() => setPaginaLotes(0), [scopeKey]);
+
   const resumoQuery = trpc.fabricaFaturamento.resumoLotesInternacaoLimpeza.useQuery(
     {
       hospitalEstabelecimentoId:
         hospitalFiltro !== "todos" ? Number(hospitalFiltro) : undefined,
       convenioId: convenioFiltro !== "todos" ? Number(convenioFiltro) : undefined,
+      pagina: paginaLotes,
+      tamanhoPagina: 20,
       competenciaFaturamento:
         competenciaFiltro !== "todas" ? competenciaFiltro : undefined,
     },
@@ -199,6 +204,14 @@ export default function PainelLotesInternacaoLimpeza({
   const painelBloqueado =
     !user?.id || loadingLotes || fetchingLotes || erroLotes || placeholderLotes;
   const lotes = painelBloqueado ? [] : resumoInternacao?.lotes || [];
+  // Ref síncrono de geração: protege também closures iniciadas antes de um await.
+  const reviewEpochRef = useRef(0);
+  const reviewKey = `${scopeKey}:${paginaLotes}:${painelBloqueado}:${dataUpdatedAt}`;
+  const previousReviewKeyRef = useRef(reviewKey);
+  if (previousReviewKeyRef.current !== reviewKey) {
+    previousReviewKeyRef.current = reviewKey;
+    reviewEpochRef.current += 1;
+  }
 
   // Modal 1: Upload Único & Conciliação do XML Limpo de Lote de Internação
   const [modalUploadOpen, setModalUploadOpen] = useState(false);
@@ -266,6 +279,27 @@ export default function PainelLotesInternacaoLimpeza({
     if (fileInputRef.current) fileInputRef.current.value = "";
   }, [scopeKey]);
 
+  useEffect(() => {
+    modalEnvioEpochRef.current += 1;
+    modalAgruparEpochRef.current += 1;
+    setModalEnvioLoteOpen(false);
+    setModalAgruparOpen(false);
+    setLoteAlvoEnvio(null);
+    setAgruparSnapshot(null);
+    setConfirmacaoEnvioExterno(false);
+    setProtocoloEnvioLote("");
+    setNumeroLoteAgrupamento("");
+    if (filtroLoteAtivo) onChangeFiltroLote(null);
+    if (submitUploadLockRef.current || (modalUploadOpen && !resultadoConciliacao)) {
+      modalUploadEpochRef.current += 1;
+      setModalUploadOpen(false);
+      setArquivoXmlLimpo(null);
+      setUpContaIdsEsperadas([]);
+    }
+    // Um resultado de importação confirmado é informativo, não revisão para enviar.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewKey]);
+
   const recarregarTudoInternacao = () => {
     void refetchLotesInternacao();
     onRecarregarEsteira();
@@ -297,7 +331,6 @@ export default function PainelLotesInternacaoLimpeza({
       retry: false,
       onSuccess: (res) => {
         const origin = uploadOriginRef.current;
-        recarregarTudoInternacao();
         if (
           !mountedRef.current ||
           !origin ||
@@ -306,6 +339,7 @@ export default function PainelLotesInternacaoLimpeza({
         ) {
           return;
         }
+        recarregarTudoInternacao();
         setResultadoConciliacao(res);
         setArquivoXmlLimpo(null);
         if (fileInputRef.current) fileInputRef.current.value = "";
@@ -320,7 +354,6 @@ export default function PainelLotesInternacaoLimpeza({
       },
       onError: (err) => {
         const origin = uploadOriginRef.current;
-        recarregarTudoInternacao();
         if (
           !mountedRef.current ||
           !origin ||
@@ -329,6 +362,7 @@ export default function PainelLotesInternacaoLimpeza({
         ) {
           return;
         }
+        recarregarTudoInternacao();
         tratarErroMutacao(err);
       },
       onSettled: () => {
@@ -342,7 +376,6 @@ export default function PainelLotesInternacaoLimpeza({
       retry: false,
       onSuccess: (res) => {
         const origin = retiradasOriginRef.current;
-        recarregarTudoInternacao();
         if (
           !mountedRef.current ||
           !origin ||
@@ -351,13 +384,13 @@ export default function PainelLotesInternacaoLimpeza({
         ) {
           return;
         }
+        recarregarTudoInternacao();
         toast.success(res.mensagem);
         setRetiradasJaTratadas(true);
         setIdsRetiradasSelecionadas([]);
       },
       onError: (err) => {
         const origin = retiradasOriginRef.current;
-        recarregarTudoInternacao();
         if (
           !mountedRef.current ||
           !origin ||
@@ -366,6 +399,7 @@ export default function PainelLotesInternacaoLimpeza({
         ) {
           return;
         }
+        recarregarTudoInternacao();
         tratarErroMutacao(err);
       },
       onSettled: () => {
@@ -378,7 +412,6 @@ export default function PainelLotesInternacaoLimpeza({
       retry: false,
       onSuccess: (res) => {
         const origin = agruparOriginRef.current;
-        recarregarTudoInternacao();
         // Callback antigo JAMAIS fecha modal novo
         if (
           !mountedRef.current ||
@@ -388,6 +421,7 @@ export default function PainelLotesInternacaoLimpeza({
         ) {
           return;
         }
+        recarregarTudoInternacao();
         toast.success(res.mensagem);
         setModalAgruparOpen(false);
         setAgruparSnapshot(null);
@@ -395,7 +429,6 @@ export default function PainelLotesInternacaoLimpeza({
       },
       onError: (err) => {
         const origin = agruparOriginRef.current;
-        recarregarTudoInternacao();
         if (
           !mountedRef.current ||
           !origin ||
@@ -404,6 +437,7 @@ export default function PainelLotesInternacaoLimpeza({
         ) {
           return;
         }
+        recarregarTudoInternacao();
         tratarErroMutacao(err);
       },
       onSettled: () => {
@@ -416,7 +450,6 @@ export default function PainelLotesInternacaoLimpeza({
       retry: false,
       onSuccess: (res) => {
         const origin = envioOriginRef.current;
-        recarregarTudoInternacao();
         if (
           !mountedRef.current ||
           !origin ||
@@ -425,6 +458,7 @@ export default function PainelLotesInternacaoLimpeza({
         ) {
           return;
         }
+        recarregarTudoInternacao();
         toast.success(res.mensagem);
         setModalEnvioLoteOpen(false);
         setLoteAlvoEnvio(null);
@@ -436,7 +470,6 @@ export default function PainelLotesInternacaoLimpeza({
       },
       onError: (err) => {
         const origin = envioOriginRef.current;
-        recarregarTudoInternacao();
         if (
           !mountedRef.current ||
           !origin ||
@@ -445,6 +478,7 @@ export default function PainelLotesInternacaoLimpeza({
         ) {
           return;
         }
+        recarregarTudoInternacao();
         tratarErroMutacao(err);
       },
       onSettled: () => {
@@ -652,6 +686,7 @@ export default function PainelLotesInternacaoLimpeza({
       return;
     }
 
+    const originReviewEpoch = reviewEpochRef.current;
     const originScopeEpoch = scopeEpochRef.current;
     const originModalEpoch = modalUploadEpochRef.current;
     submitUploadLockRef.current = true;
@@ -662,6 +697,7 @@ export default function PainelLotesInternacaoLimpeza({
       const base64 = await fileToBase64(arquivoXmlLimpo);
       if (
         !mountedRef.current ||
+        originReviewEpoch !== reviewEpochRef.current ||
         originScopeEpoch !== scopeEpochRef.current ||
         originModalEpoch !== modalUploadEpochRef.current
       ) {
@@ -727,40 +763,21 @@ export default function PainelLotesInternacaoLimpeza({
       toast.error("Existem contas divergentes neste lote; revise a auditoria antes de registrar o envio.");
       return;
     }
-    const hospObj = hospitais.find(
-      (h) => Number(h.id) === Number(resultadoConciliacao.hospitalEstabelecimentoId)
-    );
+    const grupoFresco = lotes.find(g => g.arquivoXmlFinalId === Number(resultadoConciliacao.arquivoId));
+    if (painelBloqueado || !grupoFresco) {
+      toast.error("Aguarde a releitura confirmada e revise o lote atualizado antes de abrir novo registro.");
+      return;
+    }
     modalUploadEpochRef.current += 1;
     setModalUploadOpen(false);
-    modalEnvioEpochRef.current += 1;
-    setLoteAlvoEnvio({
-      scopeKey,
-      scopeEpoch: scopeEpochRef.current,
-      modalEpoch: modalEnvioEpochRef.current,
-      userId: user.id,
-      dataUpdatedAt,
-      hospitalEstabelecimentoId: Number(resultadoConciliacao.hospitalEstabelecimentoId),
-      hospitalNome:
-        hospObj?.nome || `Hospital #${resultadoConciliacao.hospitalEstabelecimentoId}`,
-      convenioId: Number(resultadoConciliacao.convenioId),
-      convenioNome: resultadoConciliacao.convenioNome || "Convênio",
-      numeroLote: resultadoConciliacao.numeroLote,
-      arquivoXmlFinalId: Number(resultadoConciliacao.arquivoId),
-      revisaoLote: String(resultadoConciliacao.revisaoLote || ""),
-      totalGuias: Number(resultadoConciliacao.qtdConciliadasLimpeza),
-      valorTotal: Number(resultadoConciliacao.valorTotalLote),
-      guiasDivergentes: Number(resultadoConciliacao.guiasDivergentes) || 0,
-      xmlLimpoReconciliado: Number(resultadoConciliacao.guiasDivergentes) === 0,
-      contaIds: [...(resultadoConciliacao.contaIdsDoLoteLimpo || [])].sort((a: number, b: number) => a - b),
-    });
-    setConfirmacaoEnvioExterno(false);
-    setProtocoloEnvioLote("");
-    setModalEnvioLoteOpen(true);
+    abrirModalEnvioParaGrupo(grupoFresco);
   };
 
   const envioModalFresco =
     !!loteAlvoEnvio &&
     !painelBloqueado &&
+    loteAlvoEnvio.dataUpdatedAt === dataUpdatedAt &&
+    lotes.some(g => g.revisaoLote === loteAlvoEnvio.revisaoLote && g.arquivoXmlFinalId === loteAlvoEnvio.arquivoXmlFinalId && JSON.stringify([...g.contaIds].sort((a,b)=>a-b)) === JSON.stringify(loteAlvoEnvio.contaIds)) &&
     loteAlvoEnvio.scopeKey === scopeKey &&
     loteAlvoEnvio.scopeEpoch === scopeEpochRef.current &&
     loteAlvoEnvio.modalEpoch === modalEnvioEpochRef.current &&
@@ -865,6 +882,11 @@ export default function PainelLotesInternacaoLimpeza({
 
   return (
     <>
+      {!painelBloqueado && <div className="flex items-center gap-2 text-xs">
+        <Button variant="outline" disabled={paginaLotes === 0} onClick={() => setPaginaLotes(p => p - 1)}>Página anterior</Button>
+        <span>Página {paginaLotes + 1} • totais do escopo completo • ZIP somente desta página</span>
+        <Button variant="outline" disabled={!resumoInternacao?.paginacao?.temProximaPagina} onClick={() => setPaginaLotes(p => p + 1)}>Próxima página</Button>
+      </div>}
       {/* PAINEL DE LOTES DE INTERNAÇÃO NO SETOR 5 (LIMPEZA / ENVIO) */}
       <div className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/45 dark:bg-emerald-950/20 p-4 space-y-3 mt-3">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">

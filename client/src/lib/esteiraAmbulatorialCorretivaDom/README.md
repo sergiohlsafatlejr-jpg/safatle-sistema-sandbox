@@ -25,3 +25,22 @@ env -i \
 ```
 
 Saída: `dom-evidence.json`, `dom-bundle.js`, `app.css` e screenshot `previa-ficticia.png` nos diretórios privados especificados. Nenhum desses outputs é versionado. TSC/build global, integração backend, Git/commit e decisão de liberação pertencem ao coordenador e ao aceite de Sergio.
+
+## Corretiva de sessão dos lotes — 24/11/2026
+
+A suíte passa agora **26 checkpoints**: reexecuta os 22 anteriores, confere oito famílias (incluindo os quatro endpoints novos) e acrescenta quatro provas. A principal usa página/painel e `QueryClient`/`useQuery` reais: resumo A pendente; auth B; perfil B confirmado e fetch B novo; resolver A sem identidade A (também MutationObserver); resolver B com identidade B. O transporte captura a resposta no início de cada sessão e ignora AbortSignal intencionalmente. Há exatamente um fetch A e um fetch B nesse caso.
+
+Os demais casos cobrem revogação de setor do mesmo usuário, conclusão individual refletida no status do lote com invalidação de revisão e Atualizar dados geral refazendo resumo/descartando revisão anterior. Observer desabilitado pode reconstruir registro vazio; a asserção exige ausência de dados antigos/fetch pendente, não ausência absoluta do registro vazio.
+
+```bash
+cd /home/ubuntu/wt-prb
+mkdir -p /tmp/prb-fix-home /tmp/prb-fix-tmp
+R=/home/ubuntu/reports/limpeza-ambulatorial-20261124/corretiva-pagina
+env -i PATH="$PATH" HOME=/tmp/prb-fix-home TMPDIR=/tmp/prb-fix-tmp \
+  XDG_CACHE_HOME=/tmp/prb-fix-home/cache NODE_ENV=test DATABASE_URL= APP_DATABASE_URL= \
+  NODE_OPTIONS="--require=$PWD/client/src/lib/limpezaAmbulatorialLotesDom/network-guard.cjs" \
+  FRONTEND_DOM_OUT="$R" FRONTEND_DOM_REPORT="$R" \
+  node client/src/lib/esteiraAmbulatorialCorretivaDom/run.cjs
+```
+
+Capturas novas fictícias/privadas: `sessao-b-resposta-a-bloqueada-ficticia.png` e `sessao-b-nova-leitura-ficticia.png`. Não prova autenticação/reautorização backend, parser, SQL, CAS ou homologação física. Os 29 checkpoints do painel foram reexecutados separadamente na revisão corrigida, não reutilizados como prova histórica do fix.

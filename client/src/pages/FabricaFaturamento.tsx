@@ -212,6 +212,7 @@ function formatDateStr(d: string | Date | null | undefined) {
 }
 
 export default function FabricaFaturamento() {
+  const utils = typeof trpc.useUtils === "function" ? trpc.useUtils() : null;
   const { user } = useAuth();
   const [, setLocation] = useLocation();
   const searchString = useSearch();
@@ -444,17 +445,21 @@ export default function FabricaFaturamento() {
       competencia: competenciaRelatorio,
     }, { enabled: podeConsultarSetores });
 
-  const {
-    data: resumoSetores,
-    refetch: refetchResumo,
-  } = trpc.fabricaFaturamento.resumoSetores.useQuery({
+  const resumoConsulta = trpc.fabricaFaturamento.resumoSetores.useQuery({
     escopoAtendimento: "hospitalar",
     hospitalEstabelecimentoId:
       hospitalFiltro !== "todos" ? Number(hospitalFiltro) : undefined,
     convenioId: convenioFiltro !== "todos" ? Number(convenioFiltro) : undefined,
     competenciaFaturamento:
       competenciaEsteiraFiltro !== "todas" ? competenciaEsteiraFiltro : undefined,
-  }, { enabled: podeConsultarSetores });
+  }, { enabled: podeConsultarSetores, placeholderData: () => undefined });
+  // Mesma proteção da TV: sem fallback para cache durante atualização/erro,
+  // nem placeholder do hospital, convênio ou competência anterior.
+  const resumoAtual = dadosConsultaPainelTv(resumoConsulta, podeConsultarSetores);
+  const resumoSetores = resumoAtual.data;
+  const refetchResumo = resumoConsulta.refetch;
+  const resumoCarregando = resumoAtual.estado === "carregando";
+  const rotuloResumoIndisponivel = resumoCarregando ? "Carregando..." : "Indisponível";
 
   const permissaoConsultaContas = { enabled: podeListarContas };
   const listagemConsulta = trpc.fabricaFaturamento.listarContas.useQuery({
@@ -558,6 +563,7 @@ export default function FabricaFaturamento() {
     if (podeConsultarSetores) {
       refetchResumo();
       refetchMeuDesempenho();
+      utils?.fabricaFaturamento?.resumoLotesSadtLimpeza?.invalidate?.();
     }
     if (podeListarContas) refetchContas();
     if (podeVerRelatorios && escopoTv) refetchRelatorios();
@@ -1270,7 +1276,7 @@ export default function FabricaFaturamento() {
               className="gap-2"
             >
               <Factory className="h-4 w-4" />
-              Esteira de Setores ({podeConsultarSetores ? resumoSetores?.totalGeralContas || 0 : 0})
+              Esteira de Setores ({resumoSetores?.totalGeralContas ?? rotuloResumoIndisponivel})
             </Button>
             {podeConsultarSetores && (
               <Button
@@ -1335,24 +1341,43 @@ export default function FabricaFaturamento() {
         </div>
 
         {/* Cards dos Setores Liberados para o Colaborador */}
+        {podeConsultarSetores && resumoAtual.estado !== "pronto" && (
+          <div
+            role={resumoAtual.estado === "erro" ? "alert" : "status"}
+            aria-live={resumoAtual.estado === "erro" ? "assertive" : "polite"}
+            className="rounded-lg border bg-muted/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          >
+            <p className="text-sm text-muted-foreground">
+              {resumoCarregando
+                ? "Carregando o resumo hospitalar do recorte atual. As contagens serão exibidas após a consulta."
+                : "Não foi possível carregar o resumo hospitalar do recorte atual. As contagens estão indisponíveis; isso não significa zero contas."}
+            </p>
+            {!resumoCarregando && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={resumoConsulta.isFetching}
+                onClick={() => { void refetchResumo(); }}
+              >
+                <RefreshCw className={`h-4 w-4 mr-2 ${resumoConsulta.isFetching ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" />
+                {resumoConsulta.isFetching ? "Tentando novamente..." : "Tentar novamente"}
+              </Button>
+            )}
+          </div>
+        )}
         <div
           className={`grid grid-cols-2 md:grid-cols-3 ${setoresVisiveis.length >= 6 ? "xl:grid-cols-6" : setoresVisiveis.length === 5 ? "xl:grid-cols-5" : setoresVisiveis.length === 4 ? "xl:grid-cols-4" : setoresVisiveis.length === 3 ? "xl:grid-cols-3" : "xl:grid-cols-2"} gap-3`}
         >
           {setoresVisiveis.map((setor) => {
-            const dados = resumoSetores?.porSetor?.[setor.id] || {
-              totalContas: 0,
-              devolvidasErro: 0,
-              emAndamento: 0,
-              emFila: 0,
-              valorTotal: 0,
-              mediaHorasNoSetor: 0,
-            };
+            const dados = resumoSetores?.porSetor?.[setor.id];
             const Icon = setor.icon;
             const ativo = abaPrincipal === "esteira" && setorSelecionado === setor.id;
 
             return (
               <Card
                 key={setor.id}
+                aria-label={`Resumo hospitalar: ${setor.curto}`}
+                aria-busy={resumoCarregando}
                 onClick={() => {
                   setSetorSelecionado(setor.id);
                   setAbaPrincipal("esteira");
@@ -1370,20 +1395,28 @@ export default function FabricaFaturamento() {
                     <Icon className="h-4 w-4 text-primary" />
                   </div>
                   <div className="font-bold text-sm leading-snug">{setor.curto}</div>
-                  <div className="flex items-baseline justify-between pt-1">
-                    <span className="text-2xl font-extrabold">{dados.totalContas}</span>
-                    <span className="text-xs font-medium text-muted-foreground">
-                      {formatCurrency(dados.valorTotal)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1 border-t">
-                    <span>Fila: {dados.emFila}</span>
-                    <span>Em curso: {dados.emAndamento}</span>
-                  </div>
-                  {dados.devolvidasErro > 0 && (
-                    <Badge variant="destructive" className="w-full justify-center text-[10px] py-0">
-                      {dados.devolvidasErro} devolvida(s) c/ erro
-                    </Badge>
+                  {dados ? (
+                    <>
+                      <div className="flex items-baseline justify-between pt-1">
+                        <span className="text-2xl font-extrabold">{dados.totalContas}</span>
+                        <span className="text-xs font-medium text-muted-foreground">
+                          {formatCurrency(dados.valorTotal)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1 border-t">
+                        <span>Fila: {dados.emFila}</span>
+                        <span>Em curso: {dados.emAndamento}</span>
+                      </div>
+                      {dados.devolvidasErro > 0 && (
+                        <Badge variant="destructive" className="w-full justify-center text-[10px] py-0">
+                          {dados.devolvidasErro} devolvida(s) c/ erro
+                        </Badge>
+                      )}
+                    </>
+                  ) : (
+                    <div className="pt-1 text-sm font-medium text-muted-foreground min-h-[57px]">
+                      {rotuloResumoIndisponivel}
+                    </div>
                   )}
                 </CardContent>
               </Card>
@@ -2788,7 +2821,11 @@ export default function FabricaFaturamento() {
                     <TableBody>
                       {contasLista.map((conta: any) => {
                         const setorInfo = SETORES_CONFIG.find(
-                          (s) => s.id === conta.setorAtual
+                          (s) =>
+                            s.id ===
+                            (conta.setorAtual === "recursos" || conta.setorAtual === "finalizado"
+                              ? "enviado_convenio"
+                              : conta.setorAtual)
                         );
                         const isChecked = selecionadas.includes(conta.id);
                         const alertaPrazo = calcularAlertasPrazoContaFabrica(conta);
@@ -3015,7 +3052,9 @@ export default function FabricaFaturamento() {
                                   variant="outline"
                                   className={setorInfo?.corBadge || ""}
                                 >
-                                  {setorInfo?.curto || conta.setorAtual}
+                                  {conta.setorAtual === "finalizado"
+                                    ? "Finalizado"
+                                    : setorInfo?.curto || conta.setorAtual}
                                 </Badge>
                                 {!alertaPrazo.guiaEntregueConvenio && (
                                   <div>
@@ -3595,7 +3634,8 @@ export default function FabricaFaturamento() {
                                     </Button>
                                   )}
                                 {(conta.setorAtual === "enviado_convenio" ||
-                                  conta.setorAtual === "recursos") && (
+                                  conta.setorAtual === "recursos" ||
+                                  conta.setorAtual === "finalizado") && (
                                   <>
                                     {conta.numeroGuia && (conta.arquivoXmlFinalId || conta.arquivoXmlFaturamentoId) && (
                                       <Button

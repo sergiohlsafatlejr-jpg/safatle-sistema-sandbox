@@ -420,7 +420,7 @@ export function casarGuiaInternacaoEstrita(params: {
   convenioIdFinal: number;
   idsUsados: ReadonlySet<number>;
 }): any | null {
-  const { numeroGuiaXml, procsGuia, poolConvenio, hospitalEstabId, convenioIdFinal, idsUsados } = params;
+  const { numeroGuiaXml, poolConvenio, hospitalEstabId, convenioIdFinal, idsUsados } = params;
   const disponiveis = poolConvenio.filter(
     (c) =>
       !idsUsados.has(Number(c.id)) &&
@@ -429,45 +429,15 @@ export function casarGuiaInternacaoEstrita(params: {
   );
   if (disponiveis.length === 0) return null;
 
-  const refsGuia = Array.from(
-    new Set(
-      [numeroGuiaXml, ...procsGuia.flatMap((p) => [p.guiaNumero, p.numeroGuiaOperadora])]
-        .map((v) => String(v || "").trim().toUpperCase())
-        .filter(Boolean),
-    ),
+  // Identidade é o número completo do prestador, preservado (somente trim).
+  // Número da operadora/atendimento/conta hospitalar e dígitos comuns não autorizam
+  // renomear uma guia nem mover seu snapshot para outra identidade.
+  const matchExato = disponiveis.filter(
+    (c) => String(c.numeroGuia ?? "").trim() === numeroGuiaXml.trim(),
   );
-
-  // 1. Match exato por número de guia / conta hospital / atendimento dentro do mesmo hospital+convênio
-  const matchExato = disponiveis.filter((c) => {
-    const refsConta = [c.numeroGuia, c.numeroContaHospital, c.numeroAtendimento]
-      .map((v) => String(v || "").trim().toUpperCase())
-      .filter(Boolean);
-    return refsConta.some((rc) => refsGuia.includes(rc));
-  });
   if (matchExato.length === 1) return matchExato[0];
   if (matchExato.length > 1) {
-    conflitoInternacao(
-      `Ambiguidade detectada ao vincular a guia #${numeroGuiaXml}: ${matchExato.length} contas candidatas no mesmo hospital e convênio.`,
-    );
-  }
-
-  // 2. Match numérico exato (>= 4 dígitos) dentro do mesmo hospital+convênio, falhando fechado se ambíguo
-  const refsGuiaDig = Array.from(
-    new Set(refsGuia.map((v) => v.replace(/\D/g, "")).filter((d) => d.length >= 4)),
-  );
-  if (refsGuiaDig.length > 0) {
-    const matchDigitos = disponiveis.filter((c) => {
-      const refsContaDig = [c.numeroGuia, c.numeroContaHospital, c.numeroAtendimento]
-        .map((v) => String(v || "").replace(/\D/g, ""))
-        .filter((d) => d.length >= 4);
-      return refsContaDig.some((rc) => refsGuiaDig.includes(rc));
-    });
-    if (matchDigitos.length === 1) return matchDigitos[0];
-    if (matchDigitos.length > 1) {
-      conflitoInternacao(
-        `Ambiguidade numérica ao vincular a guia #${numeroGuiaXml}: ${matchDigitos.length} contas candidatas no mesmo hospital e convênio.`,
-      );
-    }
+    conflitoInternacao("Ambiguidade de identidade completa da guia no mesmo hospital e convênio.");
   }
 
   return null;
@@ -543,6 +513,10 @@ export async function casContaInternacao(
   }
   if (values.convenioId !== undefined && Number(values.convenioId) !== Number(anterior.convenioId)) {
     conflitoInternacao("Convênio da conta não pode ser reatribuído pelo fluxo de lote XML.");
+  }
+
+  if (values.numeroGuia !== undefined && values.numeroGuia !== anterior.numeroGuia) {
+    conflitoInternacao("Identidade da guia não pode ser reescrita pelo importador de lote.");
   }
 
   const res = await db
@@ -626,7 +600,7 @@ export async function carregarIntegridadeLoteInternacao(
     arquivoXmlFinalId: number;
     contaIdsEsperadas?: readonly number[];
   },
-  options: { exigirElegivelEnvio?: boolean; exigirEvidenciaSnapshot?: boolean } = {},
+  options: { exigirElegivelEnvio?: boolean; exigirEvidenciaSnapshot?: boolean; exigirAuditoriaIntegral?: boolean; leituraProtegida?: { arquivoRevisao: string; xmlBuffer: Buffer } } = {},
 ) {
   const arquivoRows = await db
     .select()
@@ -647,17 +621,32 @@ export async function carregarIntegridadeLoteInternacao(
     conflitoInternacao("Arquivo XML do lote de internação não é original protegido, processado e proprietário do hospital/convênio.");
   }
 
+  // O registro do arquivo está bloqueado. Abra/parseie os bytes antes dos
+  // current reads da auditoria: não validar cópias capturadas antes do await do cofre.
+  // O chamador de envio/exportação mantém a mesma TX até a fronteira protegida.
+  if (options.leituraProtegida && options.leituraProtegida.arquivoRevisao !== hashSadt(arquivo)) {
+    conflitoInternacao("Registro do arquivo mudou durante a leitura protegida; exportação bloqueada.");
+  }
+  const xmlBuffer = options.leituraProtegida?.xmlBuffer ?? await lerXmlFabricaProtegido(arquivo);
+  if (Number(arquivo.tamanho) !== xmlBuffer.length) {
+    conflitoInternacao("Tamanho dos bytes protegidos diverge do registro do arquivo XML.");
+  }
+  const xmlHash = hashXmlSadt(xmlBuffer);
+  const parsedXml = await parseXML(xmlBuffer);
+  const { manifesto, mapaGuias } = manifestoXmlInternacao(parsedXml, input.numeroLote);
+
   // Busca TODAS as contas ligadas a este arquivo SEM filtrar setor/lote para não esconder irmãs discrepantes
   const contasArquivo = await db
     .select()
     .from(fabricaContas)
     .where(eq(fabricaContas.arquivoXmlFinalId, input.arquivoXmlFinalId))
+    .limit(MAX_CONTAS_LOTE_INTERNACAO + 1)
     .for("update");
   if (contasArquivo.length === 0 || contasArquivo.length > MAX_CONTAS_LOTE_INTERNACAO) {
     conflitoInternacao("Arquivo XML sem composição válida de contas de internação.");
   }
 
-  // Busca também TODAS as irmãs na Limpeza com este (hospital, convênio, numeroLote) para impedir deixar irmã para trás
+  // Busca também TODAS as irmãs em qualquer setor com este (hospital, convênio, numeroLote) para impedir deixar irmã para trás
   const contasMesmoLoteLimpeza = await db
     .select()
     .from(fabricaContas)
@@ -666,14 +655,14 @@ export async function carregarIntegridadeLoteInternacao(
         eq(fabricaContas.hospitalEstabelecimentoId, input.hospitalEstabelecimentoId),
         eq(fabricaContas.convenioId, input.convenioId),
         inArray(fabricaContas.tipoAtendimento, [...TIPOS_INTERNACAO_LOTE]),
-        eq(fabricaContas.setorAtual, "limpeza_prontuario"),
         eq(fabricaContas.numeroLote, input.numeroLote),
       ),
     )
+    .limit(MAX_CONTAS_LOTE_INTERNACAO + 1)
     .for("update");
 
   const idsArquivo = contasArquivo.map((c: any) => Number(c.id));
-  if (options.exigirElegivelEnvio) {
+  if (options.exigirElegivelEnvio || options.exigirAuditoriaIntegral) {
     const idsLoteLimpeza = contasMesmoLoteLimpeza.map((c: any) => Number(c.id));
     if (!mesmoConjuntoSadt(idsArquivo, idsLoteLimpeza)) {
       conflitoInternacao("Existem contas irmãs divergentes ou não conciliadas neste lote na Limpeza; envio parcial é bloqueado.");
@@ -692,20 +681,14 @@ export async function carregarIntegridadeLoteInternacao(
     .select()
     .from(contasConvenioResumo)
     .where(eq(contasConvenioResumo.arquivoHospitalId, input.arquivoXmlFinalId))
+    .limit(MAX_CONTAS_LOTE_INTERNACAO + 1)
     .for("update");
   const itens = await db
     .select()
     .from(contasConvenioItens)
     .where(eq(contasConvenioItens.arquivoId, input.arquivoXmlFinalId))
+    .limit(MAX_ITENS_XML_INTERNACAO + 1)
     .for("update");
-
-  const xmlBuffer = await lerXmlFabricaProtegido(arquivo);
-  if (Number(arquivo.tamanho) !== xmlBuffer.length) {
-    conflitoInternacao("Tamanho dos bytes protegidos diverge do registro do arquivo XML.");
-  }
-  const xmlHash = hashXmlSadt(xmlBuffer);
-  const parsedXml = await parseXML(xmlBuffer);
-  const { manifesto } = manifestoXmlInternacao(parsedXml, input.numeroLote);
 
   const ansAutorizado = await ansConvenioAutorizado(db, usuarioId, contasArquivo[0], "editar");
   if (ansAutorizado !== null && !registrosAnsEquivalentes(ansAutorizado, manifesto.registroAns)) {
@@ -772,6 +755,22 @@ export async function carregarIntegridadeLoteInternacao(
       conflitoInternacao("Itens persistidos divergem do snapshot/manifesto da guia.");
     }
 
+    // Multiconjunto de itens reais, não apenas quantidade/soma: trocar código,
+    // tabela ou quantidade preservando o total não preserva identidade documental.
+    const assinaturasXml = (mapaGuias.get(String(c.numeroGuia)) ?? []).map(p => {
+      const v = calcularValoresItemInternacao(p);
+      return JSON.stringify([String(p.codigo).trim(), codigoTabelaInternacao(p), v.quantidade.toString(), v.valorUnitario.toFixed(2), v.valorTotal.toFixed(2)]);
+    }).sort();
+    const assinaturasDb = itensGuia.map((i: any) => JSON.stringify([
+      String(i.codigoItem ?? "").trim(), String(i.codigoTabela ?? "").trim(),
+      parseQuantidadeXmlInternacao(i.quantidade).toString(),
+      parseValorMonetarioInternacao(i.valorUnitario, "item.valorUnitario", true)!.toFixed(2),
+      parseValorMonetarioInternacao(i.valorTotal, "item.valorTotal", true)!.toFixed(2),
+    ])).sort();
+    if (JSON.stringify(assinaturasXml) !== JSON.stringify(assinaturasDb)) {
+      conflitoInternacao("Identidade/quantidades/valores dos itens persistidos divergem do XML real.");
+    }
+
     const totalItensDb = itensGuia
       .reduce((acc: Decimal, i: any) => acc.plus(parseValorMonetarioInternacao(i.valorTotal, "valorTotal", true)!), new Decimal(0))
       .toFixed(2);
@@ -788,12 +787,12 @@ export async function carregarIntegridadeLoteInternacao(
       }
     }
 
-    if (options.exigirElegivelEnvio) {
+    if (options.exigirElegivelEnvio || options.exigirAuditoriaIntegral) {
       const elegivel =
-        c.setorAtual === "limpeza_prontuario" &&
+        (options.exigirElegivelEnvio
+          ? c.setorAtual === "limpeza_prontuario" && c.protocoloEnvioConvenio == null && c.dataEnvioConvenio == null
+          : ["limpeza_prontuario", "enviado_convenio"].includes(String(c.setorAtual))) &&
         c.statusSetor === "concluido" &&
-        c.protocoloEnvioConvenio == null &&
-        c.dataEnvioConvenio == null &&
         ["conforme", "revisado"].includes(String(c.statusAuditoriaRegras)) &&
         c.totalDivergenciasRegras != null &&
         Number(c.totalDivergenciasRegras) === 0 &&

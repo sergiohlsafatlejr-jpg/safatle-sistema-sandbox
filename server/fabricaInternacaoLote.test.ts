@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import Decimal from "decimal.js";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { getTableName } from "drizzle-orm";
 
@@ -279,6 +280,13 @@ function criarDbSintetico(opts: {
         if (s.includes("competencia = 'PERFIL'")) {
           return [[{ observacao: JSON.stringify(perfilCompleto) }], []];
         }
+        const source = opts.resumoSqlRows ?? getRows(st, fabricaContas);
+        const normalizedLote=(r:any)=> /^LOTE-FAB-\d+$/i.test(String(r.numeroLote||'')) ? null : String(r.numeroLote||'').trim() || null;
+        const groups = new Map<string,any>();
+        for(const r of source){const key=JSON.stringify([r.hospitalEstabelecimentoId,r.convenioId??null,normalizedLote(r)]);const g=groups.get(key)||{hospitalEstabelecimentoId:r.hospitalEstabelecimentoId,convenioId:r.convenioId??null,numeroLote:normalizedLote(r),totalGuias:0};g.totalGuias++;groups.set(key,g);}
+        const sorted=[...groups.values()].sort((a,b)=>a.hospitalEstabelecimentoId-b.hospitalEstabelecimentoId||(a.convenioId??0)-(b.convenioId??0)||String(a.numeroLote).localeCompare(String(b.numeroLote)));
+        if(s.includes('GROUP BY') && s.includes('numeroLote')) {const n=Number(compiled.params.at(-2)),offset=Number(compiled.params.at(-1));return [sorted.slice(offset,offset+n),[]];}
+        if(s.includes('resumoInternacaoTotais')) return [[{totalContas:source.length,totalArquivos:new Set(source.map((r:any)=>r.arquivoXmlFinalId).filter(Boolean)).size,totalProtocolos:new Set(source.map((r:any)=>r.protocoloEnvioConvenio).filter(Boolean)).size,valorTotal:source.reduce((n:any,r:any)=>n.plus(valorEfetivoContaInternacao(r)),new Decimal(0)).toFixed(2)}],[]];
         if (s.includes("guiasArquivoIntegral")) {
           const rows = opts.resumoSqlRows ?? getRows(st, fabricaContas).map((c: any) => ({
             ...c,
@@ -592,6 +600,7 @@ describe("PR #232 — Lotes de Internação: provas negativas F1–F9", () => {
           numeroConta: "300501",
           numeroGuia: "300501",
           numeroLote: "88450",
+          codigoItem: "10101012", codigoTabela: "22", quantidade: "1", valorUnitario: "4500.00",
           valorTotal: "4500.00",
           statusAnalise: "conforme",
           divergencias: null,
@@ -805,6 +814,7 @@ describe("PR #232 — Lotes de Internação: provas negativas F1–F9", () => {
           numeroLote: "88450",
           totalItens: 1,
           valorTotal: "4500.00",
+          detalhesRisco: { internacao: { versao: 1, xmlHash: hashXmlSadt(xmlBuf), arquivoId: 901, manifesto: manifestoXmlInternacao(parsed as any).manifesto, membros: [{ id: 1, snapshotId: 2001, numeroGuia: "300501" }] } },
           statusAnalise: "conforme",
           totalDivergencias: 0,
         },
@@ -819,6 +829,7 @@ describe("PR #232 — Lotes de Internação: provas negativas F1–F9", () => {
           numeroConta: "300501",
           numeroGuia: "300501",
           numeroLote: "88450",
+          codigoItem: "10101012", codigoTabela: "22", quantidade: "1", valorUnitario: "4500.00",
           valorTotal: "4500.00",
           statusAnalise: "conforme",
           divergencias: null,

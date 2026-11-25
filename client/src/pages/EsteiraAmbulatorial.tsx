@@ -3,12 +3,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { getQueryKey } from "@trpc/react-query";
 import { resolverAcessoFabrica, podeAcessarSetorVisivelFabrica } from "@/lib/fabricaSetoresVisiveis";
 import {
-  criarEpochsAmbulatoriais, invalidarOrigemAmbulatorial, snapshotIntegro, versaoValida,
+  criarEpochsAmbulatoriais, invalidarOrigemAmbulatorial, descartarOrigemAmbulatorial, snapshotIntegro, versaoValida,
   regrasConformes, mesmaRemessa, assinaturaSnapshot, somarValoresAutoritativos, protocoloExternoValido,
   type ContaOperacionalAmbulatorial,
 } from "@/lib/esteiraAmbulatorialCorretiva";
 import DashboardLayout from "@/components/DashboardLayout";
 import EsteiraAmbulatorialPanel from "@/components/EsteiraAmbulatorialPanel";
+import PainelLotesAmbulatoriaisLimpeza from "@/components/faturamento/PainelLotesAmbulatoriaisLimpeza";
 import { trpc } from "@/lib/trpc";
 import { useLocation } from "wouter";
 import { Card, CardContent } from "@/components/ui/card";
@@ -185,6 +186,7 @@ export default function EsteiraAmbulatorial() {
   const [setorSelecionado, setSetorSelecionado] = useState<SetorAmbulatorial>("auditoria_externa");
   const [tipoAtendimentoFiltro, setTipoAtendimentoFiltro] = useState<string>("todos");
   const [statusFiltro, setStatusFiltro] = useState<string>("todos");
+  const [competenciaLimpezaFiltro, setCompetenciaLimpezaFiltro] = useState("");
   const [apenasIpasgoAcima800, setApenasIpasgoAcima800] = useState<boolean>(false);
   const [buscaTexto, setBuscaTexto] = useState<string>("");
   const [paginaAtual, setPaginaAtual] = useState<number>(1);
@@ -220,15 +222,19 @@ export default function EsteiraAmbulatorial() {
   const perfilHash = qc.getQueryCache().find({ queryKey: getQueryKey(trpc.fabricaFaturamento.dadosAuxiliares, undefined, "query"), exact: true })?.queryHash ?? "";
   const leituraPerfil = epochs.leitura(perfilHash);
   const sessaoAtual = epochs.sessao();
+  const queryScope = epochs.queryScope();
   const perfilAtualConfiavel = acesso.perfilValido && auxQuery.status === "success" && !auxQuery.isFetching
     && !auxQuery.isPlaceholderData && epochs.frescaNaSessao(perfilHash)
     && sessaoQuery.status === "success" && !sessaoQuery.isFetching
     && auxData?.meuPerfil?.usuarioId === sessaoQuery.data?.id;
   // Cache da sessão anterior só volta a conceder acesso após uma leitura nova na sessão atual.
   useEffect(() => {
-    if (sessaoAtual !== "0" && sessaoQuery.data) {
-      void qc.invalidateQueries({ queryKey: getQueryKey(trpc.fabricaFaturamento.dadosAuxiliares) });
-      void invalidarOrigemAmbulatorial(qc);
+    if (sessaoAtual !== "0") {
+      const queryKey = getQueryKey(trpc.fabricaFaturamento.dadosAuxiliares);
+      void qc.cancelQueries({ queryKey });
+      qc.removeQueries({ queryKey });
+      descartarOrigemAmbulatorial(qc);
+      if (sessaoQuery.data) void auxQuery.refetch();
     }
   }, [sessaoAtual, qc]);
 
@@ -812,6 +818,40 @@ export default function EsteiraAmbulatorial() {
                 />
               </div>
             </div>
+
+            {setorSelecionado === "limpeza_prontuario" && (
+              <div className="space-y-3">
+                <div className="max-w-xs space-y-1">
+                  <Label htmlFor="competencia-lotes-limpeza">Competência dos lotes de limpeza</Label>
+                  <Input
+                    id="competencia-lotes-limpeza"
+                    type="month"
+                    value={competenciaLimpezaFiltro}
+                    onChange={e => { invalidarConsentimento(); setCompetenciaLimpezaFiltro(e.target.value); }}
+                  />
+                  <p className="text-xs text-muted-foreground">Em branco: todas. Status e busca abaixo filtram apenas guias individuais; os lotes usam hospital, convênio, tipo e esta competência.</p>
+                </div>
+                <PainelLotesAmbulatoriaisLimpeza
+                  hospitais={hospitais}
+                  convenios={convenios}
+                  hospitalFiltro={hospitalFiltro}
+                  convenioFiltro={convenioFiltro}
+                  competenciaFiltro={competenciaLimpezaFiltro}
+                  tipoAtendimentoFiltro={tipoAtendimentoFiltro}
+                  contexto={`${contextoAtual}/${leituraPerfil}/${perfilAtualConfiavel}`}
+                  habilitado={consultaHabilitada}
+                  queryScope={queryScope}
+                  validarResumo={key => {
+                    const q = qc.getQueryCache().find({ queryKey: key, exact: true });
+                    return queryScope === epochs.queryScope() && !!q
+                      && !q.state.isInvalidated && epochs.frescaNoQueryScope(q.queryHash);
+                  }}
+                  validarContexto={() => geracaoContextoRef.current === geracaoContexto
+                    && contextoRef.current === contextoAtual && consultaHabilitada
+                    && sessaoAtual === epochs.sessao() && leituraPerfil === epochs.leitura(perfilHash)}
+                />
+              </div>
+            )}
 
             {/* BARRA DE AÇÕES EM LOTE QUANDO GUIAS SELECIONADAS */}
             {selecionadas.length > 0 && (

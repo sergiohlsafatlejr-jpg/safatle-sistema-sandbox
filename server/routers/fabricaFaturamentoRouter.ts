@@ -90,6 +90,7 @@ import {
   criarArquivoXmlFabricaProtegido,
   confirmarArquivoXmlFabrica,
   decodificarXmlFabricaBase64,
+  lerXmlFabricaProtegido,
 } from "../fabricaXmlSeguro";
 import { carregarIntegridadeSadt, manifestoXmlSadt, mesmoConjuntoSadt, gravarEvidenciaSadt, hashSadt, revisaoContaSadt, atualizarContaSadtCas, exigirRetiradaSadt, affectedSadt, codigoTabelaSadt, conflitoSadt, validarPrestadorContextoSadt, snapshotsAdicionaisSadtBloqueados, criarProvaRetiradaSadt, detalhesSnapshotSadt, atualizarMetadadosRetiradaSadtCas, gravarTratamentoRetiradaSadt, hashXmlSadt } from "../fabricaSadtIntegridade";
 import { indexarHonorariosFabricaCanonicos } from "../fabricaContextoMedico";
@@ -114,6 +115,8 @@ import {
   revisaoLoteInternacao,
   valorEfetivoContaInternacao,
 } from "../fabricaInternacaoLoteIntegridade";
+import { carregarRevisaoLimpezaAmbulatorial, listarLotesLimpezaAmbulatorial, mutarLoteLimpezaAmbulatorial } from "../fabricaLimpezaAmbulatorial";
+import { identidadeLoteAmbulatorialLimpezaSchema, filtrosLotesAmbulatoriaisLimpezaSchema, concluirLimpezaLoteAmbulatorialSchema, registrarEnvioLoteAmbulatorialLimpezaSchema } from "../../shared/fabricaLimpezaAmbulatorial";
 
 function extrairLinhasSql(res: any): any[] {
   if (!res) return [];
@@ -1596,36 +1599,43 @@ export const fabricaFaturamentoRouter = router({
         const setor = String(r.setor);
         const tc = Number(r.totalContas) || 0;
         const dev = Number(r.devolvidasErro) || 0;
+        const emAnd = Number(r.emAndamento) || 0;
+        const emFila = Number(r.emFila) || 0;
+        const ipasgo800 = Number(r.ipasgoAcima800) || 0;
         const vt = Number(r.valorTotal) || 0;
-        mapa[setor] = {
-          totalContas: tc,
-          devolvidasErro: dev,
-          emAndamento: Number(r.emAndamento) || 0,
-          emFila: Number(r.emFila) || 0,
-          ipasgoAcima800: Number(r.ipasgoAcima800) || 0,
-          valorTotal: vt,
-          mediaHorasNoSetor: Math.round(Number(r.mediaHorasNoSetor) || 0),
-        };
-        if (setor === "recursos" || setor === "finalizado") {
+        const mediaHoras = Math.round(Number(r.mediaHorasNoSetor) || 0);
+        if (setor === "enviado_convenio") {
           mapa.enviado_convenio = {
             totalContas: (mapa.enviado_convenio?.totalContas || 0) + tc,
             devolvidasErro: (mapa.enviado_convenio?.devolvidasErro || 0) + dev,
-            emAndamento: (mapa.enviado_convenio?.emAndamento || 0) + (Number(r.emAndamento) || 0),
-            emFila: (mapa.enviado_convenio?.emFila || 0) + (Number(r.emFila) || 0),
-            ipasgoAcima800: (mapa.enviado_convenio?.ipasgoAcima800 || 0) + (Number(r.ipasgoAcima800) || 0),
+            emAndamento: (mapa.enviado_convenio?.emAndamento || 0) + emAnd,
+            emFila: (mapa.enviado_convenio?.emFila || 0) + emFila,
+            ipasgoAcima800: (mapa.enviado_convenio?.ipasgoAcima800 || 0) + ipasgo800,
             valorTotal: (mapa.enviado_convenio?.valorTotal || 0) + vt,
-            mediaHorasNoSetor: Math.max(mapa.enviado_convenio?.mediaHorasNoSetor || 0, Math.round(Number(r.mediaHorasNoSetor) || 0)),
+            mediaHorasNoSetor: Math.max(mapa.enviado_convenio?.mediaHorasNoSetor || 0, mediaHoras),
           };
+        } else {
+          mapa[setor] = {
+            totalContas: tc,
+            devolvidasErro: dev,
+            emAndamento: emAnd,
+            emFila: emFila,
+            ipasgoAcima800: ipasgo800,
+            valorTotal: vt,
+            mediaHorasNoSetor: mediaHoras,
+          };
+          if (setor === "recursos" || setor === "finalizado") {
+            mapa.enviado_convenio = {
+              totalContas: (mapa.enviado_convenio?.totalContas || 0) + tc,
+              devolvidasErro: (mapa.enviado_convenio?.devolvidasErro || 0) + dev,
+              emAndamento: (mapa.enviado_convenio?.emAndamento || 0) + emAnd,
+              emFila: (mapa.enviado_convenio?.emFila || 0) + emFila,
+              ipasgoAcima800: (mapa.enviado_convenio?.ipasgoAcima800 || 0) + ipasgo800,
+              valorTotal: (mapa.enviado_convenio?.valorTotal || 0) + vt,
+              mediaHorasNoSetor: Math.max(mapa.enviado_convenio?.mediaHorasNoSetor || 0, mediaHoras),
+            };
+          }
         }
-        if (false) mapa[setor] = {
-          totalContas: tc,
-          devolvidasErro: dev,
-          emAndamento: Number(r.emAndamento) || 0,
-          emFila: Number(r.emFila) || 0,
-          ipasgoAcima800: Number(r.ipasgoAcima800) || 0,
-          valorTotal: vt,
-          mediaHorasNoSetor: Math.round(Number(r.mediaHorasNoSetor) || 0),
-        };
         totalGeralContas += tc;
         totalGeralValor += vt;
         totalRetrabalhosAtivos += dev;
@@ -4455,6 +4465,51 @@ export const fabricaFaturamentoRouter = router({
   // ============================================================
   // 17. ESTEIRA AMBULATORIAL: RESUMO DOS LOTES IMPORTADOS
   // ============================================================
+  resumoLotesAmbulatoriaisLimpeza: fabricaProcedure
+    .input(filtrosLotesAmbulatoriaisLimpezaSchema.optional())
+    .query(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      const hospitais = await resolverEscopoFabrica(usuario, input?.hospitalEstabelecimentoId, "visualizar");
+      const db = await obterDbFabrica();
+      const escopo = await resolverEscopoLeituraFabrica(db, usuario, hospitais, "limpeza_prontuario");
+      return listarLotesLimpezaAmbulatorial(db, usuario, escopo.hospitais, input ?? {});
+    }),
+
+  revisaoLoteAmbulatorialLimpeza: fabricaProcedure
+    .input(identidadeLoteAmbulatorialLimpezaSchema)
+    .query(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "visualizar");
+      const db = await obterDbFabrica();
+      return db.transaction(async (tx) => (await carregarRevisaoLimpezaAmbulatorial(tx, usuario, input, "visualizar")).revisao);
+    }),
+
+  concluirLimpezaLoteAmbulatorial: fabricaProcedure
+    .input(concluirLimpezaLoteAmbulatorialSchema)
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+      const db = await obterDbFabrica();
+      return mutarLoteLimpezaAmbulatorial(db, input, { usuario, usuarioNome: ctx.user.name || `Usuário #${usuario.id}` }, false);
+    }),
+
+  registrarEnvioLoteAmbulatorialLimpeza: fabricaProcedure
+    .input(registrarEnvioLoteAmbulatorialLimpezaSchema)
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "editar");
+      const db = await obterDbFabrica();
+      return mutarLoteLimpezaAmbulatorial(db, input, {
+        usuario, usuarioNome: ctx.user.name || `Usuário #${usuario.id}`,
+        camposCicloEnvio: async (tx, contas, agora) => {
+          const contexto = await carregarContextoCicloConvenios(tx, [input.hospitalEstabelecimentoId]);
+          return new Map(contas.map(conta => [Number(conta.id), avaliarCicloDaContaComContexto({
+            ...conta, dataEnvioConvenio: toMysqlDateTime(agora), setorAtual: "enviado_convenio",
+          }, contexto, agora).camposPersistencia]));
+        },
+      }, true);
+    }),
+
   resumoLotesAmbulatoriais: fabricaProcedure
     .input(
       z
@@ -6588,7 +6643,6 @@ export const fabricaFaturamentoRouter = router({
           const valorStr = valorTotalGuia.toFixed(2);
           const updatesConta: Record<string, any> = {
             convenioNome: convenioNomeFinal,
-            numeroGuia: numeroGuiaExtraido,
             numeroLote: numeroLoteFinal,
             senhaAutorizacao: senhaExtraida,
             totalItensXml: procsConta.length,
@@ -6705,6 +6759,8 @@ export const fabricaFaturamentoRouter = router({
         .object({
           hospitalEstabelecimentoId: z.number().optional(),
           convenioId: z.number().optional(),
+          pagina: z.number().int().min(0).max(10000).default(0),
+          tamanhoPagina: z.number().int().min(1).max(MAX_LOTES_RESUMO_INTERNACAO).default(20),
           competenciaFaturamento: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
         })
         .optional()
@@ -6731,12 +6787,25 @@ export const fabricaFaturamentoRouter = router({
         whereSql = sql`${whereSql} AND fc.convenio_id = ${input.convenioId}`;
       }
 
-      const idsCiclo = await idsCompetenciaAtiva(
-        db,
-        whereSql,
-        hospitalIds,
-        input?.competenciaFaturamento
-      );
+      // O cálculo canônico do ciclo inclui regras/calendários dinâmicos. Enquanto
+      // não houver projeção SQL equivalente, o resumo usa pool limitado + sentinela,
+      // nunca fc.* ilimitado/IN ilimitado nem totais de uma amostra truncada.
+      let idsCiclo: number[] | null = null;
+      if (input?.competenciaFaturamento) {
+        const [poolResult] = await db.execute(sql`
+          SELECT fc.id, fc.convenio_id, fc.data_entrada, fc.data_alta,
+            fc.data_recebimento_safatle, fc.data_envio_convenio, fc.setor_atual
+          FROM fabrica_contas fc WHERE ${whereSql}
+          ORDER BY fc.id LIMIT ${MAX_POOL_LOOKUP_INTERNACAO + 1}
+        `);
+        const pool = extrairLinhasSql(poolResult);
+        if (pool.length > MAX_POOL_LOOKUP_INTERNACAO) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: `O filtro de competência requer avaliar no máximo ${MAX_POOL_LOOKUP_INTERNACAO} contas no escopo de internação. Refine hospital/convênio ou consulte a paginação sem competência; nenhum resultado ou total foi truncado.` });
+        }
+        const contexto = await carregarContextoCicloConvenios(db, hospitalIds);
+        const agora = new Date();
+        idsCiclo = pool.filter(r => cicloLinhaSql(r, contexto, agora).competenciaFaturamento === input.competenciaFaturamento).map(r => Number(r.id));
+      }
       if (idsCiclo) {
         whereSql = sql`${whereSql} AND ${
           idsCiclo.length
@@ -6748,7 +6817,37 @@ export const fabricaFaturamentoRouter = router({
         }`;
       }
 
-      const maxContasResumo = MAX_LOTES_RESUMO_INTERNACAO * 50;
+      // Agregação/paginação primeiro: nenhum pool hospitalar é transferido para
+      // montar cards. Linhas de revisão só para a página, <=200 por grupo completo.
+      const numeroLoteNormalizado = sql`CASE WHEN TRIM(COALESCE(fc.numero_lote, '')) = '' OR TRIM(fc.numero_lote) REGEXP '^LOTE-FAB-[0-9]+$' THEN NULL ELSE TRIM(fc.numero_lote) END`;
+      const pagina = input?.pagina ?? 0;
+      const tamanhoPagina = input?.tamanhoPagina ?? 20;
+      const [gruposResult] = await db.execute(sql`
+        SELECT fc.hospital_estabelecimento_id as hospitalEstabelecimentoId,
+          fc.convenio_id as convenioId, ${numeroLoteNormalizado} as numeroLote,
+          COUNT(*) as totalGuias,
+          SUM(COALESCE(fc.valor_faturado_final, fc.valor_faturado_inicial, 0)) as valorTotal
+        FROM fabrica_contas fc WHERE ${whereSql}
+        GROUP BY fc.hospital_estabelecimento_id, fc.convenio_id, ${numeroLoteNormalizado}
+        ORDER BY fc.hospital_estabelecimento_id, fc.convenio_id, numeroLote
+        LIMIT ${tamanhoPagina + 1} OFFSET ${pagina * tamanhoPagina}
+      `);
+      const gruposRaw = extrairLinhasSql(gruposResult);
+      const temProximaPagina = gruposRaw.length > tamanhoPagina;
+      const gruposPagina = gruposRaw.slice(0, tamanhoPagina);
+      if (gruposPagina.some(g => Number(g.totalGuias) > MAX_CONTAS_LOTE_INTERNACAO)) {
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: `Um grupo da página excede ${MAX_CONTAS_LOTE_INTERNACAO} contas. Defina lotes menores com IDs explícitos; nenhum grupo foi truncado.` });
+      }
+      const filtroPagina = gruposPagina.length ? sql`(${sql.join(gruposPagina.map(g => sql`(fc.hospital_estabelecimento_id = ${Number(g.hospitalEstabelecimentoId)} AND fc.convenio_id <=> ${g.convenioId ?? null} AND ${numeroLoteNormalizado} <=> ${g.numeroLote ?? null})`), sql` OR `)})` : sql`FALSE`;
+      const maxContasResumo = tamanhoPagina * MAX_CONTAS_LOTE_INTERNACAO;
+      const [totaisResult] = await db.execute(sql`
+        SELECT /* resumoInternacaoTotais */ COUNT(*) as totalContas,
+          COUNT(DISTINCT fc.arquivo_xml_final_id) as totalArquivos,
+          COUNT(DISTINCT NULLIF(TRIM(fc.protocolo_envio_convenio), '')) as totalProtocolos,
+          COALESCE(SUM(COALESCE(fc.valor_faturado_final, fc.valor_faturado_inicial, 0)), 0) as valorTotal
+        FROM fabrica_contas fc WHERE ${whereSql}
+      `);
+      const totais = extrairLinhasSql(totaisResult)[0] ?? { totalContas: 0, totalArquivos: 0, totalProtocolos: 0, valorTotal: '0.00' };
       const [rowsResult] = await db.execute(sql`
         SELECT
           fc.id,
@@ -6779,12 +6878,15 @@ export const fabricaFaturamentoRouter = router({
         FROM fabrica_contas fc
         LEFT JOIN estabelecimentos e ON e.id = fc.hospital_estabelecimento_id
         LEFT JOIN convenios c ON c.id = fc.convenio_id
-        WHERE ${whereSql}
+        WHERE ${whereSql} AND ${filtroPagina}
         ORDER BY fc.id DESC
         LIMIT ${maxContasResumo + 1}
       `);
 
       const linhasRaw = extrairLinhasSql(rowsResult);
+      if (linhasRaw.length !== gruposPagina.reduce((n, g) => n + Number(g.totalGuias), 0)) {
+        conflitoInternacao("Composição da página mudou durante a leitura. Atualize para obter grupos completos.");
+      }
       if (linhasRaw.length > maxContasResumo) {
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
@@ -6922,7 +7024,6 @@ export const fabricaFaturamentoRouter = router({
           g.todasComArquivoFinal &&
           g.arquivosXmlDistintos.size === 1 &&
           (g.guiasArquivoIntegralEsperado === null ||
-            g.guiasArquivoIntegralEsperado === 0 ||
             g.guiasArquivoIntegralEsperado === g.totalGuias);
         const xmlLimpoReconciliado =
           g.possuiLoteDefinido &&
@@ -6966,10 +7067,11 @@ export const fabricaFaturamentoRouter = router({
       return {
         lotes,
         totalLotes: lotes.length,
-        totalContasInternacaoLimpeza: lotes.reduce((acc, l) => acc + l.totalGuias, 0),
-        totalArquivosXmlDistintos: arquivosGlobais.size,
-        totalProtocolosDistintos: protocolosGlobais.size,
-        valorTotalInternacaoLimpeza: Number(valorTotalGeral.toFixed(2)),
+        paginacao: { pagina, tamanhoPagina, temProximaPagina, totaisEscopoCompleto: true },
+        totalContasInternacaoLimpeza: Number(totais.totalContas),
+        totalArquivosXmlDistintos: Number(totais.totalArquivos),
+        totalProtocolosDistintos: Number(totais.totalProtocolos),
+        valorTotalInternacaoLimpeza: Number(new Decimal(totais.valorTotal).toFixed(2)),
       };
     }),
 
@@ -6983,98 +7085,117 @@ export const fabricaFaturamentoRouter = router({
     .mutation(async ({ input, ctx }) => {
       const usuario = usuarioFabrica(ctx);
       await resolverEscopoFabrica(usuario, input.hospitalEstabelecimentoId, "visualizar");
-      const db = await obterDbFabrica();
-      await exigirSetorColaborador(
-        db,
-        usuario,
-        ["limpeza_prontuario", "recursos"],
-        [input.hospitalEstabelecimentoId]
-      );
-
+      const dbOuter = await obterDbFabrica();
       const idsUnicos = [...new Set(input.arquivoXmlFinalIds)].sort((a, b) => a - b);
-      const entradasZip: Array<{ nomeNoZip: string; xmlBuffer: Buffer }> = [];
-      const protocolosDistintos = new Set<string>();
-      let totalGuias = 0;
-
-      for (const arquivoId of idsUnicos) {
-        const contasDoArq = await db
-          .select()
-          .from(fabricaContas)
-          .where(eq(fabricaContas.arquivoXmlFinalId, arquivoId));
-        if (contasDoArq.length === 0) {
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: `Arquivo XML #${arquivoId} não possui contas de internação vinculadas.`,
-          });
+      const leiturasProtegidas = new Map<number, { arquivoRevisao: string; xmlBuffer: Buffer }>();
+      await exigirSetorColaborador(dbOuter, usuario, ["limpeza_prontuario", "recursos"], [input.hospitalEstabelecimentoId]);
+      // I/O protegido não fornece uma revisão autorizadora. Após abri-lo, a TX
+      // faz current reads completos e compara o registro/hash dos bytes, conservando
+      // os locks até a geração do ZIP. Evita validar auditoria anterior ao await.
+      for (const id of idsUnicos) {
+        const registros = await dbOuter.select().from(arquivos).where(eq(arquivos.id, id));
+        const arquivo = registros[0];
+        if (registros.length !== 1 || Number(arquivo.estabelecimentoId) !== input.hospitalEstabelecimentoId || !arquivo.convenioId || arquivo.tipoArquivo !== "xml" || arquivo.direcao !== "enviado" || arquivo.status !== "processado" || !String(arquivo.s3Url ?? "").startsWith("cofre-xml-fabrica://")) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Arquivo XML não é protegido e autorizado integralmente no hospital selecionado." });
         }
-        const primeira = contasDoArq[0];
-        if (
-          Number(primeira.hospitalEstabelecimentoId) !== input.hospitalEstabelecimentoId ||
-          !primeira.convenioId ||
-          !primeira.numeroLote
-        ) {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: `Arquivo XML #${arquivoId} não pertence integralmente ao hospital selecionado.`,
-          });
-        }
-        await exigirConvenioDoEstabelecimento(
-          usuario.id,
-          Number(primeira.convenioId),
-          input.hospitalEstabelecimentoId,
-          "visualizar",
-          db,
-        );
-
-        const lote = await carregarIntegridadeLoteInternacao(
-          db,
-          usuario.id,
-          {
-            hospitalEstabelecimentoId: input.hospitalEstabelecimentoId,
-            convenioId: Number(primeira.convenioId),
-            numeroLote: String(primeira.numeroLote),
-            arquivoXmlFinalId: arquivoId,
-          },
-          { exigirElegivelEnvio: false, exigirEvidenciaSnapshot: false },
-        );
-
-        // Nenhuma guia inelegível (fora de limpeza/enviado ou divergente) pode ser exportada no ZIP
-        if (
-          lote.contas.some(
-            (c: any) =>
-              !["limpeza_prontuario", "enviado_convenio"].includes(String(c.setorAtual)) ||
-              !["conforme", "revisado"].includes(String(c.statusAuditoriaRegras)) ||
-              Number(c.totalDivergenciasRegras ?? 0) !== 0,
-          )
-        ) {
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: `Arquivo XML #${arquivoId} contém contas inelegíveis ou com divergência; exportação bloqueada.`,
-          });
-        }
-
-        totalGuias += lote.contas.length;
-        for (const c of lote.contas) {
-          if (c.protocoloEnvioConvenio && String(c.protocoloEnvioConvenio).trim()) {
-            protocolosDistintos.add(String(c.protocoloEnvioConvenio).trim());
-          }
-        }
-        const loteSafe = String(lote.manifesto.numeroLote).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
-        entradasZip.push({
-          nomeNoZip: `lote_${loteSafe}_arq_${arquivoId}.xml`,
-          xmlBuffer: lote.xmlBuffer,
-        });
+        await exigirConvenioDoEstabelecimento(usuario.id, Number(arquivo.convenioId), input.hospitalEstabelecimentoId, "visualizar", dbOuter);
+        const arquivoRevisao = hashSadt(arquivo);
+        leiturasProtegidas.set(id, { arquivoRevisao, xmlBuffer: await lerXmlFabricaProtegido({ ...arquivo, estabelecimentoId: input.hospitalEstabelecimentoId }) });
       }
+      return dbOuter.transaction(async (db: any) => {
+        await exigirSetorColaborador(
+          db,
+          usuario,
+          ["limpeza_prontuario", "recursos"],
+          [input.hospitalEstabelecimentoId]
+        );
 
-      const zipBuffer = await gerarZipDeduplicadoXmls(entradasZip);
-      return {
-        sucesso: true,
-        nomeArquivoZip: `lotes_internacao_hosp_${input.hospitalEstabelecimentoId}.zip`,
-        conteudoBase64: zipBuffer.toString("base64"),
-        totalArquivosXmlDistintos: entradasZip.length,
-        totalGuias,
-        totalProtocolosDistintos: protocolosDistintos.size,
-      };
+        const entradasZip: Array<{ nomeNoZip: string; xmlBuffer: Buffer }> = [];
+        const protocolosDistintos = new Set<string>();
+        let totalGuias = 0;
+
+        for (const arquivoId of idsUnicos) {
+          const contasDoArq = await db
+            .select()
+            .from(fabricaContas)
+            .where(eq(fabricaContas.arquivoXmlFinalId, arquivoId))
+            .limit(MAX_CONTAS_LOTE_INTERNACAO + 1)
+            .for("update");
+          if (contasDoArq.length === 0) {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: `Arquivo XML #${arquivoId} não possui contas de internação vinculadas.`,
+            });
+          }
+          const primeira = contasDoArq[0];
+          if (
+            Number(primeira.hospitalEstabelecimentoId) !== input.hospitalEstabelecimentoId ||
+            !primeira.convenioId ||
+            !primeira.numeroLote
+          ) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: `Arquivo XML #${arquivoId} não pertence integralmente ao hospital selecionado.`,
+            });
+          }
+          await exigirConvenioDoEstabelecimento(
+            usuario.id,
+            Number(primeira.convenioId),
+            input.hospitalEstabelecimentoId,
+            "visualizar",
+            db,
+          );
+
+          const lote = await carregarIntegridadeLoteInternacao(
+            db,
+            usuario.id,
+            {
+              hospitalEstabelecimentoId: input.hospitalEstabelecimentoId,
+              convenioId: Number(primeira.convenioId),
+              numeroLote: String(primeira.numeroLote),
+              arquivoXmlFinalId: arquivoId,
+            },
+            { exigirElegivelEnvio: false, exigirEvidenciaSnapshot: true, exigirAuditoriaIntegral: true, leituraProtegida: leiturasProtegidas.get(arquivoId) },
+          );
+
+          // Nenhuma guia inelegível (fora de limpeza/enviado ou divergente) pode ser exportada no ZIP
+          if (
+            lote.contas.some(
+              (c: any) =>
+                !["limpeza_prontuario", "enviado_convenio"].includes(String(c.setorAtual)) ||
+                !["conforme", "revisado"].includes(String(c.statusAuditoriaRegras)) ||
+                Number(c.totalDivergenciasRegras ?? 0) !== 0,
+            )
+          ) {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: `Arquivo XML #${arquivoId} contém contas inelegíveis ou com divergência; exportação bloqueada.`,
+            });
+          }
+
+          totalGuias += lote.contas.length;
+          for (const c of lote.contas) {
+            if (c.protocoloEnvioConvenio && String(c.protocoloEnvioConvenio).trim()) {
+              protocolosDistintos.add(String(c.protocoloEnvioConvenio).trim());
+            }
+          }
+          const loteSafe = String(lote.manifesto.numeroLote).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+          entradasZip.push({
+            nomeNoZip: `lote_${loteSafe}_arq_${arquivoId}.xml`,
+            xmlBuffer: lote.xmlBuffer,
+          });
+        }
+
+        const zipBuffer = await gerarZipDeduplicadoXmls(entradasZip);
+        return {
+          sucesso: true,
+          nomeArquivoZip: `lotes_internacao_hosp_${input.hospitalEstabelecimentoId}.zip`,
+          conteudoBase64: zipBuffer.toString("base64"),
+          totalArquivosXmlDistintos: entradasZip.length,
+          totalGuias,
+          totalProtocolosDistintos: protocolosDistintos.size,
+        };
+      });
     }),
 
   agruparContasLoteInternacaoLimpeza: fabricaProcedure
@@ -7255,25 +7376,26 @@ export const fabricaFaturamentoRouter = router({
         const numeroLoteFinal = manifesto.numeroLote;
 
         const idsEsperadosSet = new Set(input.contaIdsEsperadasLimpeza.map(Number));
-        // Lookup estritamente limitado por hospital + convênio + modalidade + setor Limpeza sob lock FOR UPDATE
+        const loteLookup = input.numeroLoteOrigem?.trim() || numeroLoteFinal;
+        const condicoesLimpeza = [
+          eq(fabricaContas.hospitalEstabelecimentoId, hospitalEstabId),
+          eq(fabricaContas.convenioId, convenioIdFinal),
+          inArray(fabricaContas.tipoAtendimento, [...TIPOS_INTERNACAO_LOTE]),
+          eq(fabricaContas.setorAtual, "limpeza_prontuario"),
+        ];
+        if (input.numeroLoteOrigem?.trim() || idsEsperadosSet.size === 0) condicoesLimpeza.push(eq(fabricaContas.numeroLote, loteLookup));
+        if (idsEsperadosSet.size > 0) condicoesLimpeza.push(inArray(fabricaContas.id, [...idsEsperadosSet]));
         const contasEmLimpezaRaw = await db
           .select()
           .from(fabricaContas)
-          .where(
-            and(
-              eq(fabricaContas.hospitalEstabelecimentoId, hospitalEstabId),
-              eq(fabricaContas.convenioId, convenioIdFinal),
-              inArray(fabricaContas.tipoAtendimento, [...TIPOS_INTERNACAO_LOTE]),
-              eq(fabricaContas.setorAtual, "limpeza_prontuario"),
-            )
-          )
+          .where(and(...condicoesLimpeza))
           .limit(MAX_POOL_LOOKUP_INTERNACAO + 1)
           .for("update");
 
         if (contasEmLimpezaRaw.length > MAX_POOL_LOOKUP_INTERNACAO) {
           throw new TRPCError({
             code: "PRECONDITION_FAILED",
-            message: `A fila de Limpeza excede ${MAX_POOL_LOOKUP_INTERNACAO} contas para este convênio. Filtre o lote antes de conciliar.`,
+            message: `O lote selecionado excede ${MAX_POOL_LOOKUP_INTERNACAO} contas. Informe IDs explícitos; nenhuma listagem foi truncada.`,
           });
         }
 
@@ -7650,7 +7772,6 @@ export const fabricaFaturamentoRouter = router({
             statusAuditoriaRegras === "conforme" && totalDivergencias === 0;
           const contaAtualizada = await casContaInternacao(db, conta, {
             convenioNome: convenioNomeFinal,
-            numeroGuia: numeroGuiaExtraido,
             numeroLote: numeroLoteFinal,
             senhaAutorizacao: senhaExtraida,
             setorAtual: "limpeza_prontuario",

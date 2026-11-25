@@ -57,7 +57,9 @@ const plugin = { name: 'ambulatorial-offline-minimal-boundaries', setup(b) {
     if (page) await page.close();
     page = await browser.newPage(); page.setDefaultTimeout(5000); await page.setViewport({ width: 1540, height: 1160 });
     page.on('pageerror', e => pageErrors.push(String(e)));
-    await page.setRequestInterception(true); page.on('request', r => { requests.push(r.url()); r.abort(); });
+    // Chromium desenha input month com ícone SVG data: interno (não é rede).
+    // Continua abortando tudo e contabiliza qualquer URL não embarcada, inclusive localhost/API.
+    await page.setRequestInterception(true); page.on('request', r => { if (!r.url().startsWith('data:')) requests.push(r.url()); r.abort(); });
     await page.setContent('<html lang="pt-BR"><head></head><body><aside style="padding:10px;background:#fff3cd;color:#333">PRÉVIA PRIVADA · DADOS FICTÍCIOS · SEM XML/RPA/TISS/DB · Layout externo e select são fronteiras de teste</aside><div id="root"></div></body></html>');
     await page.addStyleTag({ content: css }); await page.addScriptTag({ content: bundle.outputFiles[0].text });
     await page.waitForFunction(() => document.body.innerText.includes('Pessoa Sintética'));
@@ -192,11 +194,11 @@ const plugin = { name: 'ambulatorial-offline-minimal-boundaries', setup(b) {
       const tracker = window.review.helpers.criarEpochsAmbulatoriais(window.review.qc);
       const key = [['fabricaFaturamento', 'listarContas'], { type: 'query', input: { escopoAtendimento: 'ambulatorial_ps', hospitalEstabelecimentoId: 999 } }];
       let finish;
-      const promise = window.review.qc.fetchQuery({ queryKey: key, queryFn: () => new Promise(r => { finish = r; }) });
+      const promise = window.review.qc.fetchQuery({ queryKey: key, queryFn: () => new Promise(r => { finish = r; }) }).catch(() => undefined);
       window.review.qc.setQueryData([['auth', 'me'], { type: 'query' }], { id: 9002 });
       finish({ contas: [] }); await promise;
       const q = window.review.qc.getQueryCache().find({ queryKey: key, exact: true });
-      const fresh = tracker.frescaNaSessao(q.queryHash); tracker.dispose(); return fresh;
+      const fresh = !!q && tracker.frescaNaSessao(q.queryHash); tracker.dispose(); return fresh;
     });
     assert.equal(oldRead, false);
     await record('leitura sintética iniciada antes de mudança de sessão não ganha consentimento de modal');
@@ -268,14 +270,81 @@ const plugin = { name: 'ambulatorial-offline-minimal-boundaries', setup(b) {
     const familyChecks = await page.evaluate(() => {
       const f = window.review.helpers.pertenceOrigemAmbulatorial;
       const key = (name, input) => [['fabricaFaturamento', name], { type: 'query', input }];
-      return ['listarContas', 'resumoSetores', 'resumoLotesAmbulatoriais', 'resumoLotesSadtLimpeza'].map(name => [
+      return ['listarContas', 'resumoSetores', 'resumoLotesAmbulatoriais', 'resumoLotesSadtLimpeza',
+        'resumoLotesAmbulatoriaisLimpeza', 'revisaoLoteAmbulatorialLimpeza',
+        'concluirLimpezaLoteAmbulatorial', 'registrarEnvioLoteAmbulatorialLimpeza'].map(name => [
         f(key(name, { escopoAtendimento: 'ambulatorial_ps', hospitalEstabelecimentoId: 1 }), [1]),
         f(key(name, { escopoAtendimento: 'ambulatorial_ps', hospitalEstabelecimentoId: 2 }), [1]),
       ]).concat([[f(key('listarContas', { escopoAtendimento: 'hospitalar', hospitalEstabelecimentoId: 1 }), [1]),
         f(key('revisaoLoteSadt', { hospitalEstabelecimentoId: 1 }), [1])]]);
     });
-    assert.deepEqual(familyChecks, [[true,false],[true,false],[true,false],[true,false],[false,false]]);
-    await record('invalidação inclui quatro famílias reais e variantes de origem; não internação/outras áreas');
+    assert.deepEqual(familyChecks, [...Array.from({ length: 8 }, () => [true,false]),[false,false]]);
+    await record('invalidação inclui oito famílias (quatro endpoints novos) e variantes de origem; não internação/outras áreas');
+
+    await fresh(); await hospital(1);
+    await page.evaluate(() => Object.assign(window.review.state, { lotes: true, holdSummary: true }));
+    await sector('Limpeza e Envio');
+    await page.waitForFunction(() => window.review.state.pendingSummaries.some(p => p.user === 9001));
+    await page.evaluate(() => {
+      window.__lateSummarySeen = [];
+      window.__summaryWatcher = new MutationObserver(() => {
+        const text = document.querySelector('section[aria-label="Limpeza ambulatorial por lote"]')?.innerText ?? '';
+        if (text.includes('SYN-SESSAO-9001')) window.__lateSummarySeen.push(text);
+      });
+      window.__summaryWatcher.observe(document.body, { subtree: true, childList: true, characterData: true });
+      window.review.state.user = 9002;
+      window.review.qc.setQueryData([['auth','me'],{type:'query'}], { id: 9002 });
+    });
+    await page.waitForFunction(() => window.review.qc.getQueryCache().getAll().some(q =>
+      q.queryKey[0].join('.') === 'fabricaFaturamento.dadosAuxiliares' && q.state.data?.meuPerfil?.usuarioId === 9002 && q.state.fetchStatus === 'idle'));
+    await page.waitForFunction(() => window.review.state.pendingSummaries.some(p => p.user === 9002));
+    // Ordem exata da auditoria: B/perfil confirmado + B fetch novo, só então resposta A.
+    await page.evaluate(() => window.review.resolveSummary(9001)); await wait();
+    let summary = await page.$eval('section[aria-label="Limpeza ambulatorial por lote"]', e => e.innerText);
+    assert(!summary.includes('SYN-SESSAO-9001')); assert(summary.includes('Carregando lotes e totais'));
+    await page.screenshot({ path: REPORT + '/sessao-b-resposta-a-bloqueada-ficticia.png', fullPage: true });
+    await page.evaluate(() => window.review.resolveSummary(9002)); await wait();
+    summary = await page.$eval('section[aria-label="Limpeza ambulatorial por lote"]', e => e.innerText);
+    assert(summary.includes('SYN-SESSAO-9002')); assert(!summary.includes('SYN-SESSAO-9001'));
+    assert.deepEqual(await page.evaluate(() => window.__lateSummarySeen), []);
+    assert.equal(await page.evaluate(() => window.review.state.reads.filter(r => r.endpoint.endsWith('resumoLotesAmbulatoriaisLimpeza') && r.user === 9001).length), 1);
+    assert.equal(await page.evaluate(() => window.review.state.reads.filter(r => r.endpoint.endsWith('resumoLotesAmbulatoriaisLimpeza') && r.user === 9002).length), 1);
+    await page.screenshot({ path: REPORT + '/sessao-b-nova-leitura-ficticia.png', fullPage: true });
+    await record('TanStack REAL: sessão A pendente → sessão/perfil B → resposta A nunca exibida; fetch B novo confirmado');
+
+    await page.evaluate(() => { window.review.state.holdSummary = false; window.review.state.setores = ['faturamento'];
+      void window.review.qc.invalidateQueries({ queryKey: [['fabricaFaturamento','dadosAuxiliares']] }); });
+    await wait(); await wait();
+    summary = await page.$eval('section[aria-label="Limpeza ambulatorial por lote"]', e => e.innerText);
+    assert(!summary.includes('SYN-SESSAO-9002'));
+    const removed = await page.evaluate(() => window.review.qc.getQueryCache().getAll().filter(q =>
+      ['fabricaFaturamento.resumoLotesAmbulatoriaisLimpeza','fabricaFaturamento.revisaoLoteAmbulatorialLimpeza'].includes(q.queryKey[0].join('.'))
+      && (q.state.data !== undefined || q.state.fetchStatus !== 'idle')).length);
+    assert.equal(removed, 0);
+    await record('revogação de perfil do mesmo usuário bloqueia cards e remove cache de resumo/revisão');
+
+    await fresh(); await hospital(1);
+    await page.evaluate(() => Object.assign(window.review.state, { lotes: true, override: { statusSetor: 'em_andamento' } }));
+    await sector('Limpeza e Envio');
+    assert((await snap()).text.includes('Aguardando limpeza'));
+    const reviewKey = [['fabricaFaturamento','revisaoLoteAmbulatorialLimpeza'],{type:'query',input:{hospitalEstabelecimentoId:1,convenioId:55,numeroLote:'SYN-SESSAO-9001',competencia:'2026/11',tipoAtendimento:'pronto_socorro',arquivoXmlFinalId:10}}];
+    await page.evaluate(key => window.review.qc.setQueryData(key, { sintetico: true }), reviewKey);
+    const beforeSummary = await page.evaluate(() => window.review.state.reads.filter(r => r.endpoint.endsWith('resumoLotesAmbulatoriaisLimpeza')).length);
+    await click('Concluir Trabalho');
+    assert.equal((await calls()).at(-1).input.statusDestino, 'concluido');
+    assert((await snap()).text.includes('Limpeza concluída'));
+    assert.equal(await page.evaluate(key => window.review.qc.getQueryState(key)?.isInvalidated, reviewKey), true);
+    assert.equal(await page.evaluate(() => window.review.state.reads.filter(r => r.endpoint.endsWith('resumoLotesAmbulatoriaisLimpeza')).length), beforeSummary + 1);
+    await record('ação individual concluída invalida revisão e refaz resumo; status do lote reflete conclusão');
+    await page.evaluate(key => { window.review.qc.setQueryData(key, { sintetico: true }); window.review.state.concluded = false;
+      [...document.querySelectorAll('button')].find(b => b.title === 'Atualizar dados').click(); }, reviewKey);
+    await wait(); await wait();
+    assert((await snap()).text.includes('Aguardando limpeza'));
+    assert.equal(await page.evaluate(key => window.review.qc.getQueryState(key), reviewKey), undefined);
+    assert(await page.evaluate(() => window.review.state.reads.filter(r => r.endpoint.endsWith('resumoLotesAmbulatoriaisLimpeza')).length) > beforeSummary + 1);
+    await record('atualizar geral invalida/refaz resumo e descarta revisão de origem anterior');
+
+    await fresh();
     await hospital(1); await sector('Limpeza e Envio'); await click('Registrar Envio');
     await page.screenshot({ path: REPORT + '/previa-ficticia.png', fullPage: true });
     await record('prévia privada com CSS real e dados fictícios');
