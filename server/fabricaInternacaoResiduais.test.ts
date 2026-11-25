@@ -249,6 +249,7 @@ function criarDbSintetico(opts: {
   conveniosRows?: any[];
   failCasUpdate?: boolean;
   resumoSqlRows?: any[];
+  perfilRows?: (sql: string, params: unknown[]) => any[];
 }) {
   let state: Record<string, any[]> = {
     [getTableName(fabricaContas)]: structuredClone(opts.contas),
@@ -276,7 +277,7 @@ function criarDbSintetico(opts: {
         const compiled = dialect.sqlToQuery(q);
         const s = compiled.sql;
         if (s.includes("competencia = 'PERFIL'")) {
-          return [[{ observacao: JSON.stringify(perfilCompleto) }], []];
+          return [opts.perfilRows ? opts.perfilRows(s, compiled.params) : [{ observacao: JSON.stringify(perfilCompleto) }], []];
         }
         const source = opts.resumoSqlRows ?? getRows(st, fabricaContas);
         if (/SELECT fc.id, fc.convenio_id, fc.data_entrada/.test(s)) return [source.slice(0, Number(compiled.params.at(-1))), []];
@@ -496,4 +497,42 @@ it('F9 ZIP mantém locks e transação até geração; COMMIT incerto não expor
 it('F9 mudança do registro do arquivo durante pré-leitura protegida bloqueia ZIP na TX',async()=>{
  const {b,buffer}=await fixture();mocks.lerXml.mockImplementation(async()=>{b.getState()[getTableName(arquivos)][0].s3Key='changed-key';return buffer;});await expect(caller().baixarZipLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,arquivoXmlFinalIds:[901]})).rejects.toMatchObject({code:'CONFLICT'});expect(b.stats().commits).toBe(0);
 });
+
+it('INTEGRATION237 retorno Internação nega faturista histórico removido antes de qualquer write', async () => {
+ const b=criarDbSintetico({contas:[criarContaInternacao(1)],perfilRows:()=>[{observacao:JSON.stringify({...perfilCompleto,ativo:false})}]});
+ mocks.getDb.mockResolvedValue(b.db);
+ await expect(caller().tratarContasRetiradasLoteInternacao({contaIds:[1],acao:'devolver_faturamento'})).rejects.toMatchObject({code:'BAD_REQUEST'});
+ expect(b.stats().commits).toBe(0);
+ expect(b.getState()[getTableName(fabricaContas)][0].setorAtual).toBe('limpeza_prontuario');
+ expect(b.getState()[getTableName(fabricaHistoricoFluxo)]).toHaveLength(0);
+});
+it('INTEGRATION237 retorno legítimo bloqueia usuário comum e latest na mesma TX antes de DML', async () => {
+ const b=criarDbSintetico({contas:[criarContaInternacao(1)]});mocks.getDb.mockResolvedValue(b.db);
+ const events:string[]=[];const original=b.db.transaction;
+ b.db.transaction=(fn:any)=>original(async(tx:any)=>{const execute=tx.execute;tx.execute=async(q:any)=>{const c=dialect.sqlToQuery(q);events.push(c.sql);return execute(q)};const update=tx.update;tx.update=(...a:any[])=>{events.push('WRITE');return update(...a)};return fn(tx)});
+ await expect(caller().tratarContasRetiradasLoteInternacao({contaIds:[1],acao:'devolver_faturamento'})).resolves.toMatchObject({sucesso:true});
+ const lock=events.findIndex(s=>/FROM users.*FOR UPDATE/.test(s));const perfil=events.findIndex(s=>/competencia = 'PERFIL'.*FOR UPDATE/s.test(s));
+ expect(lock).toBeGreaterThanOrEqual(0);expect(perfil).toBeGreaterThan(lock);expect(events.indexOf('WRITE')).toBeGreaterThan(perfil);
+ expect(b.getState()[getTableName(fabricaContas)][0].responsavelAtualId).toBe(42);
+});
+it.each(['faturamento','limpeza'])('INTEGRATION237 XML %s nega operador removido na leitura corrente após preflight ativo',async(mode)=>{
+ await realParser();const b=criarDbSintetico({contas:[criarContaInternacao(1,{setorAtual:mode==='faturamento'?'faturamento':'limpeza_prontuario',faturistaId:null})],perfilRows:(query)=>[{observacao:JSON.stringify({...perfilCompleto,ativo:!query.includes('FOR UPDATE')})}]});mocks.getDb.mockResolvedValue(b.db);
+ const c=fabricaFaturamentoRouter.createCaller({user:{...usuario,role:'user'},req:{},res:{}} as any);
+ const call=mode==='faturamento'?c.importarLoteInternacaoFaturamentoXml(importArgs(xml(guide()))):c.importarXmlLimpoLoteInternacao(importArgs(xml(guide())));
+ await expect(call).rejects.toMatchObject({code:'FORBIDDEN'});expect(mocks.criarXml).not.toHaveBeenCalled();expect(b.stats().commits).toBe(0);
+});
+it.each(['faturamento','limpeza','envio','zip','agrupar'])('INTEGRATION237 convênio próprio %s permite Esteira exclusiva sem habilitar Portal',async(mode)=>{
+ const {b,args}=await fixture({conta:{setorAtual:mode==='faturamento'?'faturamento':'limpeza_prontuario'}});
+ mocks.verificarPermissaoEstabelecimento.mockImplementation(async(_u:number,_h:number,_a:string,conn:any,canal:any)=>!!conn&&canal?.permitirSomenteEsteira===true);
+ let result:any;
+ if(mode==='faturamento')result=await caller().importarLoteInternacaoFaturamentoXml(importArgs(xml(guide())));
+ else if(mode==='limpeza')result=await clean(xml(guide()));
+ else if(mode==='envio')result=await caller().enviarLoteInternacaoConvenio(args as any);
+ else if(mode==='zip')result=await caller().baixarZipLotesInternacaoLimpeza({hospitalEstabelecimentoId:3,arquivoXmlFinalIds:[901]});
+ else result=await caller().agruparContasLoteInternacaoLimpeza({contaIds:[1],numeroLote:'88450'});
+ expect(result.sucesso).toBe(true);
+ const {exigirConvenioDoEstabelecimento}=await import('./recursoGlosaPermissions');
+ await expect(exigirConvenioDoEstabelecimento(91,55,3,'editar',b.db)).rejects.toMatchObject({code:'FORBIDDEN'});
+});
+
 });
