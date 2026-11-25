@@ -1418,6 +1418,83 @@ export const appRouter = router({
         };
       }),
 
+    // Acionar processamento coordenado da fila para lotes XML protegidos que estejam enfileirados
+    retomarFilaLoteXml: protectedProcedure
+      .input(z.object({ id: z.number().int().positive() }))
+      .mutation(async ({ input, ctx }) => {
+        const arquivo = await obterArquivoAutorizado(
+          ctx.user,
+          input.id,
+          "editar"
+        );
+        exigirArquivoOriginal(arquivo);
+        if (!arquivoEhLoteXmlProtegido(arquivo)) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Este arquivo não pertence a um lote XML protegido.",
+          });
+        }
+        const estabelecimentoArquivoId = Number(arquivo.estabelecimentoId);
+        if (!Number.isSafeInteger(estabelecimentoArquivoId) || estabelecimentoArquivoId <= 0) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Estabelecimento do arquivo inválido para retomada do lote.",
+          });
+        }
+        const { resolverEscopoRetomadaLoteXmlPorArquivo } = await import(
+          "./xmlImportacaoLoteService"
+        );
+        const escopoRetomada = await resolverEscopoRetomadaLoteXmlPorArquivo({
+          arquivoId: arquivo.id,
+          estabelecimentoId: estabelecimentoArquivoId,
+        });
+        const acao = escopoRetomada?.acao ?? "sem_acao_manual";
+        if (acao === "reconciliacao_manual_necessaria") {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "Este lote foi interrompido durante a publicação e exige reconciliação manual antes de nova tentativa.",
+          });
+        }
+        if (acao === "processamento_em_andamento") {
+          return {
+            success: true,
+            dispatched: false,
+            message: "O lote já está em processamento pelo worker coordenado.",
+          };
+        }
+        if (acao === "reenvio_completo_necessario") {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Este lote teve erro de armazenamento e precisa ser reenviado integralmente.",
+          });
+        }
+        if (acao !== "retomar_fila_disponivel" || !escopoRetomada) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Este lote XML não está pendente na fila para processamento.",
+          });
+        }
+        assertInternalProcessingReady();
+        const { dispararProcessamentoLoteXml, xmlDispatchEnabled } = await import(
+          "./xmlImportacaoLoteWorker"
+        );
+        if (!xmlDispatchEnabled()) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "O despacho HTTP de lotes XML está desativado neste ambiente (requer ativação explícita via XML_IMPORTACAO_HTTP_DISPATCH_ENABLED=true).",
+          });
+        }
+        dispararProcessamentoLoteXml({
+          estabelecimentoId: escopoRetomada.estabelecimentoId,
+          loteId: escopoRetomada.loteId,
+        });
+        return {
+          success: true,
+          dispatched: true,
+          message: "Processamento da fila de lotes XML acionado. Acompanhe o progresso na lista.",
+        };
+      }),
+
     // Corrigir arquivos travados em processando
     corrigirTravados: protectedProcedure
       .input(z.object({ minutosTimeout: z.number().optional() }).optional())

@@ -24,3 +24,32 @@ export function erroControleConsumidorXml(error: unknown): boolean {
       error.message === "LOTE_PUBLICACAO_ACK_INCERTO")
   );
 }
+
+// Registro em memória de execuções ativas neste processo para distinguir barreira
+// de publicação armada por worker vivo de interrupção/quarentena real (sem alterar fencing).
+const claimsAtivosNesteProcesso = new Map<number, string>();
+
+export function registrarExecucaoLoteXmlAtiva(loteId: number, claimToken: string): void {
+  if (Number.isSafeInteger(loteId) && loteId > 0 && claimToken) {
+    claimsAtivosNesteProcesso.set(loteId, claimToken);
+  }
+}
+
+export function encerrarExecucaoLoteXmlAtiva(loteId: number, claimToken: string): void {
+  if (claimsAtivosNesteProcesso.get(loteId) === claimToken) {
+    claimsAtivosNesteProcesso.delete(loteId);
+  }
+}
+
+export function loteXmlEmExecucaoAtivaNesteProcesso(
+  loteId: number,
+  claimToken?: string | null
+): boolean {
+  const atual = claimsAtivosNesteProcesso.get(loteId);
+  if (!atual) return false;
+  return claimToken ? atual === claimToken : true;
+}
+
+export function limparExecucoesLoteXmlAtivas(): void {
+  claimsAtivosNesteProcesso.clear();
+}
