@@ -1,3 +1,6 @@
+import { carregarIntegridadeLoteInternacao, parseValorMonetarioInternacao } from "../fabricaInternacaoLoteIntegridade";
+import { registrosAnsEquivalentes } from "../convenioAnsCatalogo";
+import { hashSadt } from "../fabricaSadtIntegridade";
 import { readFileSync } from "node:fs";
 import { carregarIntegridadeSadt, hashXmlSadt, mesmoConjuntoSadt, atualizarContaSadtCas, affectedSadt } from "../fabricaSadtIntegridade";
 import { exigirAprovacaoExternaParaSaida, revisaoDocumentalExterna, versaoContaExterna, protocoloExternoReal } from "../fabricaAuditoriaExternaAmbulatorial";
@@ -76,6 +79,17 @@ function affectedRowsOf(res: any): number {
  * Exige escopo hospitalar explícito, claim atômico por lote (LIBERADO_ENVIO -> PROCESSANDO_ROBO),
  * credencial proprietária do hospital e URL HTTPS aprovada por convênio.
  */
+const TIPOS_LOTE_INTERNACAO_RPA = ["internacao", "cirurgico", "hospital_dia"] as const;
+
+function ehTipoLoteInternacaoRpa(tipo: unknown): boolean {
+  return (TIPOS_LOTE_INTERNACAO_RPA as readonly string[]).includes(String(tipo || ""));
+}
+
+function numeroLoteRealInternacao(numeroLote: unknown): string | null {
+  const num = String(numeroLote || "").trim();
+  return num && !/^LOTE-FAB-\d+$/i.test(num) ? num : null;
+}
+
 export async function executarCicloEnvioXmlRpa(opcoes: {
   loteIds?: number[];
   modoExecucao?: "simulacao" | "producao";
@@ -347,8 +361,9 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       continue;
     }
 
-    // Pré-validação SADT ANTES do adapter/claim; não converte mãe legada em lote SADT.
+    // Pré-validação SADT/Internação ANTES do adapter/claim; nunca mistura mãe de Internação com irmãs SADT.
     const revisoesSadt = new Map<number, string>();
+    const revisoesInternacao = new Map<number, string>();
     const revisoesExternas = new Map<number, Map<number, string>>();
     const validarSadtFila = async (tx: any, candidato: any, revalidar = false) => {
       const executor = await autorizarGrupo(tx, true);
@@ -371,8 +386,146 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
         if (!revalidar) revisoesExternas.set(candidato.id, revisoes);
       };
       if (mae.tipoAtendimento !== "ambulatorio_sadt") {
+        if (ehTipoLoteInternacaoRpa(mae.tipoAtendimento)) {
+          // F2: Lote de Internação na fila RPA exige arquivoId não-nulo coerente com a mãe,
+          // manifesto exato (resumoGuiasJson + qtdGuias + hashXml dos bytes em disco),
+          // igualdade integral de todas as contas vinculadas ao arquivo e ao lote (sem irmã
+          // deixada para trás ou de outro arquivo) e auditoria limpa em todas as contas.
+          const numLoteInternacao = numeroLoteRealInternacao(candidato.numeroLote);
+          const arquivoIdCandidato = candidato.arquivoId != null ? Number(candidato.arquivoId) : null;
+          const arquivoIdMae = mae.arquivoXmlFinalId != null ? Number(mae.arquivoXmlFinalId) : null;
+          if (
+            !numLoteInternacao ||
+            !arquivoIdCandidato ||
+            !Number.isSafeInteger(arquivoIdCandidato) ||
+            arquivoIdCandidato <= 0 ||
+            !arquivoIdMae ||
+            arquivoIdCandidato !== arquivoIdMae
+          ) {
+            throw new Error("INTERNACAO_FILE_INVALID");
+          }
+
+          // Seleciona TODAS as contas ligadas a este arquivo SEM filtrar setor/lote/convênio
+          const contasPorArquivo = await tx
+            .select()
+            .from(fabricaContas)
+            .where(eq(fabricaContas.arquivoXmlFinalId, arquivoIdCandidato))
+            .for("update");
+          // Seleciona TODAS as contas de Internação do mesmo (hospital, convênio, lote) em qualquer setor
+          // para impedir que irmã retida em outro setor ou vinculada a outro XML seja deixada para trás.
+          const contasInternacaoPorLote = await tx
+            .select()
+            .from(fabricaContas)
+            .where(
+              and(
+                eq(fabricaContas.hospitalEstabelecimentoId, estabId),
+                eq(fabricaContas.convenioId, convId),
+                inArray(fabricaContas.tipoAtendimento, [...TIPOS_LOTE_INTERNACAO_RPA]),
+                eq(fabricaContas.numeroLote, numLoteInternacao),
+              ),
+            )
+            .for("update");
+
+          const contasInternacaoPorArquivo = (contasPorArquivo || []).filter((c: any) =>
+            ehTipoLoteInternacaoRpa(c.tipoAtendimento),
+          );
+          const contasNaoInternacaoPorArquivo = (contasPorArquivo || []).filter(
+            (c: any) => !ehTipoLoteInternacaoRpa(c.tipoAtendimento),
+          );
+          const idsInternacaoArquivo = contasInternacaoPorArquivo.map((c: any) => Number(c.id));
+          const idsInternacaoLote = (contasInternacaoPorLote || []).map((c: any) => Number(c.id));
+          if (
+            idsInternacaoArquivo.length === 0 ||
+            !idsInternacaoArquivo.includes(Number(mae.id)) ||
+            !mesmoConjuntoSadt(idsInternacaoArquivo, idsInternacaoLote)
+          ) {
+            throw new Error("INTERNACAO_SIBLINGS_INCOHERENT");
+          }
+
+          const contasInternacao = [...contasInternacaoPorArquivo].sort(
+            (a: any, b: any) => Number(a.id) - Number(b.id),
+          );
+          for (const conta of contasInternacao) {
+            if (
+              Number(conta.hospitalEstabelecimentoId) !== estabId ||
+              Number(conta.convenioId) !== convId ||
+              !ehTipoLoteInternacaoRpa(conta.tipoAtendimento) ||
+              conta.setorAtual !== "limpeza_prontuario" ||
+              conta.statusSetor !== "concluido" ||
+              String(conta.numeroLote || "") !== numLoteInternacao ||
+              Number(conta.arquivoXmlFinalId) !== arquivoIdCandidato ||
+              !["conforme", "revisado"].includes(String(conta.statusAuditoriaRegras)) ||
+              conta.totalDivergenciasRegras == null ||
+              Number(conta.totalDivergenciasRegras) !== 0
+            ) {
+              throw new Error("INTERNACAO_ACK_INELIGIBLE");
+            }
+          }
+
+          const manifestoFila = candidato.resumoGuiasJson;
+          const hashCandidato = String(candidato.hashXml || "").trim();
+          const guiasManifesto = Array.isArray(manifestoFila)
+            ? manifestoFila.map((g: any) => String(g?.numeroGuia || "").trim())
+            : [];
+          if (
+            !Array.isArray(manifestoFila) ||
+            guiasManifesto.length === 0 ||
+            guiasManifesto.some((g) => !g) ||
+            new Set(guiasManifesto).size !== guiasManifesto.length ||
+            Number(candidato.qtdGuias) !== guiasManifesto.length ||
+            !/^[a-f0-9]{64}$/i.test(hashCandidato) ||
+            hashXmlSadt(readFileSync(validarCaminhoContidoXmlRpa(process.cwd(), candidato.caminhoArquivoXml))) !== hashCandidato
+          ) {
+            throw new Error("INTERNACAO_MANIFEST_INVALID");
+          }
+
+          // Preserva contrato PR #228: mãe hospitalar isolada (sem irmãs de internação) que
+          // coexiste no mesmo arquivo sintético com conta SADT nunca expande nem replica SADT.
+          if (contasInternacao.length === 1 && contasNaoInternacaoPorArquivo.length > 0) {
+            const guiasPorArquivo = (contasPorArquivo || []).map((c: any) => String(c.numeroGuia || "").trim());
+            if (!mesmoConjuntoSadt(guiasManifesto, guiasPorArquivo)) {
+              throw new Error("INTERNACAO_MANIFEST_INVALID");
+            }
+            await validarSaida(maes);
+            return null;
+          }
+
+          if (
+            contasNaoInternacaoPorArquivo.length > 0 ||
+            guiasManifesto.length !== contasInternacao.length ||
+            !mesmoConjuntoSadt(
+              guiasManifesto,
+              contasInternacao.map((c: any) => String(c.numeroGuia || "").trim()),
+            )
+          ) {
+            throw new Error("INTERNACAO_MANIFEST_INVALID");
+          }
+
+          // Caminho de lote real: os bytes protegidos são parseados, e todas as
+          // contas, irmãs, snapshots/evidências e itens precisam estar auditados.
+          // Repetido na TX de publicação após ACK: a fila não substitui o XML.
+          const lote = await carregarIntegridadeLoteInternacao(tx, executor.id, {
+            hospitalEstabelecimentoId: estabId,
+            convenioId: convId,
+            numeroLote: numLoteInternacao,
+            arquivoXmlFinalId: arquivoIdCandidato,
+            contaIdsEsperadas: idsInternacaoArquivo,
+          }, { exigirElegivelEnvio: true, exigirEvidenciaSnapshot: true });
+          if (lote.xmlHash !== hashCandidato ||
+              !registrosAnsEquivalentes(String(candidato.registroAns ?? ""), lote.manifesto.registroAns) ||
+              parseValorMonetarioInternacao(candidato.valorTotal, "fila.valorTotal", true)!.toFixed(2) !== lote.manifesto.valorTotalLote ||
+              !mesmoConjuntoSadt(guiasManifesto, lote.manifesto.guias.map(g => g.numeroGuia))) {
+            throw new Error("INTERNACAO_REAL_XML_MANIFEST_INVALID");
+          }
+          await validarSaida(lote.contas);
+          return {
+            modo: "internacao" as const,
+            contas: lote.contas,
+            revisao: hashSadt({ revisao: lote.revisao, snapshots: lote.snapshots, itens: lote.itens }),
+          };
+        }
         await validarSaida(maes);
-        return null; // Sem replicação para mãe de outro tipo; hospitalar sem gate XML/ANS.
+        return null;
       }
       if (!mae.arquivoXmlFinalId || (candidato.arquivoId != null && Number(candidato.arquivoId) !== Number(mae.arquivoXmlFinalId))) throw new Error("SADT_FILE_INVALID");
       // Fila legada pode não ter arquivoId: hash dos bytes + manifesto protegido da mãe vinculam o arquivo real, nunca um ID inventado.
@@ -380,7 +533,7 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       const manifestoFila = candidato.resumoGuiasJson;
       if (!Array.isArray(manifestoFila) || !mesmoConjuntoSadt(manifestoFila.map((g: any) => String(g.numeroGuia)), lote.manifesto.guias.map(g => g.numeroGuia)) || Number(candidato.qtdGuias) !== lote.contas.length || candidato.hashXml !== lote.evidencia.xmlHash || hashXmlSadt(readFileSync(validarCaminhoContidoXmlRpa(process.cwd(), candidato.caminhoArquivoXml))) !== lote.evidencia.xmlHash) throw new Error("SADT_MANIFEST_INVALID");
       await validarSaida(lote.contas);
-      return lote;
+      return { modo: "sadt" as const, contas: lote.contas, revisao: lote.revisao };
     };
     // Claim atômico lote a lote: somente lotes que ainda estão em LIBERADO_ENVIO entram na sessão
     const listaLotesReivindicados: typeof listaLotesCandidatos = [];
@@ -409,7 +562,8 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       if (candidato.fabricaContaId) {
         try {
           const validado = await db.transaction((tx: any) => validarSadtFila(tx, candidato));
-          if (validado) revisoesSadt.set(candidato.id, validado.revisao);
+          if (validado?.modo === "sadt") revisoesSadt.set(candidato.id, validado.revisao);
+          else if (validado?.modo === "internacao") revisoesInternacao.set(candidato.id, validado.revisao);
         } catch {
           await db.update(filaEnvioXmlPortal).set({ statusEsteira: "ERRO_ROBO", mensagemPortal: "Pré-validação de autorização/identidade/arquivo/snapshot/manifesto/aprovação externa falhou. Nenhuma transmissão iniciada; reconcilie o lote autorizado." }).where(and(eq(filaEnvioXmlPortal.id, candidato.id), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId), eq(filaEnvioXmlPortal.statusEsteira, "LIBERADO_ENVIO")));
           erros++; totalLotesProcessados++; continue;
@@ -462,29 +616,71 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
       mensagem: mensagemIncerta,
     });
     let resultadoGrupo: ResultadoCicloGrupoRpa;
+    let dispatchIniciado = false;
     try {
       const adapter = obterAdapterEnvioConvenio(
         primeiro.convenioNome,
         primeiro.registroAns || credEspecifica.registroAns
       );
-      resultadoGrupo = await adapter.enviarLotesXml(
-        {
-          url: urlPortalValidada,
-          login: credEspecifica.login,
-          senha: senhaPlana,
-          estabelecimentoId: estabId,
-          convenioId: convId,
-          codigoPrestadorOperadora: credEspecifica.codigoPrestadorOperadora,
-          registroAns: credEspecifica.registroAns,
-          parametrosExtras: (credEspecifica.parametrosExtras as any) || null,
-        },
-        lotesParaAdapter,
-        { modoExecucao }
-      );
+      const chamarAdapter = () => {
+        dispatchIniciado = true;
+        return Promise.resolve(adapter.enviarLotesXml(
+          {
+            url: urlPortalValidada,
+            login: credEspecifica.login,
+            senha: senhaPlana,
+            estabelecimentoId: estabId,
+            convenioId: convId,
+            codigoPrestadorOperadora: credEspecifica.codigoPrestadorOperadora,
+            registroAns: credEspecifica.registroAns,
+            parametrosExtras: (credEspecifica.parametrosExtras as any) || null,
+          },
+          lotesParaAdapter,
+          { modoExecucao }
+        )).then(value => ({ value }), () => ({ value: null }));
+      };
+      // Refinamento de F2 apenas para lote REAL de internação. Não introduzir TX
+      // read-only nova no envio individual legado PR228 ou em grupos só SADT.
+      const dispatch = revisoesInternacao.size ? await db.transaction(async (tx: any) => {
+        // Current reads com locks na fila/identidade e testemunha integral.
+        // Não há COMMIT/await entre a última validação e a entrada no adapter.
+        await autorizarGrupo(tx, true);
+        for (const lote of listaLotesReivindicados) {
+          const fila = await tx.select().from(filaEnvioXmlPortal).where(and(eq(filaEnvioXmlPortal.id, lote.id), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId))).for("update");
+          if (fila.length !== 1 || fila[0].statusEsteira !== "PROCESSANDO_ROBO" || ["fabricaContaId", "arquivoId", "numeroLote", "hashXml", "caminhoArquivoXml", "qtdGuias", "registroAns", "valorTotal"].some(key => fila[0][key] !== (lote as any)[key]) || JSON.stringify(fila[0].resumoGuiasJson) !== JSON.stringify(lote.resumoGuiasJson)) throw new Error("QUEUE_CHANGED_BEFORE_DISPATCH");
+          if (lote.fabricaContaId) {
+            const validado = await validarSadtFila(tx, lote, true);
+            if (revisoesInternacao.has(lote.id) && validado?.modo !== "internacao") throw new Error("INTERNACAO_MODE_CHANGED_BEFORE_DISPATCH");
+            if (revisoesSadt.has(lote.id) && validado?.modo !== "sadt") throw new Error("SADT_MODE_CHANGED_BEFORE_DISPATCH");
+            if (validado?.modo === "internacao" && revisoesInternacao.get(lote.id) !== validado.revisao) throw new Error("INTERNACAO_REVISION_CHANGED_BEFORE_DISPATCH");
+            if (validado?.modo === "sadt" && revisoesSadt.get(lote.id) !== validado.revisao) throw new Error("SADT_REVISION_CHANGED_BEFORE_DISPATCH");
+          } else {
+            const executor = await autorizarGrupo(tx, true);
+            await exigirSetorColaborador(tx, executor, ["limpeza_prontuario", "recursos"], [estabId]);
+          }
+        }
+        // Não assimilar a Promise na TX: locks protegem a fronteira de dispatch,
+        // não uma sessão remota longa. ACK terá a revalidação/publicação existente.
+        return { resultado: chamarAdapter() };
+      }) : { resultado: chamarAdapter() };
+      const retorno = await dispatch.resultado;
+      if (!retorno.value) throw new Error("ADAPTER_RESULT_UNCERTAIN");
+      resultadoGrupo = retorno.value;
       if (!resultadoGrupo || !Array.isArray(resultadoGrupo.resultadosLotes)) {
         throw new Error("Retorno de adapter RPA inválido.");
       }
     } catch {
+      if (!dispatchIniciado) {
+        // Claim obsoleto antes de qualquer adapter: falha fechado, sem publicação.
+        // Falha de persistência conserva PROCESSANDO, nunca libera retry implícito.
+        for (const lote of listaLotesReivindicados) {
+          try {
+            await db.update(filaEnvioXmlPortal).set({ statusEsteira: "ERRO_ROBO", mensagemPortal: "Revisão/identidade alterada antes do dispatch. Nenhuma transmissão iniciada; reconcilie o lote." }).where(and(eq(filaEnvioXmlPortal.id, lote.id), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId), eq(filaEnvioXmlPortal.statusEsteira, "PROCESSANDO_ROBO")));
+          } catch { /* Claim não elegível permanece para reconciliação local. */ }
+          erros++; totalLotesProcessados++;
+        }
+        continue;
+      }
       // O adapter pode ter transmitido antes de lançar (inclusive no finally).
       // Não divulgar a exceção, senha, XML, URL ou conteúdo da página.
       logger.error({
@@ -592,12 +788,13 @@ export async function executarCicloEnvioXmlRpa(opcoes: {
         await db.transaction(async (tx: any) => {
           const executor = await autorizarGrupo(tx, true);
           const filaAtual = await tx.select().from(filaEnvioXmlPortal).where(and(eq(filaEnvioXmlPortal.id, resLote.filaId), eq(filaEnvioXmlPortal.estabelecimentoId, estabId), eq(filaEnvioXmlPortal.convenioId, convId))).for("update");
-          if (filaAtual.length !== 1 || filaAtual[0].statusEsteira !== "PROCESSANDO_ROBO" || ["fabricaContaId", "arquivoId", "numeroLote", "hashXml", "caminhoArquivoXml", "qtdGuias"].some(key => filaAtual[0][key] !== (loteOrig as any)[key]) || JSON.stringify(filaAtual[0].resumoGuiasJson) !== JSON.stringify(loteOrig.resumoGuiasJson)) throw new Error("QUEUE_IDENTITY_CHANGED_AFTER_ACK");
+          if (filaAtual.length !== 1 || filaAtual[0].statusEsteira !== "PROCESSANDO_ROBO" || ["fabricaContaId", "arquivoId", "numeroLote", "hashXml", "caminhoArquivoXml", "qtdGuias", "registroAns", "valorTotal"].some(key => filaAtual[0][key] !== (loteOrig as any)[key]) || JSON.stringify(filaAtual[0].resumoGuiasJson) !== JSON.stringify(loteOrig.resumoGuiasJson)) throw new Error("QUEUE_IDENTITY_CHANGED_AFTER_ACK");
           let contasPublicar: any[] = [];
           if (foiProtocoladoCorrelacionado && loteOrig.fabricaContaId) {
             const validado = await validarSadtFila(tx, loteOrig, true);
             if (validado) {
-              if (revisoesSadt.get(loteOrig.id) !== validado.revisao) throw new Error("SADT_REVISION_CHANGED_AFTER_ACK");
+              if (validado.modo === "sadt" && revisoesSadt.get(loteOrig.id) !== validado.revisao) throw new Error("SADT_REVISION_CHANGED_AFTER_ACK");
+              if (validado.modo === "internacao" && revisoesInternacao.get(loteOrig.id) !== validado.revisao) throw new Error("INTERNACAO_REVISION_CHANGED_AFTER_ACK");
               contasPublicar = validado.contas;
             } else {
               const maes = await tx.select().from(fabricaContas).where(and(eq(fabricaContas.id, Number(loteOrig.fabricaContaId)), eq(fabricaContas.hospitalEstabelecimentoId, estabId), eq(fabricaContas.convenioId, convId))).for("update");

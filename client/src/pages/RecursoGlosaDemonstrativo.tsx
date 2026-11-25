@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, useRef, useCallback, Fragment } from "react";
 import { trpc } from "@/lib/trpc";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { Card, CardContent } from "@/components/ui/card";
@@ -13,7 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
-import { Search, ChevronDown, ChevronRight, Sparkles, Copy, Check, Ban, Users, ListTree, Tag, ArrowLeft, BarChart3, FileText, FilePlus2, Download, Loader2, BookOpen, Gavel, RotateCcw, Zap, Scale } from "lucide-react";
+import { Search, ChevronDown, ChevronRight, Sparkles, Copy, Check, Ban, Users, ListTree, Tag, ArrowLeft, ArrowRight, BarChart3, FileText, FilePlus2, Download, Loader2, BookOpen, Gavel, RotateCcw, Zap, Scale, Package } from "lucide-react";
 import * as XLSX from "xlsx";
 import { useRevisaoDemonstrativo, indexarDicionarioDemonstrativo } from "@/components/recurso-glosa/demonstrativoIdentidade";
 import { DemonstrativoDetalheLinha } from "@/components/recurso-glosa/DemonstrativoDetalheLinha";
@@ -56,6 +56,14 @@ import {
 
 import { ImportarDecisoesGlosaDialog } from "@/components/glosas/ImportarDecisoesGlosaDialog";
 import {
+  ERRO_COMMIT_INCERTO_ENVIAR_LOTES,
+  MAX_ENVIAR_LOTES_GUIAS_UI,
+  MAX_ENVIAR_LOTES_ITENS_UI,
+  montarUrlLotesPosEnvio,
+  resumirMensagemIgnoradosEnvioLotes,
+  type EnviarDemonstrativoParaLotesInputUi,
+} from "@/lib/enviarDemonstrativoParaLotesUi";
+import {
   CLASSIFICACAO_CONTRATO_UI, contestavelPorContrato, idsContestaveisContrato,
   resumirComparativoContratual, type ClassificacaoGlosaContrato,
 } from "@/components/recurso-glosa/recursoGlosaContrato";
@@ -68,6 +76,7 @@ export default function RecursoGlosaDemonstrativo() {
   const { user } = useAuth();
   const estabelecimentoId = estabelecimentoAtual?.id || 0;
   const search = useSearch();
+  const [, navigate] = useLocation();
   const entrada = lerEntradaDecisaoAnalise(search, estabelecimentoId);
   const assinaturaEntrada = JSON.stringify([search, estabelecimentoId]);
   const cicloEntrada = useRef({ assinatura: assinaturaEntrada, geracao: 0 });
@@ -83,7 +92,16 @@ export default function RecursoGlosaDemonstrativo() {
   const modoConferencia = entrada.filtro !== "legado" && filtroDecisao !== "legado";
   // URL inválida não é autorização para abrir silenciosamente o modo operacional.
   const entradaBloqueada = !!entrada.aviso;
-  const operacaoBloqueada = modoConferencia || entradaBloqueada || !estabelecimentoId;
+  // Persiste durante remount/ABA na mesma sessão QueryClient, sem confundir invalidação com leitura.
+  const queryClient = useQueryClient();
+  // O marcador não pode expirar por coleta de cache enquanto a sessão existir.
+  queryClient.setQueryDefaults(["pr235-reconciliacao-envio"], { gcTime: Infinity });
+  type ReconciliacaoEnvio = { escopo: string; detalheChave: string; lista: number; detalhe: number; verificada?: { lista: number; detalhe: number } };
+  const chaveReconciliacao = ["pr235-reconciliacao-envio", user?.id, estabelecimentoId] as const;
+  const [, atualizarReconciliacao] = useState(0);
+  const reconciliacaoEnvio = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
+  const reconciliacaoEmCurso = useRef(false);
+  const operacaoBloqueada = modoConferencia || entradaBloqueada || !estabelecimentoId || !!reconciliacaoEnvio;
   const [decisaoSalva, setDecisaoApresentacao] = useState<DecisaoDemonstrativo>("todos");
   const decisao = incorporacaoPendente ? "todos" : decisaoSalva;
   const [importacaoAberta, setImportacaoAberta] = useState<string | null>(null);
@@ -116,6 +134,17 @@ export default function RecursoGlosaDemonstrativo() {
   const page = incorporacaoPendente ? 1 : pageSalva;
   const [dialogGlosaManualOpen, setDialogGlosaManualOpen] = useState(false);
   const [selectedDetalheIds, setSelectedDetalheIds] = useState<Set<number>>(() => new Set());
+  const [selectedGuias, setSelectedGuias] = useState<Set<string>>(() => new Set());
+  const [enviarLotesConfirmacao, setEnviarLotesConfirmacao] = useState<{
+    modo: "escopo" | "guias" | "itens";
+    token: string;
+    userId: number;
+    guias?: string[];
+    ids?: number[];
+  } | null>(null);
+  const enviarLotesEmCurso = useRef(false);
+  const userIdVigente = useRef(user?.id);
+  userIdVigente.current = user?.id;
   const [aceiteAutoModalOpen, setAceiteAutoModalOpen] = useState(false);
   const [aceiteAutoEscopoConvenio, setAceiteAutoEscopoConvenio] = useState<"por_convenio" | "todos_convenios">("por_convenio");
   const [aceiteAutoMotivo, setAceiteAutoMotivo] = useState("");
@@ -173,6 +202,8 @@ export default function RecursoGlosaDemonstrativo() {
     setEditingJustificativa(null);
     setEditingValorRecurso(null);
     setSelectedDetalheIds(new Set());
+    setSelectedGuias(new Set());
+    setEnviarLotesConfirmacao(null);
     setAceiteAutoModalOpen(false);
     setRecursarConfirmacao(null);
     setReplicarConfirmacao(null);
@@ -231,7 +262,7 @@ export default function RecursoGlosaDemonstrativo() {
       page,
       pageSize: 50,
     },
-    { enabled: !!estabelecimentoId && !entradaBloqueada, placeholderData: undefined }
+    { enabled: !!estabelecimentoId && !entradaBloqueada, placeholderData: undefined, refetchOnWindowFocus: false }
   );
 
   const isScopeAtual = !incorporacaoPendente && !entradaBloqueada && !!estabelecimentoId && detailScope === scopeKey;
@@ -246,7 +277,7 @@ export default function RecursoGlosaDemonstrativo() {
       decisaoAnalise,
       decisao: modoConferencia ? undefined : decisao,
     },
-    { enabled: !!expandedGuia && agrupamento === 'guia' && isScopeAtual, placeholderData: undefined }
+    { enabled: !!expandedGuia && agrupamento === 'guia' && isScopeAtual, placeholderData: undefined, refetchOnWindowFocus: false }
   );
 
   const { data: detalheItem, dataUpdatedAt: detalheItemRevisao, refetch: refetchDetalheItem, isLoading: detalheItemCarregando, isFetching: detalheItemAtualizando, isError: detalheItemComErro, isPlaceholderData: detalheItemPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorItemDemonstrativo.useQuery(
@@ -260,7 +291,7 @@ export default function RecursoGlosaDemonstrativo() {
       decisaoAnalise,
       decisao: modoConferencia ? undefined : decisao,
     },
-    { enabled: !!expandedItem && agrupamento === 'item' && isScopeAtual, placeholderData: undefined }
+    { enabled: !!expandedItem && agrupamento === 'item' && isScopeAtual, placeholderData: undefined, refetchOnWindowFocus: false }
   );
 
   const { data: detalheMotivo, dataUpdatedAt: detalheMotivoRevisao, refetch: refetchDetalheMotivo, isLoading: detalheMotivoCarregando, isFetching: detalheMotivoAtualizando, isError: detalheMotivoComErro, isPlaceholderData: detalheMotivoPlaceholder } = trpc.faturamentoUnificado.itensGlosadosDetalhePorMotivoDemonstrativo.useQuery(
@@ -274,7 +305,7 @@ export default function RecursoGlosaDemonstrativo() {
       decisaoAnalise,
       decisao: modoConferencia ? undefined : decisao,
     },
-    { enabled: !!expandedMotivo && agrupamento === 'motivo' && isScopeAtual, placeholderData: undefined }
+    { enabled: !!expandedMotivo && agrupamento === 'motivo' && isScopeAtual, placeholderData: undefined, refetchOnWindowFocus: false }
   );
 
   const [dossieModalAberto, setDossieModalAberto] = useState(false);
@@ -464,6 +495,8 @@ export default function RecursoGlosaDemonstrativo() {
     },
   });
 
+  // enviarParaLotesMutation declarada abaixo após assinaturaEnviarLotes/tokenEnviarLotes
+
   const handleAplicarContrato = (rows: any[], sobrescreverJustificativa = false) => {
     if (!podeAgirNoDetalhe() || aplicarContratoMutation.isPending) return;
     const ids = idsContestaveisContrato(rows).filter(id => detalheAtivoRows.some((r: any) => r.id === id));
@@ -485,6 +518,10 @@ export default function RecursoGlosaDemonstrativo() {
   };
 
   // Handlers
+  // Não enviar `guia` nestas mutações operacionais: o envio de `guia` dispara
+  // a rotina legada `verificarGuiaFinalizadaECriarRecursos`, que grava
+  // `recursosGlosa.id` em `demonstrativo.recurso_id` e oculta os itens da etapa
+  // `3. Lotes XML / Excel` (que exige `recurso_id IS NULL`).
   const handleSalvarJustificativa = () => {
     if (!editingJustificativa || !podeAgirNoDetalhe()) return;
     salvarJustificativaMutation.mutate({
@@ -492,7 +529,6 @@ export default function RecursoGlosaDemonstrativo() {
       justificativa: editingJustificativa.value,
       fonte: editingJustificativa.fonte,
       estabelecimentoId,
-      guia: expandedGuia || undefined,
     });
   };
 
@@ -513,7 +549,7 @@ export default function RecursoGlosaDemonstrativo() {
 
   const handleAceitarTodas = (items: Array<{id: number; fonte: string}>) => {
     if (items.length === 0 || !podeAgirNoDetalhe()) return;
-    aceitarEmLoteMutation.mutate({ items, aceita: true, estabelecimentoId, guia: expandedGuia || undefined });
+    aceitarEmLoteMutation.mutate({ items, aceita: true, estabelecimentoId });
   };
 
   // Compatibilidade de handlers/testes legados: nunca desfaz aceite em massa
@@ -566,7 +602,6 @@ export default function RecursoGlosaDemonstrativo() {
       escopoConvenio: aceiteAutoEscopoConvenio,
       motivoAceite: aceiteAutoMotivo.trim() || undefined,
       aplicarNosDemaisPendentes: aceiteAutoAplicarDemais,
-      guia: expandedGuia || undefined,
     });
   };
 
@@ -684,6 +719,45 @@ export default function RecursoGlosaDemonstrativo() {
     () => idsRecursaveisDemonstrativo(selectedVisibleRows),
     [selectedVisibleRows],
   );
+  const guiasVisiveisPagina = useMemo(
+    () => agrupamento === "guia" ? items.map((item: any) => String(item.guia || "").trim()).filter(Boolean) : [],
+    [agrupamento, items],
+  );
+  useEffect(() => {
+    const setVisiveis = new Set(guiasVisiveisPagina);
+    setSelectedGuias(prev => {
+      const next = new Set([...prev].filter(g => setVisiveis.has(g)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [guiasVisiveisPagina]);
+  const selectedGuiasVisiveis = useMemo(
+    () => guiasVisiveisPagina.filter(g => selectedGuias.has(g)),
+    [guiasVisiveisPagina, selectedGuias],
+  );
+  const todasGuiasPaginaSelecionadas =
+    guiasVisiveisPagina.length > 0 && guiasVisiveisPagina.every(g => selectedGuias.has(g));
+  const toggleSelecionarGuia = (guia: string) => {
+    if (!podeOperar() || !guia) return;
+    setSelectedGuias(prev => {
+      const next = new Set(prev);
+      if (next.has(guia)) next.delete(guia);
+      else next.add(guia);
+      return next;
+    });
+  };
+  const toggleSelecionarTodasGuias = () => {
+    if (!podeOperar() || guiasVisiveisPagina.length === 0) return;
+    setSelectedGuias(prev => {
+      const todasMarcadas = guiasVisiveisPagina.every(g => prev.has(g));
+      const next = new Set(prev);
+      if (todasMarcadas) {
+        for (const g of guiasVisiveisPagina) next.delete(g);
+      } else {
+        for (const g of guiasVisiveisPagina) next.add(g);
+      }
+      return next;
+    });
+  };
   const assinaturaRecursar = useRevisaoDemonstrativo([scopeKey, geracaoAcaoRender, selectedUniqueIds,
     selectedRecursaveisIds, user?.id, isLoading, listaAtualizando, listaComErro, listaPlaceholder,
     itensGlosados, detalheGuia, detalheItem, detalheMotivo,
@@ -792,6 +866,160 @@ export default function RecursoGlosaDemonstrativo() {
       recursarEmCurso.current = false;
     },
   });
+  const assinaturaEnviarLotes = useRevisaoDemonstrativo([
+    scopeKey, geracaoAcaoRender, user?.id, selectedGuiasVisiveis, selectedUniqueIds,
+    isScopeAtual, operacaoBloqueada, incorporacaoPendente,
+    isLoading, listaVisivel, listaAtualizando, listaComErro, listaPlaceholder,
+    itensGlosados, detalheGuia, detalheItem, detalheMotivo,
+    listaRevisao, detalheGuiaRevisao, detalheItemRevisao, detalheMotivoRevisao,
+    detalheGuiaCarregando, detalheGuiaAtualizando, detalheGuiaComErro, detalheGuiaPlaceholder,
+    detalheItemCarregando, detalheItemAtualizando, detalheItemComErro, detalheItemPlaceholder,
+    detalheMotivoCarregando, detalheMotivoAtualizando, detalheMotivoComErro, detalheMotivoPlaceholder,
+    recursarItensMutation.isPending, replicarItensMutation.isPending,
+    salvarJustificativaMutation.isPending, salvarValorRecursoMutation.isPending,
+    marcarGlosaAceitaMutation.isPending, aceitarEmLoteMutation.isPending,
+    colocarEmAceiteAutomaticoMutation.isPending, gerarIAMutation.isPending,
+    aplicarContratoMutation.isPending,
+  ]);
+  // Geração monotônica anti-A-B-A: qualquer troca de usuário, escopo, refresh ou revisão
+  // invalida instantaneamente snapshots anteriores do modal de envio para lotes.
+  const cicloEnviarLotes = useRef({ assinatura: assinaturaEnviarLotes, geracao: 0 });
+  if (cicloEnviarLotes.current.assinatura !== assinaturaEnviarLotes) {
+    cicloEnviarLotes.current = {
+      assinatura: assinaturaEnviarLotes,
+      geracao: cicloEnviarLotes.current.geracao + 1,
+    };
+  }
+  const tokenEnviarLotes = JSON.stringify([assinaturaEnviarLotes, cicloEnviarLotes.current.geracao]);
+  const tokenEnviarLotesVigente = useRef(tokenEnviarLotes);
+  tokenEnviarLotesVigente.current = tokenEnviarLotes;
+  const enviarParaLotesMutation = useMutation({
+    retry: false,
+    mutationFn: ({ input }: {
+      input: EnviarDemonstrativoParaLotesInputUi;
+      token: string;
+      userId: number;
+      convenioFiltroId?: number;
+      datasFiltro: string[];
+      escopo: string;
+      detalheChave: string;
+      listaRevisao: number;
+      detalheRevisao: number;
+    }) => clienteRecursar.faturamentoUnificado.enviarDemonstrativoParaLotes.mutate(input),
+    onSuccess: (res, origem) => {
+      if (
+        tokenEnviarLotesVigente.current !== origem.token ||
+        userIdVigente.current !== origem.userId ||
+        !renderVigente()
+      ) {
+        return;
+      }
+      setEnviarLotesConfirmacao(null);
+      setSelectedGuias(new Set());
+      setSelectedDetalheIds(new Set());
+
+      const resumoIgnorados = resumirMensagemIgnoradosEnvioLotes(res.ignorados);
+      if (res.totalElegiveisLote > 0) {
+        const detalhes: string[] = [];
+        if (res.promovidos > 0) detalhes.push(`${res.promovidos} liberado(s)`);
+        if (res.liberadosLegado > 0) detalhes.push(`${res.liberadosLegado} destravado(s) do vínculo legado`);
+        if (res.jaProntos > 0) detalhes.push(`${res.jaProntos} já pronto(s)`);
+        const sufixo = detalhes.length > 0 ? ` (${detalhes.join(", ")})` : "";
+        toast.success(
+          `${res.totalElegiveisLote} item(ns) pronto(s) em Lotes XML / Excel · ${formatCurrency(res.valorTotalLote)}${sufixo}.`,
+        );
+        if (resumoIgnorados) {
+          toast.info(`Itens não enviados: ${resumoIgnorados}.`);
+        }
+        const destino = montarUrlLotesPosEnvio({
+          convenioIds: res.convenioIds,
+          datasPagamento: res.datasPagamento,
+          convenioFiltroId: origem.convenioFiltroId,
+          datasFiltro: origem.datasFiltro,
+        });
+        navigate(destino);
+      } else {
+        toast.warning(
+          resumoIgnorados
+            ? `Nenhum item elegível foi enviado para Lotes XML / Excel (${resumoIgnorados}).`
+            : "Nenhum item elegível encontrado neste recorte para enviar para Lotes XML / Excel.",
+        );
+      }
+    },
+    onError: (err, origem) => {
+      const code = (err as { data?: { code?: string } } | null)?.data?.code;
+      const erroDeterministico = code === "BAD_REQUEST" || code === "FORBIDDEN" || code === "UNAUTHORIZED" || code === "NOT_FOUND";
+      if (!erroDeterministico) {
+        queryClient.setQueryData<ReconciliacaoEnvio>(["pr235-reconciliacao-envio", origem.userId, origem.input.estabelecimentoId], {
+          escopo: origem.escopo, detalheChave: origem.detalheChave, lista: origem.listaRevisao, detalhe: origem.detalheRevisao,
+        });
+        // Bloqueio síncrono de handlers antigos antes de qualquer render/await.
+        enviarLotesModalValidoVigente.current = false;
+        if (paginaMontada.current) atualizarReconciliacao(value => value + 1);
+      }
+      if (
+        tokenEnviarLotesVigente.current !== origem.token ||
+        userIdVigente.current !== origem.userId ||
+        !renderVigente()
+      ) {
+        return;
+      }
+      setEnviarLotesConfirmacao(null);
+
+      const mensagem = erroDeterministico && err instanceof Error && err.message
+        ? err.message
+        : ERRO_COMMIT_INCERTO_ENVIAR_LOTES;
+      toast.error(mensagem);
+    },
+    onSettled: (_res, _err, origem) => {
+      invalidarCachesRecursarOrigem(origem.input);
+      void utils.recursos.invalidate();
+      void utils.faturamentoUnificado.invalidate();
+      enviarLotesEmCurso.current = false;
+    },
+  });
+  const relerEnvioIncerto = async () => {
+    const pendente = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
+    if (!pendente || pendente.escopo !== scopeKey || pendente.detalheChave !== JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]) || !isScopeAtual || !renderVigente() || reconciliacaoEmCurso.current) return;
+    reconciliacaoEmCurso.current = true;
+    const listaAntesDaLeitura = listaRevisao;
+    const detalheAntesDaLeitura = agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao;
+    const detalheRefetch = agrupamento === "guia" ? refetchDetalheGuia : agrupamento === "item" ? refetchDetalheItem : refetchDetalheMotivo;
+    try {
+      // refetch real retorna QueryObserverResult. Promise de invalidate resolvida não é prova.
+      const [listaLida, detalheLido] = await Promise.all([refetch({ throwOnError: true }), detalheRefetch({ throwOnError: true })]);
+      if (!renderVigente() || queryClient.getQueryData(chaveReconciliacao) !== pendente) return;
+      if (!listaLida.isSuccess || !detalheLido.isSuccess || listaLida.isFetching || detalheLido.isFetching ||
+          listaLida.isPlaceholderData || detalheLido.isPlaceholderData || listaLida.error || detalheLido.error ||
+          !listaLida.data || !detalheLido.data || listaLida.dataUpdatedAt <= Math.max(pendente.lista, listaAntesDaLeitura) || detalheLido.dataUpdatedAt <= Math.max(pendente.detalhe, detalheAntesDaLeitura)) {
+        toast.warning("Releitura não confirmou dados e revisões novos; o envio continua bloqueado.");
+        return;
+      }
+      queryClient.setQueryData<ReconciliacaoEnvio>(chaveReconciliacao, { ...pendente, verificada: { lista: listaLida.dataUpdatedAt, detalhe: detalheLido.dataUpdatedAt } });
+      setEnviarLotesConfirmacao(null);
+      setSelectedGuias(new Set());
+      setSelectedDetalheIds(new Set());
+      atualizarReconciliacao(value => value + 1);
+    } catch {
+      if (renderVigente()) toast.warning("Falha de releitura; o envio continua bloqueado sem repetir a mutation.");
+    } finally {
+      reconciliacaoEmCurso.current = false;
+    }
+  };
+  const liberarEnvioRevisado = () => {
+    const pendente = queryClient.getQueryData<ReconciliacaoEnvio>(chaveReconciliacao);
+    const detalheRevisao = agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao;
+    // Revisar um fechamento antigo não consente a leitura vigente, nem após ABA.
+    // O token/ref inclui revisões, identidade dos dados e flags de query no render atual.
+    if (tokenEnviarLotesVigente.current !== tokenEnviarLotes || !renderVigente() || !pendente?.verificada || pendente.escopo !== scopeKey || pendente.detalheChave !== JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]) || !isScopeAtual ||
+        listaAtualizando || listaComErro || listaPlaceholder || detalheGuiaAtualizando || detalheItemAtualizando || detalheMotivoAtualizando ||
+        detalheGuiaComErro || detalheItemComErro || detalheMotivoComErro || detalheGuiaPlaceholder || detalheItemPlaceholder || detalheMotivoPlaceholder ||
+        listaRevisao !== pendente.verificada.lista || detalheRevisao !== pendente.verificada.detalhe) return;
+    queryClient.removeQueries({ queryKey: chaveReconciliacao, exact: true });
+    // Nenhum consentimento/seleção anterior sobrevive à reconciliação.
+    setEnviarLotesConfirmacao(null); setSelectedGuias(new Set()); setSelectedDetalheIds(new Set());
+    atualizarReconciliacao(value => value + 1);
+  };
   const previewAceiteAutomatico = useMemo(
     () => resumirCodigosAceiteAutomatico(selectedVisibleRows, aceiteAutoEscopoConvenio),
     [selectedVisibleRows, aceiteAutoEscopoConvenio],
@@ -800,20 +1028,148 @@ export default function RecursoGlosaDemonstrativo() {
   const acoesGuiaBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || listaAtualizando || listaComErro || detalheGuiaPlaceholder || !detalheGuia || detalheGuiaCarregando || detalheGuiaAtualizando || detalheGuiaComErro || excedeLimiteAcoes(detalheGuiaAtual);
   const acoesItemBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || listaAtualizando || listaComErro || detalheItemPlaceholder || !detalheItem || detalheItemCarregando || detalheItemAtualizando || detalheItemComErro || excedeLimiteAcoes(detalheItemFiltrado);
   const acoesMotivoBloqueadas = detalheAtivoInformativo || operacaoBloqueada || !isScopeAtual || !listaVisivel || listaAtualizando || listaComErro || detalheMotivoPlaceholder || !detalheMotivo || detalheMotivoCarregando || detalheMotivoAtualizando || detalheMotivoComErro || excedeLimiteAcoes(detalheMotivoAtual);
-  acoesVigentesPermitidas.current = !!user?.id && !operacaoBloqueada && !recursarItensMutation.isPending && !replicarItensMutation.isPending &&
+  acoesVigentesPermitidas.current = !!user?.id && !operacaoBloqueada && !recursarItensMutation.isPending && !replicarItensMutation.isPending && !enviarParaLotesMutation.isPending &&
     !(agrupamento === 'guia' ? acoesGuiaBloqueadas : agrupamento === 'item' ? acoesItemBloqueadas : acoesMotivoBloqueadas);
   const podeAgirNoDetalhe = () => {
     if (detalheInformativoVigente.current) {
       toast.warning(avisoDetalheInformativo);
       return false;
     }
-    return renderVigente() && acoesVigentesPermitidas.current && !recursarEmCurso.current && !replicarEmCurso.current;
+    return renderVigente() && acoesVigentesPermitidas.current && !recursarEmCurso.current && !replicarEmCurso.current && !enviarLotesEmCurso.current;
   };
   const podeOperar = () => renderVigente() && !operacaoVigenteBloqueada.current;
 
   const mutacaoDetalhePendente = recursarItensMutation.isPending || salvarJustificativaMutation.isPending ||
     salvarValorRecursoMutation.isPending || marcarGlosaAceitaMutation.isPending || aceitarEmLoteMutation.isPending ||
-    colocarEmAceiteAutomaticoMutation.isPending || gerarIAMutation.isPending || replicarItensMutation.isPending || aplicarContratoMutation.isPending;
+    colocarEmAceiteAutomaticoMutation.isPending || gerarIAMutation.isPending || replicarItensMutation.isPending ||
+    aplicarContratoMutation.isPending || enviarParaLotesMutation.isPending;
+
+  const enviarLotesBaseHabilitado =
+    !!user?.id &&
+    !operacaoBloqueada &&
+    !incorporacaoPendente &&
+    isScopeAtual &&
+    listaVisivel &&
+    !isLoading &&
+    !listaAtualizando &&
+    !listaComErro &&
+    !listaPlaceholder &&
+    items.length > 0 &&
+    !mutacaoDetalhePendente &&
+    !recursarEmCurso.current &&
+    !replicarEmCurso.current &&
+    !enviarLotesEmCurso.current;
+
+  const enviarLotesItensHabilitado =
+    enviarLotesBaseHabilitado &&
+    acoesVigentesPermitidas.current &&
+    selectedUniqueIds.length > 0 &&
+    selectedUniqueIds.length <= MAX_ENVIAR_LOTES_ITENS_UI;
+
+  const enviarLotesModalValido =
+    !!enviarLotesConfirmacao &&
+    enviarLotesConfirmacao.token === tokenEnviarLotes &&
+    enviarLotesConfirmacao.userId === user?.id &&
+    (enviarLotesConfirmacao.modo === "itens"
+      ? enviarLotesItensHabilitado &&
+        !!enviarLotesConfirmacao.ids?.length &&
+        mesmaSelecao(enviarLotesConfirmacao.ids.map(String), selectedUniqueIds.map(String))
+      : enviarLotesConfirmacao.modo === "guias"
+        ? enviarLotesBaseHabilitado &&
+          agrupamento === "guia" &&
+          !!enviarLotesConfirmacao.guias?.length &&
+          mesmaSelecao(enviarLotesConfirmacao.guias, selectedGuiasVisiveis)
+        : enviarLotesBaseHabilitado &&
+          !(agrupamento === "guia" && selectedGuiasVisiveis.length > 0));
+
+  const enviarLotesModalValidoVigente = useRef(enviarLotesModalValido);
+  enviarLotesModalValidoVigente.current = enviarLotesModalValido;
+
+  useEffect(() => {
+    if (!enviarLotesConfirmacao || enviarParaLotesMutation.isPending) return;
+    if (enviarLotesConfirmacao.token !== tokenEnviarLotes || enviarLotesConfirmacao.userId !== user?.id) {
+      setEnviarLotesConfirmacao(null);
+    }
+  }, [enviarLotesConfirmacao, tokenEnviarLotes, user?.id, enviarParaLotesMutation.isPending]);
+
+  const abrirConfirmacaoEnviarLotes = (modo: "escopo" | "itens") => {
+    if (!podeOperar() || !user?.id || !enviarLotesBaseHabilitado || tokenEnviarLotesVigente.current !== tokenEnviarLotes) return;
+    if (modo === "itens") {
+      if (!podeAgirNoDetalhe() || !enviarLotesItensHabilitado) return;
+      if (selectedUniqueIds.length > MAX_ENVIAR_LOTES_ITENS_UI) {
+        toast.warning(`Selecione no máximo ${MAX_ENVIAR_LOTES_ITENS_UI} itens por envio.`);
+        return;
+      }
+      setEnviarLotesConfirmacao({ modo: "itens", token: tokenEnviarLotes, userId: user.id, ids: [...selectedUniqueIds] });
+      return;
+    }
+    if (agrupamento === "guia" && selectedGuiasVisiveis.length > 0) {
+      if (selectedGuiasVisiveis.length > MAX_ENVIAR_LOTES_GUIAS_UI) {
+        toast.warning(`Selecione no máximo ${MAX_ENVIAR_LOTES_GUIAS_UI} guias por envio.`);
+        return;
+      }
+      setEnviarLotesConfirmacao({ modo: "guias", token: tokenEnviarLotes, userId: user.id, guias: [...selectedGuiasVisiveis] });
+      return;
+    }
+    setEnviarLotesConfirmacao({ modo: "escopo", token: tokenEnviarLotes, userId: user.id });
+  };
+
+  const confirmarEnviarParaLotes = () => {
+    if (
+      !podeOperar() ||
+      !user?.id ||
+      !enviarLotesConfirmacao ||
+      !enviarLotesModalValido ||
+      !enviarLotesModalValidoVigente.current ||
+      enviarLotesConfirmacao.token !== tokenEnviarLotesVigente.current ||
+      enviarLotesConfirmacao.token !== tokenEnviarLotes ||
+      enviarLotesConfirmacao.userId !== user.id ||
+      enviarLotesEmCurso.current ||
+      !!queryClient.getQueryData(chaveReconciliacao) ||
+      enviarParaLotesMutation.isPending
+    ) {
+      return;
+    }
+    if (enviarLotesConfirmacao.modo === "itens" && !podeAgirNoDetalhe()) return;
+    enviarLotesEmCurso.current = true;
+    const base: EnviarDemonstrativoParaLotesInputUi = {
+      estabelecimentoId,
+      convenioId: convenioIdNumero,
+      competencias: competenciasSelecionadas,
+      datasPagto: datasPagtoSelecionadas,
+      ...(protocolo !== "" ? { protocolo } : {}),
+      decisao,
+    };
+    const input: EnviarDemonstrativoParaLotesInputUi =
+      enviarLotesConfirmacao.modo === "itens" && enviarLotesConfirmacao.ids?.length
+        ? {
+            ...base,
+            recebimentoIds: [...enviarLotesConfirmacao.ids],
+            guia: agrupamento === "guia" ? expandedGuia || undefined : undefined,
+            item: agrupamento === "item" ? expandedItem || undefined : undefined,
+            codigoGlosa: agrupamento === "motivo" ? expandedMotivo || undefined : undefined,
+          }
+        : enviarLotesConfirmacao.modo === "guias" && enviarLotesConfirmacao.guias?.length
+          ? {
+              ...base,
+              guias: [...enviarLotesConfirmacao.guias],
+            }
+          : {
+              ...base,
+              ...(busca.trim() ? { busca: busca.trim() } : {}),
+            };
+    enviarParaLotesMutation.mutate({
+      token: tokenEnviarLotes,
+      userId: user.id,
+      input,
+      convenioFiltroId: convenioIdNumero,
+      datasFiltro: [...datasPagtoSelecionadas],
+      escopo: scopeKey,
+      detalheChave: JSON.stringify([agrupamento, expandedGuia, expandedItem, expandedMotivo]),
+      listaRevisao,
+      detalheRevisao: agrupamento === "guia" ? detalheGuiaRevisao : agrupamento === "item" ? detalheItemRevisao : detalheMotivoRevisao,
+    });
+  };
   const recursarHabilitado = acoesVigentesPermitidas.current && !mutacaoDetalhePendente &&
     selectedRecursaveisIds.length > 0 && selectedUniqueIds.length <= MAX_RECURSAR_MARCADOS_DEMONSTRATIVO;
   const recursarPermissaoVigente = useRef(recursarHabilitado);
@@ -883,7 +1239,7 @@ export default function RecursoGlosaDemonstrativo() {
     if (acao === "selecionar") toggleSelecionarItem(row.id);
     else if (acao === "contrato") handleAplicarContratoItem(row);
     else if (acao === "aceitar") marcarGlosaAceitaMutation.mutate({ recebimentoId: row.id, aceita: valor,
-      fonte: row.fonte, estabelecimentoId, guia: expandedGuia || row.guia });
+      fonte: row.fonte, estabelecimentoId });
     else if (acao === "valorEditar") setEditingValorRecurso({ id: row.id, value: String(row.valorRecurso), fonte: row.fonte });
     else if (acao === "justificativaEditar") setEditingJustificativa({ id: row.id, value: row.justificativa || '', fonte: row.fonte });
     else if (acao === "valorChange" && editingValorRecurso && editingValorRecurso.id === row.id) setEditingValorRecurso({ ...editingValorRecurso, value: valor });
@@ -898,8 +1254,6 @@ export default function RecursoGlosaDemonstrativo() {
 
   // Não remover automaticamente um motivo durante refetch: isso ampliaria a
   // seleção para "Todos". Apenas a troca explícita de item/filtro limpa o recorte.
-
-  const [, navigate] = useLocation();
 
   const exportarPlanilhaMutation = trpc.faturamentoUnificado.exportarPlanilhaRecursoDemonstrativo.useMutation({
     onMutate: () => ({ scope: scopeKey, geracao: geracaoAcaoRender }),
@@ -982,6 +1336,21 @@ export default function RecursoGlosaDemonstrativo() {
             )}
             Exportar Planilha Recurso (Excel)
           </Button>
+          <Button
+            size="sm"
+            onClick={() => abrirConfirmacaoEnviarLotes("escopo")}
+            disabled={!enviarLotesBaseHabilitado}
+            className="text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+          >
+            {enviarParaLotesMutation.isPending ? (
+              <Loader2 className="h-4 w-4 mr-1.5 animate-spin" />
+            ) : (
+              <Package className="h-4 w-4 mr-1.5" />
+            )}
+            {agrupamento === "guia" && selectedGuiasVisiveis.length > 0
+              ? `Enviar para Lotes XML / Excel (${selectedGuiasVisiveis.length} guia${selectedGuiasVisiveis.length === 1 ? "" : "s"})`
+              : "Enviar para Lotes XML / Excel"}
+          </Button>
           <Badge variant="outline" className="text-xs">Fonte: Demonstrativo XML + Excel + Manual</Badge>
         </div>
         <ImportarDecisoesGlosaDialog
@@ -1022,6 +1391,11 @@ export default function RecursoGlosaDemonstrativo() {
         <p>Itens marcados como aceitos (manual, automático ou pela decisão da análise) representam <strong>não recorrer</strong>: têm o valor somado em <strong>Aceite</strong> e <strong>Vlr Aceita</strong>, mas isso não significa dinheiro pago. Você pode marcar itens específicos para Aceite Automático ou clicar em <strong>Recursar marcados</strong> para marcar pendentes como <strong>A recursar</strong> e desfazer aceite dos elegíveis. <strong>Replicar justificativa</strong> copia somente um texto já salvo para os outros marcados da mesma operadora; não muda a classificação. São ações separadas, não estornam pagamentos, não usam IA e não criam nem enviam recurso no portal. <strong>Glosa acatada</strong> significa pagamento ao hospital informado pelo servidor, inclusive recuperação na orientação legada reconhecida, separado da decisão da análise. O item pago é marcado como <strong>Recurso acatado</strong>; sua origem não comprova conciliação bancária.</p>
       </div>
 
+      {reconciliacaoEnvio && <div role="alert" className="rounded border p-3 space-y-2">
+        <p>Resultado de envio incerto: novas operações estão bloqueadas. Volte ao recorte e detalhe originais, faça releitura independente e revise os dados antes de uma nova confirmação. Invalidação de cache não comprova o resultado.</p>
+        <Button variant="outline" onClick={() => void relerEnvioIncerto()}>Reler resultado incerto</Button>
+        {reconciliacaoEnvio.verificada && <Button variant="outline" onClick={liberarEnvioRevisado}>Revisei a leitura nova; liberar nova seleção</Button>}
+      </div>}
       {/* Filtros */}
       <Card>
         <CardContent className="pt-4">
@@ -1278,9 +1652,20 @@ export default function RecursoGlosaDemonstrativo() {
                   </div>
                 </div>
               </div>
-              {(resumo.percentualAnalise || 0) < 100 && (
+              {(resumo.percentualAnalise || 0) < 100 ? (
                 <p className="max-w-full text-xs text-red-500 font-bold md:shrink-0">Atenção! Podem haver glosas não submetidas</p>
-              )}
+              ) : recurso > 0 && !operacaoBloqueada ? (
+                <Button
+                  size="sm"
+                  onClick={() => abrirConfirmacaoEnviarLotes("escopo")}
+                  disabled={!enviarLotesBaseHabilitado}
+                  className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white md:shrink-0"
+                >
+                  <Package className="h-3.5 w-3.5 mr-1.5" />
+                  Enviar para Lotes XML / Excel
+                  <ArrowRight className="h-3.5 w-3.5 ml-1" />
+                </Button>
+              ) : null}
             </div>
           </div>
         );
@@ -1317,6 +1702,14 @@ export default function RecursoGlosaDemonstrativo() {
                 <table className="w-full text-sm">
                   <thead className="bg-muted/50 border-b">
                     <tr>
+                      <th className="p-2 text-left w-8">
+                        <Checkbox
+                          aria-label="Selecionar todas as guias da página"
+                          checked={todasGuiasPaginaSelecionadas}
+                          disabled={operacaoBloqueada || guiasVisiveisPagina.length === 0 || mutacaoDetalhePendente}
+                          onCheckedChange={toggleSelecionarTodasGuias}
+                        />
+                      </th>
                       <th className="p-2 text-left w-8"></th>
                       <th className="p-2 text-left">Guia</th>
                       <th className="p-2 text-left">Paciente</th>
@@ -1337,14 +1730,22 @@ export default function RecursoGlosaDemonstrativo() {
                   </thead>
                   <tbody>
                     {isLoading ? (
-                      <tr><td colSpan={16} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
+                      <tr><td colSpan={17} className="p-4 text-center text-muted-foreground">Carregando...</td></tr>
                     ) : listaComErro ? (
-                      <tr><td colSpan={16} className="p-4 text-center text-destructive">Recorte indisponível; confira o aviso acima.</td></tr>
+                      <tr><td colSpan={17} className="p-4 text-center text-destructive">Recorte indisponível; confira o aviso acima.</td></tr>
                     ) : items.length === 0 ? (
-                      <tr><td colSpan={16} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
+                      <tr><td colSpan={17} className="p-4 text-center text-muted-foreground">Nenhum item encontrado</td></tr>
                     ) : items.map((item: any) => (
                       <Fragment key={item.guia}>
                         <tr className="border-b hover:bg-muted/30 cursor-pointer" onClick={() => abrirDetalhe('guia', item.guia, expandedGuia !== item.guia)}>
+                          <td className="p-2" onClick={(e) => e.stopPropagation()}>
+                            <Checkbox
+                              aria-label={`Selecionar guia ${item.guia}`}
+                              checked={selectedGuias.has(String(item.guia || "").trim())}
+                              disabled={operacaoBloqueada || !String(item.guia || "").trim() || mutacaoDetalhePendente}
+                              onCheckedChange={() => toggleSelecionarGuia(String(item.guia || "").trim())}
+                            />
+                          </td>
                           <td className="p-2">{expandedGuia === item.guia ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}</td>
                           <td className="p-2 font-mono text-xs">{item.guia}</td>
                           <td className="p-2">{item.paciente}</td>
@@ -1368,7 +1769,7 @@ export default function RecursoGlosaDemonstrativo() {
                         </tr>
                         {expandedGuia === item.guia && (
                           <tr key={`${item.guia}-detail`}>
-                            <td colSpan={16} className="p-0">
+                            <td colSpan={17} className="p-0">
                               <div className="bg-muted/20 p-4 border-b">
                                 <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between mb-3">
                                   <span className="text-sm font-medium">Itens glosados da guia {item.guia} ({detalheGuiaAtual.length} itens)</span>
@@ -1477,7 +1878,6 @@ export default function RecursoGlosaDemonstrativo() {
                       <th className="p-2 text-left w-8"></th>
                       <th className="p-2 text-left">Código Glosa</th>
                       <th className="p-2 text-left">Motivo</th>
-              <th className="p-2 text-left">Tipo de Glosa</th>
                       <th className="p-2 text-left">Justificativa</th>
                       <th className="p-2 text-left">Convênio</th>
                       <th className="p-2 text-right">Itens Glosados</th>
@@ -1715,6 +2115,56 @@ export default function RecursoGlosaDemonstrativo() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <Dialog
+        key={tokenEnviarLotes}
+        open={enviarLotesModalValido || (!!enviarLotesConfirmacao && enviarParaLotesMutation.isPending && enviarLotesConfirmacao.token === tokenEnviarLotes && enviarLotesConfirmacao.userId === user?.id)}
+        onOpenChange={open => { if (!open && !enviarParaLotesMutation.isPending && !enviarLotesEmCurso.current) setEnviarLotesConfirmacao(null); }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Package className="h-5 w-5 text-emerald-600" />
+              Enviar para Lotes XML / Excel
+            </DialogTitle>
+            <DialogDescription>
+              {enviarLotesConfirmacao?.modo === "itens"
+                ? `Liberar ${enviarLotesConfirmacao.ids?.length ?? 0} item(ns) marcado(s) para a Etapa 3 (Lotes XML / Excel).`
+                : enviarLotesConfirmacao?.modo === "guias"
+                  ? `Liberar os itens elegíveis das ${enviarLotesConfirmacao.guias?.length ?? 0} guia(s) selecionada(s) para a Etapa 3 (Lotes XML / Excel).`
+                  : "Liberar os itens elegíveis do recorte atual filtrado para a Etapa 3 (Lotes XML / Excel)."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 text-sm">
+            <p>
+              Os itens marcados como <strong>A recursar</strong> com justificativa/defesa salva ficam imediatamente disponíveis na tela <strong>3. Lotes XML / Excel</strong> para criação do lote e exportação de XML TISS / Excel.
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Itens retidos apenas por vínculo legado pendente (sem lote, sem envio e sem pagamento) também são liberados com segurança. Itens aceitos, pagos (<strong>Glosa acatada</strong>), sem justificativa ou já vinculados a um lote/enviados são preservados e não sofrem alteração.
+            </p>
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={enviarParaLotesMutation.isPending}
+              onClick={() => setEnviarLotesConfirmacao(null)}
+            >
+              Cancelar
+            </Button>
+            <Button
+              className="bg-emerald-600 hover:bg-emerald-700 text-white"
+              disabled={enviarParaLotesMutation.isPending || enviarLotesEmCurso.current || !enviarLotesModalValido}
+              onClick={confirmarEnviarParaLotes}
+            >
+              {enviarParaLotesMutation.isPending ? (
+                <><Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> Preparando...</>
+              ) : (
+                <><Package className="h-4 w-4 mr-1.5" /> Confirmar e abrir Lotes XML / Excel</>
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 
@@ -1808,6 +2258,24 @@ export default function RecursoGlosaDemonstrativo() {
             onClick={abrirConfirmacaoReplicar} disabled={bloqueadas || !replicarHabilitado}>
             <Copy className="h-3 w-3 mr-1" /> Replicar justificativa ({selectedUniqueIds.length})
           </Button>
+          <Button
+            size="sm"
+            className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+            onClick={() => abrirConfirmacaoEnviarLotes("itens")}
+            disabled={bloqueadas || !enviarLotesItensHabilitado || mutacaoEmCurso}
+          >
+            <Package className="h-3 w-3 mr-1" /> Enviar para Lotes ({selectedUniqueIds.length})
+          </Button>
+          {(recursarItensMutation.isPending || replicarItensMutation.isPending || enviarParaLotesMutation.isPending) && (
+            <p role="status" className="w-full text-xs font-medium text-blue-800 flex items-center gap-1.5">
+              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              {recursarItensMutation.isPending
+                ? "Salvando itens marcados como A recursar... aguarde a confirmação do servidor."
+                : replicarItensMutation.isPending
+                  ? "Replicando justificativa nos itens marcados... aguarde a confirmação do servidor."
+                  : "Preparando itens selecionados para Lotes XML / Excel..."}
+            </p>
+          )}
           {selectedUniqueIds.length !== selectedRecursaveisIds.length && <p role="status" className="w-full text-xs text-amber-700">
             {selectedUniqueIds.length} marcado(s), {selectedRecursaveisIds.length} elegível(is) para A recursar. Já A recursar, pagos, conflitos, vinculados, dados desconhecidos ou sem comprovação são excluídos.
           </p>}
@@ -1917,6 +2385,7 @@ export default function RecursoGlosaDemonstrativo() {
               <th className="p-2 text-left">Contrato</th>
               <th className="p-2 text-left">Cód. Glosa</th>
               <th className="p-2 text-left">Motivo</th>
+              <th className="p-2 text-left">Tipo de Glosa</th>
               <th className="p-2 text-right">Vlr Recurso</th>
               <th className="p-2 text-center">Aceite / decisão<span className="block text-[10px] font-normal">{modoConferencia ? "Somente leitura — Decisão não muda a flag operacional" : "Aceitar ou voltar p/ recurso"}</span></th>
               <th className="p-2 text-left">Status da decisão / orientação da análise</th>

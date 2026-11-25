@@ -261,6 +261,15 @@ router.post(
         arquivos,
       });
       if (reservation.reutilizado) {
+        if (reservation.lote.estado === "enfileirado") {
+          const { dispararProcessamentoLoteXml } = await import(
+            "./xmlImportacaoLoteWorker"
+          );
+          dispararProcessamentoLoteXml({
+            estabelecimentoId,
+            loteId: reservation.lote.id,
+          });
+        }
         res.status(202).json({ lote: reservation.lote, idempotencyKey });
         return;
       }
@@ -311,7 +320,10 @@ router.post(
         const { dispararProcessamentoLoteXml } = await import(
           "./xmlImportacaoLoteWorker"
         );
-        dispararProcessamentoLoteXml();
+        dispararProcessamentoLoteXml({
+          estabelecimentoId,
+          loteId: lote.id,
+        });
       }
       res.status(202).json({ lote, idempotencyKey });
     } catch (error) {
@@ -343,10 +355,34 @@ router.post(
       res.status(403).json({ error: "Forbidden" });
       return;
     }
-    const secret = (req.body as { secret?: unknown } | undefined)?.secret;
+    const body = req.body as { secret?: unknown; escopo?: unknown } | undefined;
+    const secret = body?.secret;
     if (typeof secret !== "string" || secret !== internalSecret) {
       res.status(403).json({ error: "Forbidden" });
       return;
+    }
+    let escopo: { estabelecimentoId: number; loteId?: number } | undefined;
+    if (body?.escopo !== undefined) {
+      if (!body.escopo || typeof body.escopo !== "object" || Array.isArray(body.escopo)) {
+        res.status(400).json({ error: "Invalid scope" });
+        return;
+      }
+      const raw = body.escopo as { estabelecimentoId?: unknown; loteId?: unknown };
+      const estabId = Number(raw.estabelecimentoId);
+      if (!Number.isSafeInteger(estabId) || estabId <= 0) {
+        res.status(400).json({ error: "Invalid scope" });
+        return;
+      }
+      if (raw.loteId !== undefined) {
+        const loteId = Number(raw.loteId);
+        if (!Number.isSafeInteger(loteId) || loteId <= 0) {
+          res.status(400).json({ error: "Invalid scope" });
+          return;
+        }
+        escopo = { estabelecimentoId: estabId, loteId };
+      } else {
+        escopo = { estabelecimentoId: estabId };
+      }
     }
     const abortController = new AbortController();
     const onClose = () => {
@@ -354,15 +390,27 @@ router.post(
     };
     res.on("close", onClose);
     try {
-      const { drenarFilaLotesXmlImportacao } = await import(
+      const { dispararProcessamentoLoteXml, drenarFilaLotesXmlImportacao } = await import(
         "./xmlImportacaoLoteWorker"
       );
       const result = await drenarFilaLotesXmlImportacao({
         maxDurationMs: 120_000,
         signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(120_000)]),
+        ...(escopo ? { escopo } : {}),
       });
       if (!res.writableEnded) {
         res.json({ success: result.estado === "concluido" || result.estado === "ocupado", ...result });
+      }
+      if (
+        result.estado === "concluido" &&
+        result.pendenteContinuacao &&
+        !abortController.signal.aborted
+      ) {
+        if (escopo) {
+          dispararProcessamentoLoteXml(escopo);
+        } else {
+          dispararProcessamentoLoteXml();
+        }
       }
     } catch {
       if (!res.headersSent) {

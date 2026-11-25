@@ -34,6 +34,7 @@ import { aplicarContratoDemonstrativoSchema, aplicarSugestaoContratualDemonstrat
 import { lerDemonstrativoComDecisao } from "../recursoGlosaDemonstrativoDecisaoLeitura";
 import { recursarItensMarcadosDemonstrativoSchema, recursarItensMarcadosDemonstrativo } from "../recursarItensMarcadosDemonstrativo";
 import { replicarJustificativaItensMarcadosDemonstrativoSchema, replicarJustificativaItensMarcadosDemonstrativo } from "../replicarJustificativaItensMarcadosDemonstrativo";
+import { enviarDemonstrativoParaLotesSchema, enviarDemonstrativoParaLotes } from "../enviarDemonstrativoParaLotes";
 
 const filtrosDemonstrativoSchema = recursoGlosaDemonstrativoRecorteSchema.pick({
   estabelecimentoId: true,
@@ -1165,6 +1166,29 @@ export const faturamentoUnificadoRouter = router({
           throw new TRPCError({ code: err.code, message: "Sem acesso à reversão no escopo informado" });
         }
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: ERRO_RECURSAR_MARCADOS });
+      }
+    }),
+
+  enviarDemonstrativoParaLotes: protectedProcedure
+    .input(enviarDemonstrativoParaLotesSchema)
+    .mutation(async ({ input, ctx }) => {
+      try {
+        if (input.convenioId !== undefined) {
+          await exigirConvenioDoEstabelecimento(ctx.user.id, input.convenioId, input.estabelecimentoId, "editar");
+        } else {
+          await exigirAcessoEstabelecimento(ctx.user.id, input.estabelecimentoId, "editar");
+        }
+        const db = await getDb();
+        if (!db) throw new Error("Banco indisponível");
+        return await enviarDemonstrativoParaLotes(db, { ...input, userId: ctx.user.id });
+      } catch (err) {
+        if (err instanceof TRPCError && ["FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND", "BAD_REQUEST"].includes(err.code)) {
+          throw err;
+        }
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "Não foi possível confirmar o preparo para Lotes XML / Excel. O resultado pode ser incerto; aguarde a releitura independente dos itens antes de tentar novamente. Não houve repetição automática.",
+        });
       }
     }),
 

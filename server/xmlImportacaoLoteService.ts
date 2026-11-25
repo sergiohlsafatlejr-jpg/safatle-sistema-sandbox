@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { getRawPool } from "./db";
+import { loteXmlEmExecucaoAtivaNesteProcesso } from "./xmlImportacaoLoteControle";
 import {
   codigoFalhaArmazenamentoXmlImportacaoValido,
   criarChaveStorageXmlImportacao,
@@ -48,6 +49,8 @@ export type XmlImportacaoItemFalho = {
  */
 export type XmlImportacaoLoteAcaoPublica =
   | "reenvio_completo_necessario"
+  | "retomar_fila_disponivel"
+  | "reconciliacao_manual_necessaria"
   | "processamento_em_andamento"
   | "sem_acao_manual";
 
@@ -64,10 +67,44 @@ export function mapearAcaoPublicaLoteXml(
   ) {
     return "reenvio_completo_necessario";
   }
-  if (estado === "enfileirado" || estado === "processando") {
+  if (estado === "processando" && erroCodigo === "LOTE_PUBLICACAO_ACK_INCERTO") {
+    return "reconciliacao_manual_necessaria";
+  }
+  if (estado === "processando" && erroCodigo === "LOTE_FASE_INCONCLUSIVA") {
+    const leaseAtivo =
+      row.lease_ativo === true || Number(row.lease_ativo) === 1;
+    const workerAtivo =
+      row.worker_ativo === undefined ? leaseAtivo : Boolean(row.worker_ativo);
+    return leaseAtivo && workerAtivo
+      ? "processamento_em_andamento"
+      : "reconciliacao_manual_necessaria";
+  }
+  if (estado === "enfileirado") {
+    return "retomar_fila_disponivel";
+  }
+  if (estado === "processando") {
     return "processamento_em_andamento";
   }
   return "sem_acao_manual";
+}
+
+function avaliarAcaoPublicaRowLoteXml(row: SqlRow): XmlImportacaoLoteAcaoPublica {
+  const loteId = asId(row.lote_id);
+  const claimToken = asText(row.claim_token);
+  const claimedBy = asText(row.claimed_by);
+  const leaseAtivo =
+    row.lease_ativo === true || Number(row.lease_ativo) === 1;
+  const mesmoProcesso = Boolean(claimedBy && claimedBy === `portal-${process.pid}`);
+  const workerAtivo = mesmoProcesso
+    ? loteXmlEmExecucaoAtivaNesteProcesso(loteId, claimToken)
+    : leaseAtivo;
+  return mapearAcaoPublicaLoteXml({
+    estado: row.estado,
+    fase: row.fase,
+    erro_codigo: row.erro_codigo,
+    lease_ativo: leaseAtivo,
+    worker_ativo: workerAtivo,
+  });
 }
 
 function asId(value: unknown): number {
@@ -480,7 +517,9 @@ export async function consultarAcoesPublicasLoteXmlPorArquivos(input: {
   const pool = await getRawPool();
   if (!pool) throw new Error("XML_IMPORTACAO_DATABASE_UNAVAILABLE");
   const [rows] = await pool.query<SqlRow[]>(
-    `SELECT i.arquivo_id,l.estado,l.fase,l.erro_codigo
+    `SELECT i.arquivo_id,l.id AS lote_id,l.estado,l.fase,l.erro_codigo,
+            l.claim_token,l.claimed_by,
+            CASE WHEN l.lease_expires_at > NOW() THEN 1 ELSE 0 END AS lease_ativo
      FROM xml_importacao_itens i
      INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
      WHERE l.estabelecimento_id=?
@@ -488,8 +527,44 @@ export async function consultarAcoesPublicasLoteXmlPorArquivos(input: {
     [input.estabelecimentoId, ...arquivoIds]
   );
   return new Map(
-    rows.map(row => [asId(row.arquivo_id), mapearAcaoPublicaLoteXml(row)])
+    rows.map(row => [asId(row.arquivo_id), avaliarAcaoPublicaRowLoteXml(row)])
   );
+}
+
+/**
+ * Resolve apenas no servidor o escopo autorizado (estabelecimento + lote) e a ação
+ * sanitizada de um arquivo para retomada dirigida, sem expor loteId ao cliente.
+ */
+export async function resolverEscopoRetomadaLoteXmlPorArquivo(input: {
+  arquivoId: number;
+  estabelecimentoId: number;
+}): Promise<{ loteId: number; estabelecimentoId: number; acao: XmlImportacaoLoteAcaoPublica } | null> {
+  const arquivoId = asId(input.arquivoId);
+  const estabelecimentoId = asId(input.estabelecimentoId);
+  if (!arquivoId || !estabelecimentoId) return null;
+  const pool = await getRawPool();
+  if (!pool) throw new Error("XML_IMPORTACAO_DATABASE_UNAVAILABLE");
+  const [rows] = await pool.query<SqlRow[]>(
+    `SELECT i.arquivo_id,l.id AS lote_id,l.estabelecimento_id,l.estado,l.fase,l.erro_codigo,
+            l.claim_token,l.claimed_by,
+            CASE WHEN l.lease_expires_at > NOW() THEN 1 ELSE 0 END AS lease_ativo
+     FROM xml_importacao_itens i
+     INNER JOIN xml_importacao_lotes l ON l.id=i.lote_id
+     WHERE l.estabelecimento_id=? AND i.arquivo_id=?
+     ORDER BY l.id DESC
+     LIMIT 1`,
+    [estabelecimentoId, arquivoId]
+  );
+  const row = rows[0];
+  if (!row) return null;
+  const loteId = asId(row.lote_id);
+  const estabRow = asId(row.estabelecimento_id);
+  if (!loteId || estabRow !== estabelecimentoId) return null;
+  return {
+    loteId,
+    estabelecimentoId: estabRow,
+    acao: avaliarAcaoPublicaRowLoteXml(row),
+  };
 }
 
 export async function consultarLoteXmlImportacao(input: {

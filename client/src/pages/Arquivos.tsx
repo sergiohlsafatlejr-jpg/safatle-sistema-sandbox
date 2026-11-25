@@ -69,6 +69,7 @@ export default function Arquivos() {
   const [arquivoToDelete, setArquivoToDelete] = useState<{ id: number; nome: string; origemManual?: boolean } | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isReprocessing, setIsReprocessing] = useState<number | null>(null);
+  const [isRetomandoFila, setIsRetomandoFila] = useState<number | null>(null);
   const [isGeneratingInsights, setIsGeneratingInsights] = useState<number | null>(null);
 
   const utils = trpc.useUtils();
@@ -84,7 +85,14 @@ export default function Arquivos() {
     // Poll every 2 seconds if there are files being processed
     refetchInterval: (query) => {
       const data = query.state.data;
-      const hasProcessing = data?.some((a) => a.status === "processando" || a.status === "pendente");
+      const hasProcessing = data?.some(
+        (a: any) =>
+          a.loteAcao === "processamento_em_andamento" ||
+          (a.status === "processando" && a.loteAcao !== "reconciliacao_manual_necessaria") ||
+          (a.status === "pendente" &&
+            a.loteAcao !== "reconciliacao_manual_necessaria" &&
+            a.loteAcao !== "reenvio_completo_necessario")
+      );
       return hasProcessing ? 2000 : false;
     },
   });
@@ -131,6 +139,29 @@ export default function Arquivos() {
     }
     setIsReprocessing(arquivoId);
     reprocessarArquivo.mutate({ id: arquivoId });
+  };
+
+  const retomarFilaLoteXml = trpc.arquivos.retomarFilaLoteXml.useMutation({
+    onSuccess: (result) => {
+      toast.success(result.message);
+      utils.arquivos.list.invalidate();
+      utils.arquivos.stats.invalidate();
+      utils.dashboard.resumo.invalidate();
+      setIsRetomandoFila(null);
+    },
+    onError: (error) => {
+      toast.error(error.message || "Erro ao acionar a fila do lote XML");
+      setIsRetomandoFila(null);
+    },
+  });
+
+  const handleRetomarFilaLote = (arquivoId: number) => {
+    if (isGlosaManualOrigin(arquivos?.find(arquivo => arquivo.id === arquivoId))) {
+      toast.error(GLOSA_MANUAL_NO_ORIGINAL_MESSAGE);
+      return;
+    }
+    setIsRetomandoFila(arquivoId);
+    retomarFilaLoteXml.mutate({ id: arquivoId });
   };
 
   const handleReenviarSelecaoProtegida = (arquivo: any) => {
@@ -203,6 +234,37 @@ export default function Arquivos() {
             Reenvie a seleção completa
           </span>
         </div>
+      );
+    }
+    if (arquivo.loteAcao === "reconciliacao_manual_necessaria") {
+      return (
+        <div className="flex flex-col gap-1">
+          <Badge className="bg-red-100 text-red-700 hover:bg-red-100">
+            Reconciliação necessária
+          </Badge>
+          <span className="text-xs text-red-600">
+            Lote interrompido na publicação
+          </span>
+        </div>
+      );
+    }
+    if (arquivo.loteAcao === "retomar_fila_disponivel" && status === "pendente") {
+      return (
+        <div className="flex flex-col gap-1">
+          <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100">
+            Na fila do lote
+          </Badge>
+          <span className="text-xs text-amber-700">
+            Aguardando processamento
+          </span>
+        </div>
+      );
+    }
+    if (arquivo.loteAcao === "processamento_em_andamento" && status === "pendente") {
+      return (
+        <Badge className="bg-blue-100 text-blue-700 hover:bg-blue-100 animate-pulse">
+          Em processamento no lote
+        </Badge>
       );
     }
     switch (status) {
@@ -470,6 +532,22 @@ export default function Arquivos() {
                                 <RefreshCw className="mr-1 h-4 w-4" />
                                 Reenviar lote
                               </Button>
+                            ) : arquivo.loteAcao === "retomar_fila_disponivel" ? (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="border-amber-300 text-amber-800 hover:bg-amber-50"
+                                onClick={() => handleRetomarFilaLote(arquivo.id)}
+                                disabled={isRetomandoFila === arquivo.id}
+                                title="Acionar o worker coordenado para processar os lotes XML na fila"
+                              >
+                                {isRetomandoFila === arquivo.id ? (
+                                  <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="mr-1 h-4 w-4" />
+                                )}
+                                Processar fila
+                              </Button>
                             ) : (
                               <Button
                                 variant="ghost"
@@ -477,7 +555,13 @@ export default function Arquivos() {
                                 className="text-amber-600 hover:text-amber-700 hover:bg-amber-50"
                                 onClick={() => handleReprocessar(arquivo.id)}
                                 disabled={isReprocessing === arquivo.id || arquivo.loteProtegido}
-                                title={arquivo.loteProtegido ? "O lote protegido é retomado pelo worker coordenado" : "Reprocessar arquivo"}
+                                title={
+                                  arquivo.loteAcao === "reconciliacao_manual_necessaria"
+                                    ? "Este lote foi interrompido durante a publicação e exige reconciliação manual"
+                                    : arquivo.loteProtegido
+                                      ? "O lote protegido é retomado pelo worker coordenado"
+                                      : "Reprocessar arquivo"
+                                }
                               >
                                 {isReprocessing === arquivo.id ? (
                                   <Loader2 className="h-4 w-4 animate-spin" />
