@@ -1562,7 +1562,7 @@ export function avaliarGlosaContraRegraContratual(params: {
 async function carregarTipoTabelaMatMedConvenio(db: any, convenioId?: number | null): Promise<TipoTabelaMatMedConvenio> {
   if (!db || typeof db.select !== "function" || !Number.isSafeInteger(convenioId) || Number(convenioId) <= 0) throw new Error("Modo MatMed indisponível");
   const rows = await db.select({ id: convenios.id, tipoTabelaMatMed: convenios.tipoTabelaMatMed })
-    .from(convenios).where(eq(convenios.id, Number(convenioId))).limit(1);
+    .from(convenios).where(eq(convenios.id, Number(convenioId)));
   if (!Array.isArray(rows) || rows.length !== 1 || Number(rows[0].id) !== convenioId ||
       !TIPOS_TABELA_MAT_MED_VALIDOS.has(String(rows[0].tipoTabelaMatMed))) throw new Error("Modo MatMed não confirmado");
   return rows[0].tipoTabelaMatMed as TipoTabelaMatMedConvenio;
@@ -1693,7 +1693,94 @@ export async function obterRegraAuditoriaPorConvenioHospital(
   }
 }
 
+// Comparação financeira sem arredondamento: diferenças subcentésimas e valores
+// inválidos não podem ser transformados em uma autorização histórica.
+function decimalMatMedExato(valor: unknown): string {
+  if ((typeof valor !== "number" && typeof valor !== "string") ||
+      (typeof valor === "string" && !/^[+-]?\d+(?:\.\d+)?$/.test(valor))) {
+    throw new Error("Decimal MAT/MED inválido para preservação exata");
+  }
+  const decimal = new Decimal(valor);
+  if (!decimal.isFinite() || !decimal.equals(decimal.toDecimalPlaces(2))) {
+    throw new Error("Decimal MAT/MED não finito ou sem paridade exata na persistência");
+  }
+  return decimal.toFixed(2);
+}
+
+function idPersistidoMatMed(valor: unknown): number {
+  if ((typeof valor !== "number" && typeof valor !== "string") ||
+      (typeof valor === "string" && !/^\d+$/.test(valor)) ||
+      !Number.isSafeInteger(Number(valor)) || Number(valor) <= 0) {
+    throw new Error("Identidade persistida MAT/MED inválida");
+  }
+  return Number(valor);
+}
+
+function confirmarScopeRegraMatMed(
+  row: ContratoRegraAuditoria,
+  contratoId: number,
+  estabelecimentoId: number,
+  convenioId: number,
+): void {
+  idPersistidoMatMed(row.id);
+  if (idPersistidoMatMed(row.contratoId) !== contratoId ||
+      idPersistidoMatMed(row.estabelecimentoId) !== estabelecimentoId ||
+      idPersistidoMatMed(row.convenioId) !== convenioId) {
+    throw new Error("Escopo persistido da regra MAT/MED diverge do contrato");
+  }
+}
+
+function fingerprintFinanceiroMatMed(row: Record<string, unknown>): string {
+  const legado = row.matMedBasePreco;
+  if (!["auto", "pf", "pmc", "pmvg"].includes(String(legado))) {
+    throw new Error("Base legada MAT/MED inválida");
+  }
+  const fontes = ["brasindice", "simpro", "tnumm"] as const;
+  const tipos = ["pf", "pmc", "pmvg", "auto", "tabela_propria", "nao_aplica"];
+  const fingerprint: Record<string, unknown> = { legado };
+  for (const fonte of fontes) {
+    const id = row[`${fonte}BaseMatMedId`];
+    const tipo = row[`${fonte}BasePreco`] ?? null;
+    if (tipo !== null && !tipos.includes(String(tipo))) throw new Error("Tipo MAT/MED inválido");
+    fingerprint[fonte] = {
+      id: id == null ? null : idPersistidoMatMed(id),
+      tipo, efetivo: tipo ?? legado,
+      margem: decimalMatMedExato(row[`${fonte}MargemDeflator`]),
+    };
+  }
+  const restritoTipo = row.brasindiceRestritoBasePreco ?? null;
+  if (restritoTipo !== null && !["pf", "pmvg", "tabela_propria"].includes(String(restritoTipo))) {
+    throw new Error("Tipo Restrito Hospitalar inválido");
+  }
+  const restritoMargem = row.brasindiceRestritoMargemDeflator == null
+    ? null : decimalMatMedExato(row.brasindiceRestritoMargemDeflator);
+  const habilitado = (row.brasindiceBasePreco ?? legado) === "pmc";
+  fingerprint.restrito = {
+    id: row.brasindiceRestritoBaseMatMedId == null
+      ? null : idPersistidoMatMed(row.brasindiceRestritoBaseMatMedId),
+    tipo: restritoTipo, margem: restritoMargem, habilitado,
+    herdaMargem: restritoTipo === null,
+    efetivo: restritoTipo ?? "pf",
+    margemEfetiva: restritoTipo === null
+      ? decimalMatMedExato(row.brasindiceMargemDeflator) : (restritoMargem ?? "0.00"),
+  };
+  if (!["sim", "nao"].includes(String(row.priorizarTabelaFixaSobreCatalogo))) {
+    throw new Error("Prioridade MAT/MED inválida");
+  }
+  fingerprint.prioridade = row.priorizarTabelaFixaSobreCatalogo;
+  return JSON.stringify(fingerprint);
+}
+
 export async function salvarRegrasAuditoriaContrato(
+  db: any,
+  input: Parameters<typeof salvarRegrasAuditoriaContratoInterno>[1],
+): Promise<RegraAuditoriaContratoConfig> {
+  return salvarRegrasAuditoriaContratoInterno(db, input);
+}
+
+// Origem somente recebida do caminho transacional de clonagem abaixo; não é
+// exportada, não faz parte do input e nunca é derivada de objeto do cliente.
+async function salvarRegrasAuditoriaContratoInterno(
   db: any,
   input: {
     contratoId: number;
@@ -1722,21 +1809,25 @@ export async function salvarRegrasAuditoriaContrato(
     observacoesRegra?: string | null;
     atualizadoPorId?: number | null;
     atualizadoPorNome?: string | null;
-  }
+  },
+  origemPersistidaClone?: ContratoRegraAuditoria,
 ): Promise<RegraAuditoriaContratoConfig> {
-  const [contrato] = await db
+  const contratos = await db
     .select({
       id: contratosConvenios.id,
       estabelecimentoId: contratosConvenios.estabelecimentoId,
       convenioId: contratosConvenios.convenioId,
     })
     .from(contratosConvenios)
-    .where(eq(contratosConvenios.id, input.contratoId))
-    .limit(1);
+    .where(eq(contratosConvenios.id, input.contratoId));
 
-  if (!contrato) {
-    throw new Error("Contrato não encontrado para vincular regras de auditoria.");
+  if (!Array.isArray(contratos) || contratos.length !== 1 ||
+      idPersistidoMatMed(contratos[0].id) !== input.contratoId) {
+    throw new Error("Contrato não encontrado ou ambíguo para vincular regras de auditoria.");
   }
+  const contrato = contratos[0];
+  const estabelecimentoId = idPersistidoMatMed(contrato.estabelecimentoId);
+  const convenioId = idPersistidoMatMed(contrato.convenioId);
 
   const { atualizadoPorId, atualizadoPorNome, ...configuracao } = input;
   regrasContrato220Schema.parse({ ...configuracao, estabelecimentoId: Number(contrato.estabelecimentoId) });
@@ -1746,30 +1837,40 @@ export async function salvarRegrasAuditoriaContrato(
   const brasindiceBaseEfetiva = input.brasindiceBasePreco ?? input.matMedBasePreco;
   const restritoHabilitado = brasindiceBaseEfetiva === "pmc";
 
+  const fingerprintEntrada = fingerprintFinanceiroMatMed(input);
+  const regrasExistentes = (await db.select().from(contratoRegrasAuditoria)
+    .where(eq(contratoRegrasAuditoria.contratoId, Number(contrato.id)))) as ContratoRegraAuditoria[];
+  if (!Array.isArray(regrasExistentes) || regrasExistentes.length > 1) {
+    throw new Error("Regra contratual persistida ambígua");
+  }
+  const existenteRegra = regrasExistentes[0];
+  if (existenteRegra) confirmarScopeRegraMatMed(existenteRegra, input.contratoId, estabelecimentoId, convenioId);
+  if (origemPersistidaClone) {
+    confirmarScopeRegraMatMed(origemPersistidaClone,
+      idPersistidoMatMed(origemPersistidaClone.contratoId), estabelecimentoId, convenioId);
+    if (origemPersistidaClone.origemConfiguracao !== "manual" ||
+        Number(origemPersistidaClone.contratoId) === input.contratoId ||
+        fingerprintFinanceiroMatMed(origemPersistidaClone) !== fingerprintEntrada) {
+      throw new Error("Prova interna da origem MAT/MED divergente");
+    }
+  }
+  const origemHistorica = origemPersistidaClone ?? existenteRegra;
+  const preservandoHistorico = !!origemHistorica && origemHistorica.origemConfiguracao === "manual" &&
+    fingerprintFinanceiroMatMed(origemHistorica) === fingerprintEntrada;
+  let usouExcecaoHistorica = false;
+
   const baseIds = Array.from(
     new Set(
       [
         input.brasindiceBaseMatMedId,
-        restritoHabilitado ? input.brasindiceRestritoBaseMatMedId : null,
+        input.brasindiceRestritoBaseMatMedId,
         input.simproBaseMatMedId,
         input.tnummBaseMatMedId,
       ].filter((id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0)
     )
   );
 
-  let existenteRegra: ContratoRegraAuditoria | undefined;
   if (baseIds.length > 0) {
-    try {
-      const [rowExistente] = (await db
-        .select()
-        .from(contratoRegrasAuditoria)
-        .where(eq(contratoRegrasAuditoria.contratoId, Number(contrato.id)))
-        .limit(1)) as ContratoRegraAuditoria[];
-      existenteRegra = rowExistente;
-    } catch (err) {
-      if (!isMissingCatalogoTissTableError(err)) throw err;
-    }
-
     const encontradas = (await db
       .select({
         id: basesMatMed.id,
@@ -1784,11 +1885,16 @@ export async function salvarRegrasAuditoriaContrato(
       basePreco: string;
       ativo?: string;
     }>;
-    const porId = new Map(encontradas.map((b) => [Number(b.id), b]));
+    if (!Array.isArray(encontradas)) throw new Error("Cadastro MAT/MED não confirmado");
+    const porId = new Map<number, (typeof encontradas)[number]>();
+    for (const base of encontradas) {
+      const id = idPersistidoMatMed(base.id);
+      if (!baseIds.includes(id) || porId.has(id)) throw new Error("Base MAT/MED ambígua ou fora do vínculo solicitado");
+      porId.set(id, base);
+    }
 
     const exigirBaseCompativel = (
       id: number | null | undefined,
-      idAnteriorNoContrato: number | null | undefined,
       fontesAceitas: string[],
       rotulo: string,
       tipoEfetivo: string,
@@ -1799,11 +1905,21 @@ export async function salvarRegrasAuditoriaContrato(
       if (!base) {
         throw new Error(`Base MAT/MED #${id} (${rotulo}) não encontrada no cadastro.`);
       }
-      const preservandoHistorico =
-        idAnteriorNoContrato !== null &&
-        idAnteriorNoContrato !== undefined &&
-        Number(idAnteriorNoContrato) === id;
-      if (!preservandoHistorico && base.ativo === "nao") {
+      if (!["sim", "nao"].includes(String(base.ativo)) ||
+          !["brasindice", "simpro", "tnumm", "tabela_propria"].includes(base.fonte) ||
+          !["pf", "pmc", "pmvg", "auto", "nao_aplica"].includes(base.basePreco)) {
+        throw new Error("Estado, fonte ou tipo cadastral MAT/MED não confirmado");
+      }
+      const tipoEsperadoDaBase =
+        base.fonte === "tabela_propria" ? "tabela_propria" : base.basePreco;
+      const compativel = base.ativo === "sim" && fontesAceitas.includes(base.fonte) &&
+        tipoEfetivo === tipoEsperadoDaBase &&
+        (!somenteRestrito || !["pmc", "auto"].includes(base.basePreco));
+      if (preservandoHistorico && !compativel) {
+        usouExcecaoHistorica = true;
+        return; // Somente estado/fonte/tipo atuais; existência/unicidade já confirmadas.
+      }
+      if (base.ativo !== "sim") {
         throw new Error(
           `Base MAT/MED #${id} (${rotulo}) está inativa e não pode ser vinculada a um novo contrato.`
         );
@@ -1825,8 +1941,6 @@ export async function salvarRegrasAuditoriaContrato(
           );
         }
       }
-      const tipoEsperadoDaBase =
-        base.fonte === "tabela_propria" ? "tabela_propria" : base.basePreco;
       if (tipoEfetivo !== tipoEsperadoDaBase) {
         throw new Error(
           `Tipo de preço '${tipoEfetivo}' diverge da Base MAT/MED #${id} (${rotulo}: '${tipoEsperadoDaBase}').`
@@ -1836,15 +1950,13 @@ export async function salvarRegrasAuditoriaContrato(
 
     exigirBaseCompativel(
       input.brasindiceBaseMatMedId,
-      (existenteRegra as any)?.brasindiceBaseMatMedId,
       ["brasindice", "tabela_propria"],
       "Brasíndice",
       brasindiceBaseEfetiva
     );
-    if (restritoHabilitado) {
+    if (restritoHabilitado || input.brasindiceRestritoBaseMatMedId != null) {
       exigirBaseCompativel(
         input.brasindiceRestritoBaseMatMedId,
-        (existenteRegra as any)?.brasindiceRestritoBaseMatMedId,
         ["brasindice", "tabela_propria"],
         "Restrito Hospitalar",
         // Sem override, o motor CMED usa PF no Restrito e mantém a margem herdada.
@@ -1854,29 +1966,32 @@ export async function salvarRegrasAuditoriaContrato(
     }
     exigirBaseCompativel(
       input.simproBaseMatMedId,
-      (existenteRegra as any)?.simproBaseMatMedId,
       ["simpro", "tabela_propria"],
       "Simpro",
       input.simproBasePreco ?? input.matMedBasePreco
     );
     exigirBaseCompativel(
       input.tnummBaseMatMedId,
-      (existenteRegra as any)?.tnummBaseMatMedId,
       ["tnumm", "tabela_propria"],
       "TNUMM",
       input.tnummBasePreco ?? input.matMedBasePreco
     );
   }
 
-  const restritoBasePrecoFinal: ContratoRestritoBasePreco | null = restritoHabilitado
+  if (origemPersistidaClone && usouExcecaoHistorica && existenteRegra &&
+      (existenteRegra.origemConfiguracao !== "manual" ||
+       fingerprintFinanceiroMatMed(existenteRegra) !== fingerprintEntrada)) {
+    throw new Error("Destino conflitante: exceção histórica não pode sobrescrever preço existente");
+  }
+
+  const restritoBasePrecoFinal: ContratoRestritoBasePreco | null = (restritoHabilitado || preservandoHistorico)
     ? (input.brasindiceRestritoBasePreco ?? null)
     : null;
   const restritoMargemFinal: string | null =
-    restritoHabilitado &&
-    restritoBasePrecoFinal !== null &&
+    (preservandoHistorico || (restritoHabilitado && restritoBasePrecoFinal !== null)) &&
     input.brasindiceRestritoMargemDeflator !== null &&
     input.brasindiceRestritoMargemDeflator !== undefined
-      ? Number(input.brasindiceRestritoMargemDeflator).toFixed(2)
+      ? decimalMatMedExato(input.brasindiceRestritoMargemDeflator)
       : null;
 
   const payload = {
@@ -1886,18 +2001,18 @@ export async function salvarRegrasAuditoriaContrato(
     matMedBasePreco: input.matMedBasePreco,
     brasindiceBaseMatMedId: input.brasindiceBaseMatMedId ?? null,
     brasindiceBasePreco: input.brasindiceBasePreco ?? null,
-    brasindiceMargemDeflator: Number(input.brasindiceMargemDeflator || 0).toFixed(2),
-    brasindiceRestritoBaseMatMedId: restritoHabilitado
+    brasindiceMargemDeflator: decimalMatMedExato(input.brasindiceMargemDeflator),
+    brasindiceRestritoBaseMatMedId: (restritoHabilitado || preservandoHistorico)
       ? (input.brasindiceRestritoBaseMatMedId ?? null)
       : null,
     brasindiceRestritoBasePreco: restritoBasePrecoFinal,
     brasindiceRestritoMargemDeflator: restritoMargemFinal,
     simproBaseMatMedId: input.simproBaseMatMedId ?? null,
     simproBasePreco: input.simproBasePreco ?? null,
-    simproMargemDeflator: Number(input.simproMargemDeflator || 0).toFixed(2),
+    simproMargemDeflator: decimalMatMedExato(input.simproMargemDeflator),
     tnummBaseMatMedId: input.tnummBaseMatMedId ?? null,
     tnummBasePreco: input.tnummBasePreco ?? null,
-    tnummMargemDeflator: Number(input.tnummMargemDeflator || 0).toFixed(2),
+    tnummMargemDeflator: decimalMatMedExato(input.tnummMargemDeflator),
     priorizarTabelaFixaSobreCatalogo: input.priorizarTabelaFixaSobreCatalogo,
     prazoEnvioDias: input.prazoEnvioDias,
     alertaPreventivoPercentual: Math.min(99, Math.max(10, Math.round(input.alertaPreventivoPercentual || 80))),
@@ -1913,28 +2028,35 @@ export async function salvarRegrasAuditoriaContrato(
     atualizadoPorNome: input.atualizadoPorNome ?? null,
   };
 
-  try {
-    const [existente] = await db
-      .select({ id: contratoRegrasAuditoria.id })
-      .from(contratoRegrasAuditoria)
-      .where(eq(contratoRegrasAuditoria.contratoId, Number(contrato.id)))
-      .limit(1);
+  const fingerprintPayload = fingerprintFinanceiroMatMed(payload);
+  if ((preservandoHistorico || origemPersistidaClone) && fingerprintPayload !== fingerprintEntrada) {
+    throw new Error("Normalização MAT/MED alteraria a representação financeira persistida");
+  }
 
-    if (existente) {
+  try {
+    if (existenteRegra) {
       const result = await db.update(contratoRegrasAuditoria).set(payload)
-        .where(eq(contratoRegrasAuditoria.id, existente.id));
+        .where(and(
+          eq(contratoRegrasAuditoria.id, existenteRegra.id),
+          eq(contratoRegrasAuditoria.contratoId, input.contratoId),
+          eq(contratoRegrasAuditoria.estabelecimentoId, estabelecimentoId),
+          eq(contratoRegrasAuditoria.convenioId, convenioId),
+        ));
       if (!result?.[0] || Array.isArray(result[0]) || ![0, 1].includes(result[0].affectedRows)) throw new Error("Persistência contratual não confirmada");
     } else {
       confirmarAfetados(await db.insert(contratoRegrasAuditoria).values(payload), 1);
     }
 
-    const [atualizada] = (await db
+    const atualizadas = (await db
       .select()
       .from(contratoRegrasAuditoria)
-      .where(eq(contratoRegrasAuditoria.contratoId, Number(contrato.id)))
-      .limit(1)) as ContratoRegraAuditoria[];
+      .where(eq(contratoRegrasAuditoria.contratoId, Number(contrato.id)))) as ContratoRegraAuditoria[];
 
-    if (!atualizada || Object.entries(payload).some(([k, v]) =>
+    if (!Array.isArray(atualizadas) || atualizadas.length !== 1) throw new Error("Readback contratual ausente ou ambíguo");
+    const atualizada = atualizadas[0];
+    confirmarScopeRegraMatMed(atualizada, input.contratoId, estabelecimentoId, convenioId);
+    if ((existenteRegra && Number(atualizada.id) !== Number(existenteRegra.id)) ||
+        fingerprintFinanceiroMatMed(atualizada) !== fingerprintPayload || Object.entries(payload).some(([k, v]) =>
       String((atualizada as any)[k] ?? "") !== String(v ?? ""))) throw new Error("Readback contratual divergente");
     return mapRowParaConfig(atualizada, await carregarTipoTabelaMatMedConvenio(db, Number(contrato.convenioId)));
   } catch (error) {
@@ -1950,7 +2072,7 @@ export async function salvarRegrasAuditoriaContrato(
 }
 
 /**
- * Clona as regras parametrizadas (ou inferidas do PDF anterior) para o contrato
+ * Clona somente regras manuais persistidas e coerentes para o contrato
  * criado em uma nova vigência/renovação anual.
  */
 export async function clonarRegrasParaNovaVigencia(
@@ -1998,11 +2120,11 @@ export async function clonarRegrasParaNovaVigencia(
           convenioId: contratosConvenios.convenioId,
         })
         .from(contratosConvenios)
-        .where(eq(contratosConvenios.id, cid))
-        .limit(1);
-      const rows = await (typeof qCtr.for === "function" ? qCtr.for("update") : qCtr);
-      if (rows.length !== 1) {
-        throw new Error(`Contrato ${cid} não encontrado para clonagem de regras`);
+        .where(eq(contratosConvenios.id, cid));
+      if (typeof qCtr.for !== "function") throw new Error("Bloqueio contratual obrigatório indisponível para clonagem");
+      const rows = await qCtr.for("update");
+      if (!Array.isArray(rows) || rows.length !== 1 || idPersistidoMatMed(rows[0].id) !== cid) {
+        throw new Error(`Contrato ${cid} não encontrado ou ambíguo para clonagem de regras`);
       }
       contratosMap.set(cid, {
         id: Number(rows[0].id),
@@ -2028,38 +2150,34 @@ export async function clonarRegrasParaNovaVigencia(
       .select()
       .from(contratoRegrasAuditoria)
       .where(eq(contratoRegrasAuditoria.contratoId, params.contratoOrigemId));
-    const origemRows = (await (typeof qRegraOrigem.for === "function"
-      ? qRegraOrigem.for("update")
-      : qRegraOrigem)) as ContratoRegraAuditoria[];
-    if (origemRows.length > 1) {
+    if (typeof qRegraOrigem.for !== "function") throw new Error("Bloqueio de origem obrigatório indisponível para clonagem");
+    const origemRows = (await qRegraOrigem.for("update")) as ContratoRegraAuditoria[];
+    if (!Array.isArray(origemRows) || origemRows.length > 1) {
       throw new Error("Regra contratual de origem ambígua");
     }
     const origemRow = origemRows[0];
     if (!origemRow || origemRow.origemConfiguracao !== "manual") {
       return { copiadas: false, regra: null };
     }
-    if (
-      Number(origemRow.estabelecimentoId) !== params.estabelecimentoId ||
-      Number(origemRow.convenioId) !== params.convenioId
-    ) {
-      throw new Error("Escopo persistido da regra de origem diverge do contrato");
-    }
+    confirmarScopeRegraMatMed(origemRow, params.contratoOrigemId, params.estabelecimentoId, params.convenioId);
+    const fingerprintOrigem = fingerprintFinanceiroMatMed(origemRow);
 
     const qRegraDestino = tx
       .select()
       .from(contratoRegrasAuditoria)
       .where(eq(contratoRegrasAuditoria.contratoId, params.contratoDestinoId));
-    const destinoAntes = (await (typeof qRegraDestino.for === "function"
-      ? qRegraDestino.for("update")
-      : qRegraDestino)) as ContratoRegraAuditoria[];
-    if (destinoAntes.length > 1) {
+    if (typeof qRegraDestino.for !== "function") throw new Error("Bloqueio de destino obrigatório indisponível para clonagem");
+    const destinoAntes = (await qRegraDestino.for("update")) as ContratoRegraAuditoria[];
+    if (!Array.isArray(destinoAntes) || destinoAntes.length > 1) {
       throw new Error("Regra contratual de destino ambígua");
     }
+    if (destinoAntes[0]) confirmarScopeRegraMatMed(destinoAntes[0],
+      params.contratoDestinoId, params.estabelecimentoId, params.convenioId);
 
     const tipoMatMed = await carregarTipoTabelaMatMedConvenio(tx, params.convenioId);
     const origem = mapRowParaConfig(origemRow, tipoMatMed);
 
-    const regra = await salvarRegrasAuditoriaContrato(tx, {
+    const regra = await salvarRegrasAuditoriaContratoInterno(tx, {
       contratoId: params.contratoDestinoId,
       matMedBasePreco: origem.matMedBasePreco,
       brasindiceBaseMatMedId: origem.brasindiceBaseMatMedId ?? null,
@@ -2086,16 +2204,17 @@ export async function clonarRegrasParaNovaVigencia(
       observacoesRegra: origem.observacoesRegra ?? null,
       atualizadoPorId: params.atualizadoPorId,
       atualizadoPorNome: params.atualizadoPorNome ?? null,
-    });
+    }, origemRow);
 
     if (
       regra.contratoId !== params.contratoDestinoId ||
       regra.estabelecimentoId !== params.estabelecimentoId ||
       regra.convenioId !== params.convenioId ||
       !regra.salvaNoBanco ||
-      regra.origemConfiguracao !== "manual"
+      regra.origemConfiguracao !== "manual" ||
+      fingerprintFinanceiroMatMed({ ...regra }) !== fingerprintOrigem
     ) {
-      throw new Error("Scope de regra clonada não confirmado");
+      throw new Error("Scope ou fingerprint financeiro da regra clonada não confirmado");
     }
 
     confirmarAfetados(
