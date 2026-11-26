@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TRPCError } from "@trpc/server";
+import { eq } from "drizzle-orm";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import {
   auditLog,
@@ -72,6 +73,8 @@ function criarDbBasesMock(init?: {
   regrasSalvas?: any[];
   catalogo?: any[];
   missingBasesTable?: boolean;
+  transformarLeitura?: (table: any, rows: any[], numeroLeitura: number) => any[];
+  semBloqueio?: (table: any, cond: any) => boolean;
 }) {
   const state = {
     bases: (init?.bases ?? []).map((b, i) => ({
@@ -149,26 +152,42 @@ function criarDbBasesMock(init?: {
     return [];
   };
 
+  // Fora do state para que o rollback não apague a prova das solicitações de lock.
+  const bloqueios: Array<{ table: any; cond: any; sql: string; params: unknown[]; modo: string }> = [];
   const makeChain = (table: any, cond?: any) => {
-    const resolveRows = () => evalWhere(getRows(table), cond);
+    const resolveRows = () => {
+      const rows = evalWhere(getRows(table), cond);
+      const n = (leituras.get(table) ?? 0) + 1;
+      leituras.set(table, n);
+      return init?.transformarLeitura?.(table, rows, n) ?? rows;
+    };
+    const bloquear = async (modo: string, limite?: number) => {
+      const { sql, params } = cond ? dialect.sqlToQuery(cond) : { sql: "", params: [] };
+      bloqueios.push({ table, cond, sql, params, modo });
+      const rows = resolveRows();
+      return limite === undefined ? rows : rows.slice(0, limite);
+    };
+    const semBloqueio = init?.semBloqueio?.(table, cond) ?? false;
     const chain: any = {
       where: (w: any) => makeChain(table, w),
       orderBy: () => chain,
       limit: (n: number) => {
         const limitedChain: any = {
-          for: async () => resolveRows().slice(0, n),
+          for: semBloqueio ? undefined : (modo: string) => bloquear(modo, n),
           then: (res: any, rej: any) => Promise.resolve(resolveRows().slice(0, n)).then(res, rej),
         };
         return limitedChain;
       },
-      for: async () => resolveRows(),
+      for: semBloqueio ? undefined : (modo: string) => bloquear(modo),
       then: (res: any, rej: any) => Promise.resolve(resolveRows()).then(res, rej),
     };
     return chain;
   };
 
+  const leituras = new Map<any, number>();
   const db: any = {
     state,
+    bloqueios,
     select: () => ({
       from: (table: any) => makeChain(table),
     }),
@@ -217,10 +236,34 @@ function criarDbBasesMock(init?: {
         },
       }),
     }),
-    transaction: async (fn: any) => fn(db),
+    transaction: async (fn: any) => {
+      const antes = structuredClone(state);
+      try {
+        return await fn(db);
+      } catch (err) {
+        Object.assign(state, antes);
+        throw err;
+      }
+    },
   };
 
   return db;
+}
+
+function verificarBloqueiosClone(db: any, origemId: number, destinoId: number, quantidade = 4) {
+  const consultas = [
+    ...[origemId, destinoId].sort((a, b) => a - b).map((id) =>
+      [contratosConvenios, eq(contratosConvenios.id, id)] as const),
+    [contratoRegrasAuditoria, eq(contratoRegrasAuditoria.contratoId, origemId)] as const,
+    [contratoRegrasAuditoria, eq(contratoRegrasAuditoria.contratoId, destinoId)] as const,
+  ].slice(0, quantidade);
+  expect(db.bloqueios).toHaveLength(quantidade);
+  consultas.forEach(([table, cond], indice) => {
+    const { sql, params } = new MySqlDialect().sqlToQuery(cond);
+    expect(db.bloqueios[indice].table).toBe(table);
+    expect(db.bloqueios[indice].cond).toBeDefined();
+    expect(db.bloqueios[indice]).toMatchObject({ sql, params, modo: "update" });
+  });
 }
 
 beforeEach(() => {
@@ -1073,8 +1116,18 @@ describe("Motor de preços do contrato — Brasíndice, Simpro, Restrito Hospita
       }),
     ).rejects.toThrow(/diverge da Base/);
 
-    // Obs 1: Permite preservar vínculo histórico inativo já salvo (simproBaseMatMedId=4)
-    const preservado = await salvarRegrasAuditoriaContrato(db, basePayload);
+    // Opção A: outro preço/fallback mudou, portanto o ID antigo sozinho não autoriza a exceção.
+    await expect(salvarRegrasAuditoriaContrato(db, basePayload)).rejects.toThrow(/inativa/);
+    // Preservação exige TODA a seção MAT/MED igual, admitindo somente metadados novos.
+    const preservado = await salvarRegrasAuditoriaContrato(db, {
+      ...basePayload,
+      matMedBasePreco: "pf",
+      brasindiceBaseMatMedId: 1,
+      brasindiceBasePreco: "pf",
+      brasindiceMargemDeflator: 30,
+      tnummBasePreco: "pf",
+      observacoesRegra: "Metadado atualizado sem reprecificar",
+    });
     expect(preservado.simproBaseMatMedId).toBe(4);
 
     // Obs 1: Rejeita NOVO vínculo a base inativa em outro contrato
@@ -1519,7 +1572,7 @@ describe("P2 #248 — coerência do tipo efetivo no vínculo ao preset", () => {
     }
   });
 
-  it("não reprecifica regra persistida quando preset passa a divergir; save falha antes de escrever", async () => {
+  it("não reprecifica regra persistida quando preset passa a divergir; preserva fingerprint exato e só edita metadados", async () => {
     const db = criarDbBasesMock({
       bases: [{ id: 1, nome: "PF", fonte: "brasindice", basePreco: "pf", percentualPadrao: "80.00" }],
       contratos: [{ id: 90, estabelecimentoId: 1, convenioId: 2 }],
@@ -1528,7 +1581,574 @@ describe("P2 #248 — coerência do tipo efetivo no vínculo ao preset", () => {
     await salvarRegrasAuditoriaContrato(db, entrada);
     const antes = structuredClone(db.state.regrasSalvas);
     db.state.bases[0].basePreco = "pmc";
-    await expect(salvarRegrasAuditoriaContrato(db, entrada)).rejects.toThrow(/diverge da Base/);
+    const salva = await salvarRegrasAuditoriaContrato(db, { ...entrada, observacoesRegra: "Sem alterar preço" });
+    expect(salva.brasindiceBasePreco).toBeNull();
+    expect(salva.brasindiceMargemDeflator).toBe(15);
+    expect(db.state.regrasSalvas[0]).toMatchObject({
+      brasindiceBaseMatMedId: antes[0].brasindiceBaseMatMedId,
+      brasindiceBasePreco: antes[0].brasindiceBasePreco,
+      brasindiceMargemDeflator: antes[0].brasindiceMargemDeflator,
+    });
+    const preservada = structuredClone(db.state.regrasSalvas);
+    await expect(salvarRegrasAuditoriaContrato(db, {
+      ...entrada, simproMargemDeflator: -4,
+    })).rejects.toThrow(/diverge da Base/);
+    expect(db.state.regrasSalvas).toEqual(preservada);
+  });
+});
+
+describe("PR253 — opção A: histórico MAT/MED restrito ao fingerprint integral persistido", () => {
+  const contratoOrigem = { id: 2530, estabelecimentoId: 1, convenioId: 2, status: "ativo" };
+  const contratoDestino = { ...contratoOrigem, id: 2531 };
+  const paramsClone = {
+    contratoOrigemId: 2530,
+    contratoDestinoId: 2531,
+    estabelecimentoId: 1,
+    convenioId: 2,
+    atualizadoPorId: 1,
+    atualizadoPorNome: "Autor sintético",
+  };
+  const entrada = () => ({
+    contratoId: 2530,
+    matMedBasePreco: "pmc" as const,
+    brasindiceBaseMatMedId: 11,
+    brasindiceBasePreco: "pmc" as const,
+    brasindiceMargemDeflator: 15,
+    brasindiceRestritoBaseMatMedId: 12,
+    brasindiceRestritoBasePreco: null,
+    brasindiceRestritoMargemDeflator: null,
+    simproBaseMatMedId: 13,
+    simproBasePreco: "pf" as const,
+    simproMargemDeflator: -5,
+    tnummBaseMatMedId: 14,
+    tnummBasePreco: "tabela_propria" as const,
+    tnummMargemDeflator: 0,
+    priorizarTabelaFixaSobreCatalogo: "sim" as const,
+    prazoEnvioDias: 60,
+    alertaPreventivoPercentual: 80,
+    permiteAcrescimoUrgencia: "nao" as const,
+    percentualAcrescimoUrgencia: 30,
+    horaInicioNoturno: "22:00",
+    horaFimNoturno: "07:00",
+    horarioEspecialFds: "sim" as const,
+    aplicaAcrescimoEm: "honorarios_e_sadt" as const,
+  });
+  const bases = () => [
+    { id: 11, nome: "Bras PMC", fonte: "brasindice", basePreco: "pmc", percentualPadrao: "80.00" },
+    { id: 12, nome: "Restrito PF", fonte: "brasindice", basePreco: "pf", percentualPadrao: "30.00" },
+    { id: 13, nome: "Simpro PF", fonte: "simpro", basePreco: "pf", percentualPadrao: "50.00" },
+    { id: 14, nome: "Tabela própria", fonte: "tabela_propria", basePreco: "nao_aplica", percentualPadrao: "0.00" },
+  ];
+  async function fixture(patchEntrada: Record<string, unknown> = {}, init: Parameters<typeof criarDbBasesMock>[0] = {}) {
+    const db = criarDbBasesMock({
+      bases: bases(), contratos: [{ ...contratoOrigem }, { ...contratoDestino }], ...init,
+    });
+    const input = { ...entrada(), ...patchEntrada } as Parameters<typeof salvarRegrasAuditoriaContrato>[1];
+    await salvarRegrasAuditoriaContrato(db, input);
+    return { db, input };
+  }
+  const financeiro = (row: any) => Object.fromEntries([
+    "matMedBasePreco", "brasindiceBaseMatMedId", "brasindiceBasePreco", "brasindiceMargemDeflator",
+    "brasindiceRestritoBaseMatMedId", "brasindiceRestritoBasePreco", "brasindiceRestritoMargemDeflator",
+    "simproBaseMatMedId", "simproBasePreco", "simproMargemDeflator",
+    "tnummBaseMatMedId", "tnummBasePreco", "tnummMargemDeflator", "priorizarTabelaFixaSobreCatalogo",
+  ].map((key) => [key, row[key]]));
+
+  it.each([
+    ["inativa", null, { ativo: "nao" }],
+    ["fonte Brasíndice", 11, { fonte: "simpro" }],
+    ["fonte Restrito", 12, { fonte: "tnumm" }],
+    ["fonte Simpro", 13, { fonte: "brasindice" }],
+    ["tipo Brasíndice", 11, { basePreco: "pmvg" }],
+    ["tipo Restrito", 12, { basePreco: "auto" }],
+    ["tipo Simpro", 13, { basePreco: "auto" }],
+    ["fonte/tipo TNUMM Tabela Própria", 14, { fonte: "tnumm", basePreco: "auto" }],
+    ["todos", null, { ativo: "nao", fonte: "tnumm", basePreco: "auto" }],
+  ] as Array<[string, number | null, Record<string, string>]>) (
+    "save e clone qualificados preservam exatamente preços quando cadastro mudou: %s", async (_mudanca, id, patch) => {
+      const { db, input } = await fixture();
+      const antes = financeiro(structuredClone(db.state.regrasSalvas[0]));
+      for (const base of db.state.bases) {
+        if (id === null || base.id === id) Object.assign(base, patch);
+        // Mudar só fonte/tipo em um catálogo não pode fabricar um par cadastral corrupto.
+        expect((base.fonte === "tabela_propria") !== (base.basePreco === "nao_aplica")).toBe(false);
+        base.percentualPadrao = base.fonte === "tabela_propria" ? "0.00" : "999.00";
+      }
+      const salva = await salvarRegrasAuditoriaContrato(db, {
+        ...input, observacoesRegra: "Metadado sem alteração financeira", prazoEnvioDias: 90,
+        atualizadoPorId: 1, atualizadoPorNome: "Autor sintético",
+      });
+      expect(salva.prazoEnvioDias).toBe(90);
+      expect(financeiro(db.state.regrasSalvas[0])).toEqual(antes);
+      expect(salva.brasindiceRestritoBasePreco).toBeNull();
+      expect(salva.brasindiceRestritoMargemDeflator).toBeNull();
+      const clone = await clonarRegrasParaNovaVigencia(db, paramsClone);
+      expect(clone.copiadas).toBe(true);
+      expect(clone.regra).toMatchObject({
+        contratoId: 2531, estabelecimentoId: 1, convenioId: 2, origemConfiguracao: "manual",
+        brasindiceMargemDeflator: 15, brasindiceRestritoBasePreco: null,
+        brasindiceRestritoMargemDeflator: null, simproMargemDeflator: -5, tnummMargemDeflator: 0,
+      });
+      expect(financeiro(db.state.regrasSalvas.find((r: any) => r.contratoId === 2531))).toEqual(antes);
+      expect(mockRouterState.access).toHaveBeenCalledWith(1, 2, 1, "gerenciar", db);
+      verificarBloqueiosClone(db, paramsClone.contratoOrigemId, paramsClone.contratoDestinoId);
+      expect(db.state.auditorias).toHaveLength(1);
+      expect(db.state.auditorias[0]).toMatchObject({ tipoAcao: "clone", usuarioId: 1, estabelecimentoId: 1 });
+    },
+  );
+
+  it.each([11, 12, 13, 14])(
+    "pares fonte/tipo conhecidos inválidos no vínculo #%s não autorizam save nem clone histórico", async (id) => {
+      for (const par of [
+        { fonte: "tnumm", basePreco: "nao_aplica" },
+        { fonte: "tabela_propria", basePreco: "auto" },
+      ]) {
+        const { db, input } = await fixture();
+        Object.assign(db.state.bases.find((base: any) => base.id === id), par);
+        const antes = structuredClone(db.state);
+        const insert = vi.spyOn(db, "insert");
+        const update = vi.spyOn(db, "update");
+        await expect(salvarRegrasAuditoriaContrato(db, input)).rejects.toThrow(
+          "Estado, fonte ou tipo cadastral MAT/MED não confirmado",
+        );
+        expect(db.state).toEqual(antes);
+        await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(
+          "Estado, fonte ou tipo cadastral MAT/MED não confirmado",
+        );
+        expect(db.state).toEqual(antes);
+        expect(insert).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+        expect(db.state.auditorias).toEqual([]);
+      }
+    },
+  );
+
+  it("mudança de percentualPadrao do fornecedor nunca copia margem nem no novo vínculo nem no histórico", async () => {
+    const { db, input } = await fixture();
+    db.state.bases[0].percentualPadrao = "999.00";
+    await salvarRegrasAuditoriaContrato(db, { ...input, simproMargemDeflator: -4 });
+    expect(db.state.regrasSalvas[0].brasindiceMargemDeflator).toBe("15.00");
+    expect(db.state.regrasSalvas[0].simproMargemDeflator).toBe("-4.00");
+    await clonarRegrasParaNovaVigencia(db, paramsClone);
+    expect(db.state.regrasSalvas[1].brasindiceMargemDeflator).toBe("15.00");
+    expect(db.state.regrasSalvas[1].simproMargemDeflator).toBe("-4.00");
+  });
+
+  it.each([
+    ["ID Brasíndice", { brasindiceBaseMatMedId: 15 }],
+    ["ID Restrito", { brasindiceRestritoBaseMatMedId: null }],
+    ["ID Simpro", { simproBaseMatMedId: null }],
+    ["ID TNUMM", { tnummBaseMatMedId: null }],
+    ["tipo Brasíndice mesmo ID", { brasindiceBasePreco: "pf" }],
+    ["tipo Simpro mesmo ID", { simproBasePreco: "pmvg" }],
+    ["tipo TNUMM mesmo ID", { tnummBasePreco: "nao_aplica" }],
+    ["margem Brasíndice mesmo ID", { brasindiceMargemDeflator: 16 }],
+    ["margem Simpro mesmo ID", { simproMargemDeflator: -4 }],
+    ["base legada/fallback", { matMedBasePreco: "pf" }],
+    ["habilitação Restrito via fallback", { brasindiceBasePreco: null, matMedBasePreco: "pf" }],
+    ["null herdado para override PF margem null", { brasindiceRestritoBasePreco: "pf" }],
+    ["margem Restrito raw mesmo tipo null", { brasindiceRestritoMargemDeflator: 0 }],
+    ["prioridade tabela fixa/fallback", { priorizarTabelaFixaSobreCatalogo: "nao" }],
+    ["raw fonte null versus override idêntico", { simproBasePreco: null, matMedBasePreco: "pf" }],
+  ] as Array<[string, Record<string, unknown>]>) (
+    "fingerprint integral recusa %s enquanto há cadastro inativo, sem escrever", async (_rotulo, patch) => {
+      const { db, input } = await fixture();
+      db.state.bases.push({ ...db.state.bases[0], id: 15, ativo: "sim" });
+      // Restrito permanece inativo mesmo se o primeiro ID mudar; não há exceção por campo isolado.
+      db.state.bases[1].ativo = "nao";
+      db.state.bases[0].ativo = "nao";
+      const antes = structuredClone(db.state.regrasSalvas);
+      await expect(salvarRegrasAuditoriaContrato(db, { ...input, ...patch } as any)).rejects.toThrow();
+      expect(db.state.regrasSalvas).toEqual(antes);
+    },
+  );
+
+  it("margem Restrito explícita não pode mudar, ainda que IDs e tipos continuem iguais", async () => {
+    const { db, input } = await fixture({ brasindiceRestritoBasePreco: "pf", brasindiceRestritoMargemDeflator: 30 });
+    db.state.bases[1].ativo = "nao";
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(salvarRegrasAuditoriaContrato(db, {
+      ...input, brasindiceRestritoMargemDeflator: 31,
+    })).rejects.toThrow(/inativa/);
     expect(db.state.regrasSalvas).toEqual(antes);
+  });
+
+  it.each([
+    ["null herdado", null, null],
+    ["override PF com margem null", "pf", null],
+    ["override PF zero", "pf", 0],
+    ["override PF trinta", "pf", 30],
+    ["Tabela Própria zero", "tabela_propria", 0],
+  ] as const)("clone mantém representação original do Restrito: %s", async (_nome, tipo, margem) => {
+    const { db, input } = await fixture({
+      brasindiceRestritoBaseMatMedId: tipo === "tabela_propria" ? 14 : 12,
+      brasindiceRestritoBasePreco: tipo, brasindiceRestritoMargemDeflator: margem,
+    });
+    db.state.bases.forEach((base: any) => { base.ativo = "nao"; });
+    const antes = financeiro(structuredClone(db.state.regrasSalvas[0]));
+    await salvarRegrasAuditoriaContrato(db, { ...input, observacoesRegra: "Somente metadados" });
+    const clone = await clonarRegrasParaNovaVigencia(db, paramsClone);
+    expect(clone.regra?.brasindiceRestritoBasePreco).toBe(tipo);
+    expect(clone.regra?.brasindiceRestritoMargemDeflator).toBe(margem);
+    expect(financeiro(db.state.regrasSalvas[1])).toEqual(antes);
+  });
+
+  it("não colapsa null PF herdado com raw margem existente ao salvar ou clonar", async () => {
+    const { db, input } = await fixture();
+    // Row real legado pode reter margem inoperante junto ao tipo null; não fabricar override.
+    db.state.regrasSalvas[0].brasindiceRestritoMargemDeflator = "15.00";
+    db.state.bases[1].ativo = "nao";
+    const antes = financeiro(structuredClone(db.state.regrasSalvas[0]));
+    await salvarRegrasAuditoriaContrato(db, { ...input, brasindiceRestritoMargemDeflator: 15 });
+    await clonarRegrasParaNovaVigencia(db, paramsClone);
+    expect(financeiro(db.state.regrasSalvas[1])).toEqual(antes);
+    expect(db.state.regrasSalvas[1].brasindiceRestritoBasePreco).toBeNull();
+    expect(db.state.regrasSalvas[1].brasindiceRestritoMargemDeflator).toBe("15.00");
+  });
+
+  it.each(["ausente", "ambigua"])("base %s nunca é legitimada pelo histórico (save e clone)", async (modo) => {
+    const { db, input } = await fixture();
+    if (modo === "ausente") db.state.bases = db.state.bases.filter((b: any) => b.id !== 12);
+    else db.state.bases.push({ ...db.state.bases[1] });
+    const antes = structuredClone(db.state.regrasSalvas);
+    const mensagem = modo === "ausente" ? /não encontrada/ : /ambígua/;
+    await expect(salvarRegrasAuditoriaContrato(db, input)).rejects.toThrow(mensagem);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(mensagem);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it.each(["inativa", "fonte", "tipo"])("novo vínculo não manual/persistido não autoriza base %s", async (modo) => {
+    const db = criarDbBasesMock({ bases: bases(), contratos: [{ ...contratoOrigem }, { ...contratoDestino }] });
+    if (modo === "inativa") db.state.bases[0].ativo = "nao";
+    if (modo === "fonte") db.state.bases[0].fonte = "simpro";
+    if (modo === "tipo") db.state.bases[0].basePreco = "pf";
+    await expect(salvarRegrasAuditoriaContrato(db, entrada())).rejects.toThrow();
+    expect(db.state.regrasSalvas).toEqual([]);
+  });
+
+  it.each(["inferido_pdf", "padrao_sistema", null])("origem %s não qualifica save histórico nem clone", async (origem) => {
+    const { db, input } = await fixture();
+    db.state.regrasSalvas[0].origemConfiguracao = origem;
+    db.state.bases[0].ativo = "nao";
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(salvarRegrasAuditoriaContrato(db, input)).rejects.toThrow(/inativa/);
+    expect(await clonarRegrasParaNovaVigencia(db, paramsClone)).toEqual({ copiadas: false, regra: null });
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it("cliente não pode forjar prova histórica no input público", async () => {
+    const db = criarDbBasesMock({ bases: bases(), contratos: [{ ...contratoDestino }] });
+    db.state.bases[0].ativo = "nao";
+    await expect(salvarRegrasAuditoriaContrato(db, {
+      ...entrada(), contratoId: 2531, origemPersistidaClone: { ...entrada(), origemConfiguracao: "manual" },
+    } as any)).rejects.toThrow();
+    expect(db.state.regrasSalvas).toEqual([]);
+    // Até um terceiro argumento em runtime é ignorado pelo wrapper de dois parâmetros.
+    await expect((salvarRegrasAuditoriaContrato as any)(db, {
+      ...entrada(), contratoId: 2531,
+    }, { ...entrada(), id: 1, estabelecimentoId: 1, convenioId: 2, origemConfiguracao: "manual" })).rejects.toThrow(/inativa/);
+    expect(db.state.regrasSalvas).toEqual([]);
+  });
+
+  it.each(["regra duplicada", "scope hospital", "scope convenio", "id persistido inválido"])(
+    "save e clone recusam origem persistida incoerente: %s", async (modo) => {
+      const { db, input } = await fixture();
+      if (modo === "regra duplicada") db.state.regrasSalvas.push({ ...db.state.regrasSalvas[0], id: 999 });
+      if (modo === "scope hospital") db.state.regrasSalvas[0].estabelecimentoId = 9;
+      if (modo === "scope convenio") db.state.regrasSalvas[0].convenioId = 9;
+      if (modo === "id persistido inválido") db.state.regrasSalvas[0].id = 0;
+      db.state.bases[0].ativo = "nao";
+      const antes = structuredClone(db.state.regrasSalvas);
+      await expect(salvarRegrasAuditoriaContrato(db, input)).rejects.toThrow(/ambígua|Escopo|Identidade/);
+      await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(/ambígua|Escopo|Identidade/);
+      expect(db.state.regrasSalvas).toEqual(antes);
+      expect(db.state.auditorias).toEqual([]);
+    },
+  );
+
+  it("DAL devolvendo contratoId diferente não constitui prova de origem", async () => {
+    let adverso = false;
+    const { db, input } = await fixture({}, {
+      transformarLeitura: (table, rows) => adverso && table === contratoRegrasAuditoria
+        ? rows.map((row) => ({ ...row, contratoId: 999 })) : rows,
+    });
+    adverso = true;
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(salvarRegrasAuditoriaContrato(db, input)).rejects.toThrow(/Escopo/);
+    await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(/Escopo/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+  });
+
+  it.each(["scope hospital", "scope convenio", "ambígua"])("destino %s bloqueia clonagem", async (modo) => {
+    const { db, input } = await fixture();
+    await salvarRegrasAuditoriaContrato(db, { ...input, contratoId: 2531 });
+    if (modo === "scope hospital") db.state.regrasSalvas[1].estabelecimentoId = 9;
+    if (modo === "scope convenio") db.state.regrasSalvas[1].convenioId = 9;
+    if (modo === "ambígua") db.state.regrasSalvas.push({ ...db.state.regrasSalvas[1], id: 999 });
+    db.state.bases[0].ativo = "nao";
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(/Escopo|ambígua/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it.each(["margem", "override Restrito", "prioridade", "não manual"])(
+    "destino conflitante (%s) não é sobrescrito ao usar exceção histórica", async (modo) => {
+      const { db, input } = await fixture();
+      await salvarRegrasAuditoriaContrato(db, { ...input, contratoId: 2531 });
+      if (modo === "margem") db.state.regrasSalvas[1].simproMargemDeflator = "-4.00";
+      if (modo === "override Restrito") db.state.regrasSalvas[1].brasindiceRestritoBasePreco = "pf";
+      if (modo === "prioridade") db.state.regrasSalvas[1].priorizarTabelaFixaSobreCatalogo = "nao";
+      if (modo === "não manual") db.state.regrasSalvas[1].origemConfiguracao = "inferido_pdf";
+      db.state.bases[0].ativo = "nao";
+      const antes = structuredClone(db.state.regrasSalvas);
+      await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(/Destino conflitante/);
+      expect(db.state.regrasSalvas).toEqual(antes);
+      expect(db.state.auditorias).toEqual([]);
+    },
+  );
+
+  it("destino manual financeiramente idêntico permite clone histórico idempotente e auditado", async () => {
+    const { db, input } = await fixture();
+    await salvarRegrasAuditoriaContrato(db, { ...input, contratoId: 2531, observacoesRegra: "Destino anterior" });
+    const antes = financeiro(structuredClone(db.state.regrasSalvas[1]));
+    db.state.bases.forEach((b: any) => { b.ativo = "nao"; });
+    expect((await clonarRegrasParaNovaVigencia(db, paramsClone)).copiadas).toBe(true);
+    expect(financeiro(db.state.regrasSalvas[1])).toEqual(antes);
+    expect(db.state.regrasSalvas).toHaveLength(2);
+    expect(db.state.auditorias).toHaveLength(1);
+  });
+
+  it.each([
+    ["hospital origem", 0, "estabelecimentoId"], ["hospital destino", 1, "estabelecimentoId"],
+    ["convênio origem", 0, "convenioId"], ["convênio destino", 1, "convenioId"],
+  ] as const)("contrato em outro %s não recebe exceção histórica", async (_nome, indice, campo) => {
+    const { db } = await fixture();
+    db.state.contratos[indice][campo] = 9;
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(/Escopo divergente/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it("permissão gerenciar negada/autor ausente/transação ausente bloqueiam clone antes de mutação", async () => {
+    const { db } = await fixture();
+    const antes = structuredClone(db.state.regrasSalvas);
+    mockRouterState.access.mockRejectedValueOnce(new Error("Sem permissão gerenciar"));
+    await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(/permissão/);
+    await expect(clonarRegrasParaNovaVigencia(db, { ...paramsClone, atualizadoPorId: null })).rejects.toThrow(/Autor/);
+    await expect(clonarRegrasParaNovaVigencia({ ...db, transaction: undefined }, paramsClone)).rejects.toThrow(/Transação/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it.each([NaN, Infinity, -Infinity, 15.001, 15.0000001])("decimal input %s não é arredondado para fingir histórico", async (margem) => {
+    const { db, input } = await fixture();
+    db.state.bases[0].ativo = "nao";
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(salvarRegrasAuditoriaContrato(db, { ...input, brasindiceMargemDeflator: margem })).rejects.toThrow();
+    expect(db.state.regrasSalvas).toEqual(antes);
+  });
+
+  it.each(["NaN", "Infinity", "15.001", "15.0000001", "", "15abc", null])(
+    "decimal persistido %s não é convertido silenciosamente a zero ou arredondado no save/clone", async (margem) => {
+      const { db, input } = await fixture();
+      db.state.regrasSalvas[0].brasindiceMargemDeflator = margem;
+      db.state.bases[0].ativo = "nao";
+      const antes = structuredClone(db.state.regrasSalvas);
+      await expect(salvarRegrasAuditoriaContrato(db, input)).rejects.toThrow(/Decimal/);
+      await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(/Decimal/);
+      expect(db.state.regrasSalvas).toEqual(antes);
+    },
+  );
+
+  it("decimal equivalente sem perda aceita paridade numérica, preservando null de Restrito", async () => {
+    const { db, input } = await fixture();
+    db.state.regrasSalvas[0].brasindiceMargemDeflator = "15.0";
+    db.state.bases[0].ativo = "nao";
+    await salvarRegrasAuditoriaContrato(db, input);
+    expect(db.state.regrasSalvas[0].brasindiceMargemDeflator).toBe("15.00");
+    expect(db.state.regrasSalvas[0].brasindiceRestritoMargemDeflator).toBeNull();
+  });
+
+  it.each(["scope", "financeiro", "ambíguo"])("readback clone %s falha com rollback e sem auditoria", async (modo) => {
+    let adverso = false;
+    const { db } = await fixture({}, {
+      transformarLeitura: (table, rows) => {
+        if (!adverso || table !== contratoRegrasAuditoria || rows[0]?.contratoId !== 2531) return rows;
+        if (modo === "ambíguo") return [rows[0], { ...rows[0], id: 999 }];
+        return rows.map((row) => ({ ...row, ...(modo === "scope"
+          ? { estabelecimentoId: 9 } : { brasindiceMargemDeflator: "16.00" }) }));
+      },
+    });
+    db.state.bases[0].ativo = "nao";
+    const antes = structuredClone(db.state.regrasSalvas);
+    adverso = true;
+    await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(/Readback|Escopo/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it("insert sem affectedRows confirmado falha clone com rollback", async () => {
+    const { db } = await fixture();
+    db.state.bases[0].ativo = "nao";
+    const insertReal = db.insert;
+    db.insert = (table: any) => table === contratoRegrasAuditoria
+      ? { values: async () => [{ affectedRows: 0 }] } : insertReal(table);
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow();
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+});
+
+describe("PR253 — gates DAL complementares da prova histórica", () => {
+  function config() {
+    const { estabelecimentoId, convenioId, tipoTabelaMatMed, origemConfiguracao, salvaNoBanco, ...input } =
+      construirRegraPadrao({ contratoId: 2540, estabelecimentoId: 1, convenioId: 2 });
+    return { ...input, brasindiceBaseMatMedId: 1, brasindiceMargemDeflator: 15 };
+  }
+  async function fixture(init: Parameters<typeof criarDbBasesMock>[0] = {}) {
+    const db = criarDbBasesMock({
+      bases: [{ id: 1, nome: "PF", fonte: "brasindice", basePreco: "pf", percentualPadrao: "80.00" }],
+      contratos: [{ id: 2540, estabelecimentoId: 1, convenioId: 2 }, { id: 2541, estabelecimentoId: 1, convenioId: 2 }],
+      ...init,
+    });
+    await salvarRegrasAuditoriaContrato(db, config());
+    db.state.bases[0].ativo = "nao";
+    return db;
+  }
+  const cloneParams = { contratoOrigemId: 2540, contratoDestinoId: 2541, estabelecimentoId: 1, convenioId: 2, atualizadoPorId: 1 };
+
+  it("contrato duplicado não pode ser ocultado por limit(1), no save ou clone", async () => {
+    const db = await fixture();
+    db.state.contratos.push({ ...db.state.contratos[0] });
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(salvarRegrasAuditoriaContrato(db, config())).rejects.toThrow(/ambíguo/);
+    await expect(clonarRegrasParaNovaVigencia(db, cloneParams)).rejects.toThrow(/ambíguo/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+  });
+
+  it("modo de convênio ambíguo bloqueia clone antes de escrever", async () => {
+    const db = await fixture();
+    db.state.convenios.push({ ...db.state.convenios[0] });
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(clonarRegrasParaNovaVigencia(db, cloneParams)).rejects.toThrow(/Modo MatMed/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it("origem ausente não é inferida de PDF, IA ou fallback para clonar", async () => {
+    const db = await fixture();
+    db.state.regrasSalvas = [];
+    expect(await clonarRegrasParaNovaVigencia(db, cloneParams)).toEqual({ copiadas: false, regra: null });
+    expect(db.state.regrasSalvas).toEqual([]);
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it.each([
+    ["contrato origem", contratosConvenios, 2540, "Bloqueio contratual obrigatório indisponível para clonagem", 0],
+    ["contrato destino", contratosConvenios, 2541, "Bloqueio contratual obrigatório indisponível para clonagem", 1],
+    ["regra origem", contratoRegrasAuditoria, 2540, "Bloqueio de origem obrigatório indisponível para clonagem", 2],
+    ["regra destino", contratoRegrasAuditoria, 2541, "Bloqueio de destino obrigatório indisponível para clonagem", 3],
+  ] as const)("%s sem suporte for(update) chega ao próprio guard, sem mutação ou auditoria", async (_nome, tabelaAlvo, id, mensagem, anteriores) => {
+    let adverso = false;
+    let retiradas = 0;
+    const dialect = new MySqlDialect();
+    const predicadoAlvo = dialect.sqlToQuery(tabelaAlvo === contratosConvenios
+      ? eq(contratosConvenios.id, id) : eq(contratoRegrasAuditoria.contratoId, id));
+    const db = await fixture({
+      semBloqueio: (table, cond) => {
+        if (!adverso || table !== tabelaAlvo || !cond) return false;
+        const query = dialect.sqlToQuery(cond);
+        const retirar = query.sql === predicadoAlvo.sql && query.params.length === 1 && query.params[0] === id;
+        if (retirar) retiradas++;
+        return retirar;
+      },
+    });
+    const antes = structuredClone(db.state);
+    const insert = vi.spyOn(db, "insert");
+    const update = vi.spyOn(db, "update");
+    adverso = true;
+    await expect(clonarRegrasParaNovaVigencia(db, cloneParams)).rejects.toThrow(mensagem);
+    expect(retiradas).toBe(1);
+    verificarBloqueiosClone(db, cloneParams.contratoOrigemId, cloneParams.contratoDestinoId, anteriores);
+    expect(db.state).toEqual(antes);
+    expect(insert).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it.each([false, true])("clone positivo solicita for(update) com tabela/predicado corretos (destino persistido=%s)", async (destinoPersistido) => {
+    const db = await fixture();
+    if (destinoPersistido) {
+      await clonarRegrasParaNovaVigencia(db, cloneParams);
+      db.bloqueios.length = 0;
+      db.state.auditorias = [];
+    }
+    expect((await clonarRegrasParaNovaVigencia(db, cloneParams)).copiadas).toBe(true);
+    verificarBloqueiosClone(db, cloneParams.contratoOrigemId, cloneParams.contratoDestinoId);
+    expect(db.state.regrasSalvas).toHaveLength(2);
+    expect(db.state.auditorias).toHaveLength(1);
+  });
+
+  it("update noop affectedRows=0 exige readback e mantém preço exato", async () => {
+    const db = await fixture();
+    db.update = () => ({ set: () => ({ where: async () => [{ affectedRows: 0 }] }) });
+    const antes = structuredClone(db.state.regrasSalvas);
+    await salvarRegrasAuditoriaContrato(db, config());
+    expect(db.state.regrasSalvas).toEqual(antes);
+    await expect(salvarRegrasAuditoriaContrato(db, {
+      ...config(), observacoesRegra: "Update não aconteceu",
+    })).rejects.toThrow(/Readback/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+  });
+
+  it("update affectedRows >1 não é confirmado mesmo em destino historicamente idêntico", async () => {
+    const db = await fixture();
+    await clonarRegrasParaNovaVigencia(db, cloneParams);
+    db.state.auditorias = [];
+    db.update = () => ({ set: () => ({ where: async () => [{ affectedRows: 2 }] }) });
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(clonarRegrasParaNovaVigencia(db, cloneParams)).rejects.toThrow(/Persistência/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it("auditoria clone sem affectedRows=1 reverte clone na mesma TX", async () => {
+    const db = await fixture();
+    const insertReal = db.insert;
+    db.insert = (table: any) => table === auditLog
+      ? { values: async () => [{ affectedRows: 0 }] } : insertReal(table);
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(clonarRegrasParaNovaVigencia(db, cloneParams)).rejects.toThrow(/Escrita não confirmada/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
+  });
+});
+
+describe("PR253 — cadastro inválido não é histórico autorizado", () => {
+  it.each([
+    ["ativo", null], ["ativo", "desconhecido"], ["fonte", "desconhecida"], ["basePreco", "desconhecido"],
+  ])("recusa %s=%s mesmo com fingerprint da regra integralmente igual", async (campo, valor) => {
+    const db = criarDbBasesMock({
+      bases: [{ id: 1, nome: "PF", fonte: "brasindice", basePreco: "pf" }],
+      contratos: [{ id: 2550, estabelecimentoId: 1, convenioId: 2 }, { id: 2551, estabelecimentoId: 1, convenioId: 2 }],
+    });
+    const { estabelecimentoId, convenioId, tipoTabelaMatMed, origemConfiguracao, salvaNoBanco, ...config } =
+      construirRegraPadrao({ contratoId: 2550, estabelecimentoId: 1, convenioId: 2 });
+    const input = { ...config, brasindiceBaseMatMedId: 1 };
+    await salvarRegrasAuditoriaContrato(db, input);
+    db.state.bases[0][campo] = valor;
+    const antes = structuredClone(db.state.regrasSalvas);
+    await expect(salvarRegrasAuditoriaContrato(db, input)).rejects.toThrow(/cadastral MAT\/MED não confirmado/);
+    await expect(clonarRegrasParaNovaVigencia(db, {
+      contratoOrigemId: 2550, contratoDestinoId: 2551, estabelecimentoId: 1, convenioId: 2, atualizadoPorId: 1,
+    })).rejects.toThrow(/cadastral MAT\/MED não confirmado/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+    expect(db.state.auditorias).toEqual([]);
   });
 });

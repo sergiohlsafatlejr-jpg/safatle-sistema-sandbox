@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { and, eq } from "drizzle-orm";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
 vi.mock("./recursoGlosaPermissions", () => ({
   exigirConvenioDoEstabelecimento: vi.fn().mockResolvedValue(undefined),
   exigirAcessoEstabelecimento: vi.fn().mockResolvedValue(undefined),
@@ -702,45 +704,22 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
       ] as any[],
     };
 
-    const extrairFiltrosEq = (cond: any): Record<string, unknown> => {
-      const filtros: Record<string, unknown> = {};
-      const chunks = cond?.queryChunks;
-      if (!Array.isArray(chunks)) return filtros;
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
-        if (chunk?.queryChunks) {
-          Object.assign(filtros, extrairFiltrosEq(chunk));
-        } else if (chunk?.name && i + 2 < chunks.length) {
-          const valChunk = chunks[i + 2];
-          const valor =
-            valChunk && typeof valChunk === "object" && "value" in valChunk
-              ? valChunk.value
-              : valChunk;
-          filtros[chunk.name] = valor;
-        }
-      }
-      return filtros;
-    };
-
-    const filtrarRows = (table: unknown, rows: any[], cond: any) => {
-      const f = extrairFiltrosEq(cond);
-      const id = f.id;
-      const estabId = f.estabelecimentoId ?? f.estabelecimento_id;
-      const convId = f.convenioId ?? f.convenio_id;
-      const contrId = f.contratoId ?? f.contrato_id;
-      if (table === contratosConvenios) {
-        return rows.filter(
-          (r) =>
-            (id === undefined || r.id === Number(id)) &&
-            (estabId === undefined || r.estabelecimentoId === Number(estabId)) &&
-            (convId === undefined || r.convenioId === Number(convId))
-        );
-      }
-      if (table === contratoRegrasAuditoria) {
-        return rows.filter((r) => contrId === undefined || r.contratoId === Number(contrId));
-      }
-      if (table === convenios) return rows.filter(r => id === undefined || r.id === Number(id));
-      return rows;
+    const dialect = new MySqlDialect();
+    const filtrarRows = (_table: unknown, rows: any[], cond: any) => {
+      if (!cond) return rows;
+      const { sql, params } = dialect.sqlToQuery(cond);
+      // Este double só usa eq/AND; um predicado novo não pode silenciosamente ampliar o escopo.
+      const termos = sql.replace(/[()]/g, "").trim().split(/\s+and\s+/i);
+      const colunas = termos.map((termo) => {
+        const match = /^(?:`[a-zA-Z0-9_]+`\.)?`([a-zA-Z0-9_]+)`\s*=\s*\?$/.exec(termo.trim());
+        if (!match) throw new Error(`Predicado não suportado na fixture de vigências: ${sql}`);
+        return match[1];
+      });
+      if (colunas.length !== params.length) throw new Error("Parâmetros Drizzle divergentes na fixture de vigências");
+      return rows.filter((row) => colunas.every((coluna, indice) => {
+        const camel = coluna.replace(/_([a-z])/g, (_: string, letra: string) => letra.toUpperCase());
+        return (row[camel] !== undefined ? row[camel] : row[coluna]) === params[indice];
+      }));
     };
 
     const makeChain = (table: unknown, rows: any[]) => {
@@ -790,6 +769,7 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
             if (table === contratoRegrasAuditoria) {
               const alvos = filtrarRows(table, store.regrasSalvas, cond);
               alvos.forEach((r) => Object.assign(r, val));
+              return [{ affectedRows: alvos.length }];
             }
             return [{ affectedRows: 1 }];
           },
@@ -827,6 +807,33 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
     expect(regraAtual).toBeNull(); // R04: ausência de data não pode selecionar futuro/atual
   });
 
+  it("fixture de vigências aplica predicado Drizzle em where, inclusive for(update) sem limit", async () => {
+    const db = criarDbVigenciasMock();
+    const ctr30 = db.store.contratos.find((row: any) => row.id === 30);
+    expect(await db.select().from(contratosConvenios).where(eq(contratosConvenios.id, 30))).toEqual([ctr30]);
+    expect(await db.select().from(contratosConvenios).where(and(
+      eq(contratosConvenios.id, 30), eq(contratosConvenios.estabelecimentoId, 3), eq(contratosConvenios.convenioId, 56),
+    )).for("update")).toEqual([ctr30]);
+    expect(await db.select().from(contratosConvenios).where(and(
+      eq(contratosConvenios.id, 30), eq(contratosConvenios.convenioId, 55),
+    ))).toEqual([]);
+    expect(await db.select().from(contratoRegrasAuditoria).where(and(
+      eq(contratoRegrasAuditoria.id, 2), eq(contratoRegrasAuditoria.contratoId, 20),
+      eq(contratoRegrasAuditoria.estabelecimentoId, 3), eq(contratoRegrasAuditoria.convenioId, 55),
+    )).for("update")).toEqual([db.store.regrasSalvas[1]]);
+    expect(await db.select().from(contratoRegrasAuditoria).where(eq(contratoRegrasAuditoria.contratoId, 30))).toEqual([]);
+    expect(await db.select().from(convenios).where(eq(convenios.id, 56))).toEqual([{ id: 56, tipoTabelaMatMed: "hibrida" }]);
+
+    // Duplicatas devem continuar visíveis: corrigir a fixture não significa relaxar a unicidade do serviço.
+    db.store.contratos.push({ ...ctr30 });
+    expect(await db.select().from(contratosConvenios).where(eq(contratosConvenios.id, 30)).for("update")).toHaveLength(2);
+    await expect(clonarRegrasParaNovaVigencia(db, {
+      contratoOrigemId: 30, contratoDestinoId: 20, estabelecimentoId: 3, convenioId: 56, atualizadoPorId: 1,
+    })).rejects.toThrow("Contrato 30 não encontrado ou ambíguo para clonagem de regras");
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
   it("clonarRegrasParaNovaVigencia copia regras salvas para o novo contrato e ignora padrão genérico", async () => {
     const db = criarDbVigenciasMock();
     db.store.contratos.push({
@@ -854,16 +861,9 @@ describe("Integração DB & Esteira Ambulatorial (Etapa 3)", () => {
     expect(cloneOk.regra?.simproMargemDeflator).toBe(35);
     expect(cloneOk.regra?.prazoEnvioDias).toBe(60);
 
+    // #30 já pertence à fixture inicial; não inserir um segundo contrato com a mesma identidade.
+    expect(db.store.contratos.filter((row: any) => row.id === 30)).toHaveLength(1);
     db.store.contratos.push(
-      {
-        id: 30,
-        estabelecimentoId: 3,
-        convenioId: 56,
-        numeroContrato: "CTR-30",
-        status: "ativo",
-        dataInicio: new Date("2026-01-01T00:00:00Z"),
-        dataFim: new Date("2026-12-31T00:00:00Z"),
-      },
       {
         id: 31,
         estabelecimentoId: 3,
