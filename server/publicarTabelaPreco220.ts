@@ -7,6 +7,7 @@ import { normalizarDataExecucao } from "./contratosPrecoAplicavel";
 import {
   analisarDeltaTabelaPreco,
   analisarStagingTabelaPreco,
+  payloadTabelaPrecoIgual,
   type LinhaAtivaTabelaPrecoExistente,
 } from "./tabelasPrecoDelta";
 
@@ -122,8 +123,7 @@ export async function publicarTabelaPreco220(db: any, params: {
         throw new Error("Conjunto de staging não confirmado");
       for (let i = 0; i < ids.length; i++) {
         const row = staged.find(r => Number(r.id) === ids[i])!; const item = params.itens[i];
-        if (row.codigo !== item.codigo || row.codigoAlternativo !== (item.codigoAlternativo ?? null) || row.tipo !== item.tipo ||
-            row.nome !== item.nome || !new Decimal(row.valor).eq(item.valor) || normalizarDataExecucao(row.vigenciaInicio) !== data)
+        if (!stagingPrecoConfirmado(item, row))
           throw new Error("Dados do staging divergentes");
       }
       if (params.substituir && mesmos.length) confirmarAfetados(await tx.execute(sql`UPDATE tabelasPreco SET ativo = 'nao'
@@ -146,14 +146,19 @@ export async function publicarTabelaPreco220(db: any, params: {
   }
 
   // Modo multi-vigência e/ou atualização incremental (ex.: IPASGO mensal, Vivacom por item)
-  if (datasOrdenadas.length > 1) {
-    if (!params.permitirMultiplasVigencias) {
-      throw new Error("Publicação exige vigência única explicitamente confirmada");
-    }
-    const confirmadasNorm = Array.isArray(params.vigenciasConfirmadas)
-      ? [...new Set(params.vigenciasConfirmadas.map(d => normalizarDataExecucao(d)).filter((d): d is string => Boolean(d)))].sort()
-      : [];
+  if (datasOrdenadas.length > 1 && !params.permitirMultiplasVigencias) {
+    throw new Error("Publicação exige vigência única explicitamente confirmada");
+  }
+  if (datasOrdenadas.length > 1 || params.vigenciasConfirmadas !== undefined) {
+    // Confirmação é a lista literal de dias exibida no preview; não limpar,
+    // normalizar formatos alternativos, descartar inválidos nem deduplicar.
+    const confirmadas = params.vigenciasConfirmadas;
+    const listaLiteralValida = Array.isArray(confirmadas) && confirmadas.every(d =>
+      typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) && normalizarDataExecucao(d) === d);
+    const confirmadasNorm = listaLiteralValida ? [...confirmadas!].sort() : [];
     const confirmadasBatem =
+      listaLiteralValida &&
+      new Set(confirmadasNorm).size === confirmadasNorm.length &&
       confirmadasNorm.length === datasOrdenadas.length &&
       confirmadasNorm.every((d, idx) => d === datasOrdenadas[idx]);
     if (!confirmadasBatem) {
@@ -178,7 +183,9 @@ export async function publicarTabelaPreco220(db: any, params: {
   return db.transaction(async (tx: any) => {
     await adquirirLockConvenioPreco(tx, params.userId, params.convenioId, params.estabelecimentoId);
     const [anteriores] = await tx.execute(sql`SELECT id, tipo, procedimentoFonte, codigo, codigoAlternativo,
-      vigenciaInicio, valor, tipoBeneficiario FROM tabelasPreco WHERE convenioId = ${params.convenioId}
+      convenioId, estabelecimentoId, nome, vigenciaInicio, valor, tipoBeneficiario,
+      porte, numeroAuxiliares, valorPorteAnestesico, unidade, observacao, createdAt, updatedAt
+      FROM tabelasPreco WHERE convenioId = ${params.convenioId}
       AND estabelecimentoId = ${params.estabelecimentoId} AND ativo = 'sim'
       AND tipo IN (${sql.join(tipos.map(t => sql`${t}`), sql`, `)}) FOR UPDATE`);
     const antigos = linhasConfirmadas(anteriores) as LinhaAtivaTabelaPrecoExistente[];
@@ -249,15 +256,7 @@ export async function publicarTabelaPreco220(db: any, params: {
     for (let i = 0; i < ids.length; i++) {
       const row = staged.find(r => Number(r.id) === ids[i])!;
       const item = delta.itensParaPublicar[i];
-      const dataEsperada = normalizarDataExecucao(item.vigenciaInicio);
-      if (
-        row.codigo !== item.codigo ||
-        row.codigoAlternativo !== (item.codigoAlternativo ?? null) ||
-        row.tipo !== item.tipo ||
-        row.nome !== item.nome ||
-        !new Decimal(row.valor).eq(item.valor) ||
-        normalizarDataExecucao(row.vigenciaInicio) !== dataEsperada
-      ) {
+      if (!stagingPrecoConfirmado(item, row)) {
         throw new Error("Dados do staging divergentes");
       }
     }
@@ -321,6 +320,17 @@ export async function publicarTabelaPreco220(db: any, params: {
       datasPublicadas,
     };
   });
+}
+
+/** Readback integral do insert antes de qualquer troca de ativo/auditoria.
+ * Campos gerados pelo banco não têm valor esperado, mas metadados fornecidos
+ * explicitamente pelo chamador também precisam materializar sem coerção indevida.
+ */
+function stagingPrecoConfirmado(item: InsertTabelaPreco, row: any): boolean {
+  return row.ativo === "nao" && payloadTabelaPrecoIgual(item, row) &&
+    Object.entries(item).every(([campo, esperado]) => esperado === undefined || campo === "ativo" ||
+      (Object.prototype.hasOwnProperty.call(row, campo) &&
+        campoAtualizacaoPrecoConfirmado(campo, esperado, row[campo])));
 }
 
 export async function criarItemTabelaPreco220(db: any, params: {

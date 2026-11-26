@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { Dispatch, SetStateAction } from "react";
 import { trpc } from "@/lib/trpc";
 import DashboardLayout from "@/components/DashboardLayout";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
@@ -38,6 +39,7 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { CatalogoBrasindiceSimproSection } from "@/components/CatalogoBrasindiceSimproSection";
+import { CadastroBasesMatMedSection } from "@/components/CadastroBasesMatMedSection";
 import { formatDateBR, formatDateTimeBR } from "@/lib/dateUtils";
 import {
   LISTA_MODELOS_IMPORTADOR,
@@ -206,18 +208,43 @@ function detectarFormatoArquivo(file: File): "excel" | "csv" | "dbf" {
   return "excel";
 }
 
+type PedidoPreview = {
+  convenioId?: number;
+  estabelecimentoId?: number;
+  tipo: TipoTabela;
+  modeloImportador: ModeloImportadorTabela;
+  nomeArquivo: string;
+  formatoArquivo: "excel" | "csv" | "dbf";
+  conteudo: string;
+  categoriaHospitalIpasgo?: "A" | "B" | "C" | "D";
+  modalidadeProcedimentoIpasgo?: "internacao" | "ambulatorial";
+  separarDiariasETaxas: boolean;
+  vigenciaInicioPadrao?: string;
+  forcarVigenciaPadrao: boolean;
+  modoAtualizacao: ModoAtualizacaoImportacao;
+};
+
+type SnapshotPreview = {
+  fingerprint: string;
+  sequence: number;
+  pending: boolean;
+  data: any | null;
+  error: string | null;
+  pedido: PedidoPreview | null;
+};
+
 export default function TabelasPreco() {
-  const [modoVisao, setModoVisao] = useState<"convenio" | "catalogo">("convenio");
-  const [convenioId, setConvenioId] = useState<number | undefined>();
-  const [tipoSelecionado, setTipoSelecionado] = useState<TipoTabela>("diarias");
-  const [procedimentoFonte, setProcedimentoFonte] = useState<ProcedimentoFonte>("site");
-  const [modoImportProcedimento, setModoImportProcedimento] = useState<"padrao" | "unimed_lote">(
+  const [modoVisao, setModoVisaoState] = useState<"convenio" | "catalogo" | "bases">("convenio");
+  const [convenioId, setConvenioIdState] = useState<number | undefined>();
+  const [tipoSelecionado, setTipoSelecionadoState] = useState<TipoTabela>("diarias");
+  const [procedimentoFonte, setProcedimentoFonteState] = useState<ProcedimentoFonte>("site");
+  const [modoImportProcedimento, setModoImportProcedimentoState] = useState<"padrao" | "unimed_lote">(
     "padrao",
   );
   const [searchTerm, setSearchTerm] = useState("");
   const [page, setPage] = useState(1);
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [importDialogOpen, setImportDialogOpenState] = useState(false);
   const [exportDbfDialogOpen, setExportDbfDialogOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<any>(null);
   const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
@@ -239,26 +266,84 @@ export default function TabelasPreco() {
   const { estabelecimentoAtual, estabelecimentos } = useEstabelecimento();
 
   // Import states
-  const [importFiles, setImportFiles] = useState<File[]>([]);
+  const [importFiles, setImportFilesState] = useState<File[]>([]);
   const [importProgress, setImportProgress] = useState<{
     current: number;
     total: number;
     name: string;
   } | null>(null);
-  const [importModelo, setImportModelo] = useState<ModeloImportadorTabela>("padrao_safatle");
-  const [importModoAtualizacao, setImportModoAtualizacao] =
+  const [importModelo, setImportModeloState] = useState<ModeloImportadorTabela>("padrao_safatle");
+  const [importModoAtualizacao, setImportModoAtualizacaoState] =
     useState<ModoAtualizacaoImportacao>("incremental");
-  const [importModoVigencia, setImportModoVigencia] = useState<ModoVigenciaImportacao>("unica");
+  const [importModoVigencia, setImportModoVigenciaState] = useState<ModoVigenciaImportacao>("unica");
   const [importConfirmarMultiplasVigencias, setImportConfirmarMultiplasVigencias] = useState(false);
-  const [importSubstituir, setImportSubstituir] = useState(false);
-  const [importSepararDiariasTaxas, setImportSepararDiariasTaxas] = useState(true);
-  const [importCategoriaIpasgo, setImportCategoriaIpasgo] = useState<"" | "A" | "B" | "C" | "D">("");
-  const [importModalidadeIpasgo, setImportModalidadeIpasgo] = useState<
+  const [importSubstituir, setImportSubstituirState] = useState(false);
+  const [importSepararDiariasTaxas, setImportSepararDiariasTaxasState] = useState(true);
+  const [importCategoriaIpasgo, setImportCategoriaIpasgoState] = useState<"" | "A" | "B" | "C" | "D">("");
+  const [importModalidadeIpasgo, setImportModalidadeIpasgoState] = useState<
     "" | "internacao" | "ambulatorial"
   >("");
-  const [importVigenciaPadrao, setImportVigenciaPadrao] = useState<string>("");
-  const [previewData, setPreviewData] = useState<any | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [importVigenciaPadrao, setImportVigenciaPadraoState] = useState<string>("");
+  const [previewSnapshot, setPreviewSnapshot] = useState<SnapshotPreview | null>(null);
+  const [previewSelectionRevision, setPreviewSelectionRevision] = useState(0);
+  // A sequência nunca volta atrás, mesmo se seleção/fingerprint fizer A → B → A.
+  const previewIdentityRef = useRef({ fingerprint: "", sequence: 0, mounted: false });
+  const previewConsentRef = useRef<Pick<SnapshotPreview, "fingerprint" | "sequence"> | null>(null);
+  const fileRevisionRef = useRef(0);
+  const fileIdentitiesRef = useRef(new WeakMap<File, number>());
+  const nextFileIdentityRef = useRef(0);
+
+  const invalidarPreview = () => {
+    previewIdentityRef.current.sequence += 1;
+    previewIdentityRef.current.fingerprint = "";
+    previewConsentRef.current = null;
+    setPreviewSelectionRevision((revision) => revision + 1);
+    setPreviewSnapshot(null);
+    setImportConfirmarMultiplasVigencias(false);
+  };
+
+  // Invalidação síncrona no handler, antes de React processar a nova seleção.
+  const alterarSelecao = <T,>(
+    atual: T,
+    valor: SetStateAction<T>,
+    setter: Dispatch<SetStateAction<T>>,
+  ) => {
+    if (typeof valor === "function" || !Object.is(atual, valor)) invalidarPreview();
+    setter(valor);
+  };
+  const setModoVisao: typeof setModoVisaoState = (valor) =>
+    alterarSelecao(modoVisao, valor, setModoVisaoState);
+  const setConvenioId: typeof setConvenioIdState = (valor) =>
+    alterarSelecao(convenioId, valor, setConvenioIdState);
+  const setTipoSelecionado: typeof setTipoSelecionadoState = (valor) =>
+    alterarSelecao(tipoSelecionado, valor, setTipoSelecionadoState);
+  const setProcedimentoFonte: typeof setProcedimentoFonteState = (valor) =>
+    alterarSelecao(procedimentoFonte, valor, setProcedimentoFonteState);
+  const setModoImportProcedimento: typeof setModoImportProcedimentoState = (valor) =>
+    alterarSelecao(modoImportProcedimento, valor, setModoImportProcedimentoState);
+  const setImportDialogOpen: typeof setImportDialogOpenState = (valor) =>
+    alterarSelecao(importDialogOpen, valor, setImportDialogOpenState);
+  const setImportModelo: typeof setImportModeloState = (valor) =>
+    alterarSelecao(importModelo, valor, setImportModeloState);
+  const setImportModoAtualizacao: typeof setImportModoAtualizacaoState = (valor) =>
+    alterarSelecao(importModoAtualizacao, valor, setImportModoAtualizacaoState);
+  const setImportModoVigencia: typeof setImportModoVigenciaState = (valor) =>
+    alterarSelecao(importModoVigencia, valor, setImportModoVigenciaState);
+  const setImportSubstituir: typeof setImportSubstituirState = (valor) =>
+    alterarSelecao(importSubstituir, valor, setImportSubstituirState);
+  const setImportSepararDiariasTaxas: typeof setImportSepararDiariasTaxasState = (valor) =>
+    alterarSelecao(importSepararDiariasTaxas, valor, setImportSepararDiariasTaxasState);
+  const setImportCategoriaIpasgo: typeof setImportCategoriaIpasgoState = (valor) =>
+    alterarSelecao(importCategoriaIpasgo, valor, setImportCategoriaIpasgoState);
+  const setImportModalidadeIpasgo: typeof setImportModalidadeIpasgoState = (valor) =>
+    alterarSelecao(importModalidadeIpasgo, valor, setImportModalidadeIpasgoState);
+  const setImportVigenciaPadrao: typeof setImportVigenciaPadraoState = (valor) =>
+    alterarSelecao(importVigenciaPadrao, valor, setImportVigenciaPadraoState);
+  const setImportFiles: typeof setImportFilesState = (valor) => {
+    fileRevisionRef.current += 1;
+    invalidarPreview();
+    setImportFilesState(valor);
+  };
 
   const [exportDbfVigencia, setExportDbfVigencia] = useState("");
   const [exportDbfTipoBeneficiario, setExportDbfTipoBeneficiario] = useState("");
@@ -297,8 +382,6 @@ export default function TabelasPreco() {
     setImportModoAtualizacao(def.modoAtualizacaoPadrao);
     setImportModoVigencia("unica");
     setImportConfirmarMultiplasVigencias(false);
-    setPreviewData(null);
-    setPreviewError(null);
   };
 
   useEffect(() => {
@@ -313,6 +396,62 @@ export default function TabelasPreco() {
     tipoSelecionado === "procedimentos" &&
     importModelo === "unimed" &&
     modoImportProcedimento === "unimed_lote";
+
+  const previewFingerprint = JSON.stringify({
+    dialog: importDialogOpen,
+    escopo: modoVisao,
+    estabelecimentoId: estabelecimentoAtual?.id,
+    convenioId,
+    tipo: tipoSelecionado,
+    procedimentoFonte,
+    modelo: importModelo,
+    modoProcedimento: modoImportProcedimento,
+    modoAtualizacao: importModoAtualizacao,
+    modoVigencia: importModoVigencia,
+    categoria: importCategoriaIpasgo,
+    modalidade: importModalidadeIpasgo,
+    separar: importSepararDiariasTaxas,
+    vigenciaPadrao: importVigenciaPadrao,
+    substituir: importSubstituir,
+    revisaoSelecao: previewSelectionRevision,
+    revisaoArquivo: fileRevisionRef.current,
+    arquivos: importFiles.map((file) => {
+      let identity = fileIdentitiesRef.current.get(file);
+      if (identity === undefined) {
+        identity = ++nextFileIdentityRef.current;
+        fileIdentitiesRef.current.set(file, identity);
+      }
+      return [identity, file.name, file.size, file.type, file.lastModified];
+    }),
+  });
+
+  // Contexto externo (hospital) também invalida antes de pintar o DOM novo.
+  useLayoutEffect(() => {
+    const identity = previewIdentityRef.current;
+    identity.mounted = true;
+    identity.sequence += 1;
+    identity.fingerprint = previewFingerprint;
+    previewConsentRef.current = null;
+    setPreviewSnapshot(null);
+    setImportConfirmarMultiplasVigencias(false);
+    return () => {
+      identity.sequence += 1;
+      identity.fingerprint = "";
+      identity.mounted = false;
+      previewConsentRef.current = null;
+    };
+  }, [previewFingerprint]);
+
+  const previewAtual = (snapshot: Pick<SnapshotPreview, "fingerprint" | "sequence">) => {
+    const identity = previewIdentityRef.current;
+    return identity.mounted && identity.fingerprint === snapshot.fingerprint &&
+      identity.sequence === snapshot.sequence;
+  };
+  const snapshotAtual = previewSnapshot && previewSnapshot.fingerprint === previewFingerprint &&
+    previewAtual(previewSnapshot) ? previewSnapshot : null;
+  const previewData = snapshotAtual?.data ?? null;
+  const previewError = snapshotAtual?.error ?? null;
+  const previewPending = snapshotAtual?.pending ?? false;
 
   const {
     data: tabelasData,
@@ -366,27 +505,8 @@ export default function TabelasPreco() {
     onError: (err) => toast.error(err.message),
   });
 
-  const previsualizarMutation = trpc.tabelasPreco.previsualizarArquivo.useMutation({
-    onSuccess: (res) => {
-      setPreviewError(null);
-      setPreviewData(res);
-      setImportConfirmarMultiplasVigencias(false);
-      if (res.possuiMultiplasVigencias) {
-        setImportModoVigencia((atual) =>
-          atual === "unificar_padrao" ? "unificar_padrao" : "multiplas_planilha",
-        );
-      } else {
-        setImportModoVigencia((atual) =>
-          atual === "unificar_padrao" ? "unificar_padrao" : "unica",
-        );
-      }
-    },
-    onError: (err) => {
-      setPreviewData(null);
-      setPreviewError(err.message);
-      setImportConfirmarMultiplasVigencias(false);
-    },
-  });
+  // Respostas são tratadas pelo pedido capturado no effect, nunca por callbacks globais.
+  const previsualizarMutation = trpc.tabelasPreco.previsualizarArquivo.useMutation();
 
   const createMutation = trpc.tabelasPreco.create.useMutation({
     onSuccess: () => {
@@ -474,35 +594,42 @@ export default function TabelasPreco() {
     );
   }, [exportDbfOpcoes, tipoSelecionado, ehConvenioUnimed]);
 
-  // Atualizar pré-visualização quando arquivo único, modelo ou opções mudarem
+  // Inclui a leitura do arquivo na identidade; pending antigo não controla os gates atuais.
   useEffect(() => {
-    if (!importDialogOpen || usarModoUnimedLote || importFiles.length !== 1) {
-      setPreviewData(null);
-      setPreviewError(null);
-      return;
+    const identity = previewIdentityRef.current;
+    if (!identity.mounted || identity.fingerprint !== previewFingerprint) return;
+    const token = { fingerprint: previewFingerprint, sequence: ++identity.sequence };
+    const instalar = (estado: Partial<SnapshotPreview>) => {
+      if (!previewAtual(token)) return;
+      setPreviewSnapshot({ ...token, pending: false, data: null, error: null, pedido: null, ...estado });
+    };
+    const limparPedido = () => {
+      if (previewAtual(token)) identity.sequence += 1;
+    };
+    if (!importDialogOpen || modoVisao !== "convenio" || usarModoUnimedLote || importFiles.length !== 1) {
+      return limparPedido;
+    }
+    if (!convenioId || !estabelecimentoAtual?.id || estabelecimentoAtual.id <= 0) {
+      instalar({ error: "Selecione um hospital e um convênio para validar a planilha." });
+      return limparPedido;
     }
     const file = importFiles[0];
     if (file.size > 20 * 1024 * 1024) {
-      setPreviewData(null);
-      setPreviewError(null);
-      return;
+      instalar({ error: "A pré-visualização aceita arquivos de até 20 MiB. Divida a planilha antes de importar." });
+      return limparPedido;
     }
     if (importModoVigencia === "unificar_padrao" && !importVigenciaPadrao) {
-      setPreviewData(null);
-      setPreviewError("Informe a Vigência Padrão para unificar todas as linhas da planilha.");
-      return;
+      instalar({ error: "Informe a Vigência Padrão para unificar todas as linhas da planilha." });
+      return limparPedido;
     }
-    let cancelado = false;
+    instalar({ pending: true });
     (async () => {
       try {
         const conteudo = await lerArquivoBase64(file);
-        if (cancelado) return;
-        previsualizarMutation.mutate({
-          convenioId: convenioId || undefined,
-          estabelecimentoId:
-            estabelecimentoAtual?.id && estabelecimentoAtual.id > 0
-              ? estabelecimentoAtual.id
-              : undefined,
+        if (!previewAtual(token)) return;
+        const pedido: PedidoPreview = {
+          convenioId,
+          estabelecimentoId: estabelecimentoAtual.id,
           tipo: tipoSelecionado,
           modeloImportador: importModelo,
           nomeArquivo: file.name,
@@ -514,29 +641,16 @@ export default function TabelasPreco() {
           vigenciaInicioPadrao: importVigenciaPadrao || undefined,
           forcarVigenciaPadrao: importModoVigencia === "unificar_padrao",
           modoAtualizacao: importModoAtualizacao,
-        });
-      } catch {
-        // Ignora erro de leitura preliminar
+        };
+        const data = await previsualizarMutation.mutateAsync(pedido);
+        // O modo efetivo é derivado do preview; não muda o fingerprint ao instalar a resposta.
+        instalar({ data, pedido });
+      } catch (error) {
+        instalar({ error: error instanceof Error ? error.message : "Não foi possível validar a planilha." });
       }
     })();
-    return () => {
-      cancelado = true;
-    };
-  }, [
-    importDialogOpen,
-    usarModoUnimedLote,
-    importFiles,
-    convenioId,
-    estabelecimentoAtual?.id,
-    tipoSelecionado,
-    importModelo,
-    importCategoriaIpasgo,
-    importModalidadeIpasgo,
-    importSepararDiariasTaxas,
-    importVigenciaPadrao,
-    importModoVigencia,
-    importModoAtualizacao,
-  ]);
+    return limparPedido;
+  }, [previewFingerprint]);
 
   const handleBaixarModeloPadrao = () => {
     const linhas = gerarLinhasPlanilhaModeloPadrao(tipoSelecionado);
@@ -674,6 +788,30 @@ export default function TabelasPreco() {
     }
   };
 
+  const bloqueioPreview =
+    !usarModoUnimedLote &&
+    (!previewData || Boolean(previewError) ||
+      (previewData?.duplicadosNaMesmaVigencia?.length ?? 0) > 0 ||
+      (previewData?.colisoesAliasNoStaging?.length ?? 0) > 0 ||
+      (previewData?.erros?.length ?? 0) > 0 ||
+      (previewData?.resumoDelta?.conflitosRetroativos ?? 0) > 0 ||
+      (previewData?.resumoDelta?.colisoesAliasBanco ?? 0) > 0 ||
+      Boolean(previewData?.resumoDelta?.misturaFontesBloqueada));
+  const faltaConfirmarMultiplas =
+    !usarModoUnimedLote &&
+    Boolean(previewData?.possuiMultiplasVigencias) &&
+    importModoVigencia !== "unificar_padrao" &&
+    !importConfirmarMultiplasVigencias;
+  const semAlteracoesPendentes =
+    !usarModoUnimedLote &&
+    importModoAtualizacao === "incremental" &&
+    Boolean(previewData?.resumoDelta) &&
+    previewData.resumoDelta.novos === 0 &&
+    previewData.resumoDelta.reajustes === 0 &&
+    (!importSubstituir ||
+      previewData.resumoDelta.divergentesMesmaVigencia === 0) &&
+    previewData.resumoDelta.inalterados > 0;
+
   const handleImport = async () => {
     if (!convenioId || !importFiles.length) {
       toast.error("Selecione um convênio e pelo menos um arquivo");
@@ -747,7 +885,18 @@ export default function TabelasPreco() {
     }
 
     // Fluxo unificado de 1 arquivo (IPASGO, Vivacom, Unimed 1 arquivo e Padrão Safatle)
-    const file = importFiles[0];
+    const snapshot = snapshotAtual;
+    if (!snapshot || !previewAtual(snapshot) || !snapshot.pedido || !previewData ||
+        previewPending || bloqueioPreview || semAlteracoesPendentes) {
+      toast.error("Aguarde uma pré-visualização válida do arquivo e das opções atuais antes de importar.");
+      return;
+    }
+    const convenioValidado = snapshot.pedido.convenioId;
+    if (typeof convenioValidado !== "number" || !Number.isSafeInteger(convenioValidado) ||
+        convenioValidado <= 0 || convenioValidado !== convenioId) {
+      toast.error("O convênio da pré-visualização não corresponde à seleção atual. Analise o arquivo novamente.");
+      return;
+    }
     const possuiMultiplasVigencias = Boolean(previewData?.possuiMultiplasVigencias);
     const modoVigenciaEfetivo: ModoVigenciaImportacao =
       importModoVigencia === "unificar_padrao"
@@ -760,7 +909,9 @@ export default function TabelasPreco() {
       toast.error("Informe a Vigência Padrão para unificar todas as linhas da planilha.");
       return;
     }
-    if (modoVigenciaEfetivo === "multiplas_planilha" && !importConfirmarMultiplasVigencias) {
+    if (modoVigenciaEfetivo === "multiplas_planilha" &&
+        (!importConfirmarMultiplasVigencias || !previewConsentRef.current ||
+          !previewAtual(previewConsentRef.current))) {
       toast.error(
         "Confirme explicitamente a publicação das múltiplas datas de vigência exibidas na pré-visualização.",
       );
@@ -773,32 +924,18 @@ export default function TabelasPreco() {
         : undefined;
 
     try {
-      setImportProgress({ current: 1, total: 1, name: file.name });
-      const conteudo = await lerArquivoBase64(file);
+      setImportProgress({ current: 1, total: 1, name: snapshot.pedido.nomeArquivo });
+      // Reutiliza exatamente os bytes/opções analisados; não relê um upload diferente.
+      const { forcarVigenciaPadrao: _forcar, ...uploadValidado } = snapshot.pedido;
       const resultado: any = await importMutation.mutateAsync({
-        convenioId,
-        estabelecimentoId:
-          estabelecimentoAtual?.id && estabelecimentoAtual.id > 0
-            ? estabelecimentoAtual.id
-            : undefined,
-        tipo: tipoSelecionado,
-        modeloImportador: importModelo,
-        nomeArquivo: file.name,
-        formatoArquivo: detectarFormatoArquivo(file),
-        conteudo,
+        ...uploadValidado,
+        convenioId: convenioValidado,
         substituirExistentes: importSubstituir,
-        categoriaHospitalIpasgo: importCategoriaIpasgo || undefined,
-        modalidadeProcedimentoIpasgo: importModalidadeIpasgo || undefined,
-        separarDiariasETaxas: importSepararDiariasTaxas,
-        vigenciaInicioPadrao: importVigenciaPadrao || undefined,
         modoVigencia: modoVigenciaEfetivo,
         vigenciasConfirmadas,
-        modoAtualizacao: importModoAtualizacao,
       });
       setImportProgress(null);
       setImportFiles([]);
-      setPreviewData(null);
-      setPreviewError(null);
       setImportConfirmarMultiplasVigencias(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
       setImportDialogOpen(false);
@@ -930,6 +1067,14 @@ export default function TabelasPreco() {
               >
                 Base Global (Brasíndice / Simpro)
               </Button>
+              <Button
+                type="button"
+                variant={modoVisao === "bases" ? "default" : "ghost"}
+                size="sm"
+                onClick={() => setModoVisao("bases")}
+              >
+                Cadastro Base MAT/MED
+              </Button>
             </div>
             {modoVisao === "convenio" && (
               <>
@@ -952,6 +1097,8 @@ export default function TabelasPreco() {
 
         {modoVisao === "catalogo" ? (
           <CatalogoBrasindiceSimproSection />
+        ) : modoVisao === "bases" ? (
+          <CadastroBasesMatMedSection />
         ) : (
           <>
             {/* Seletor de Convênio + Parametrização de Tipo de Tabela */}
@@ -1532,8 +1679,6 @@ export default function TabelasPreco() {
                 setImportDialogOpen(open);
                 if (!open) {
                   setImportFiles([]);
-                  setPreviewData(null);
-                  setPreviewError(null);
                   setImportConfirmarMultiplasVigencias(false);
                   if (fileInputRef.current) fileInputRef.current.value = "";
                 } else {
@@ -1792,14 +1937,14 @@ export default function TabelasPreco() {
                   )}
 
                   {/* Card de Pré-visualização Automática */}
-                  {!usarModoUnimedLote && previsualizarMutation.isPending && (
+                  {!usarModoUnimedLote && previewPending && (
                     <div className="rounded-lg border p-3 text-xs text-muted-foreground flex items-center gap-2">
                       <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                       Analisando estrutura da planilha e comparando com preços ativos...
                     </div>
                   )}
 
-                  {!usarModoUnimedLote && previewError && !previsualizarMutation.isPending && (
+                  {!usarModoUnimedLote && previewError && !previewPending && (
                     <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive flex items-start justify-between gap-2">
                       <div className="flex items-start gap-2">
                         <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -1942,9 +2087,14 @@ export default function TabelasPreco() {
                                     <input
                                       type="checkbox"
                                       checked={importConfirmarMultiplasVigencias}
-                                      onChange={(e) =>
-                                        setImportConfirmarMultiplasVigencias(e.target.checked)
-                                      }
+                                      onChange={(e) => {
+                                        if (snapshotAtual && previewAtual(snapshotAtual)) {
+                                          previewConsentRef.current = e.target.checked
+                                            ? { fingerprint: snapshotAtual.fingerprint, sequence: snapshotAtual.sequence }
+                                            : null;
+                                          setImportConfirmarMultiplasVigencias(e.target.checked);
+                                        }
+                                      }}
                                       className="rounded mt-0.5"
                                     />
                                     <span>
@@ -2136,41 +2286,18 @@ export default function TabelasPreco() {
                 </div>
 
                 {(() => {
-                  const bloqueioPreview =
-                    !usarModoUnimedLote &&
-                    (Boolean(previewError) ||
-                      (previewData?.duplicadosNaMesmaVigencia?.length ?? 0) > 0 ||
-                      (previewData?.colisoesAliasNoStaging?.length ?? 0) > 0 ||
-                      (previewData?.erros?.length ?? 0) > 0 ||
-                      (previewData?.resumoDelta?.conflitosRetroativos ?? 0) > 0 ||
-                      (previewData?.resumoDelta?.colisoesAliasBanco ?? 0) > 0 ||
-                      Boolean(previewData?.resumoDelta?.misturaFontesBloqueada));
-                  const faltaConfirmarMultiplas =
-                    !usarModoUnimedLote &&
-                    Boolean(previewData?.possuiMultiplasVigencias) &&
-                    importModoVigencia !== "unificar_padrao" &&
-                    !importConfirmarMultiplasVigencias;
-                  const semAlteracoesPendentes =
-                    !usarModoUnimedLote &&
-                    importModoAtualizacao === "incremental" &&
-                    Boolean(previewData?.resumoDelta) &&
-                    previewData.resumoDelta.novos === 0 &&
-                    previewData.resumoDelta.reajustes === 0 &&
-                    (!importSubstituir ||
-                      previewData.resumoDelta.divergentesMesmaVigencia === 0) &&
-                    previewData.resumoDelta.inalterados > 0;
-
                   return (
                     <DialogFooter>
-                      <Button variant="outline" onClick={() => setImportDialogOpen(false)}>
+                      <Button variant="outline" disabled={!!importProgress} onClick={() => setImportDialogOpen(false)}>
                         Cancelar
                       </Button>
                       <Button
                         onClick={handleImport}
                         disabled={
+                          !convenioId || !estabelecimentoAtual?.id ||
                           !importFiles.length ||
                           (usarModoUnimedLote && !etapasUnimedCompletas) ||
-                          previsualizarMutation.isPending ||
+                          previewPending ||
                           bloqueioPreview ||
                           faltaConfirmarMultiplas ||
                           semAlteracoesPendentes ||

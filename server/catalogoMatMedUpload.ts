@@ -2,7 +2,6 @@ import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { nanoid } from "nanoid";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path, { extname } from "node:path";
@@ -13,24 +12,22 @@ import {
   CATALOGO_UPLOAD_MAX_FILE_BYTES,
   type CatalogoUploadParteConfirmada,
 } from "../shared/catalogoMatMedUploadProtocol";
-import { sdk } from "./_core/sdk";
-import {
-  forgeStorageConfigurado,
-  lerBufferLocalDev,
-  LOCAL_DEV_STORAGE_SCHEME,
-  storageLocalDevAtivo,
-} from "./_core/localDevStorage";
-import {
+import type {
   importarCatalogoBrasindiceSimproDeArquivo,
-  type ResultadoImportacaoCatalogo,
+  BancoCatalogoTiss,
+  ResultadoImportacaoCatalogo,
 } from "./catalogoBrasindiceSimproService";
 import { validarDataReferenciaIso } from "./contratosPrecoAplicavel";
-import { getDb, verificarPermissaoEstabelecimento } from "./db";
-import { storageGet, storagePut } from "./storage";
+import {
+  erroFinalizacaoIndisponivel,
+  respostaFinalizacaoIncerta,
+  type CatalogoFinalizacaoClaim,
+  type CatalogoFinalizacaoResposta,
+  type CatalogoFinalizacaoStore,
+} from "./catalogoMatMedUploadFinalizacao";
 
 const catalogoUploadDir = path.join(os.tmpdir(), "portal-safatle-catalogo-matmed");
 const catalogoChunksFallbackDir = path.join(catalogoUploadDir, "chunks-dev");
-mkdirSync(catalogoUploadDir, { recursive: true });
 
 const EXTENSOES_PERMITIDAS = new Set([
   ".zip",
@@ -87,6 +84,50 @@ export interface CatalogoBlocosStorage {
   get(key: string, maxBytes: number): Promise<Buffer>;
 }
 
+export interface CatalogoTemporario {
+  filePath: string;
+  write(bytes: Buffer): Promise<void>;
+  sync(): Promise<void>;
+  close(): Promise<void>;
+  cleanup(): Promise<void>;
+}
+
+/** Diretório exclusivo por execução; posse do arquivo só existe após open(wx). */
+export async function criarTemporarioCatalogo(
+  nomeArquivo: string,
+  root = catalogoUploadDir,
+): Promise<CatalogoTemporario> {
+  await fsp.mkdir(root, { recursive: true });
+  const ownedDir = await fsp.mkdtemp(path.join(root, "assembled-"));
+  const filePath = path.join(ownedDir, sanitizarNomeArquivo(nomeArquivo));
+  let handle: Awaited<ReturnType<typeof fsp.open>>;
+  try {
+    handle = await fsp.open(filePath, "wx", 0o600);
+  } catch (err) {
+    // Sem posse do arquivo: só remover diretório vazio, nunca unlink(filePath).
+    await fsp.rmdir(ownedDir).catch(() => undefined);
+    throw err;
+  }
+  return {
+    filePath,
+    async write(bytes) {
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset);
+        if (bytesWritten <= 0) throw new Error("Falha ao gravar arquivo temporário.");
+        offset += bytesWritten;
+      }
+    },
+    async sync() { await handle.sync(); },
+    async close() { await handle.close(); },
+    async cleanup() {
+      await handle.close().catch(() => undefined);
+      await fsp.rm(filePath, { force: true });
+      await fsp.rmdir(ownedDir).catch(() => undefined);
+    },
+  };
+}
+
 export interface CatalogoUploadDeps {
   authenticate(req: Request): Promise<{ id: number; role: string; name?: string | null; email?: string | null } | null>;
   authorizeHospital(userId: number, estabelecimentoId: number): Promise<boolean>;
@@ -98,6 +139,8 @@ export interface CatalogoUploadDeps {
   ): Promise<ResultadoImportacaoCatalogo>;
   chunkSize?: number;
   now?: () => number;
+  finalizacao: CatalogoFinalizacaoStore;
+  criarTemporario(nomeArquivo: string): Promise<CatalogoTemporario>;
 }
 
 async function lerStreamRequisicaoLimitado(
@@ -148,7 +191,9 @@ export function criarStorageBlocosCatalogo(): CatalogoBlocosStorage {
       if (!CHUNK_STORAGE_KEY_RE.test(key)) {
         throw Object.assign(new Error("Chave de bloco inválida."), { status: 400 });
       }
+      const { forgeStorageConfigurado, storageLocalDevAtivo } = await import("./_core/localDevStorage");
       if (forgeStorageConfigurado() || storageLocalDevAtivo()) {
+        const { storagePut } = await import("./storage");
         await storagePut(key, data, "application/octet-stream");
         return;
       }
@@ -167,7 +212,11 @@ export function criarStorageBlocosCatalogo(): CatalogoBlocosStorage {
       if (!CHUNK_STORAGE_KEY_RE.test(key)) {
         throw Object.assign(new Error("Chave de bloco inválida."), { status: 400 });
       }
+      const {
+        forgeStorageConfigurado, storageLocalDevAtivo, LOCAL_DEV_STORAGE_SCHEME, lerBufferLocalDev,
+      } = await import("./_core/localDevStorage");
       if (forgeStorageConfigurado() || storageLocalDevAtivo()) {
+        const { storageGet } = await import("./storage");
         const { url } = await storageGet(key);
         if (url.startsWith(LOCAL_DEV_STORAGE_SCHEME)) {
           const buf = await lerBufferLocalDev(key);
@@ -339,7 +388,12 @@ async function verificarAutorizacaoCatalogo(
 
 const uploadCatalogo = multer({
   storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, catalogoUploadDir),
+    destination: (_req, _file, cb) => {
+      void fsp.mkdir(catalogoUploadDir, { recursive: true }).then(
+        () => cb(null, catalogoUploadDir),
+        (err: Error) => cb(err, catalogoUploadDir),
+      );
+    },
     filename: (_req, file, cb) =>
       cb(null, `${Date.now()}-${nanoid(10)}-${sanitizarNomeArquivo(file.originalname)}`),
   }),
@@ -368,19 +422,51 @@ function responderErroUpload(res: Response, err: unknown, fallback: string) {
       : 400;
   res.status(status).json({
     error: err instanceof Error ? err.message : fallback,
+    ...((err as { code?: unknown })?.code === "CATALOGO_FINALIZACAO_PERSISTENTE_INDISPONIVEL"
+      ? { code: "CATALOGO_FINALIZACAO_PERSISTENTE_INDISPONIVEL", retryable: false }
+      : {}),
   });
 }
 
 export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoUploadDeps>): Router {
+  const getDb = depsOverride?.getDb ?? (async () => (await import("./db")).getDb());
+  // Composição real só ao usar o store. Não carrega adapter/schema/conexão na
+  // coleta ou no import da rota; DI do getter também vale para o adapter real.
+  let storePromise: Promise<CatalogoFinalizacaoStore> | undefined;
+  const obterStore = () => storePromise ??= import("./catalogoMatMedUploadFinalizacaoDb")
+    .then(({ criarFinalizacaoCatalogoDb }) => criarFinalizacaoCatalogoDb(getDb));
+  const finalizacaoDefault: CatalogoFinalizacaoStore = {
+    async assertAvailable() {
+      const store = await obterStore();
+      if (!store.obterMetadadosPersistidos || !store.concluirEmTransacao) throw erroFinalizacaoIndisponivel();
+      await store.assertAvailable();
+    },
+    async adquirir(claim) { return (await obterStore()).adquirir(claim); },
+    async concluir(claim, resposta) { await (await obterStore()).concluir(claim, resposta); },
+    async marcarIncerta(claim) { await (await obterStore()).marcarIncerta(claim); },
+    async obterMetadadosPersistidos(sessionId, userId) {
+      const store = await obterStore();
+      if (!store.obterMetadadosPersistidos) throw erroFinalizacaoIndisponivel();
+      return store.obterMetadadosPersistidos(sessionId, userId);
+    },
+    async concluirEmTransacao(tx, claim, resposta) {
+      const store = await obterStore();
+      if (!store.concluirEmTransacao) throw erroFinalizacaoIndisponivel();
+      await store.concluirEmTransacao(tx, claim, resposta);
+    },
+  };
   const deps: CatalogoUploadDeps = {
-    authenticate: (req) => sdk.authenticateRequest(req),
-    authorizeHospital: (userId, estabId) =>
-      verificarPermissaoEstabelecimento(userId, estabId, "editar"),
-    getDb: () => getDb(),
+    authenticate: async (req) => (await import("./_core/sdk")).sdk.authenticateRequest(req),
+    authorizeHospital: async (userId, estabId) =>
+      (await import("./db")).verificarPermissaoEstabelecimento(userId, estabId, "editar"),
+    getDb,
     storage: criarStorageBlocosCatalogo(),
-    importarArquivo: (db, params) => importarCatalogoBrasindiceSimproDeArquivo(db, params),
+    importarArquivo: async (db, params) =>
+      (await import("./catalogoBrasindiceSimproService")).importarCatalogoBrasindiceSimproDeArquivo(db, params),
     chunkSize: CATALOGO_UPLOAD_CHUNK_BYTES,
     now: () => Date.now(),
+    finalizacao: finalizacaoDefault,
+    criarTemporario: criarTemporarioCatalogo,
     ...depsOverride,
   };
 
@@ -395,14 +481,22 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
   async function carregarMetaSessao(
     sessionId: string,
     userId: number,
+    permitirConsultaExpirada = false,
   ): Promise<CatalogoUploadSessaoMeta> {
     if (!SESSION_ID_RE.test(sessionId)) {
       throw Object.assign(new Error("Sessão de upload inválida."), { status: 404 });
     }
-    const raw = await deps.storage.get(metaKey(sessionId), MAX_META_BYTES);
+    // Identidade retida no banco não depende do TTL/disponibilidade do storage.
+    // Erro no lookup durável NÃO é ausência nem autoriza fallback/retry novo.
+    const persistida = await deps.finalizacao.obterMetadadosPersistidos?.(sessionId, userId);
+    const raw = persistida === null || persistida === undefined
+      ? await deps.storage.get(metaKey(sessionId), MAX_META_BYTES)
+      : Buffer.from(persistida, "utf8");
     let parsed: CatalogoUploadSessaoMeta;
     try {
+      if (raw.length > MAX_META_BYTES) throw new Error("META_LIMITE");
       parsed = JSON.parse(raw.toString("utf8")) as CatalogoUploadSessaoMeta;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("META_INVALIDA");
     } catch {
       throw Object.assign(new Error("Metadados da sessão de upload corrompidos."), { status: 409 });
     }
@@ -414,7 +508,36 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
         status: 403,
       });
     }
-    if (now() >= parsed.expiresAt) {
+    // Revalidar dados persistidos/storage antes de usar escopo, TTL ou manifesto;
+    // nenhum valor inválido pode ser coercido silenciosamente para base global.
+    try {
+      if (!Number.isSafeInteger(parsed.userId) || parsed.userId <= 0 ||
+          !(parsed.userName === null || typeof parsed.userName === "string") ||
+          !(parsed.estabelecimentoId === null ||
+            (Number.isSafeInteger(parsed.estabelecimentoId) && parsed.estabelecimentoId > 0)) ||
+          !(parsed.uf === null || typeof parsed.uf === "string") ||
+          !(parsed.aliquotaIcms === null ||
+            (typeof parsed.aliquotaIcms === "number" && Number.isFinite(parsed.aliquotaIcms))) ||
+          !Number.isSafeInteger(parsed.tamanhoBytes) || parsed.tamanhoBytes <= 0 ||
+          parsed.tamanhoBytes > CATALOGO_UPLOAD_MAX_FILE_BYTES ||
+          !Number.isSafeInteger(parsed.chunkSize) || parsed.chunkSize <= 0 ||
+          parsed.chunkSize > CATALOGO_UPLOAD_CHUNK_BYTES ||
+          !Number.isSafeInteger(parsed.totalChunks) ||
+          parsed.totalChunks !== Math.ceil(parsed.tamanhoBytes / parsed.chunkSize) ||
+          !Number.isSafeInteger(parsed.expiresAt) || parsed.expiresAt <= 0 ||
+          typeof parsed.nomeArquivo !== "string" || !parsed.nomeArquivo ||
+          sanitizarNomeArquivo(parsed.nomeArquivo) !== parsed.nomeArquivo ||
+          !EXTENSOES_PERMITIDAS.has(extname(parsed.nomeArquivo).toLowerCase())) {
+        throw new Error("META_INVALIDA");
+      }
+      const validada = validarMetadadosCatalogo(parsed as unknown as Record<string, unknown>);
+      for (const campo of Object.keys(validada) as Array<keyof typeof validada>) {
+        if (parsed[campo] !== validada[campo]) throw new Error("META_INVALIDA");
+      }
+    } catch {
+      throw Object.assign(new Error("Metadados da sessão de upload corrompidos."), { status: 409 });
+    }
+    if (!permitirConsultaExpirada && now() >= parsed.expiresAt) {
       throw Object.assign(new Error("A sessão de upload expirou. Inicie o envio novamente."), {
         status: 410,
       });
@@ -455,6 +578,8 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
         return;
       }
 
+      // Não aceitar bytes para um fluxo que não pode finalizar com segurança.
+      await deps.finalizacao.assertAvailable();
       const sessionId = randomBytes(24).toString("hex");
       const totalChunks = Math.ceil(tamanhoBytes / chunkSizePadrao);
       const sessao: CatalogoUploadSessaoMeta = {
@@ -518,6 +643,8 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
         }
 
         const sessao = await carregarMetaSessao(sessionId, user.id);
+        await verificarAutorizacaoCatalogo(deps, user, sessao.estabelecimentoId);
+        await deps.finalizacao.assertAvailable();
         if (index >= sessao.totalChunks) {
           res.status(400).json({ error: "Índice de bloco fora dos limites da sessão." });
           return;
@@ -557,7 +684,12 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
   router.post(
     `${CATALOGO_UPLOAD_BASE_PATH}/:sessionId/finalizar`,
     async (req: Request, res: Response) => {
-      let assembledPath: string | null = null;
+      let temporario: CatalogoTemporario | null = null;
+      let claim: CatalogoFinalizacaoClaim | null = null;
+      let claimAdquirido = false;
+      let importadorIniciado = false;
+      let persistenciaTerminalIniciada = false;
+      let terminalConfirmado = false;
       try {
         const user = await deps.authenticate(req);
         if (!user) {
@@ -566,7 +698,9 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
         }
 
         const sessionId = String(req.params.sessionId ?? "");
-        const sessao = await carregarMetaSessao(sessionId, user.id);
+        // Resultado terminal deve poder ser consultado depois do TTL de envio.
+        // O store impede claim novo expirado; auth/escopo continuam obrigatórios.
+        const sessao = await carregarMetaSessao(sessionId, user.id, true);
         await verificarAutorizacaoCatalogo(deps, user, sessao.estabelecimentoId);
 
         const partsRaw = req.body?.parts;
@@ -599,18 +733,57 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
         }
         partsOrdenados.sort((a, b) => a.index - b.index);
 
-        const db = await deps.getDb();
-        if (!db) {
-          res.status(500).json({ error: "Banco de dados indisponível." });
+        await deps.finalizacao.assertAvailable();
+        const manifestHash = sha256Hex(Buffer.from(JSON.stringify([
+          sessao.version, sessao.sessionId, sessao.userId, sessao.userName,
+          sessao.estabelecimentoId, sessao.fonte, sessao.uf, sessao.aliquotaIcms,
+          sessao.edicao, sessao.vigenciaInicio, sessao.vigenciaFim,
+          sessao.tipoItemPadrao ?? null, sessao.nomeArquivo, sessao.tamanhoBytes,
+          sessao.chunkSize, sessao.totalChunks, sessao.expiresAt, partsOrdenados,
+        ]), "utf8"));
+        claim = {
+          sessionId, userId: user.id, estabelecimentoId: sessao.estabelecimentoId,
+          manifestHash, executionId: randomBytes(24).toString("hex"),
+          expiresAt: sessao.expiresAt, now: now(),
+          metadataJson: JSON.stringify(sessao),
+          partsJson: JSON.stringify(partsOrdenados),
+        };
+        const decisao = await deps.finalizacao.adquirir(claim);
+        if (decisao.estado === "replay") {
+          res.status(decisao.resposta.status).json(decisao.resposta.body);
           return;
         }
+        if (decisao.estado === "incerto") {
+          const resposta = respostaFinalizacaoIncerta();
+          res.status(resposta.status).json(resposta.body);
+          return;
+        }
+        if (decisao.estado !== "adquirido") {
+          const expirado = decisao.estado === "expirado";
+          res.status(expirado ? 410 : 409).json({
+            error: expirado ? "A sessão de upload expirou."
+              : decisao.estado === "conflito" ? "Sessão já vinculada a outro manifesto ou escopo."
+              : "Finalização em andamento. Consulte a mesma sessão; não inicie outra importação.",
+            code: expirado ? "CATALOGO_SESSAO_EXPIRADA"
+              : decisao.estado === "conflito" ? "CATALOGO_FINALIZACAO_CONFLITO"
+              : "CATALOGO_FINALIZACAO_EM_ANDAMENTO",
+            retryable: false,
+          });
+          return;
+        }
+        claimAdquirido = true;
+        if (claim.now >= sessao.expiresAt) {
+          // Defesa contra adapter incompatível: nunca publicar claim novo expirado.
+          throw Object.assign(new Error("A sessão de upload expirou."), { status: 410 });
+        }
 
-        assembledPath = path.join(
-          catalogoUploadDir,
-          `assembled-${Date.now()}-${sessionId.slice(0, 12)}-${sanitizarNomeArquivo(sessao.nomeArquivo)}`,
-        );
+        const db = await deps.getDb();
+        if (!db) {
+          throw Object.assign(new Error("Banco de dados indisponível."), { status: 500 });
+        }
 
-        const handle = await fsp.open(assembledPath, "wx", 0o600);
+        // Só guardar referência para cleanup depois de criação confirmada.
+        temporario = await deps.criarTemporario(sessao.nomeArquivo);
         let totalMontado = 0;
         try {
           for (const part of partsOrdenados) {
@@ -626,12 +799,12 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
                 { status: 422 },
               );
             }
-            await handle.write(buf, 0, buf.length);
+            await temporario.write(buf);
             totalMontado += buf.length;
           }
-          await handle.sync();
+          await temporario.sync();
         } finally {
-          await handle.close().catch(() => undefined);
+          await temporario.close().catch(() => undefined);
         }
 
         if (totalMontado !== sessao.tamanhoBytes) {
@@ -641,8 +814,10 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
           );
         }
 
+        importadorIniciado = true;
+        const claimImportacao = claim;
         const resultado = await deps.importarArquivo(db, {
-          filePath: assembledPath,
+          filePath: temporario.filePath,
           nomeArquivoOriginal: sessao.nomeArquivo,
           estabelecimentoId: sessao.estabelecimentoId,
           fonte: sessao.fonte,
@@ -655,18 +830,58 @@ export function criarCatalogoMatMedUploadRouter(depsOverride?: Partial<CatalogoU
           importadoPorId: user.id,
           importadoPorNome: sessao.userName ?? undefined,
           autorizarGlobalAdmin: sessao.estabelecimentoId === null && user.role === "admin",
+          // Callback server-only: jamais copiar req.body para params do writer.
+          ...(deps.finalizacao.concluirEmTransacao ? {
+            finalizacaoTransacional: async (tx: BancoCatalogoTiss, resultadoTransacional: ResultadoImportacaoCatalogo) => {
+              await deps.finalizacao.concluirEmTransacao!(tx, claimImportacao, {
+                status: 200, body: resultadoTransacional,
+              });
+            },
+          } : {}),
         });
 
-        await fsp.rm(assembledPath, { force: true }).catch(() => undefined);
-        assembledPath = null;
-
+        persistenciaTerminalIniciada = true;
+        // No adapter real isto só confirma o ACK/terminal já persistido na tx;
+        // processing + HTTP 200 fora da tx deve ser rejeitado, nunca concluído.
+        await deps.finalizacao.concluir(claim, { status: 200, body: resultado });
+        terminalConfirmado = true;
+        await temporario.cleanup().catch(() => undefined);
+        temporario = null;
         res.status(200).json(resultado);
       } catch (err) {
-        responderErroUpload(res, err, "Erro ao finalizar importação do catálogo.");
-      } finally {
-        if (assembledPath) {
-          await fsp.rm(assembledPath, { force: true }).catch(() => undefined);
+        if (!claim || terminalConfirmado) {
+          responderErroUpload(res, err, "Erro ao finalizar importação do catálogo.");
+          return;
         }
+        // Antes de chamar o writer, falhas são terminais e replay-safe; nenhum
+        // efeito de catálogo ocorreu. NÃO liberar claim e reimportar às cegas.
+        if (claimAdquirido && !importadorIniciado && !persistenciaTerminalIniciada) {
+          const resposta: CatalogoFinalizacaoResposta = {
+            status: typeof (err as { status?: unknown })?.status === "number"
+              ? (err as { status: number }).status : 400,
+            body: {
+              error: err instanceof Error ? err.message : "Falha na remontagem do catálogo.",
+              code: "CATALOGO_FINALIZACAO_FALHOU_ANTES_IMPORTACAO",
+              retryable: false,
+            },
+          };
+          try {
+            persistenciaTerminalIniciada = true;
+            await deps.finalizacao.concluir(claim, resposta);
+            terminalConfirmado = true;
+            res.status(resposta.status).json(resposta.body);
+            return;
+          } catch {
+            // ACK de conclusão perdido: não sobrescrever terminal nem repetir.
+          }
+        }
+        // Timeout/crash/erro do importer pode ocorrer depois do commit. Se o
+        // store também falhar, o claim durável continua ocupado para reconciliação.
+        await deps.finalizacao.marcarIncerta(claim).catch(() => undefined);
+        const resposta = respostaFinalizacaoIncerta();
+        res.status(resposta.status).json(resposta.body);
+      } finally {
+        await temporario?.cleanup().catch(() => undefined);
       }
     },
   );

@@ -90,8 +90,14 @@ function criarDbPublicacao(inicial: any[] = [], opts: { failAudit?: boolean } = 
       db.rows.push({
         ...data,
         id,
+        procedimentoFonte: data.procedimentoFonte ?? null,
         codigoAlternativo: data.codigoAlternativo ?? null,
         tipoBeneficiario: data.tipoBeneficiario ?? null,
+        porte: data.porte ?? null,
+        numeroAuxiliares: data.numeroAuxiliares ?? null,
+        valorPorteAnestesico: data.valorPorteAnestesico ?? null,
+        unidade: data.unidade ?? null,
+        observacao: data.observacao ?? null,
       });
       return [{ affectedRows: 1, insertId: id }];
     },

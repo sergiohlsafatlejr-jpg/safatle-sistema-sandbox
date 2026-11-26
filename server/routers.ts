@@ -4221,12 +4221,20 @@ export const appRouter = router({
                   .select({
                     id: tabelasPreco.id,
                     tipo: tabelasPreco.tipo,
+                    convenioId: tabelasPreco.convenioId,
+                    estabelecimentoId: tabelasPreco.estabelecimentoId,
                     procedimentoFonte: tabelasPreco.procedimentoFonte,
                     codigo: tabelasPreco.codigo,
                     codigoAlternativo: tabelasPreco.codigoAlternativo,
+                    nome: tabelasPreco.nome,
                     vigenciaInicio: tabelasPreco.vigenciaInicio,
                     valor: tabelasPreco.valor,
                     tipoBeneficiario: tabelasPreco.tipoBeneficiario,
+                    porte: tabelasPreco.porte,
+                    numeroAuxiliares: tabelasPreco.numeroAuxiliares,
+                    valorPorteAnestesico: tabelasPreco.valorPorteAnestesico,
+                    unidade: tabelasPreco.unidade,
+                    observacao: tabelasPreco.observacao,
                   })
                   .from(tabelasPreco)
                   .where(

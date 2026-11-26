@@ -155,6 +155,40 @@ export type InsertXmlItemAuditoriaTiss = typeof xmlItensAuditoriaTiss.$inferInse
 export const contratoMatMedBaseEnum = ["pf", "pmc", "pmvg", "auto"] as const;
 export type ContratoMatMedBase = (typeof contratoMatMedBaseEnum)[number];
 
+export const baseMatMedFonteEnum = [
+  "brasindice",
+  "simpro",
+  "tnumm",
+  "tabela_propria",
+] as const;
+export type BaseMatMedFonte = (typeof baseMatMedFonteEnum)[number];
+
+export const baseMatMedTipoPrecoEnum = [
+  "pf",
+  "pmc",
+  "pmvg",
+  "auto",
+  "nao_aplica",
+] as const;
+export type BaseMatMedTipoPreco = (typeof baseMatMedTipoPrecoEnum)[number];
+
+export const contratoFonteBasePrecoEnum = [
+  "pf",
+  "pmc",
+  "pmvg",
+  "auto",
+  "tabela_propria",
+  "nao_aplica",
+] as const;
+export type ContratoFonteBasePreco = (typeof contratoFonteBasePrecoEnum)[number];
+
+export const contratoRestritoBasePrecoEnum = [
+  "pf",
+  "pmvg",
+  "tabela_propria",
+] as const;
+export type ContratoRestritoBasePreco = (typeof contratoRestritoBasePrecoEnum)[number];
+
 export const contratoAplicaAcrescimoEnum = [
   "todos_procedimentos",
   "honorarios_e_sadt",
@@ -163,8 +197,50 @@ export const contratoAplicaAcrescimoEnum = [
 export type ContratoAplicaAcrescimo = (typeof contratoAplicaAcrescimoEnum)[number];
 
 /**
+ * Cadastro global de Bases MAT/MED reutilizáveis nos contratos de convênios
+ * (ex.: Brasíndice PF + 30%, Brasíndice PMC, Simpro PF, Tabela Própria Acordada).
+ * No Brasíndice, a alíquota estadual (UF/ICMS) é selecionada automaticamente pela UF do hospital.
+ */
+export const basesMatMed = mysqlTable(
+  "bases_mat_med",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    nome: varchar("nome", { length: 120 }).notNull(),
+    fonte: mysqlEnum("fonte", baseMatMedFonteEnum).notNull(),
+    basePreco: mysqlEnum("base_preco", baseMatMedTipoPrecoEnum)
+      .default("pf")
+      .notNull(),
+    percentualPadrao: decimal("percentual_padrao", {
+      precision: 7,
+      scale: 2,
+    })
+      .default("0.00")
+      .notNull(),
+    descricao: varchar("descricao", { length: 500 }),
+    padraoSistema: mysqlEnum("padrao_sistema", ["sim", "nao"])
+      .default("nao")
+      .notNull(),
+    ativo: mysqlEnum("ativo", ["sim", "nao"]).default("sim").notNull(),
+    atualizadoPorId: int("atualizado_por_id"),
+    atualizadoPorNome: varchar("atualizado_por_nome", { length: 255 }),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => ({
+    uqBasesMatMedNome: uniqueIndex("uq_bases_mat_med_nome").on(table.nome),
+    idxBasesMatMedFonteAtivo: index("idx_bases_mat_med_fonte_ativo").on(
+      table.fonte,
+      table.ativo,
+    ),
+  }),
+);
+
+export type BaseMatMedRegistro = typeof basesMatMed.$inferSelect;
+export type InsertBaseMatMedRegistro = typeof basesMatMed.$inferInsert;
+
+/**
  * Regras estruturadas de auditoria contratual por contrato (`contratoId`), cobrindo:
- * - Mat/Med (base PF/PMC/PMVG + margens/deflatores Brasíndice/Simpro/TNUMM)
+ * - Mat/Med (bases independentes por Brasíndice/Simpro/TNUMM + Restrito Hospitalar + Tabela Própria)
  * - Prazo de envio de contas/XML TISS após alta/execução
  * - Acréscimo de urgência / horário noturno / fim de semana
  */
@@ -178,18 +254,33 @@ export const contratoRegrasAuditoria = mysqlTable(
     matMedBasePreco: mysqlEnum("mat_med_base_preco", contratoMatMedBaseEnum)
       .default("pf")
       .notNull(),
+    brasindiceBaseMatMedId: int("brasindice_base_mat_med_id"),
+    brasindiceBasePreco: mysqlEnum("brasindice_base_preco", contratoFonteBasePrecoEnum),
     brasindiceMargemDeflator: decimal("brasindice_margem_deflator", {
       precision: 7,
       scale: 2,
     })
       .default("0.00")
       .notNull(),
+    brasindiceRestritoBaseMatMedId: int("brasindice_restrito_base_mat_med_id"),
+    brasindiceRestritoBasePreco: mysqlEnum(
+      "brasindice_restrito_base_preco",
+      contratoRestritoBasePrecoEnum,
+    ),
+    brasindiceRestritoMargemDeflator: decimal("brasindice_restrito_margem_deflator", {
+      precision: 7,
+      scale: 2,
+    }),
+    simproBaseMatMedId: int("simpro_base_mat_med_id"),
+    simproBasePreco: mysqlEnum("simpro_base_preco", contratoFonteBasePrecoEnum),
     simproMargemDeflator: decimal("simpro_margem_deflator", {
       precision: 7,
       scale: 2,
     })
       .default("0.00")
       .notNull(),
+    tnummBaseMatMedId: int("tnumm_base_mat_med_id"),
+    tnummBasePreco: mysqlEnum("tnumm_base_preco", contratoFonteBasePrecoEnum),
     tnummMargemDeflator: decimal("tnumm_margem_deflator", {
       precision: 7,
       scale: 2,
