@@ -19,7 +19,7 @@ describe("implantação do faturamento Warleine", () => {
     expect(migration).toContain("CREATE TABLE IF NOT EXISTS `warleine_faturamento_staging`");
     expect(migration).toContain("ALTER TABLE `warleine_faturamento_staging`");
     expect(read("drizzle/0126_flowery_siren.sql")).toContain("CREATE TABLE `warleine_faturamento_analises`");
-    expect(read("drizzle/schema.ts")).toContain('mysqlTable("staging_faturamento_warleine"');
+    expect(read("drizzle/schema.ts")).not.toContain('mysqlTable("staging_faturamento_warleine"');
   });
 
   it("isola as três consultas por unidade e por fonte ativa Warleine", () => {

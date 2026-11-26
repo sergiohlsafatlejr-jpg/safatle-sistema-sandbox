@@ -204,32 +204,6 @@ export const stagingFaturadoRecebidoUrologico = mysqlTable(
  * importacaoId deverá identificar um lote fechado antes da futura promoção.
  * O mesmo número de conta pode conter diversos itens: não deduplicar por conta.
  */
-export const stagionFaturadoUrologico = mysqlTable(
-  "stagion_faturado_urologico",
-  {
-    id: int("id").primaryKey().autoincrement(),
-    importacaoId: int("importacaoId"),
-    estabelecimentoId: int("estabelecimentoId").notNull(),
-    numeroConta: varchar("numeroConta", { length: 100 }),
-    numeroGuia: varchar("numeroGuia", { length: 100 }),
-    convenioNome: varchar("convenioNome", { length: 255 }),
-    pacienteNome: varchar("pacienteNome", { length: 255 }),
-    codigoItem: varchar("codigoItem", { length: 100 }),
-    descricaoItem: text("descricaoItem"),
-    quantidade: decimal("quantidade", { precision: 12, scale: 4 }),
-    valorUnitario: decimal("valorUnitario", { precision: 12, scale: 4 }),
-    valorTotal: decimal("valorTotal", { precision: 12, scale: 4 }),
-    dataExecucao: datetime("dataExecucao"),
-    competencia: varchar("competencia", { length: 20 }),
-    rawData: json("rawData"),
-    processado: boolean("processado").default(false),
-    criadoEm: timestamp("criadoEm").defaultNow(),
-  },
-  (table) => ({
-    unidadeImportacaoIdx: index("idx_hup_faturado_estab_importacao").on(table.estabelecimentoId, table.importacaoId),
-    unidadeContaIdx: index("idx_hup_faturado_estab_conta").on(table.estabelecimentoId, table.numeroConta),
-  }),
-);
 
 export const warleineFaturamentoQuarentena = mysqlTable(
   "warleine_faturamento_quarentena",
@@ -551,45 +525,7 @@ export const tasyIntegracaoQuarentena = mysqlTable(
   })
 );
 
-// OMNI - Atendimentos (Staging)
-export const omniAtendimentosStaging = mysqlTable(
-  "omni_atendimentos_staging",
-  {
-    id: int().primaryKey().autoincrement(),
-    estabelecimentoId: int().notNull(),
-    configuracaoId: int().notNull(),
-    dadosBrutos: json().notNull(),
-    atendimentoId: varchar({ length: 100 }),
-    pacienteId: varchar({ length: 100 }),
-    dataSincronizacao: timestamp().defaultNow(),
-    dataAtendimento: timestamp(),
-    criadoEm: timestamp().defaultNow(),
-  },
-  (table) => ({
-    estabelecimentoIdx: index("idx_omni_atend_estab").on(table.estabelecimentoId),
-    configuracaoIdx: index("idx_omni_atend_config").on(table.configuracaoId),
-  })
-);
 
-// GESTHOR - Atendimentos (Staging)
-export const gesthorAtendimentosStaging = mysqlTable(
-  "gesthor_atendimentos_staging",
-  {
-    id: int().primaryKey().autoincrement(),
-    estabelecimentoId: int().notNull(),
-    configuracaoId: int().notNull(),
-    dadosBrutos: json().notNull(),
-    atendimentoId: varchar({ length: 100 }),
-    pacienteId: varchar({ length: 100 }),
-    dataSincronizacao: timestamp().defaultNow(),
-    dataAtendimento: timestamp(),
-    criadoEm: timestamp().defaultNow(),
-  },
-  (table) => ({
-    estabelecimentoIdx: index("idx_gesthor_atend_estab").on(table.estabelecimentoId),
-    configuracaoIdx: index("idx_gesthor_atend_config").on(table.configuracaoId),
-  })
-);
 
 /**
  * CAMADA 3: DADOS UNIFICADOS
@@ -915,74 +851,7 @@ export const atendimentosAFaturar = mysqlTable(
  *
  * Nenhuma coluna de `atendimentos_unificados` é alterada por esta camada.
  */
-export const atendimentosParadosStaging = mysqlTable(
-  "atendimentos_parados_staging",
-  {
-    id: int().primaryKey().autoincrement(),
 
-    // ===== Rastreamento da origem =====
-    estabelecimentoId: int().notNull(),
-    origemSistema: varchar({ length: 50 }).notNull(), // gravar em minúsculo para tasy/tasy_hemolabor
-    origemId: varchar({ length: 255 }).notNull(), // CHAVE ESTÁVEL na origem (não usar id de staging)
-    loteRef: varchar({ length: 50 }).notNull(), // referência do lote/carga que trouxe esta linha
-    hashConteudo: varchar({ length: 64 }), // SHA-256 do conteúdo, para detectar linha inalterada
-    statusValidacao: varchar({ length: 20 }).notNull().default("valido"), // valido | aviso | rejeitado
-    motivoRejeicao: text(), // motivo quando statusValidacao = rejeitado
-
-    // ===== Identificação do atendimento =====
-    numeroAtendimento: varchar({ length: 100 }).notNull(),
-    paciente: varchar({ length: 255 }),
-    convenio: varchar({ length: 255 }),
-    matricula: varchar({ length: 100 }),
-    conta: varchar({ length: 50 }),
-    autorizacao: varchar({ length: 100 }),
-
-    // ===== Datas =====
-    dataEntrada: timestamp(),
-    dataSaida: timestamp(),
-    dataEtapa: timestamp(),
-
-    // ===== Classificação =====
-    tipoAtendimento: varchar({ length: 50 }),
-    descricaoAtendimento: varchar({ length: 255 }),
-    codigoServico: varchar({ length: 100 }),
-    codigoProcedimento: varchar({ length: 500 }),
-    setorEntrada: varchar({ length: 255 }),
-
-    // ===== Situação da conta =====
-    etapaConta: varchar({ length: 255 }),
-    setorEtapa: varchar({ length: 255 }),
-    usuarioEtapa: varchar({ length: 100 }),
-    competencia: varchar({ length: 20 }),
-    protocolo: varchar({ length: 255 }),
-    titulo: varchar({ length: 100 }),
-
-    // ===== Dados clínicos / financeiros =====
-    medicoResponsavel: varchar({ length: 255 }),
-    valorConta: decimal({ precision: 15, scale: 2 }),
-
-    // ===== Metadados =====
-    dataSincronizacao: timestamp().defaultNow(),
-    criadoEm: timestamp().defaultNow(),
-    atualizadoEm: timestamp().defaultNow(),
-  },
-  (table) => ({
-    estabelecimentoOrigemIdx: index("idx_atend_parados_estab_origem").on(table.estabelecimentoId, table.origemSistema),
-    loteIdx: index("idx_atend_parados_lote").on(table.estabelecimentoId, table.origemSistema, table.loteRef),
-    numeroAtendimentoIdx: index("idx_atend_parados_numatend").on(table.numeroAtendimento),
-    origemIdIdx: index("idx_atend_parados_origem_id").on(table.origemId),
-    statusValidacaoIdx: index("idx_atend_parados_status").on(table.statusValidacao),
-    // Torna a carga idempotente: recarregar o mesmo atendimento atualiza, não duplica.
-    origemUnica: uniqueIndex("uq_atend_parados_estab_origem_id").on(
-      table.estabelecimentoId,
-      table.origemSistema,
-      table.origemId,
-    ),
-  })
-);
-
-export type AtendimentoParadoStaging = typeof atendimentosParadosStaging.$inferSelect;
-export type InsertAtendimentoParadoStaging = typeof atendimentosParadosStaging.$inferInsert;
 
 /**
  * CAMADA 3 (v2): STAGING DE ATENDIMENTOS PARADOS - UMA TABELA POR UNIDADE
@@ -1109,55 +978,7 @@ export type TabelaStagingAtendimentosParados = ReturnType<typeof criarTabelaStag
  * CAMADA 4: AUDITORIA E HISTÓRICO
  */
 
-export const sincronizacaoLog = mysqlTable(
-  "sincronizacao_log",
-  {
-    id: int().primaryKey().autoincrement(),
-    
-    configuracaoId: int().notNull(),
-    sistema: varchar({ length: 50 }).notNull(),
-    tipoDados: varchar({ length: 50 }).notNull(),
-    estabelecimentoId: int().notNull(),
-    
-    // Resultado da sincronização
-    status: varchar({ length: 50 }).notNull(), // sucesso, erro, em_andamento
-    registrosSincronizados: int().default(0),
-    registrosErro: int().default(0),
-    duracao: int(), // em milissegundos
-    
-    // Detalhes do erro
-    mensagemErro: text(),
-    stackTrace: text(),
-    
-    // Rastreamento
-    iniciadoEm: timestamp().defaultNow(),
-    finalizadoEm: timestamp(),
-    criadoEm: timestamp().defaultNow(),
-  },
-  (table) => ({
-    configuracaoIdx: index("idx_sync_log_config").on(table.configuracaoId),
-    sistemaIdx: index("idx_sync_log_sistema").on(table.sistema),
-    statusIdx: index("idx_sync_log_status").on(table.status),
-    dataIdx: index("idx_sync_log_data").on(table.criadoEm),
-  })
-);
 
-export const atendimentosHistorico = mysqlTable(
-  "atendimentos_historico",
-  {
-    id: int().primaryKey().autoincrement(),
-    
-    atendimentoId: int().notNull(),
-    campoAlterado: varchar({ length: 100 }).notNull(),
-    valorAnterior: text(),
-    valorNovo: text(),
-    
-    criadoEm: timestamp().defaultNow(),
-  },
-  (table) => ({
-    atendimentoIdx: index("idx_atend_hist_atend").on(table.atendimentoId),
-  })
-);
 
 /**
  * INTEG_FATURADO - Dados de faturamento do hospital via banco Warleine
