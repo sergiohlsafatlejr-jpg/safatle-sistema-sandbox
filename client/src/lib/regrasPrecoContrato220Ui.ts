@@ -17,41 +17,51 @@ export interface BaseMatMedResumoUi {
   percentualPadrao: number;
 }
 
+// Token apenas local da UI, nunca prova de autorização nem parte do JSON enviado.
+// Só a hidratação de resposta manual validada cria uma origem. Não há cache por ID.
+declare const origemRegras220Ui: unique symbol;
+export type OrigemRegras220Ui = { readonly [origemRegras220Ui]: true };
+const origensFinanceiras220 = new WeakMap<OrigemRegras220Ui, Readonly<RegrasContrato220Input>>();
+const camposFinanceiros220 = [
+  "matMedBasePreco",
+  "brasindiceBaseMatMedId", "brasindiceBasePreco", "brasindiceMargemDeflator",
+  "brasindiceRestritoBaseMatMedId", "brasindiceRestritoBasePreco", "brasindiceRestritoMargemDeflator",
+  "simproBaseMatMedId", "simproBasePreco", "simproMargemDeflator",
+  "tnummBaseMatMedId", "tnummBasePreco", "tnummMargemDeflator",
+  "priorizarTabelaFixaSobreCatalogo",
+] as const satisfies readonly (keyof RegrasContrato220Input)[];
+
 export function hidratarFormRegras220(
   r: Partial<RegrasContrato220Input> & {
     contratoId?: number;
     estabelecimentoId?: number;
+    origemConfiguracao?: string;
+    salvaNoBanco?: boolean;
   },
   contratoId: number,
   estabelecimentoId: number,
-): { ok: true; data: RegrasContrato220Input } | { ok: false; erro: string } {
+): { ok: true; data: RegrasContrato220Input; origem: OrigemRegras220Ui | null } | { ok: false; erro: string } {
   if (r.contratoId !== contratoId || r.estabelecimentoId !== estabelecimentoId) {
     return { ok: false, erro: "Resposta de parâmetros fora do escopo" };
   }
-  const brasBaseHidratada = r.brasindiceBasePreco ?? r.matMedBasePreco;
-  const simproBaseHidratada = r.simproBasePreco ?? r.matMedBasePreco;
-  const tnummBaseHidratada = r.tnummBasePreco ?? r.matMedBasePreco;
-  const restritoBaseHidratada = r.brasindiceRestritoBasePreco ?? null;
+  // O fallback efetivo pertence à exibição (?? legado), não à representação raw.
+  // Não corrigir margem inválida de Tabela Própria para zero durante a leitura.
   const parsed = regrasContrato220Schema.safeParse({
     contratoId,
     estabelecimentoId,
     matMedBasePreco: r.matMedBasePreco,
-    brasindiceBaseMatMedId: r.brasindiceBaseMatMedId ?? null,
-    brasindiceBasePreco: brasBaseHidratada,
-    brasindiceMargemDeflator:
-      brasBaseHidratada === "tabela_propria" ? 0 : r.brasindiceMargemDeflator,
-    brasindiceRestritoBaseMatMedId: r.brasindiceRestritoBaseMatMedId ?? null,
-    brasindiceRestritoBasePreco: restritoBaseHidratada,
-    brasindiceRestritoMargemDeflator:
-      restritoBaseHidratada === "tabela_propria"
-        ? 0
-        : (r.brasindiceRestritoMargemDeflator ?? null),
-    simproBaseMatMedId: r.simproBaseMatMedId ?? null,
-    simproBasePreco: simproBaseHidratada,
-    simproMargemDeflator: simproBaseHidratada === "tabela_propria" ? 0 : r.simproMargemDeflator,
-    tnummBaseMatMedId: r.tnummBaseMatMedId ?? null,
-    tnummBasePreco: tnummBaseHidratada,
-    tnummMargemDeflator: tnummBaseHidratada === "tabela_propria" ? 0 : r.tnummMargemDeflator,
+    brasindiceBaseMatMedId: r.brasindiceBaseMatMedId,
+    brasindiceBasePreco: r.brasindiceBasePreco,
+    brasindiceMargemDeflator: r.brasindiceMargemDeflator,
+    brasindiceRestritoBaseMatMedId: r.brasindiceRestritoBaseMatMedId,
+    brasindiceRestritoBasePreco: r.brasindiceRestritoBasePreco,
+    brasindiceRestritoMargemDeflator: r.brasindiceRestritoMargemDeflator,
+    simproBaseMatMedId: r.simproBaseMatMedId,
+    simproBasePreco: r.simproBasePreco,
+    simproMargemDeflator: r.simproMargemDeflator,
+    tnummBaseMatMedId: r.tnummBaseMatMedId,
+    tnummBasePreco: r.tnummBasePreco,
+    tnummMargemDeflator: r.tnummMargemDeflator,
     priorizarTabelaFixaSobreCatalogo: r.priorizarTabelaFixaSobreCatalogo,
     prazoEnvioDias: r.prazoEnvioDias,
     alertaPreventivoPercentual: r.alertaPreventivoPercentual,
@@ -63,7 +73,14 @@ export function hidratarFormRegras220(
     aplicaAcrescimoEm: r.aplicaAcrescimoEm,
     observacoesRegra: r.observacoesRegra,
   });
-  if (parsed.success) return { ok: true, data: parsed.data };
+  if (parsed.success) {
+    let origem: OrigemRegras220Ui | null = null;
+    if (r.salvaNoBanco === true && r.origemConfiguracao === "manual") {
+      origem = Object.freeze({}) as OrigemRegras220Ui;
+      origensFinanceiras220.set(origem, Object.freeze({ ...parsed.data }));
+    }
+    return { ok: true, data: parsed.data, origem };
+  }
   return { ok: false, erro: "Configuração existente inválida; não foi preenchida automaticamente" };
 }
 
@@ -102,7 +119,19 @@ export function margemRestritoBloqueada220(
   return !baseRestrito || baseRestrito === "tabela_propria";
 }
 
-export function normalizarPayloadRegras220(form: RegrasContrato220Input): RegrasContrato220Input {
+export function normalizarPayloadRegras220(
+  form: RegrasContrato220Input,
+  origem?: OrigemRegras220Ui | null,
+): RegrasContrato220Input {
+  const raw = origem ? origensFinanceiras220.get(origem) : undefined;
+  if (raw && raw.contratoId === form.contratoId &&
+      raw.estabelecimentoId === form.estabelecimentoId &&
+      camposFinanceiros220.every((campo) => Object.is(raw[campo], form[campo]))) {
+    // Não restaurar campo editado. Apenas deixar de normalizar a seção inteira
+    // quando todos os valores raw continuam estritamente iguais à resposta.
+    // O servidor relê a origem persistida e decide a exceção de forma autoritativa.
+    return { ...form };
+  }
   const brasBaseAtual = form.brasindiceBasePreco ?? form.matMedBasePreco ?? "pf";
   const simproBaseAtual = form.simproBasePreco ?? form.matMedBasePreco ?? "pf";
   const tnummBaseAtual = form.tnummBasePreco ?? form.matMedBasePreco ?? "pf";
