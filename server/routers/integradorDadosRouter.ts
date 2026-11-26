@@ -537,9 +537,7 @@ export const integradorDadosRouter = router({
                     dadosBrutos: row,
                   }));
 
-                  console.log(`[DEBUG] Tentando inserir lote ${Math.floor(i / BATCH_SIZE) + 1} com ${valuesToInsert.length} registros na ${stagingTableName}`);
                   const result = await db.insert(stagingTable).values(valuesToInsert);
-                  console.log(`[DEBUG] Lote ${Math.floor(i / BATCH_SIZE) + 1} inserido com sucesso`, result);
                   
                   logger.info({
                     message: `Lote ${Math.floor(i / BATCH_SIZE) + 1} inserido`,
@@ -926,7 +924,6 @@ export const integradorDadosRouter = router({
             .select()
             .from(warleineAtendimentosStaging)
             .where(eq(warleineAtendimentosStaging.configId, input.configId));
-          console.log(`[DEBUG] Transformando ${stagingData.length} registros de ATENDIMENTOS`);
           let registrosTransformados = 0;
           const BATCH_SIZE = 100;
           for (let i = 0; i < stagingData.length; i += BATCH_SIZE) {
@@ -1311,9 +1308,6 @@ export const integradorDadosRouter = router({
             .where(eq(warleineAtendimentosStaging.configId, input.configId));
 
           const stagingIds = stagingData.map((row) => row.id);
-          console.log(
-            `[DEBUG] Encontrados ${stagingIds.length} registros de staging para limpar`
-          );
 
           if (stagingIds.length > 0) {
             const origemIds = stagingIds.map(
