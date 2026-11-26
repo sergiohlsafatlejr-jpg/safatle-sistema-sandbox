@@ -359,6 +359,63 @@ describe("catalogoBrasindiceSimproService", () => {
     expect(calcDeflator?.valorUnitarioCalculado).toBe(9);
   });
 
+  it("importa TXT oficial Brasíndice com cabeçalho, 13 colunas (Mat/Sol), itens 0.00 e marcador EOF (Ctrl-Z) sem abortar", () => {
+    const linhasTxt = [
+      '"COD_LAB","LABORATORIO","COD_MED","DESCRICAO","COD_APRES","APRESENTACAO","PRECO_EMB","FATOR","TIPO","PRECO_UNIT","EDICAO","IPI","PIS_COFINS"',
+      '"001","UNIAO QUIMICA","04111","ERGOMETRIN (Restrito Hosp.)","ALHB","0,2 MG/ML CX 50","117.96","50","PFB","2.36","1102","0.00","S"',
+      '"001","UNIAO QUIMICA","04111","ERGOMETRIN (Restrito Hosp.)","ALHB","0,2 MG/ML CX 50","0.00","50","PMC","0.00","1102","0.00","S"',
+      '"002","EMS","05555","ITEM DESCONTINUADO SEM PRECO","0001","CX 10","0.00","10","PFB","0.00","1102","0.00","N"',
+      "\x1a",
+    ].join("\r\n");
+
+    const parsed = parseArquivoCatalogoBrasindiceSimpro({
+      conteudoBase64: Buffer.from(linhasTxt, "latin1").toString("base64"),
+      nomeArquivo: "mat_brasindice_1102.txt",
+      fonte: "brasindice",
+      uf: "GO",
+      aliquotaIcms: 19,
+      edicao: "1102",
+      vigenciaInicio: "2026-11-01",
+      tipoItemPadrao: "material",
+    });
+
+    expect(parsed.formatoDetectado).toBe("brasindice_txt_oficial");
+    expect(parsed.totalErros).toBe(0);
+    expect(parsed.itens).toHaveLength(1);
+    expect(parsed.itens[0].codigo).toBe("00104111ALHB");
+    expect(parsed.itens[0].valorUnitarioPf).toBe("2.3600");
+    expect(parsed.itens[0].valorUnitarioPmc).toBeNull();
+  });
+
+  it("importa Excel (.xlsx) Brasíndice com linhas de banner/título no topo e colunas PFB / PMC 20%", () => {
+    const ws = XLSX.utils.aoa_to_sheet([
+      ["BRASÍNDICE ELETRÔNICO - EDIÇÃO 1105"],
+      ["ICMS 20% - TABELA DE MEDICAMENTOS"],
+      [],
+      ["COD_MED", "DESCRICAO", "LABORATORIO", "FATOR", "PF 20%", "PMC 20%"],
+      ["901122", "DIPIRONA 500MG", "MEDLEY", "20", "24,00", "33,00"],
+    ]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Brasindice");
+    const buffer = XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer;
+
+    const parsed = parseArquivoCatalogoBrasindiceSimpro({
+      conteudoBase64: buffer.toString("base64"),
+      nomeArquivo: "Brasindice_1105.xlsx",
+      fonte: "brasindice",
+      uf: "DF",
+      aliquotaIcms: 20,
+      edicao: "1105",
+      vigenciaInicio: "2026-11-01",
+    });
+
+    expect(parsed.totalErros).toBe(0);
+    expect(parsed.itens).toHaveLength(1);
+    expect(parsed.itens[0].codigo).toBe("901122");
+    expect(parsed.itens[0].valorUnitarioPf).toBe("1.2000");
+    expect(parsed.itens[0].valorUnitarioPmc).toBe("1.6500");
+  });
+
   it("nega writer sem transação e informa tabela de catálogo ausente nas leituras", async () => {
     const dbMockSemInsert = { selectDistinct: async () => [], delete: async () => [] };
     await expect(substituirXmlItensAuditoriaTissPorArquivo(dbMockSemInsert, {

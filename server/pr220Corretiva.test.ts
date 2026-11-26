@@ -32,7 +32,8 @@ const item = (extra: any = {}) => ({ id: 99, estabelecimentoId: 7, convenioId: 8
 const catalogo = (extra: any = {}) => ({ id: 1, estabelecimentoId: null, fonte: "brasindice", uf: "GO", aliquotaIcms: "19.00", codigo: "SYN-1", ativo: "sim", edicao: "SYN",
   vigenciaInicio: "2026-01-01", vigenciaFim: null, descricao: "Sintético", fatorFracionamento: "1", valorPf: "10", valorUnitarioPf: "10", ...extra });
 const preco = (extra: any = {}) => ({ id: 1, convenioId: 8, estabelecimentoId: 7, codigo: "SYN-1", codigoAlternativo: null, nome: "Sintético", valor: "20.00",
-  tipo: "taxas", porte: null, procedimentoFonte: null, vigenciaInicio: "2026-01-01", ativo: "sim", ...extra });
+  tipo: "taxas", porte: null, procedimentoFonte: null, numeroAuxiliares: null, tipoBeneficiario: null,
+  valorPorteAnestesico: null, unidade: null, observacao: null, vigenciaInicio: "2026-01-01", ativo: "sim", ...extra });
 function adapter(options: any = {}) {
   const a: any = { items: [item()], official: [] as any[], legacy: [] as any[], tables: ["recursos_glosa_conciliacao_justificativas", "recursos_glosa_justificativas"],
     queries: [] as any[], commits: 0, rollbacks: 0, audit: [], ...options };
@@ -390,7 +391,7 @@ describe("PR220 staging/publicação multi-tipo", () => {
     } }), transaction: async (fn: any) => { try { const res = await fn(a); a.commits++; return res; } catch (err) { rows.splice(0, rows.length, ...structuredClone(initial)); a.rollbacks++; throw err; } }, qlog };
     return a;
   }
-  const stage = () => [preco({ tipo: "diarias", codigo: "D", vigenciaInicio: new Date("2026-01-01") }), preco({ tipo: "taxas", codigo: "T", vigenciaInicio: new Date("2026-01-01") })] as any;
+  const stage = () => [preco({ id: undefined, tipo: "diarias", codigo: "D", vigenciaInicio: new Date("2026-01-01") }), preco({ id: undefined, tipo: "taxas", codigo: "T", vigenciaInicio: new Date("2026-01-01") })] as any;
   it("R14 publica os dois tipos somente após staging validado e conserva histórico anterior", async () => {
     const db = publicationDb(); const result = await publicarTabelaPreco220(db, { convenioId: 8, estabelecimentoId: 7, userId: 42, substituir: true, itens: stage() });
     expect(result).toEqual({ inseridos: 2, erros: 0 }); expect(db.commits).toBe(1);

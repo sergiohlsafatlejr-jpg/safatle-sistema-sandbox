@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { Dispatch, SetStateAction } from "react";
 import { trpc } from "@/lib/trpc";
 import DashboardLayout from "@/components/DashboardLayout";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
@@ -38,7 +39,17 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { CatalogoBrasindiceSimproSection } from "@/components/CatalogoBrasindiceSimproSection";
+import { CadastroBasesMatMedSection } from "@/components/CadastroBasesMatMedSection";
 import { formatDateBR, formatDateTimeBR } from "@/lib/dateUtils";
+import {
+  LISTA_MODELOS_IMPORTADOR,
+  gerarLinhasPlanilhaModeloPadrao,
+  obterDefinicaoModeloImportador,
+  sugerirModeloImportadorPorConvenio,
+  type ModeloImportadorTabela,
+  type ModoAtualizacaoImportacao,
+  type ModoVigenciaImportacao,
+} from "@shared/modelosImportacaoTabela";
 import {
   Plus,
   Upload,
@@ -56,6 +67,10 @@ import {
   Database,
   Sparkles,
   ExternalLink,
+  AlertTriangle,
+  CalendarDays,
+  CheckCircle2,
+  Layers,
 } from "lucide-react";
 
 type TipoTabela = "diarias" | "mat_med" | "taxas" | "procedimentos";
@@ -193,18 +208,43 @@ function detectarFormatoArquivo(file: File): "excel" | "csv" | "dbf" {
   return "excel";
 }
 
+type PedidoPreview = {
+  convenioId?: number;
+  estabelecimentoId?: number;
+  tipo: TipoTabela;
+  modeloImportador: ModeloImportadorTabela;
+  nomeArquivo: string;
+  formatoArquivo: "excel" | "csv" | "dbf";
+  conteudo: string;
+  categoriaHospitalIpasgo?: "A" | "B" | "C" | "D";
+  modalidadeProcedimentoIpasgo?: "internacao" | "ambulatorial";
+  separarDiariasETaxas: boolean;
+  vigenciaInicioPadrao?: string;
+  forcarVigenciaPadrao: boolean;
+  modoAtualizacao: ModoAtualizacaoImportacao;
+};
+
+type SnapshotPreview = {
+  fingerprint: string;
+  sequence: number;
+  pending: boolean;
+  data: any | null;
+  error: string | null;
+  pedido: PedidoPreview | null;
+};
+
 export default function TabelasPreco() {
-  const [modoVisao, setModoVisao] = useState<"convenio" | "catalogo">("convenio");
-  const [convenioId, setConvenioId] = useState<number | undefined>();
-  const [tipoSelecionado, setTipoSelecionado] = useState<TipoTabela>("diarias");
-  const [procedimentoFonte, setProcedimentoFonte] = useState<ProcedimentoFonte>("site");
-  const [modoImportProcedimento, setModoImportProcedimento] = useState<"padrao" | "unimed_lote">(
+  const [modoVisao, setModoVisaoState] = useState<"convenio" | "catalogo" | "bases">("convenio");
+  const [convenioId, setConvenioIdState] = useState<number | undefined>();
+  const [tipoSelecionado, setTipoSelecionadoState] = useState<TipoTabela>("diarias");
+  const [procedimentoFonte, setProcedimentoFonteState] = useState<ProcedimentoFonte>("site");
+  const [modoImportProcedimento, setModoImportProcedimentoState] = useState<"padrao" | "unimed_lote">(
     "padrao",
   );
   const [searchTerm, setSearchTerm] = useState("");
   const [page, setPage] = useState(1);
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [importDialogOpen, setImportDialogOpenState] = useState(false);
   const [exportDbfDialogOpen, setExportDbfDialogOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<any>(null);
   const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
@@ -226,20 +266,84 @@ export default function TabelasPreco() {
   const { estabelecimentoAtual, estabelecimentos } = useEstabelecimento();
 
   // Import states
-  const [importFiles, setImportFiles] = useState<File[]>([]);
+  const [importFiles, setImportFilesState] = useState<File[]>([]);
   const [importProgress, setImportProgress] = useState<{
     current: number;
     total: number;
     name: string;
   } | null>(null);
-  const [importSubstituir, setImportSubstituir] = useState(false);
-  const [importSepararDiariasTaxas, setImportSepararDiariasTaxas] = useState(true);
-  const [importCategoriaIpasgo, setImportCategoriaIpasgo] = useState<"" | "A" | "B" | "C" | "D">("");
-  const [importModalidadeIpasgo, setImportModalidadeIpasgo] = useState<
+  const [importModelo, setImportModeloState] = useState<ModeloImportadorTabela>("padrao_safatle");
+  const [importModoAtualizacao, setImportModoAtualizacaoState] =
+    useState<ModoAtualizacaoImportacao>("incremental");
+  const [importModoVigencia, setImportModoVigenciaState] = useState<ModoVigenciaImportacao>("unica");
+  const [importConfirmarMultiplasVigencias, setImportConfirmarMultiplasVigencias] = useState(false);
+  const [importSubstituir, setImportSubstituirState] = useState(false);
+  const [importSepararDiariasTaxas, setImportSepararDiariasTaxasState] = useState(true);
+  const [importCategoriaIpasgo, setImportCategoriaIpasgoState] = useState<"" | "A" | "B" | "C" | "D">("");
+  const [importModalidadeIpasgo, setImportModalidadeIpasgoState] = useState<
     "" | "internacao" | "ambulatorial"
   >("");
-  const [importVigenciaPadrao, setImportVigenciaPadrao] = useState<string>("");
-  const [previewData, setPreviewData] = useState<any | null>(null);
+  const [importVigenciaPadrao, setImportVigenciaPadraoState] = useState<string>("");
+  const [previewSnapshot, setPreviewSnapshot] = useState<SnapshotPreview | null>(null);
+  const [previewSelectionRevision, setPreviewSelectionRevision] = useState(0);
+  // A sequência nunca volta atrás, mesmo se seleção/fingerprint fizer A → B → A.
+  const previewIdentityRef = useRef({ fingerprint: "", sequence: 0, mounted: false });
+  const previewConsentRef = useRef<Pick<SnapshotPreview, "fingerprint" | "sequence"> | null>(null);
+  const fileRevisionRef = useRef(0);
+  const fileIdentitiesRef = useRef(new WeakMap<File, number>());
+  const nextFileIdentityRef = useRef(0);
+
+  const invalidarPreview = () => {
+    previewIdentityRef.current.sequence += 1;
+    previewIdentityRef.current.fingerprint = "";
+    previewConsentRef.current = null;
+    setPreviewSelectionRevision((revision) => revision + 1);
+    setPreviewSnapshot(null);
+    setImportConfirmarMultiplasVigencias(false);
+  };
+
+  // Invalidação síncrona no handler, antes de React processar a nova seleção.
+  const alterarSelecao = <T,>(
+    atual: T,
+    valor: SetStateAction<T>,
+    setter: Dispatch<SetStateAction<T>>,
+  ) => {
+    if (typeof valor === "function" || !Object.is(atual, valor)) invalidarPreview();
+    setter(valor);
+  };
+  const setModoVisao: typeof setModoVisaoState = (valor) =>
+    alterarSelecao(modoVisao, valor, setModoVisaoState);
+  const setConvenioId: typeof setConvenioIdState = (valor) =>
+    alterarSelecao(convenioId, valor, setConvenioIdState);
+  const setTipoSelecionado: typeof setTipoSelecionadoState = (valor) =>
+    alterarSelecao(tipoSelecionado, valor, setTipoSelecionadoState);
+  const setProcedimentoFonte: typeof setProcedimentoFonteState = (valor) =>
+    alterarSelecao(procedimentoFonte, valor, setProcedimentoFonteState);
+  const setModoImportProcedimento: typeof setModoImportProcedimentoState = (valor) =>
+    alterarSelecao(modoImportProcedimento, valor, setModoImportProcedimentoState);
+  const setImportDialogOpen: typeof setImportDialogOpenState = (valor) =>
+    alterarSelecao(importDialogOpen, valor, setImportDialogOpenState);
+  const setImportModelo: typeof setImportModeloState = (valor) =>
+    alterarSelecao(importModelo, valor, setImportModeloState);
+  const setImportModoAtualizacao: typeof setImportModoAtualizacaoState = (valor) =>
+    alterarSelecao(importModoAtualizacao, valor, setImportModoAtualizacaoState);
+  const setImportModoVigencia: typeof setImportModoVigenciaState = (valor) =>
+    alterarSelecao(importModoVigencia, valor, setImportModoVigenciaState);
+  const setImportSubstituir: typeof setImportSubstituirState = (valor) =>
+    alterarSelecao(importSubstituir, valor, setImportSubstituirState);
+  const setImportSepararDiariasTaxas: typeof setImportSepararDiariasTaxasState = (valor) =>
+    alterarSelecao(importSepararDiariasTaxas, valor, setImportSepararDiariasTaxasState);
+  const setImportCategoriaIpasgo: typeof setImportCategoriaIpasgoState = (valor) =>
+    alterarSelecao(importCategoriaIpasgo, valor, setImportCategoriaIpasgoState);
+  const setImportModalidadeIpasgo: typeof setImportModalidadeIpasgoState = (valor) =>
+    alterarSelecao(importModalidadeIpasgo, valor, setImportModalidadeIpasgoState);
+  const setImportVigenciaPadrao: typeof setImportVigenciaPadraoState = (valor) =>
+    alterarSelecao(importVigenciaPadrao, valor, setImportVigenciaPadraoState);
+  const setImportFiles: typeof setImportFilesState = (valor) => {
+    fileRevisionRef.current += 1;
+    invalidarPreview();
+    setImportFilesState(valor);
+  };
 
   const [exportDbfVigencia, setExportDbfVigencia] = useState("");
   const [exportDbfTipoBeneficiario, setExportDbfTipoBeneficiario] = useState("");
@@ -265,15 +369,89 @@ export default function TabelasPreco() {
     );
   }, [convenioSelecionado]);
 
+  const definicaoModeloAtual = useMemo(
+    () => obterDefinicaoModeloImportador(importModelo),
+    [importModelo],
+  );
+
+  const aplicarConfiguracaoModelo = (modelo: ModeloImportadorTabela) => {
+    const def = obterDefinicaoModeloImportador(modelo);
+    setImportModelo(modelo);
+    setModoImportProcedimento(def.usaLoteUnimedProcedimentos ? "unimed_lote" : "padrao");
+    setImportSepararDiariasTaxas(def.separarDiariasETaxasPadrao);
+    setImportModoAtualizacao(def.modoAtualizacaoPadrao);
+    setImportModoVigencia("unica");
+    setImportConfirmarMultiplasVigencias(false);
+  };
+
   useEffect(() => {
-    setModoImportProcedimento(ehConvenioUnimed ? "unimed_lote" : "padrao");
+    const modeloSugerido = sugerirModeloImportadorPorConvenio(convenioSelecionado);
+    aplicarConfiguracaoModelo(modeloSugerido);
     setImportCategoriaIpasgo("");
     setImportModalidadeIpasgo("");
     setImportVigenciaPadrao("");
-  }, [ehConvenioUnimed, convenioSelecionado]);
+  }, [convenioSelecionado]);
 
   const usarModoUnimedLote =
-    tipoSelecionado === "procedimentos" && modoImportProcedimento === "unimed_lote";
+    tipoSelecionado === "procedimentos" &&
+    importModelo === "unimed" &&
+    modoImportProcedimento === "unimed_lote";
+
+  const previewFingerprint = JSON.stringify({
+    dialog: importDialogOpen,
+    escopo: modoVisao,
+    estabelecimentoId: estabelecimentoAtual?.id,
+    convenioId,
+    tipo: tipoSelecionado,
+    procedimentoFonte,
+    modelo: importModelo,
+    modoProcedimento: modoImportProcedimento,
+    modoAtualizacao: importModoAtualizacao,
+    modoVigencia: importModoVigencia,
+    categoria: importCategoriaIpasgo,
+    modalidade: importModalidadeIpasgo,
+    separar: importSepararDiariasTaxas,
+    vigenciaPadrao: importVigenciaPadrao,
+    substituir: importSubstituir,
+    revisaoSelecao: previewSelectionRevision,
+    revisaoArquivo: fileRevisionRef.current,
+    arquivos: importFiles.map((file) => {
+      let identity = fileIdentitiesRef.current.get(file);
+      if (identity === undefined) {
+        identity = ++nextFileIdentityRef.current;
+        fileIdentitiesRef.current.set(file, identity);
+      }
+      return [identity, file.name, file.size, file.type, file.lastModified];
+    }),
+  });
+
+  // Contexto externo (hospital) também invalida antes de pintar o DOM novo.
+  useLayoutEffect(() => {
+    const identity = previewIdentityRef.current;
+    identity.mounted = true;
+    identity.sequence += 1;
+    identity.fingerprint = previewFingerprint;
+    previewConsentRef.current = null;
+    setPreviewSnapshot(null);
+    setImportConfirmarMultiplasVigencias(false);
+    return () => {
+      identity.sequence += 1;
+      identity.fingerprint = "";
+      identity.mounted = false;
+      previewConsentRef.current = null;
+    };
+  }, [previewFingerprint]);
+
+  const previewAtual = (snapshot: Pick<SnapshotPreview, "fingerprint" | "sequence">) => {
+    const identity = previewIdentityRef.current;
+    return identity.mounted && identity.fingerprint === snapshot.fingerprint &&
+      identity.sequence === snapshot.sequence;
+  };
+  const snapshotAtual = previewSnapshot && previewSnapshot.fingerprint === previewFingerprint &&
+    previewAtual(previewSnapshot) ? previewSnapshot : null;
+  const previewData = snapshotAtual?.data ?? null;
+  const previewError = snapshotAtual?.error ?? null;
+  const previewPending = snapshotAtual?.pending ?? false;
 
   const {
     data: tabelasData,
@@ -327,15 +505,8 @@ export default function TabelasPreco() {
     onError: (err) => toast.error(err.message),
   });
 
-  const previsualizarMutation = trpc.tabelasPreco.previsualizarArquivo.useMutation({
-    onSuccess: (res) => {
-      setPreviewData(res);
-    },
-    onError: (err) => {
-      setPreviewData(null);
-      toast.error(`Falha ao pré-visualizar planilha: ${err.message}`);
-    },
-  });
+  // Respostas são tratadas pelo pedido capturado no effect, nunca por callbacks globais.
+  const previsualizarMutation = trpc.tabelasPreco.previsualizarArquivo.useMutation();
 
   const createMutation = trpc.tabelasPreco.create.useMutation({
     onSuccess: () => {
@@ -423,24 +594,44 @@ export default function TabelasPreco() {
     );
   }, [exportDbfOpcoes, tipoSelecionado, ehConvenioUnimed]);
 
-  // Atualizar pré-visualização quando arquivo único ou opções IPASGO mudarem
+  // Inclui a leitura do arquivo na identidade; pending antigo não controla os gates atuais.
   useEffect(() => {
-    if (!importDialogOpen || usarModoUnimedLote || importFiles.length !== 1) {
-      setPreviewData(null);
-      return;
+    const identity = previewIdentityRef.current;
+    if (!identity.mounted || identity.fingerprint !== previewFingerprint) return;
+    const token = { fingerprint: previewFingerprint, sequence: ++identity.sequence };
+    const instalar = (estado: Partial<SnapshotPreview>) => {
+      if (!previewAtual(token)) return;
+      setPreviewSnapshot({ ...token, pending: false, data: null, error: null, pedido: null, ...estado });
+    };
+    const limparPedido = () => {
+      if (previewAtual(token)) identity.sequence += 1;
+    };
+    if (!importDialogOpen || modoVisao !== "convenio" || usarModoUnimedLote || importFiles.length !== 1) {
+      return limparPedido;
+    }
+    if (!convenioId || !estabelecimentoAtual?.id || estabelecimentoAtual.id <= 0) {
+      instalar({ error: "Selecione um hospital e um convênio para validar a planilha." });
+      return limparPedido;
     }
     const file = importFiles[0];
     if (file.size > 20 * 1024 * 1024) {
-      setPreviewData(null);
-      return;
+      instalar({ error: "A pré-visualização aceita arquivos de até 20 MiB. Divida a planilha antes de importar." });
+      return limparPedido;
     }
-    let cancelado = false;
+    if (importModoVigencia === "unificar_padrao" && !importVigenciaPadrao) {
+      instalar({ error: "Informe a Vigência Padrão para unificar todas as linhas da planilha." });
+      return limparPedido;
+    }
+    instalar({ pending: true });
     (async () => {
       try {
         const conteudo = await lerArquivoBase64(file);
-        if (cancelado) return;
-        previsualizarMutation.mutate({
+        if (!previewAtual(token)) return;
+        const pedido: PedidoPreview = {
+          convenioId,
+          estabelecimentoId: estabelecimentoAtual.id,
           tipo: tipoSelecionado,
+          modeloImportador: importModelo,
           nomeArquivo: file.name,
           formatoArquivo: detectarFormatoArquivo(file),
           conteudo,
@@ -448,24 +639,39 @@ export default function TabelasPreco() {
           modalidadeProcedimentoIpasgo: importModalidadeIpasgo || undefined,
           separarDiariasETaxas: importSepararDiariasTaxas,
           vigenciaInicioPadrao: importVigenciaPadrao || undefined,
-        });
-      } catch {
-        // Ignora erro de leitura preliminar
+          forcarVigenciaPadrao: importModoVigencia === "unificar_padrao",
+          modoAtualizacao: importModoAtualizacao,
+        };
+        const data = await previsualizarMutation.mutateAsync(pedido);
+        // O modo efetivo é derivado do preview; não muda o fingerprint ao instalar a resposta.
+        instalar({ data, pedido });
+      } catch (error) {
+        instalar({ error: error instanceof Error ? error.message : "Não foi possível validar a planilha." });
       }
     })();
-    return () => {
-      cancelado = true;
+    return limparPedido;
+  }, [previewFingerprint]);
+
+  const handleBaixarModeloPadrao = () => {
+    const linhas = gerarLinhasPlanilhaModeloPadrao(tipoSelecionado);
+    if (!linhas.length) return;
+    const headers = Object.keys(linhas[0]);
+    const escapeCsv = (val: string | number) => {
+      const s = String(val ?? "");
+      return /[;"\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
-  }, [
-    importDialogOpen,
-    usarModoUnimedLote,
-    importFiles,
-    tipoSelecionado,
-    importCategoriaIpasgo,
-    importModalidadeIpasgo,
-    importSepararDiariasTaxas,
-    importVigenciaPadrao,
-  ]);
+    const csv = [
+      headers.join(";"),
+      ...linhas.map((linha) => headers.map((h) => escapeCsv(linha[h])).join(";")),
+    ].join("\r\n");
+    const blob = new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8;" });
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `modelo_tabela_${tipoSelecionado}_safatle.csv`;
+    link.click();
+    window.URL.revokeObjectURL(url);
+  };
 
   const handleImportFileChange = (files: File[]) => {
     if (!usarModoUnimedLote) {
@@ -582,6 +788,30 @@ export default function TabelasPreco() {
     }
   };
 
+  const bloqueioPreview =
+    !usarModoUnimedLote &&
+    (!previewData || Boolean(previewError) ||
+      (previewData?.duplicadosNaMesmaVigencia?.length ?? 0) > 0 ||
+      (previewData?.colisoesAliasNoStaging?.length ?? 0) > 0 ||
+      (previewData?.erros?.length ?? 0) > 0 ||
+      (previewData?.resumoDelta?.conflitosRetroativos ?? 0) > 0 ||
+      (previewData?.resumoDelta?.colisoesAliasBanco ?? 0) > 0 ||
+      Boolean(previewData?.resumoDelta?.misturaFontesBloqueada));
+  const faltaConfirmarMultiplas =
+    !usarModoUnimedLote &&
+    Boolean(previewData?.possuiMultiplasVigencias) &&
+    importModoVigencia !== "unificar_padrao" &&
+    !importConfirmarMultiplasVigencias;
+  const semAlteracoesPendentes =
+    !usarModoUnimedLote &&
+    importModoAtualizacao === "incremental" &&
+    Boolean(previewData?.resumoDelta) &&
+    previewData.resumoDelta.novos === 0 &&
+    previewData.resumoDelta.reajustes === 0 &&
+    (!importSubstituir ||
+      previewData.resumoDelta.divergentesMesmaVigencia === 0) &&
+    previewData.resumoDelta.inalterados > 0;
+
   const handleImport = async () => {
     if (!convenioId || !importFiles.length) {
       toast.error("Selecione um convênio e pelo menos um arquivo");
@@ -654,30 +884,59 @@ export default function TabelasPreco() {
       return;
     }
 
-    // Fluxo unificado de 1 arquivo (IPASGO, Vivacom e planilhas padrão Excel/CSV/DBF)
-    const file = importFiles[0];
+    // Fluxo unificado de 1 arquivo (IPASGO, Vivacom, Unimed 1 arquivo e Padrão Safatle)
+    const snapshot = snapshotAtual;
+    if (!snapshot || !previewAtual(snapshot) || !snapshot.pedido || !previewData ||
+        previewPending || bloqueioPreview || semAlteracoesPendentes) {
+      toast.error("Aguarde uma pré-visualização válida do arquivo e das opções atuais antes de importar.");
+      return;
+    }
+    const convenioValidado = snapshot.pedido.convenioId;
+    if (typeof convenioValidado !== "number" || !Number.isSafeInteger(convenioValidado) ||
+        convenioValidado <= 0 || convenioValidado !== convenioId) {
+      toast.error("O convênio da pré-visualização não corresponde à seleção atual. Analise o arquivo novamente.");
+      return;
+    }
+    const possuiMultiplasVigencias = Boolean(previewData?.possuiMultiplasVigencias);
+    const modoVigenciaEfetivo: ModoVigenciaImportacao =
+      importModoVigencia === "unificar_padrao"
+        ? "unificar_padrao"
+        : possuiMultiplasVigencias
+          ? "multiplas_planilha"
+          : "unica";
+
+    if (modoVigenciaEfetivo === "unificar_padrao" && !importVigenciaPadrao) {
+      toast.error("Informe a Vigência Padrão para unificar todas as linhas da planilha.");
+      return;
+    }
+    if (modoVigenciaEfetivo === "multiplas_planilha" &&
+        (!importConfirmarMultiplasVigencias || !previewConsentRef.current ||
+          !previewAtual(previewConsentRef.current))) {
+      toast.error(
+        "Confirme explicitamente a publicação das múltiplas datas de vigência exibidas na pré-visualização.",
+      );
+      return;
+    }
+
+    const vigenciasConfirmadas =
+      modoVigenciaEfetivo === "multiplas_planilha"
+        ? (previewData?.vigenciasDetectadas ?? []).map((v: { data: string }) => v.data)
+        : undefined;
+
     try {
-      setImportProgress({ current: 1, total: 1, name: file.name });
-      const conteudo = await lerArquivoBase64(file);
+      setImportProgress({ current: 1, total: 1, name: snapshot.pedido.nomeArquivo });
+      // Reutiliza exatamente os bytes/opções analisados; não relê um upload diferente.
+      const { forcarVigenciaPadrao: _forcar, ...uploadValidado } = snapshot.pedido;
       const resultado: any = await importMutation.mutateAsync({
-        convenioId,
-        estabelecimentoId:
-          estabelecimentoAtual?.id && estabelecimentoAtual.id > 0
-            ? estabelecimentoAtual.id
-            : undefined,
-        tipo: tipoSelecionado,
-        nomeArquivo: file.name,
-        formatoArquivo: detectarFormatoArquivo(file),
-        conteudo,
+        ...uploadValidado,
+        convenioId: convenioValidado,
         substituirExistentes: importSubstituir,
-        categoriaHospitalIpasgo: importCategoriaIpasgo || undefined,
-        modalidadeProcedimentoIpasgo: importModalidadeIpasgo || undefined,
-        separarDiariasETaxas: importSepararDiariasTaxas,
-        vigenciaInicioPadrao: importVigenciaPadrao || undefined,
+        modoVigencia: modoVigenciaEfetivo,
+        vigenciasConfirmadas,
       });
       setImportProgress(null);
       setImportFiles([]);
-      setPreviewData(null);
+      setImportConfirmarMultiplasVigencias(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
       setImportDialogOpen(false);
 
@@ -685,14 +944,37 @@ export default function TabelasPreco() {
         resultado?.contagemPorTipo &&
         resultado.contagemPorTipo.diarias > 0 &&
         resultado.contagemPorTipo.taxas > 0
-          ? ` (${resultado.contagemPorTipo.diarias} Diárias + ${resultado.contagemPorTipo.taxas} Taxas separadas automaticamente)`
+          ? ` (${resultado.contagemPorTipo.diarias} Diárias + ${resultado.contagemPorTipo.taxas} Taxas)`
           : "";
 
-      toast.success(
-        `Importação concluída: ${resultado.itensImportados.toLocaleString("pt-BR")} itens gravados${detalheSplit}${
-          resultado.itensErro ? ` (${resultado.itensErro} aviso(s))` : ""
-        }.`,
-      );
+      if (resultado.itensImportados === 0 && (resultado.ignoradosInalterados ?? 0) > 0) {
+        toast.success(
+          `Nenhuma alteração necessária: todos os ${Number(resultado.ignoradosInalterados).toLocaleString("pt-BR")} itens já estavam atualizados.`,
+        );
+      } else {
+        const partesDelta: string[] = [];
+        if (resultado.novos > 0) partesDelta.push(`${resultado.novos} novo(s)`);
+        if (resultado.reajustes > 0) partesDelta.push(`${resultado.reajustes} reajuste(s)`);
+        if (resultado.atualizadosMesmaVigencia > 0) {
+          partesDelta.push(`${resultado.atualizadosMesmaVigencia} atualizado(s) na mesma vigência`);
+        }
+        if (resultado.ignoradosInalterados > 0) {
+          partesDelta.push(
+            `${Number(resultado.ignoradosInalterados).toLocaleString("pt-BR")} inalterado(s) ignorados`,
+          );
+        }
+        const detalheDelta = partesDelta.length ? ` — ${partesDelta.join(", ")}` : "";
+        const detalheDatas =
+          Array.isArray(resultado.datasPublicadas) && resultado.datasPublicadas.length > 1
+            ? ` em ${resultado.datasPublicadas.length} vigências`
+            : "";
+
+        toast.success(
+          `Importação concluída: ${resultado.itensImportados.toLocaleString("pt-BR")} itens gravados${detalheDatas}${detalheSplit}${detalheDelta}${
+            resultado.itensErro ? ` (${resultado.itensErro} aviso(s))` : ""
+          }.`,
+        );
+      }
     } catch (error) {
       setImportProgress(null);
       toast.error(
@@ -785,6 +1067,14 @@ export default function TabelasPreco() {
               >
                 Base Global (Brasíndice / Simpro)
               </Button>
+              <Button
+                type="button"
+                variant={modoVisao === "bases" ? "default" : "ghost"}
+                size="sm"
+                onClick={() => setModoVisao("bases")}
+              >
+                Cadastro Base MAT/MED
+              </Button>
             </div>
             {modoVisao === "convenio" && (
               <>
@@ -807,6 +1097,8 @@ export default function TabelasPreco() {
 
         {modoVisao === "catalogo" ? (
           <CatalogoBrasindiceSimproSection />
+        ) : modoVisao === "bases" ? (
+          <CadastroBasesMatMedSection />
         ) : (
           <>
             {/* Seletor de Convênio + Parametrização de Tipo de Tabela */}
@@ -1379,7 +1671,7 @@ export default function TabelasPreco() {
               </DialogContent>
             </Dialog>
 
-            {/* Dialog de Importação Inteligente Multi-Convênio */}
+            {/* Dialog de Importação por Modelo de Convênio */}
             <Dialog
               open={importDialogOpen}
               onOpenChange={(open) => {
@@ -1387,8 +1679,12 @@ export default function TabelasPreco() {
                 setImportDialogOpen(open);
                 if (!open) {
                   setImportFiles([]);
-                  setPreviewData(null);
+                  setImportConfirmarMultiplasVigencias(false);
                   if (fileInputRef.current) fileInputRef.current.value = "";
+                } else {
+                  aplicarConfiguracaoModelo(
+                    sugerirModeloImportadorPorConvenio(convenioSelecionado),
+                  );
                 }
               }}
             >
@@ -1398,29 +1694,64 @@ export default function TabelasPreco() {
                     Importar Tabela de {tipoAtual?.label} — {convenioSelecionado?.nome}
                   </DialogTitle>
                   <DialogDescription>
-                    Reconhece automaticamente os layouts oficiais do <strong>IPASGO</strong>{" "}
-                    (<code>.xlsx</code> com Categorias A/B/C/D e TGE), <strong>Vivacom</strong>{" "}
-                    (<code>.xls</code>), <strong>Unimed</strong> e planilhas padrão Excel/CSV/DBF.
+                    Escolha o <strong>Modelo de Importador</strong> correspondente ao convênio para
+                    aplicar as regras corretas de layout, vigências e atualização incremental.
                   </DialogDescription>
                 </DialogHeader>
 
                 <div className="space-y-4 py-2">
-                  {tipoSelecionado === "procedimentos" && (
-                    <div className="flex items-center justify-between rounded-lg border bg-muted/40 p-2.5 text-xs">
-                      <span className="font-medium">Modo de importação de Procedimentos:</span>
-                      <div className="inline-flex rounded-md border bg-background p-0.5">
+                  {/* Seletor de Modelo de Importador por Convênio */}
+                  <div className="rounded-lg border bg-muted/25 p-3 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <Label className="text-xs font-semibold flex items-center gap-1.5">
+                          <Layers className="h-3.5 w-3.5 text-primary" />
+                          Modelo de Importador do Convênio
+                        </Label>
+                        <p className="text-[11px] text-muted-foreground">
+                          Sugerido automaticamente pelo convênio selecionado; cada modelo valida o
+                          layout esperado.
+                        </p>
+                      </div>
+                      <Select
+                        value={importModelo}
+                        onValueChange={(v) =>
+                          aplicarConfiguracaoModelo(v as ModeloImportadorTabela)
+                        }
+                      >
+                        <SelectTrigger className="h-8 w-full sm:w-[230px] text-xs bg-background">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {LISTA_MODELOS_IMPORTADOR.map((mod) => (
+                            <SelectItem key={mod.id} value={mod.id}>
+                              {mod.nome}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-background/80 border px-2.5 py-2 text-[11px] text-muted-foreground">
+                      <span>{definicaoModeloAtual.instrucoesPorTipo[tipoSelecionado]}</span>
+                      {importModelo === "padrao_safatle" && (
                         <Button
                           type="button"
+                          variant="outline"
                           size="sm"
-                          variant={modoImportProcedimento === "padrao" ? "default" : "ghost"}
-                          className="h-7 text-xs"
-                          onClick={() => {
-                            setModoImportProcedimento("padrao");
-                            setImportFiles([]);
-                          }}
+                          className="h-6 px-2 text-[11px] shrink-0"
+                          onClick={handleBaixarModeloPadrao}
                         >
-                          Planilha Convênio (1 arquivo)
+                          <Download className="h-3 w-3 mr-1" />
+                          Baixar modelo (.csv)
                         </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  {tipoSelecionado === "procedimentos" && importModelo === "unimed" && (
+                    <div className="flex items-center justify-between rounded-lg border bg-muted/40 p-2.5 text-xs">
+                      <span className="font-medium">Modo de importação Unimed:</span>
+                      <div className="inline-flex rounded-md border bg-background p-0.5">
                         <Button
                           type="button"
                           size="sm"
@@ -1433,6 +1764,18 @@ export default function TabelasPreco() {
                         >
                           Lote Unimed (4 arquivos)
                         </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={modoImportProcedimento === "padrao" ? "default" : "ghost"}
+                          className="h-7 text-xs"
+                          onClick={() => {
+                            setModoImportProcedimento("padrao");
+                            setImportFiles([]);
+                          }}
+                        >
+                          Planilha Única (1 arquivo)
+                        </Button>
                       </div>
                     </div>
                   )}
@@ -1441,7 +1784,7 @@ export default function TabelasPreco() {
                     <Label>
                       {usarModoUnimedLote
                         ? "Arquivos da Unimed (selecione os 4 arquivos)"
-                        : "Arquivo da Tabela (.xlsx, .xls, .csv ou .dbf)"}
+                        : `Arquivo da Tabela (${definicaoModeloAtual.formatosAceitos})`}
                     </Label>
                     <Input
                       type="file"
@@ -1484,11 +1827,15 @@ export default function TabelasPreco() {
                     ) : null}
                   </div>
 
-                  {/* Opções inteligentes para planilhas de 1 arquivo */}
+                  {/* Opções específicas do modelo selecionado (planilhas de 1 arquivo) */}
                   {!usarModoUnimedLote && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border bg-muted/20 p-3">
                       <div className="space-y-1">
-                        <Label className="text-xs">Vigência Padrão (caso planilha não traga)</Label>
+                        <Label className="text-xs">
+                          {importModoVigencia === "unificar_padrao"
+                            ? "Vigência Única Aplicada a Todos os Itens *"
+                            : "Vigência Padrão (fallback se linha vier vazia)"}
+                        </Label>
                         <Input
                           type="date"
                           value={importVigenciaPadrao}
@@ -1497,8 +1844,29 @@ export default function TabelasPreco() {
                         />
                       </div>
 
-                      {(previewData?.requerCategoriaIpasgo ||
-                        /ipasgo/i.test(convenioSelecionado?.nome || "")) &&
+                      <div className="space-y-1">
+                        <Label className="text-xs">Modo de Atualização</Label>
+                        <Select
+                          value={importModoAtualizacao}
+                          onValueChange={(v) =>
+                            setImportModoAtualizacao(v as ModoAtualizacaoImportacao)
+                          }
+                        >
+                          <SelectTrigger className="h-8 text-xs bg-background">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="incremental">
+                              Incremental / Mensal (ignora inalterados, preserva histórico)
+                            </SelectItem>
+                            <SelectItem value="padrao">
+                              Carga Padrão (publica lote completo da vigência)
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      {(importModelo === "ipasgo" || previewData?.requerCategoriaIpasgo) &&
                         (tipoSelecionado === "diarias" || tipoSelecionado === "taxas") && (
                           <div className="space-y-1">
                             <Label className="text-xs font-semibold text-primary">
@@ -1510,7 +1878,7 @@ export default function TabelasPreco() {
                                 setImportCategoriaIpasgo(v as "A" | "B" | "C" | "D")
                               }
                             >
-                              <SelectTrigger className="h-8 text-xs">
+                              <SelectTrigger className="h-8 text-xs bg-background">
                                 <SelectValue placeholder="Confirme a categoria" />
                               </SelectTrigger>
                               <SelectContent>
@@ -1523,33 +1891,32 @@ export default function TabelasPreco() {
                           </div>
                         )}
 
-                      {(previewData?.possuiModalidadeIpasgo ||
-                        (/ipasgo/i.test(convenioSelecionado?.nome || "") &&
-                          tipoSelecionado === "procedimentos")) && (
-                        <div className="space-y-1">
-                          <Label className="text-xs font-semibold text-primary">
-                            Modalidade TGE (IPASGO)
-                          </Label>
-                          <Select
-                            value={importModalidadeIpasgo}
-                            onValueChange={(v) =>
-                              setImportModalidadeIpasgo(
-                                v as "internacao" | "ambulatorial",
-                              )
-                            }
-                          >
-                            <SelectTrigger className="h-8 text-xs">
-                              <SelectValue placeholder="Confirme a modalidade" />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="internacao">Somente Valor Internação</SelectItem>
-                              <SelectItem value="ambulatorial">
-                                Somente Valor Ambulatorial
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      )}
+                      {(importModelo === "ipasgo" || previewData?.possuiModalidadeIpasgo) &&
+                        tipoSelecionado === "procedimentos" && (
+                          <div className="space-y-1">
+                            <Label className="text-xs font-semibold text-primary">
+                              Modalidade TGE (IPASGO) *
+                            </Label>
+                            <Select
+                              value={importModalidadeIpasgo}
+                              onValueChange={(v) =>
+                                setImportModalidadeIpasgo(
+                                  v as "internacao" | "ambulatorial",
+                                )
+                              }
+                            >
+                              <SelectTrigger className="h-8 text-xs bg-background">
+                                <SelectValue placeholder="Confirme a modalidade" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="internacao">Somente Valor Internação</SelectItem>
+                                <SelectItem value="ambulatorial">
+                                  Somente Valor Ambulatorial
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        )}
 
                       {(tipoSelecionado === "diarias" || tipoSelecionado === "taxas") && (
                         <div className="sm:col-span-2 flex items-center gap-2 pt-1">
@@ -1562,8 +1929,7 @@ export default function TabelasPreco() {
                           />
                           <Label htmlFor="separarDiariasTaxas" className="text-xs cursor-pointer">
                             Separar automaticamente <strong>Diárias</strong> e{" "}
-                            <strong>Taxas</strong> quando vierem na mesma planilha (ex: Vivacom /
-                            IPASGO)
+                            <strong>Taxas</strong> quando vierem na mesma planilha
                           </Label>
                         </div>
                       )}
@@ -1571,15 +1937,38 @@ export default function TabelasPreco() {
                   )}
 
                   {/* Card de Pré-visualização Automática */}
-                  {!usarModoUnimedLote && previsualizarMutation.isPending && (
+                  {!usarModoUnimedLote && previewPending && (
                     <div className="rounded-lg border p-3 text-xs text-muted-foreground flex items-center gap-2">
                       <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                      Analisando estrutura da planilha...
+                      Analisando estrutura da planilha e comparando com preços ativos...
+                    </div>
+                  )}
+
+                  {!usarModoUnimedLote && previewError && !previewPending && (
+                    <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                        <div>
+                          <p className="font-semibold">Não foi possível validar a planilha</p>
+                          <p className="mt-0.5">{previewError}</p>
+                        </div>
+                      </div>
+                      {importModoVigencia === "unificar_padrao" && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 text-[11px] shrink-0 bg-background text-foreground"
+                          onClick={() => setImportModoVigencia("multiplas_planilha")}
+                        >
+                          Usar datas da planilha
+                        </Button>
+                      )}
                     </div>
                   )}
 
                   {!usarModoUnimedLote && previewData && (
-                    <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 space-y-2.5">
+                    <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 text-xs font-semibold">
                           <Sparkles className="h-4 w-4 text-primary" />
@@ -1619,6 +2008,222 @@ export default function TabelasPreco() {
                         )}
                       </div>
 
+                      {/* Resumo das vigências detectadas */}
+                      {Array.isArray(previewData.vigenciasDetectadas) &&
+                        previewData.vigenciasDetectadas.length > 0 && (
+                          <div className="rounded-md border bg-background p-2.5 space-y-2 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold flex items-center gap-1.5">
+                                <CalendarDays className="h-3.5 w-3.5 text-primary" />
+                                {previewData.vigenciasDetectadas.length === 1
+                                  ? "Vigência detectada na planilha:"
+                                  : `${previewData.vigenciasDetectadas.length} vigências detectadas na planilha:`}
+                              </span>
+                              {importModoVigencia === "unificar_padrao" && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-6 px-2 text-[11px]"
+                                  onClick={() => setImportModoVigencia("multiplas_planilha")}
+                                >
+                                  Voltar para datas da planilha
+                                </Button>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap gap-1.5">
+                              {previewData.vigenciasDetectadas.slice(0, 12).map((vig: any) => (
+                                <Badge key={vig.data} variant="secondary" className="text-[11px] font-mono">
+                                  {formatDateBR(vig.data)} ({vig.quantidade.toLocaleString("pt-BR")})
+                                </Badge>
+                              ))}
+                              {previewData.vigenciasDetectadas.length > 12 && (
+                                <Badge variant="outline" className="text-[11px]">
+                                  +{previewData.vigenciasDetectadas.length - 12} data(s)
+                                </Badge>
+                              )}
+                            </div>
+
+                            {/* Controle explícito quando há múltiplas vigências */}
+                            {previewData.possuiMultiplasVigencias && (
+                              <div className="rounded-md border border-amber-300 bg-amber-50/70 dark:bg-amber-950/30 p-2.5 space-y-2">
+                                <p className="text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                                  Esta planilha possui itens com datas de vigência diferentes. Como
+                                  deseja publicar?
+                                </p>
+                                <div className="flex flex-wrap gap-2">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant={
+                                      importModoVigencia !== "unificar_padrao"
+                                        ? "default"
+                                        : "outline"
+                                    }
+                                    className="h-7 text-[11px]"
+                                    onClick={() => setImportModoVigencia("multiplas_planilha")}
+                                  >
+                                    Manter as {previewData.vigenciasDetectadas.length} datas da
+                                    planilha
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant={
+                                      importModoVigencia === "unificar_padrao"
+                                        ? "default"
+                                        : "outline"
+                                    }
+                                    className="h-7 text-[11px]"
+                                    onClick={() => setImportModoVigencia("unificar_padrao")}
+                                  >
+                                    Unificar tudo na Vigência Padrão
+                                  </Button>
+                                </div>
+
+                                {importModoVigencia !== "unificar_padrao" && (
+                                  <label className="flex items-start gap-2 pt-1 cursor-pointer text-[11px] text-amber-950 dark:text-amber-100">
+                                    <input
+                                      type="checkbox"
+                                      checked={importConfirmarMultiplasVigencias}
+                                      onChange={(e) => {
+                                        if (snapshotAtual && previewAtual(snapshotAtual)) {
+                                          previewConsentRef.current = e.target.checked
+                                            ? { fingerprint: snapshotAtual.fingerprint, sequence: snapshotAtual.sequence }
+                                            : null;
+                                          setImportConfirmarMultiplasVigencias(e.target.checked);
+                                        }
+                                      }}
+                                      className="rounded mt-0.5"
+                                    />
+                                    <span>
+                                      <strong>Confirmo explicitamente</strong> a publicação das{" "}
+                                      <strong>{previewData.vigenciasDetectadas.length} datas</strong>{" "}
+                                      de vigência listadas acima (o histórico de cada item será
+                                      preservado).
+                                    </span>
+                                  </label>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                      {/* Resumo Delta (comparação com tabela ativa do hospital) */}
+                      {previewData.resumoDelta && (
+                        <div className="rounded-md border bg-background p-2.5 space-y-2 text-xs">
+                          <div className="font-semibold flex items-center gap-1.5">
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                            Comparação com a tabela atual ({estabelecimentoAtual?.nome || "Hospital"}):
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            <Badge variant="outline" className="border-emerald-400 text-emerald-700 dark:text-emerald-300 text-[11px]">
+                              Novos: {previewData.resumoDelta.novos.toLocaleString("pt-BR")}
+                            </Badge>
+                            <Badge variant="outline" className="border-blue-400 text-blue-700 dark:text-blue-300 text-[11px]">
+                              Reajustes (nova vigência):{" "}
+                              {previewData.resumoDelta.reajustes.toLocaleString("pt-BR")}
+                            </Badge>
+                            {previewData.resumoDelta.inalterados > 0 && (
+                              <Badge variant="secondary" className="text-[11px]">
+                                Sem alteração (mantidos):{" "}
+                                {previewData.resumoDelta.inalterados.toLocaleString("pt-BR")}
+                              </Badge>
+                            )}
+                            {previewData.resumoDelta.divergentesMesmaVigencia > 0 && (
+                              <Badge variant="outline" className="border-amber-400 text-amber-700 dark:text-amber-300 text-[11px]">
+                                Divergentes na mesma data:{" "}
+                                {previewData.resumoDelta.divergentesMesmaVigencia.toLocaleString(
+                                  "pt-BR",
+                                )}
+                              </Badge>
+                            )}
+                            {previewData.resumoDelta.conflitosRetroativos > 0 && (
+                              <Badge variant="destructive" className="text-[11px]">
+                                Conflitos retroativos:{" "}
+                                {previewData.resumoDelta.conflitosRetroativos.toLocaleString("pt-BR")}
+                              </Badge>
+                            )}
+                          </div>
+
+                          {previewData.resumoDelta.novos === 0 &&
+                            previewData.resumoDelta.reajustes === 0 &&
+                            previewData.resumoDelta.divergentesMesmaVigencia === 0 &&
+                            previewData.resumoDelta.conflitosRetroativos === 0 &&
+                            previewData.resumoDelta.inalterados > 0 && (
+                              <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                                Todos os itens desta planilha já estão ativos com a mesma vigência
+                                e valor — nenhuma gravação necessária.
+                              </p>
+                            )}
+
+                          {previewData.resumoDelta.amostraDivergentes?.length > 0 && (
+                            <div className="rounded border border-amber-300/60 bg-amber-50/50 dark:bg-amber-950/20 p-2 space-y-1">
+                              <p className="text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                                Itens com valor/tipo divergente na mesma vigência (marque a opção
+                                abaixo para atualizar):
+                              </p>
+                              <ul className="text-[11px] font-mono space-y-0.5 text-muted-foreground">
+                                {previewData.resumoDelta.amostraDivergentes
+                                  .slice(0, 4)
+                                  .map((d: any, i: number) => (
+                                    <li key={i}>
+                                      {d.codigo} ({formatDateBR(d.vigencia)}):{" "}
+                                      {formatCurrency(d.valorAtual)} → {formatCurrency(d.valorNovo)}
+                                    </li>
+                                  ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {previewData.resumoDelta.amostraRetroativos?.length > 0 && (
+                            <div className="rounded border border-destructive/40 bg-destructive/10 p-2 space-y-1 text-destructive">
+                              <p className="text-[11px] font-semibold">
+                                Bloqueio retroativo: já existe vigência mais recente ativa para
+                                estes códigos:
+                              </p>
+                              <ul className="text-[11px] font-mono space-y-0.5">
+                                {previewData.resumoDelta.amostraRetroativos
+                                  .slice(0, 4)
+                                  .map((c: any, i: number) => (
+                                    <li key={i}>
+                                      {c.codigo}: planilha {formatDateBR(c.vigenciaPlanilha)} &lt;
+                                      banco {formatDateBR(c.vigenciaMaisRecenteBanco)}
+                                    </li>
+                                  ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Alertas de duplicidade ou colisão no arquivo */}
+                      {(previewData.duplicadosNaMesmaVigencia?.length > 0 ||
+                        previewData.colisoesAliasNoStaging?.length > 0 ||
+                        previewData.erros?.length > 0) && (
+                        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-[11px] text-destructive space-y-1">
+                          <p className="font-semibold flex items-center gap-1.5">
+                            <AlertTriangle className="h-3.5 w-3.5" />
+                            Ajustes necessários na planilha antes de publicar:
+                          </p>
+                          {previewData.duplicadosNaMesmaVigencia?.slice(0, 4).map((d: any, i: number) => (
+                            <p key={`dup-${i}`} className="font-mono">
+                              Código duplicado na mesma vigência: {d.codigo} em{" "}
+                              {formatDateBR(d.vigencia)} ({d.ocorrencias}x)
+                            </p>
+                          ))}
+                          {previewData.colisoesAliasNoStaging?.slice(0, 3).map((c: any, i: number) => (
+                            <p key={`col-${i}`} className="font-mono">
+                              Colisão de alias {c.alias} entre códigos: {c.codigos.join(", ")}
+                            </p>
+                          ))}
+                          {previewData.erros?.slice(0, 3).map((err: string, i: number) => (
+                            <p key={`err-${i}`}>{err}</p>
+                          ))}
+                        </div>
+                      )}
+
                       {previewData.amostra?.length > 0 && (
                         <div className="rounded border bg-background overflow-x-auto">
                           <Table>
@@ -1627,6 +2232,7 @@ export default function TabelasPreco() {
                                 <TableHead className="h-7 text-[11px]">Tipo</TableHead>
                                 <TableHead className="h-7 text-[11px]">Código</TableHead>
                                 <TableHead className="h-7 text-[11px]">Descrição</TableHead>
+                                <TableHead className="h-7 text-[11px]">Vigência</TableHead>
                                 <TableHead className="h-7 text-[11px] text-right">Valor</TableHead>
                               </TableRow>
                             </TableHeader>
@@ -1638,8 +2244,11 @@ export default function TabelasPreco() {
                                     {am.codigo}
                                     {am.codigoAlternativo ? ` (${am.codigoAlternativo})` : ""}
                                   </TableCell>
-                                  <TableCell className="py-1 text-[11px] max-w-[220px] truncate">
+                                  <TableCell className="py-1 text-[11px] max-w-[200px] truncate">
                                     {am.nome}
+                                  </TableCell>
+                                  <TableCell className="py-1 font-mono text-[11px]">
+                                    {am.vigenciaInicio ? formatDateBR(am.vigenciaInicio) : "—"}
                                   </TableCell>
                                   <TableCell className="py-1 text-[11px] text-right font-mono">
                                     {formatCurrency(am.valor)}
@@ -1668,35 +2277,48 @@ export default function TabelasPreco() {
                       onChange={(e) => setImportSubstituir(e.target.checked)}
                       className="rounded"
                     />
-                    <Label htmlFor="substituir" className="text-sm cursor-pointer">
-                      Substituir itens anteriores deste hospital e convênio (desativa os antigos)
+                    <Label htmlFor="substituir" className="text-xs sm:text-sm cursor-pointer">
+                      {!usarModoUnimedLote && importModoAtualizacao === "incremental"
+                        ? "Atualizar itens com valor/tipo divergente na mesma data de vigência (mantém vigências anteriores no histórico)"
+                        : "Substituir itens anteriores desta mesma vigência para este hospital e convênio (preserva vigências anteriores)"}
                     </Label>
                   </div>
                 </div>
 
-                <DialogFooter>
-                  <Button variant="outline" onClick={() => setImportDialogOpen(false)}>
-                    Cancelar
-                  </Button>
-                  <Button
-                    onClick={handleImport}
-                    disabled={
-                      !importFiles.length ||
-                      (usarModoUnimedLote && !etapasUnimedCompletas) ||
-                      importMutation.isPending ||
-                      importLoteMutation.isPending ||
-                      !!importProgress
-                    }
-                  >
-                    {importProgress
-                      ? "Importando..."
-                      : usarModoUnimedLote
-                        ? etapasUnimedCompletas
-                          ? "Importar Lote Unimed"
-                          : "Selecione os 4 arquivos"
-                        : "Confirmar Importação"}
-                  </Button>
-                </DialogFooter>
+                {(() => {
+                  return (
+                    <DialogFooter>
+                      <Button variant="outline" disabled={!!importProgress} onClick={() => setImportDialogOpen(false)}>
+                        Cancelar
+                      </Button>
+                      <Button
+                        onClick={handleImport}
+                        disabled={
+                          !convenioId || !estabelecimentoAtual?.id ||
+                          !importFiles.length ||
+                          (usarModoUnimedLote && !etapasUnimedCompletas) ||
+                          previewPending ||
+                          bloqueioPreview ||
+                          faltaConfirmarMultiplas ||
+                          semAlteracoesPendentes ||
+                          importMutation.isPending ||
+                          importLoteMutation.isPending ||
+                          !!importProgress
+                        }
+                      >
+                        {importProgress
+                          ? "Importando..."
+                          : usarModoUnimedLote
+                            ? etapasUnimedCompletas
+                              ? "Importar Lote Unimed"
+                              : "Selecione os 4 arquivos"
+                            : semAlteracoesPendentes
+                              ? "Sem Alterações Pendentes"
+                              : "Confirmar Importação"}
+                      </Button>
+                    </DialogFooter>
+                  );
+                })()}
               </DialogContent>
             </Dialog>
 

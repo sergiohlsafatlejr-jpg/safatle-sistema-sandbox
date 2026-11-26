@@ -18,7 +18,11 @@ import {
 import { inferirFontePorCodigoTabelaTiss } from "./catalogoBrasindiceSimproService";
 import {
   buscarReferenciaMatMedNoMapa,
+  decidirFonteMatMedItem,
+  itemRestritoRoteadoTabelaPropria,
+  mesclarMapasReferenciasMatMed,
   obterRegraAuditoriaPorConvenioHospital,
+  podeConsultarTabelaPropriaParaItem,
   resolverReferenciasMatMedParaItens,
   type ReferenciaPrecoResolvida,
   type RegraAuditoriaContratoConfig,
@@ -371,7 +375,7 @@ async function compararItensEmLote<T extends ItemGlosaDemonstrativo>(
     for (let inicio = 0; inicio < pedidos.length; inicio += TAMANHO_LOTE_LEITURA_CONTRATUAL) {
       const resolvidas = await resolverReferenciasMatMedParaItens(db, { estabelecimentoId, regra: grupo.regra,
         itens: pedidos.slice(inicio, inicio + TAMANHO_LOTE_LEITURA_CONTRATUAL) });
-      for (const [chaveRef, ref] of resolvidas) mapa.set(chaveRef, ref);
+      mesclarMapasReferenciasMatMed(mapa, resolvidas);
     }
     referencias.set(chave, mapa);
   }
@@ -390,14 +394,35 @@ async function compararItensEmLote<T extends ItemGlosaDemonstrativo>(
       if (!regra || !regra.salvaNoBanco || regra.origemConfiguracao !== "manual" ||
           regra.contratoId !== Number(validos.get(c.chaveContrato)![0].id)) return { ...item, ...campos("indeterminado", "indeterminado") };
       const modo = regra.tipoTabelaMatMed;
-      const somenteCatalogo = ["brasindice_simpro", "somente_brasindice", "somente_simpro"].includes(modo!);
-      if (!somenteCatalogo) preco = selecionarPreco(c, linhas);
-      if (modo !== "tabela_propria") {
-        const ref = buscarReferenciaMatMedNoMapa(referencias.get(chaveReferencia!)!, { codigoItem: c.codigo,
-          dataExecucao: c.data, codigoTabela: c.codigoTabela, tipoItem: c.tipoItem });
-        if (ref && (somenteCatalogo || !preco || regra.priorizarTabelaFixaSobreCatalogo === "nao"))
-          preco = converterRefCatalogoParaPrecoAplicavel(ref, c.convenioId, estabelecimentoId, c.codigo, c.data);
-        if (somenteCatalogo && !ref) return { ...item, ...campos("indisponivel", "auditoria_indisponivel") };
+      const mapaRefs = modo !== "tabela_propria" ? referencias.get(chaveReferencia!) : undefined;
+      const ref = mapaRefs
+        ? buscarReferenciaMatMedNoMapa(mapaRefs, { codigoItem: c.codigo,
+            dataExecucao: c.data, codigoTabela: c.codigoTabela, tipoItem: c.tipoItem })
+        : undefined;
+      const restritoPropria = itemRestritoRoteadoTabelaPropria(mapaRefs, {
+        codigoItem: c.codigo, dataExecucao: c.data, codigoTabela: c.codigoTabela, tipoItem: c.tipoItem,
+      });
+      const permitePropria = podeConsultarTabelaPropriaParaItem({
+        regra, codigoTabela: c.codigoTabela, tipoItem: c.tipoItem, restritoRoteadoTabelaPropria: restritoPropria,
+        ehMatMedExplicito: true,
+      });
+      const precoPortal = permitePropria ? selecionarPreco(c, linhas) : undefined;
+      const decisao = decidirFonteMatMedItem({
+        tabelaPortal: precoPortal
+          ? { origem: "tabela_portal", valorUnitarioBase: Number(precoPortal.valor), descricao: precoPortal.nome, fonteTexto: "Tabela Própria" }
+          : undefined,
+        catalogoMatMed: ref,
+        restritoRoteadoTabelaPropria: restritoPropria,
+        regra,
+        codigoTabela: c.codigoTabela,
+        tipoItem: c.tipoItem,
+        ehMatMedExplicito: true,
+      });
+      if (decisao.exigeCatalogoSemFallback) return { ...item, ...campos("indisponivel", "auditoria_indisponivel") };
+      if (decisao.origemEscolhida === "catalogo_matmed" && decisao.referencia) {
+        preco = converterRefCatalogoParaPrecoAplicavel(decisao.referencia, c.convenioId, estabelecimentoId, c.codigo, c.data);
+      } else if (decisao.origemEscolhida === "tabela_portal" && precoPortal) {
+        preco = precoPortal;
       }
     } else preco = selecionarPreco(c, linhas);
     return { ...item, ...(preco ? classificarGlosaContratual(item, preco) :
@@ -478,8 +503,10 @@ async function compararItens<T extends ItemGlosaDemonstrativo>(
       }
       const modo = regra.tipoTabelaMatMed;
       if (!modo) throw new Error("Modo MatMed indisponível");
-      const somenteCatalogo = ["brasindice_simpro", "somente_brasindice", "somente_simpro"].includes(modo);
-      if (!somenteCatalogo) preco = selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, convenioId, codigo, data);
+      const codigoTabelaItem = String(item.codigoTabela ?? "") || null;
+      const tipoItem = String(item.tipo ?? "") || null;
+      let ref: ReferenciaPrecoResolvida | undefined;
+      let restritoPropria = false;
       if (modo !== "tabela_propria") {
         if (bloquear) {
           await db.execute(sql`
@@ -491,15 +518,39 @@ async function compararItens<T extends ItemGlosaDemonstrativo>(
           `);
         }
         const mapa = await resolverReferenciasMatMedParaItens(db, { estabelecimentoId, regra,
-          itens: [{ codigoItem: codigo, dataExecucao: data, codigoTabela: String(item.codigoTabela ?? "") || null,
-            tipoItem: String(item.tipo ?? "") || null }] });
-        const ref = buscarReferenciaMatMedNoMapa(mapa, { codigoItem: codigo, dataExecucao: data,
-          codigoTabela: String(item.codigoTabela ?? "") || null, tipoItem: String(item.tipo ?? "") || null });
-        if (ref && (somenteCatalogo || !preco || regra.priorizarTabelaFixaSobreCatalogo === "nao"))
-          preco = converterRefCatalogoParaPrecoAplicavel(ref, convenioId, estabelecimentoId, codigo, data);
-        if (somenteCatalogo && !ref) {
-          result.push({ ...item, ...campos("indisponivel", "auditoria_indisponivel") }); continue;
-        }
+          itens: [{ codigoItem: codigo, dataExecucao: data, codigoTabela: codigoTabelaItem,
+            tipoItem }] });
+        ref = buscarReferenciaMatMedNoMapa(mapa, { codigoItem: codigo, dataExecucao: data,
+          codigoTabela: codigoTabelaItem, tipoItem });
+        restritoPropria = itemRestritoRoteadoTabelaPropria(mapa, {
+          codigoItem: codigo, dataExecucao: data, codigoTabela: codigoTabelaItem, tipoItem,
+        });
+      }
+      const permitePropria = podeConsultarTabelaPropriaParaItem({
+        regra, codigoTabela: codigoTabelaItem, tipoItem, restritoRoteadoTabelaPropria: restritoPropria,
+        ehMatMedExplicito: true,
+      });
+      const precoPortal = permitePropria
+        ? selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, convenioId, codigo, data)
+        : undefined;
+      const decisao = decidirFonteMatMedItem({
+        tabelaPortal: precoPortal
+          ? { origem: "tabela_portal", valorUnitarioBase: Number(precoPortal.valor), descricao: precoPortal.nome, fonteTexto: "Tabela Própria" }
+          : undefined,
+        catalogoMatMed: ref,
+        restritoRoteadoTabelaPropria: restritoPropria,
+        regra,
+        codigoTabela: codigoTabelaItem,
+        tipoItem,
+        ehMatMedExplicito: true,
+      });
+      if (decisao.exigeCatalogoSemFallback) {
+        result.push({ ...item, ...campos("indisponivel", "auditoria_indisponivel") }); continue;
+      }
+      if (decisao.origemEscolhida === "catalogo_matmed" && decisao.referencia) {
+        preco = converterRefCatalogoParaPrecoAplicavel(decisao.referencia, convenioId, estabelecimentoId, codigo, data);
+      } else if (decisao.origemEscolhida === "tabela_portal" && precoPortal) {
+        preco = precoPortal;
       }
     } else preco = selecionarPrecoHistoricoSeguro(linhas, estabelecimentoId, convenioId, codigo, data);
     result.push({ ...item, ...(preco ? classificarGlosaContratual(item, preco) :

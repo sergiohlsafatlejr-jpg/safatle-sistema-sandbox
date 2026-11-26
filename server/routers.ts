@@ -24,6 +24,10 @@ import {
   desativarItemTabelaPreco220,
 } from "./publicarTabelaPreco220";
 import { parsePlanilhaTabelaPrecoConvenio } from "./tabelasPrecoImportService";
+import {
+  analisarDeltaTabelaPreco,
+  resumirDeltaParaPreview,
+} from "./tabelasPrecoDelta";
 import { importarDecisoesPlanilhaSchema, sanitizarErroImportacao } from "./importDecisoesGlosaGuardas";
 import { COOKIE_NAME, SAFATLE_ESTABELECIMENTO_ID } from "@shared/const";
 import { getSessionCookieOptions } from "./_core/cookies";
@@ -39,11 +43,11 @@ import {
 } from "./_core/trpc";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { and, eq, getTableColumns } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { storagePut, storageGet } from "./storage";
 import { parseFile } from "./parsers";
-import type { InsertFaturamentoTiss } from "../drizzle/schema";
+import { tabelasPreco, type InsertFaturamentoTiss } from "../drizzle/schema";
 import {
   parseExcelRecebimentoTiss,
   parseXmlRecebimentoTiss,
@@ -4164,11 +4168,16 @@ export const appRouter = router({
         });
       }),
 
-    // Pré-visualizar planilha de convênio (IPASGO, Vivacom, Genérico) antes de importar
+    // Pré-visualizar planilha de convênio (IPASGO, Vivacom, Unimed, Padrão Safatle) antes de importar
     previsualizarArquivo: protectedProcedure
       .input(
         z.object({
+          convenioId: z.number().int().positive().optional(),
+          estabelecimentoId: z.number().int().positive().optional(),
           tipo: z.enum(["diarias", "mat_med", "taxas", "procedimentos"]),
+          modeloImportador: z
+            .enum(["unimed", "ipasgo", "vivacom", "padrao_safatle"])
+            .optional(),
           nomeArquivo: z.string(),
           formatoArquivo: z.enum(["excel", "csv", "dbf"]),
           conteudo: z.string(),
@@ -4178,19 +4187,92 @@ export const appRouter = router({
             .optional(),
           separarDiariasETaxas: z.boolean().optional(),
           vigenciaInicioPadrao: z.string().optional(),
+          forcarVigenciaPadrao: z.boolean().optional(),
+          modoAtualizacao: z.enum(["padrao", "incremental"]).optional(),
         })
       )
-      .mutation(async ({ input }) => {
+      .mutation(async ({ input, ctx }) => {
         const buffer = Buffer.from(input.conteudo, "base64");
         const parsed = await parsePlanilhaTabelaPrecoConvenio({
           buffer,
           formatoArquivo: input.formatoArquivo,
           tipoSelecionado: input.tipo,
+          modeloImportador: input.modeloImportador,
           categoriaHospitalIpasgo: input.categoriaHospitalIpasgo,
           modalidadeProcedimentoIpasgo: input.modalidadeProcedimentoIpasgo,
           separarDiariasETaxas: input.separarDiariasETaxas,
           vigenciaPadrao: input.vigenciaInicioPadrao,
+          forcarVigenciaPadrao: input.forcarVigenciaPadrao,
         });
+
+        let resumoDelta = null;
+        if (input.convenioId && input.estabelecimentoId) {
+          await exigirConvenioDoEstabelecimento(
+            ctx.user.id,
+            input.convenioId,
+            input.estabelecimentoId,
+            "visualizar",
+          );
+          const dbConn = await db.getDb();
+          if (dbConn) {
+            const tiposPresentes = [...new Set(parsed.itens.map(i => i.tipo))];
+            const existentes = tiposPresentes.length
+              ? await dbConn
+                  .select({
+                    id: tabelasPreco.id,
+                    tipo: tabelasPreco.tipo,
+                    convenioId: tabelasPreco.convenioId,
+                    estabelecimentoId: tabelasPreco.estabelecimentoId,
+                    procedimentoFonte: tabelasPreco.procedimentoFonte,
+                    codigo: tabelasPreco.codigo,
+                    codigoAlternativo: tabelasPreco.codigoAlternativo,
+                    nome: tabelasPreco.nome,
+                    vigenciaInicio: tabelasPreco.vigenciaInicio,
+                    valor: tabelasPreco.valor,
+                    tipoBeneficiario: tabelasPreco.tipoBeneficiario,
+                    porte: tabelasPreco.porte,
+                    numeroAuxiliares: tabelasPreco.numeroAuxiliares,
+                    valorPorteAnestesico: tabelasPreco.valorPorteAnestesico,
+                    unidade: tabelasPreco.unidade,
+                    observacao: tabelasPreco.observacao,
+                  })
+                  .from(tabelasPreco)
+                  .where(
+                    and(
+                      eq(tabelasPreco.convenioId, input.convenioId),
+                      eq(tabelasPreco.estabelecimentoId, input.estabelecimentoId),
+                      eq(tabelasPreco.ativo, "sim"),
+                      inArray(tabelasPreco.tipo, tiposPresentes),
+                    ),
+                  )
+              : [];
+
+            const itensPreview = parsed.itens.map(item => ({
+              convenioId: input.convenioId!,
+              estabelecimentoId: input.estabelecimentoId!,
+              tipo: item.tipo,
+              procedimentoFonte: item.procedimentoFonte,
+              codigo: item.codigo,
+              codigoAlternativo: item.codigoAlternativo,
+              nome: item.nome,
+              valor: item.valor,
+              vigenciaInicio: item.vigenciaInicio,
+              porte: item.porte,
+              numeroAuxiliares: item.numeroAuxiliares,
+              tipoBeneficiario: item.tipoBeneficiario,
+              valorPorteAnestesico: item.valorPorteAnestesico,
+              unidade: item.unidade,
+              observacao: item.observacao,
+            }));
+
+            const analiseDelta = analisarDeltaTabelaPreco(itensPreview, existentes, {
+              modoIncremental: (input.modoAtualizacao ?? "incremental") === "incremental",
+              atualizarDivergentesMesmaVigencia: false,
+            });
+            resumoDelta = resumirDeltaParaPreview(analiseDelta);
+          }
+        }
+
         return {
           layoutDetectado: parsed.layoutDetectado,
           layoutDescricao: parsed.layoutDescricao,
@@ -4201,6 +4283,12 @@ export const appRouter = router({
           totalLinhasLidas: parsed.totalLinhasLidas,
           totalValidos: parsed.itens.length,
           contagemPorTipo: parsed.contagemPorTipo,
+          vigenciasDetectadas: parsed.vigenciasDetectadas,
+          possuiMultiplasVigencias: parsed.possuiMultiplasVigencias,
+          codigosComMultiplasVigencias: parsed.codigosComMultiplasVigencias,
+          duplicadosNaMesmaVigencia: parsed.duplicadosNaMesmaVigencia.slice(0, 15),
+          colisoesAliasNoStaging: parsed.colisoesAliasNoStaging.slice(0, 15),
+          resumoDelta,
           erros: parsed.erros.slice(0, 20),
           amostra: parsed.itens.slice(0, 10).map(item => ({
             tipo: item.tipo,
@@ -4223,6 +4311,9 @@ export const appRouter = router({
           convenioId: z.number(),
           estabelecimentoId: z.number().optional(), // Estabelecimento específico ou null para global
           tipo: z.enum(["diarias", "mat_med", "taxas", "procedimentos"]),
+          modeloImportador: z
+            .enum(["unimed", "ipasgo", "vivacom", "padrao_safatle"])
+            .optional(),
           nomeArquivo: z.string(),
           formatoArquivo: z.enum(["excel", "csv", "dbf"]),
           procedimentoFonte: z.enum(PROCEDIMENTO_FONTES).optional(),
@@ -4234,6 +4325,15 @@ export const appRouter = router({
             .optional(),
           separarDiariasETaxas: z.boolean().optional(),
           vigenciaInicioPadrao: z.string().optional(),
+          modoVigencia: z
+            .enum(["unica", "multiplas_planilha", "unificar_padrao"])
+            .optional()
+            .default("unica"),
+          vigenciasConfirmadas: z.array(z.string()).optional(),
+          modoAtualizacao: z
+            .enum(["padrao", "incremental"])
+            .optional()
+            .default("padrao"),
         })
       )
       .mutation(async ({ input, ctx }) => {
@@ -4258,24 +4358,31 @@ export const appRouter = router({
 
         try {
           const buffer = Buffer.from(input.conteudo, "base64");
+          const permitirFluxoLegadoUnimed =
+            !input.modeloImportador || input.modeloImportador === "unimed";
           const fontePeloNome =
-            input.tipo === "procedimentos"
+            permitirFluxoLegadoUnimed && input.tipo === "procedimentos"
               ? detectarFonteProcedimentoPorNome(input.nomeArquivo)
               : undefined;
 
           // Verifica se é uma planilha Unimed (pelo nome, procedimentoFonte explícito ou cabeçalho Unimed com tipo_de_beneficiario)
           let usarFluxoLegadoUnimed =
+            permitirFluxoLegadoUnimed &&
             input.tipo === "procedimentos" &&
             Boolean(fontePeloNome || input.procedimentoFonte);
 
           let rawItemsUnimed: Array<Record<string, unknown>> = [];
           let procedimentoFonteDetectada =
-            input.tipo === "procedimentos"
+            permitirFluxoLegadoUnimed && input.tipo === "procedimentos"
               ? fontePeloNome || input.procedimentoFonte || "site"
               : undefined;
           let encontrouCabecalhoUnimed = false;
 
-          if (input.tipo === "procedimentos" && input.formatoArquivo === "excel") {
+          if (
+            permitirFluxoLegadoUnimed &&
+            input.tipo === "procedimentos" &&
+            input.formatoArquivo === "excel"
+          ) {
             const XLSX = await import("xlsx");
             const workbook = XLSX.read(buffer, { type: "buffer" });
             const fontesCandidatas = [
@@ -4485,10 +4592,12 @@ export const appRouter = router({
             buffer,
             formatoArquivo: input.formatoArquivo,
             tipoSelecionado: input.tipo,
+            modeloImportador: input.modeloImportador,
             categoriaHospitalIpasgo: categoriaEfetiva,
             modalidadeProcedimentoIpasgo: input.modalidadeProcedimentoIpasgo,
             separarDiariasETaxas: input.separarDiariasETaxas,
             vigenciaPadrao: input.vigenciaInicioPadrao,
+            forcarVigenciaPadrao: input.modoVigencia === "unificar_padrao",
           });
 
           const tabelaItems = parsed.itens.map(item => ({
@@ -4514,8 +4623,17 @@ export const appRouter = router({
           const dbPublicacao = await db.getDb();
           if (!dbPublicacao) throw new Error("Database não disponível");
           const resultado = await publicarTabelaPreco220(dbPublicacao, {
-            convenioId: input.convenioId, estabelecimentoId: input.estabelecimentoId, userId: ctx.user.id,
-            substituir: input.substituirExistentes, itens: tabelaItems,
+            convenioId: input.convenioId,
+            estabelecimentoId: input.estabelecimentoId,
+            userId: ctx.user.id,
+            substituir: input.substituirExistentes,
+            itens: tabelaItems,
+            permitirMultiplasVigencias: input.modoVigencia === "multiplas_planilha",
+            vigenciasConfirmadas:
+              input.modoVigencia === "multiplas_planilha"
+                ? input.vigenciasConfirmadas
+                : undefined,
+            modoIncremental: input.modoAtualizacao === "incremental",
           });
           await db.updateImportacaoTabela(importacaoId, {
             status: "concluido",
@@ -4536,6 +4654,11 @@ export const appRouter = router({
             totalItens: parsed.totalLinhasLidas,
             itensImportados: resultado.inseridos,
             itensErro: resultado.erros + parsed.erros.length,
+            novos: resultado.novos,
+            reajustes: resultado.reajustes,
+            atualizadosMesmaVigencia: resultado.atualizadosMesmaVigencia,
+            ignoradosInalterados: resultado.ignoradosInalterados,
+            datasPublicadas: resultado.datasPublicadas,
           };
         } catch (error: any) {
           // Atualizar status com erro

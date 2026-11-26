@@ -130,6 +130,12 @@ export interface ResultadoImportacaoCatalogo {
   formatoDetectado?: string;
 }
 
+/** Somente composição interna do servidor; não expor no input RPC/HTTP. */
+export type FinalizacaoTransacionalCatalogo = (
+  tx: BancoCatalogoTiss,
+  resultado: ResultadoImportacaoCatalogo,
+) => Promise<void>;
+
 export interface ItemCalculoReferencia {
   item: CatalogoBrasindiceSimpro;
   matchTipo: "codigo_exato" | "codigo_tuss" | "codigo_ean";
@@ -247,12 +253,16 @@ const COLUNAS_ALIASES: Record<string, string[]> = {
     "codigo_simpro",
     "cod_brasindice",
     "codigo_brasindice",
+    "cod_bras",
     "cod_tnumm",
     "codigo_tnumm",
     "cd_usuario",
     "cd_fracao",
     "cd_produto",
     "cd_medicamento",
+    "cod_med",
+    "cod_medicamento",
+    "codigo_medicamento",
     "cod_item",
     "codigo_item",
     "cod_produto",
@@ -291,14 +301,29 @@ const COLUNAS_ALIASES: Record<string, string[]> = {
   valorPf: [
     "valor_pf",
     "pf",
+    "pfb",
+    "pfa",
     "pc_em_fab",
     "preco_pf",
+    "preco_pfb",
     "preco_fabrica",
+    "preco_fabrica_19",
+    "preco_fabrica_18",
+    "preco_fabrica_20",
+    "pf_22",
+    "pf_21",
+    "pf_20_5",
+    "pf_20",
+    "pf_19_5",
     "pf_19",
     "pf_18",
     "pf_17",
     "pf_12",
     "pf0",
+    "pfb_19",
+    "pfb_18",
+    "pfb_17",
+    "pfb_20",
     "valor_fabrica",
     "preco",
     "valor",
@@ -310,19 +335,28 @@ const COLUNAS_ALIASES: Record<string, string[]> = {
     "pc_em_ven",
     "preco_pmc",
     "preco_maximo_consumidor",
+    "pmc_22",
+    "pmc_21",
+    "pmc_20_5",
+    "pmc_20",
+    "pmc_19_5",
     "pmc_19",
     "pmc_18",
     "pmc_17",
     "pmc0",
   ],
-  valorPmvg: ["valor_pmvg", "pmvg", "preco_pmvg", "pmvg_18", "pmvg0"],
+  valorPmvg: ["valor_pmvg", "pmvg", "preco_pmvg", "pmvg_19", "pmvg_18", "pmvg_17", "pmvg0"],
   valorUnitarioPf: [
     "valor_unitario_pf",
     "pc_fr_fab",
     "pf_unitario",
     "pf_unit",
+    "pfb_unitario",
+    "pfb_unit",
     "preco_unitario_pf",
+    "preco_unit_fabrica",
     "valor_unitario",
+    "valor_unit",
     "preco_unitario",
     "vl_unitario",
   ],
@@ -357,6 +391,95 @@ function lerCampoPorAlias(
     }
   }
   return undefined;
+}
+
+type CampoPrecoFiscal = "valorPf" | "valorPmc" | "valorUnitarioPf" | "valorUnitarioPmc";
+
+type PrecoFiscalSelecionado = { valor: Decimal | undefined; temColunaPercentual: boolean };
+
+/** Não confundir prioridade de alias com a alíquota efetivamente confirmada. */
+function selecionarPrecoFiscalCatalogo(
+  bruta: Record<string, unknown>,
+  norm: Record<string, unknown>,
+  campo: CampoPrecoFiscal,
+  aliquotaConfirmada: Decimal | undefined,
+  fonte: CatalogoFonte,
+): PrecoFiscalSelecionado {
+  const aliasesGenericos = COLUNAS_ALIASES[campo].filter(
+    (alias) => !/_\d+(?:_\d+)?$/.test(alias) && !/^(?:pf|pmc)0$/.test(alias),
+  );
+  const aliasesOutrasBases = [
+    "valorPf", "valorPmc", "valorPmvg", "valorUnitarioPf", "valorUnitarioPmc", "valorUnitarioPmvg",
+  ].filter((outro) => outro !== campo).flatMap((outro) => COLUNAS_ALIASES[outro]);
+  const candidatos: Array<{ coluna: string; valor: unknown; aliquota?: Decimal }> = [];
+  for (const [coluna, valor] of Object.entries(bruta)) {
+    const nome = normalizarNomeColuna(coluna);
+    if (aliasesGenericos.includes(nome)) {
+      if (coluna.includes("%")) {
+        throw new Error(`Cabeçalho fiscal ambíguo em ${campo}: ${coluna}`);
+      }
+      candidatos.push({ coluna, valor });
+      continue;
+    }
+    const alias = aliasesGenericos.find((a) => {
+      const sufixo = nome.slice(a.length);
+      return nome.startsWith(a) && (
+        /^_?\d/.test(sufixo) ||
+        (sufixo.startsWith("_") && (coluna.includes("%") || /^_icms(?:_|$)/.test(sufixo)))
+      );
+    });
+    if (!alias) continue;
+    if (aliasesOutrasBases.some((outro) => outro.length > alias.length && (
+      nome === outro || nome.startsWith(`${outro}_`)
+    ))) continue;
+
+    // Ler o cabeçalho original impede que normalização faça 18/22 virar 18,22.
+    // Aceita os aliases históricos PF0/PF_18 e decimais 20_5, 20,5 ou 20.5.
+    const prefixo = alias.split("_").join("[\\s_-]+");
+    const percentual = removerAcentos(coluna).trim().toLowerCase().match(
+      new RegExp(`^${prefixo}[\\s_]*(?:(\\d{1,3}(?:[.,_]\\d+)?)\\s*%?|\\(\\s*(\\d{1,3}(?:[.,_]\\d+)?)\\s*%?\\s*\\))$`),
+    );
+    if (!percentual) throw new Error(`Cabeçalho fiscal ambíguo em ${campo}: ${coluna}`);
+    const aliquota = new Decimal((percentual[1] ?? percentual[2]).replace(/[,_]/, "."));
+    if (aliquota.lt(0) || aliquota.gt(100)) {
+      throw new Error(`Percentual fiscal inválido em ${campo}: ${coluna}`);
+    }
+    candidatos.push({ coluna, valor, aliquota });
+  }
+
+  const fiscais = candidatos.filter((c) => c.aliquota !== undefined);
+  if (fiscais.length && !aliquotaConfirmada) {
+    throw new Error(`Alíquota ICMS desconhecida para selecionar ${campo}`);
+  }
+  const compativeis = fiscais.filter((c) => c.aliquota!.eq(aliquotaConfirmada!));
+  if (fiscais.length && !compativeis.length) {
+    throw new Error(`Nenhuma coluna ${campo} corresponde ao ICMS ${aliquotaConfirmada!.toString()}%`);
+  }
+
+  // Sem opções fiscais, preservar a precedência oficial de campos Simpro/TNUMM.
+  if (!fiscais.length && fonte !== "brasindice") {
+    return { valor: parseDecimalFlexible(lerCampoPorAlias(norm, campo)), temColunaPercentual: false };
+  }
+  const preenchidos = (cols: typeof candidatos) => cols.filter(
+    (c) => c.valor !== undefined && c.valor !== null && String(c.valor).trim() !== "",
+  );
+  if (fiscais.length && !preenchidos(compativeis).length) {
+    throw new Error(`Coluna ${campo} do ICMS confirmado está vazia`);
+  }
+  const selecionados = preenchidos([
+    ...compativeis,
+    ...candidatos.filter((c) => c.aliquota === undefined),
+  ]);
+  let selecionado: Decimal | undefined;
+  for (const candidato of selecionados) {
+    const valor = parseDecimalFlexible(candidato.valor);
+    if (!valor) throw new Error(`Valor inválido na coluna ${campo}: ${candidato.coluna}`);
+    if (selecionado !== undefined && !selecionado.eq(valor)) {
+      throw new Error(`Colunas conflitantes para ${campo} no ICMS confirmado`);
+    }
+    selecionado = valor;
+  }
+  return { valor: selecionado, temColunaPercentual: fiscais.length > 0 };
 }
 
 function inferirTipoItemCatalogo(
@@ -394,18 +517,72 @@ function inferirTabelaTissPadrao(
 }
 
 function detectarDelimitadorCsv(amostra: string): string {
-  const primeiraLinha = amostra.split(/\r?\n/).find((l) => l.trim().length > 0) ?? "";
-  const candidatos = [";", "\t", "|", ","];
-  let melhor = ";";
-  let maiorContagem = -1;
-  for (const delim of candidatos) {
-    const contagem = primeiraLinha.split(delim).length - 1;
-    if (contagem > maiorContagem) {
-      maiorContagem = contagem;
-      melhor = delim;
+  const avaliacoes: {
+    delimiter: string;
+    estruturaReconhecida: boolean;
+    linhasConsistentes: number;
+    totalLinhas: number;
+  }[] = [];
+  for (const delimiter of [";", "\t", "|", ","]) {
+    let linhas: string[][];
+    try {
+      // Limita registros lógicos, não linhas físicas: uma célula entre aspas
+      // pode conter delimitadores, aspas escapadas e quebras de linha.
+      linhas = (parseCsv(amostra, {
+        columns: false,
+        delimiter,
+        skip_empty_lines: true,
+        trim: true,
+        relax_column_count: true,
+        relax_quotes: true,
+        bom: true,
+        to: 12,
+      }) as string[][]).filter(
+        (row) => !row.every((cell) => !cell.replace(/\x1a/g, "").trim()),
+      );
+    } catch {
+      // Uma interpretação que não respeita as aspas não é candidata.
+      continue;
     }
+    if (!linhas.length) continue;
+
+    const cabecalho = linhas[0].map(normalizarNomeColuna);
+    const cabecalhoReconhecido =
+      cabecalho.some((coluna) =>
+        [...COLUNAS_ALIASES.codigo, ...COLUNAS_ALIASES.codigoTuss].includes(coluna),
+      ) && cabecalho.some((coluna) => COLUNAS_ALIASES.descricao.includes(coluna));
+    const frequencias = new Map<number, number>();
+    for (const row of linhas) {
+      if (row.length > 1) {
+        frequencias.set(row.length, (frequencias.get(row.length) ?? 0) + 1);
+      }
+    }
+    if (!frequencias.size) continue;
+
+    // O primeiro registro ancora a largura quando é tabular. Um banner
+    // de uma célula não impede detectar o TXT oficial sem cabeçalho.
+    const linhasConsistentes = linhas[0].length > 1
+      ? frequencias.get(linhas[0].length) ?? 0
+      : Math.max(...frequencias.values());
+    avaliacoes.push({
+      delimiter,
+      estruturaReconhecida: cabecalhoReconhecido || ehMatrizTxtOficialBrasindice(linhas),
+      linhasConsistentes,
+      totalLinhas: linhas.length,
+    });
   }
-  return melhor;
+
+  // Preserva o fallback para arquivo vazio/de uma coluna; o leitor/normalizador
+  // existente continua responsável pelos erros do conteúdo, inclusive TXT.
+  if (!avaliacoes.length) return ";";
+  const comparar = (a: (typeof avaliacoes)[number], b: (typeof avaliacoes)[number]) =>
+    Number(b.estruturaReconhecida) - Number(a.estruturaReconhecida) ||
+    b.linhasConsistentes * a.totalLinhas - a.linhasConsistentes * b.totalLinhas;
+  avaliacoes.sort(comparar);
+  if (avaliacoes.length > 1 && comparar(avaliacoes[0], avaliacoes[1]) === 0) {
+    throw new Error("Delimitador CSV ambíguo: revise o cabeçalho e os separadores do arquivo");
+  }
+  return avaliacoes[0].delimiter;
 }
 
 function decodificarTextoBuffer(buffer: Buffer): string {
@@ -416,21 +593,65 @@ function decodificarTextoBuffer(buffer: Buffer): string {
   return utf8;
 }
 
-/**
- * Detecta se uma matriz de células corresponde ao arquivo TXT Delimitado oficial
- * do Brasíndice Eletrônico (15 a 18 colunas sem linha de cabeçalho, com PFB/PMC na col 8).
- */
-export function ehMatrizTxtOficialBrasindice(linhas: string[][]): boolean {
-  const primeira = linhas.find((r) => r.length >= 14 && r.some((c) => c.trim().length > 0));
-  if (!primeira) return false;
-  const col8 = String(primeira[8] ?? "")
+const TIPOS_PRECO_TXT_BRASINDICE = new Set(["PFB", "PMC", "PF", "PMVG", "PFA"]);
+
+function ehCabecalhoTxtBrasindice(cols: string[]): boolean {
+  // Cabeçalho posicional do TXT oficial, não aliases fiscais do formato tabular.
+  const campos = [
+    ["cod_lab", "codigo_laboratorio"],
+    ["laboratorio"],
+    ["cod_med", "codigo_medicamento"],
+    ["descricao", "medicamento"],
+    ["cod_apres", "codigo_apresentacao"],
+    ["apresentacao"],
+    ["preco_emb", "preco_embalagem"],
+    ["fator", "fator_fracionamento"],
+    ["tipo", "tipo_preco"],
+    ["preco_unit", "preco_unitario"],
+    ["edicao"],
+  ];
+  return cols.length >= campos.length && campos.every((nomes, idx) =>
+    nomes.includes(normalizarNomeColuna(String(cols[idx] ?? ""))),
+  );
+}
+
+function ehBannerTxtBrasindice(cols: string[]): boolean {
+  const preenchidas = cols.map((c) => String(c ?? "").trim()).filter(Boolean);
+  if (preenchidas.length !== 1 || !String(cols[0] ?? "").trim()) return false;
+  const texto = removerAcentos(preenchidas[0]).toUpperCase().replace(/\s+/g, " ");
+  return /^BRASINDICE(?: ELETRONICO)?(?:\s*[-–—:]\s*EDICAO\s+\d+)?$/.test(texto) ||
+    /^ICMS \d+(?:[.,]\d+)?%\s*[-–—:]\s*TABELA DE (?:MEDICAMENTOS|MATERIAIS|SOLUCOES|MATERIAIS E SOLUCOES)$/.test(texto);
+}
+
+function parseDecimalTxtBrasindice(valor: string | undefined): Decimal | undefined {
+  const texto = String(valor ?? "").trim();
+  // Não herdar a remoção permissiva de '%' ou espaços internos do normalizador tabular.
+  if (!/^(?:R\$\s*)?[+-]?(?:\d+(?:[.,]\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d{1,3}(?:,\d{3})+\.\d+)$/i.test(texto)) return undefined;
+  return parseDecimalFlexible(texto);
+}
+
+function ehLinhaDadosTxtBrasindice(row: unknown[]): boolean {
+  if (!row || row.length < 11) return false;
+  const col8 = String(row[8] ?? "")
     .trim()
     .toUpperCase();
-  const col0 = String(primeira[0] ?? "").trim();
-  return (
-    ["PFB", "PMC", "PF", "PMVG"].includes(col8) &&
-    /^\d{1,5}$/.test(col0)
-  );
+  const col0 = String(row[0] ?? "").trim();
+  return TIPOS_PRECO_TXT_BRASINDICE.has(col8) && /^\d{1,6}$/.test(col0);
+}
+
+/**
+ * Detecta se uma matriz de células corresponde ao arquivo TXT Delimitado oficial
+ * do Brasíndice Eletrônico (11 a 18 colunas, com ou sem cabeçalho, PFB/PMC/PF/PMVG na col 8).
+ */
+export function ehMatrizTxtOficialBrasindice(linhas: string[][]): boolean {
+  let verificadas = 0;
+  for (const row of linhas) {
+    if (!row || row.every((c) => !String(c ?? "").trim())) continue;
+    if (ehLinhaDadosTxtBrasindice(row)) return true;
+    verificadas += 1;
+    if (verificadas >= 10) break;
+  }
+  return false;
 }
 
 /**
@@ -451,41 +672,93 @@ export function parseLinhasTxtOficialBrasindice(
   itens: CatalogoItemNormalizado[];
   errosAmostra: LinhaErroImportacaoCatalogo[];
   totalErros: number;
+  totalLidas: number;
+  ignorados: number;
 } {
   const mapaMerge = new Map<string, CatalogoItemNormalizado>();
   const errosAmostra: LinhaErroImportacaoCatalogo[] = [];
   let totalErros = 0;
+  let totalLidas = 0;
+  let ignorados = 0;
+  let iniciouDados = false;
+  let encontrouEof = false;
+  const registrarErro = (linha: number, motivo: string) => {
+    totalErros += 1;
+    if (errosAmostra.length < 25) errosAmostra.push({ linha, motivo });
+  };
 
-  linhas.forEach((cols, idx) => {
+  linhas.forEach((linhaCols, idx) => {
+    let cols = linhaCols;
     const linhaNumero = idx + 1;
-    if (!cols || cols.length === 0 || cols.every((c) => !String(c ?? "").trim())) {
+    if (!cols || cols.length === 0 || (cols.length === 1 && !String(cols[0] ?? "").trim())) return;
+    // Ctrl-Z isolado é o trailer EOF legítimo; não apagar o marcador de campos de dados.
+    const preenchidas = cols.map((c) => String(c ?? "").trim()).filter(Boolean);
+    if (cols.length === 1 && preenchidas[0] === "\x1a") {
+      encontrouEof = true;
       return;
     }
-    if (cols.length < 10) {
-      totalErros += 1;
-      if (errosAmostra.length < 25) {
-        errosAmostra.push({
-          linha: linhaNumero,
-          motivo: `Linha TXT Brasíndice com apenas ${cols.length} coluna(s)`,
-        });
-      }
+    if (!iniciouDados && !encontrouEof &&
+        (ehCabecalhoTxtBrasindice(cols) || ehBannerTxtBrasindice(cols))) return;
+
+    iniciouDados = true;
+    totalLidas += 1;
+    if (encontrouEof) {
+      registrarErro(linhaNumero, "Dado após marcador EOF no TXT Brasíndice");
+      return;
+    }
+    // DOS também permite o EOF anexado ao último campo, sem uma quebra de linha.
+    const ultimo = String(cols[cols.length - 1] ?? "");
+    if (/\x1a\s*$/.test(ultimo)) {
+      cols = [...cols];
+      cols[cols.length - 1] = ultimo.replace(/\x1a\s*$/, "");
+      encontrouEof = true;
+    }
+    const col0Raw = String(cols[0] ?? "").trim();
+    const col8Raw = String(cols[8] ?? "")
+      .trim()
+      .toUpperCase();
+    if (cols.length < 11) {
+      registrarErro(linhaNumero, `Linha TXT Brasíndice com apenas ${cols.length} coluna(s)`);
+      return;
+    }
+    if (!/^\d{1,6}$/.test(col0Raw) || !TIPOS_PRECO_TXT_BRASINDICE.has(col8Raw)) {
+      registrarErro(linhaNumero, "Código de laboratório ou tipo de preço inválido no TXT Brasíndice");
+      return;
+    }
+    if ([1, 2, 3, 4, 5, 10].some((c) => !String(cols[c] ?? "").trim()) ||
+        cols.some((c) => /[\x00-\x1f\ufffd]/.test(String(c ?? "")))) {
+      registrarErro(linhaNumero, "Campo obrigatório ausente ou ilegível no TXT Brasíndice");
       return;
     }
 
-    const codLab = String(cols[0] ?? "").trim();
+    const codLab = col0Raw;
     const laboratorio = String(cols[1] ?? "").trim();
     const codMed = String(cols[2] ?? "").trim();
     const nomeMed = String(cols[3] ?? "").trim();
     const codApres = String(cols[4] ?? "").trim();
     const apres = String(cols[5] ?? "").trim();
-    const precoEmb = parseDecimalFlexible(cols[6]);
-    const fatorParsed = parseDecimalFlexible(cols[7]);
-    const fator = fatorParsed && fatorParsed.gt(0) ? fatorParsed : new Decimal(1);
-    const tipoPreco = String(cols[8] ?? "")
-      .trim()
-      .toUpperCase();
-    const precoUnit = parseDecimalFlexible(cols[9]);
+    const precoEmb = parseDecimalTxtBrasindice(cols[6]);
+    const fatorParsed = parseDecimalTxtBrasindice(cols[7]);
+    const tipoPreco = col8Raw;
+    const precoUnit = parseDecimalTxtBrasindice(cols[9]);
     const pisCofins = String(cols[12] ?? "").trim() || null;
+
+    // Ausência, ilegibilidade ou negativo em QUALQUER preço não é zero oficial.
+    if (!precoEmb || !precoUnit || precoEmb.lt(0) || precoUnit.lt(0)) {
+      registrarErro(linhaNumero, "Preço de embalagem ou unitário ausente, ilegível ou negativo no TXT Brasíndice");
+      return;
+    }
+    if (!fatorParsed || fatorParsed.lte(0)) {
+      registrarErro(linhaNumero, "Fator de fracionamento ausente ou inválido no TXT Brasíndice");
+      return;
+    }
+    const fator = fatorParsed;
+    // Preço livre/descontinuado ou PMC zerado de restrito: ignorar, nunca desativar.
+    // Ambos os campos precisam ser zeros numéricos; os demais dados já foram validados.
+    if (precoEmb.isZero() && precoUnit.isZero()) {
+      ignorados += 1;
+      return;
+    }
 
     let codigoEan: string | null = null;
     let codigoTuss: string | null = null;
@@ -517,22 +790,12 @@ export function parseLinhasTxtOficialBrasindice(
     const descricao = [nomeMed, apres].filter(Boolean).join(" — ").slice(0, 500);
 
     if (!codigo || !descricao) {
-      totalErros += 1;
-      if (errosAmostra.length < 25) {
-        errosAmostra.push({ linha: linhaNumero, motivo: "Código ou descrição ausente no TXT Brasíndice" });
-      }
+      registrarErro(linhaNumero, "Código ou descrição ausente no TXT Brasíndice");
       return;
     }
 
-    const unitCalc = precoUnit ?? (precoEmb ? precoEmb.div(fator) : undefined);
-    const embCalc = precoEmb ?? (unitCalc ? unitCalc.mul(fator) : undefined);
-    if (!unitCalc || unitCalc.lte(0)) {
-      totalErros += 1;
-      if (errosAmostra.length < 25) {
-        errosAmostra.push({ linha: linhaNumero, motivo: `Item ${codigo} sem preço válido` });
-      }
-      return;
-    }
+    const unitCalc = precoUnit.gt(0) ? precoUnit : precoEmb.div(fator);
+    const embCalc = precoEmb.gt(0) ? precoEmb : unitCalc.mul(fator);
 
     const ehRestrito = /restrito\s*hosp|\(hosp\.?\)/i.test(`${nomeMed} ${apres}`);
     const existente = mapaMerge.get(codigo);
@@ -584,6 +847,7 @@ export function parseLinhasTxtOficialBrasindice(
       novoItem.valorUnitarioPf = unitCalc.toFixed(4);
     }
 
+    if (existente) ignorados += 1; // A linha PFB/PMC/PMVG mesclada não desaparece da contagem.
     mapaMerge.set(codigo, novoItem);
   });
 
@@ -591,6 +855,8 @@ export function parseLinhasTxtOficialBrasindice(
     itens: Array.from(mapaMerge.values()),
     errosAmostra,
     totalErros,
+    totalLidas,
+    ignorados,
   };
 }
 
@@ -755,21 +1021,55 @@ function lerLinhasBrutasDeArquivo(
 
   if (ext.endsWith(".xlsx") || ext.endsWith(".xls") || ext.endsWith(".ods") || isZipExcel || isOleExcel) {
     const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true });
-    const rows: Record<string, unknown>[] = [];
+    const aliasesReconhecidos = new Set([
+      ...COLUNAS_ALIASES.codigo,
+      ...COLUNAS_ALIASES.codigoTuss,
+      ...COLUNAS_ALIASES.descricao,
+      ...COLUNAS_ALIASES.valorPf,
+      ...COLUNAS_ALIASES.valorPmc,
+      ...COLUNAS_ALIASES.valorPmvg,
+      ...COLUNAS_ALIASES.valorUnitarioPf,
+    ]);
     for (const sheetName of workbook.SheetNames) {
       const sheet = workbook.Sheets[sheetName];
       if (!sheet) continue;
+      const matriz = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+        header: 1,
+        raw: false,
+        defval: "",
+        blankrows: true,
+      });
+      if (!matriz.length) continue;
+
+      const matrizStr = matriz.map((row) => (row || []).map((c) => String(c ?? "")));
+      if (ehMatrizTxtOficialBrasindice(matrizStr)) {
+        return { tipo: "brasindice_txt", rows: matrizStr };
+      }
+
+      // Localiza a linha real de cabeçalho caso haja linhas de título/banner no topo da planilha
+      let headerRowIdx = 0;
+      const maxScan = Math.min(20, matrizStr.length);
+      for (let r = 0; r < maxScan; r++) {
+        const matches = matrizStr[r]
+          .map(normalizarNomeColuna)
+          .filter((h) => h && aliasesReconhecidos.has(h)).length;
+        if (matches >= 2) {
+          headerRowIdx = r;
+          break;
+        }
+      }
+
       const sheetRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+        range: headerRowIdx,
         raw: false,
         defval: "",
         blankrows: false,
       });
       if (sheetRows.length > 0) {
-        rows.push(...sheetRows);
-        break;
+        return { tipo: "objetos", rows: sheetRows };
       }
     }
-    return { tipo: "objetos", rows };
+    return { tipo: "objetos", rows: [] };
   }
 
   const texto = decodificarTextoBuffer(buffer);
@@ -834,6 +1134,13 @@ export function normalizarLinhasCatalogo(
   const aliquotaIcmsStr =
     icmsNum !== null && Number.isFinite(icmsNum) ? new Decimal(icmsNum).toFixed(2) : null;
 
+  // A UF só fornece o default existente; uma coluna de outro percentual nunca o confirma.
+  const aliquotaConfirmada = defaults.fonte === "brasindice" && icmsNum !== null &&
+    Number.isFinite(icmsNum) && icmsNum >= 0 && icmsNum <= 100 &&
+    new Decimal(icmsNum).eq(new Decimal(icmsNum).toFixed(2))
+    ? new Decimal(icmsNum)
+    : undefined;
+
   const itens: CatalogoItemNormalizado[] = [];
   const errosAmostra: LinhaErroImportacaoCatalogo[] = [];
   let totalErros = 0;
@@ -867,12 +1174,40 @@ export function normalizarLinhasCatalogo(
     const fatorParsed = parseDecimalFlexible(lerCampoPorAlias(norm, "fatorFracionamento"));
     const fator = fatorParsed && fatorParsed.gt(0) ? fatorParsed : new Decimal(1);
 
-    const pfPkg = parseDecimalFlexible(lerCampoPorAlias(norm, "valorPf"));
-    const pmcPkg = parseDecimalFlexible(lerCampoPorAlias(norm, "valorPmc"));
+    let pfPkg: Decimal | undefined;
+    let pmcPkg: Decimal | undefined;
+    let pfUnitExp: Decimal | undefined;
+    let pmcUnitExp: Decimal | undefined;
+    try {
+      const selecionar = (campo: CampoPrecoFiscal) => selecionarPrecoFiscalCatalogo(
+        bruta, norm, campo, aliquotaConfirmada, defaults.fonte,
+      );
+      const pf = selecionar("valorPf");
+      const pmc = selecionar("valorPmc");
+      const pfUnit = selecionar("valorUnitarioPf");
+      const pmcUnit = selecionar("valorUnitarioPmc");
+      for (const [pkg, unit, base] of [[pf, pfUnit, "PF"], [pmc, pmcUnit, "PMC"]] as const) {
+        if ((pkg.temColunaPercentual || unit.temColunaPercentual) && pkg.valor && unit.valor &&
+            !pkg.valor.eq(unit.valor.mul(fator))) {
+          throw new Error(`Colunas de embalagem/unitário conflitantes para ${base} no ICMS confirmado`);
+        }
+      }
+      pfPkg = pf.valor;
+      pmcPkg = pmc.valor;
+      pfUnitExp = pfUnit.valor;
+      pmcUnitExp = pmcUnit.valor;
+    } catch (err) {
+      totalErros += 1;
+      if (errosAmostra.length < 25) {
+        errosAmostra.push({
+          linha: linhaNumero,
+          motivo: err instanceof Error ? err.message : "Seleção fiscal ambígua",
+        });
+      }
+      return;
+    }
     const pmvgPkg = parseDecimalFlexible(lerCampoPorAlias(norm, "valorPmvg"));
 
-    const pfUnitExp = parseDecimalFlexible(lerCampoPorAlias(norm, "valorUnitarioPf"));
-    const pmcUnitExp = parseDecimalFlexible(lerCampoPorAlias(norm, "valorUnitarioPmc"));
     const pmvgUnitExp = parseDecimalFlexible(lerCampoPorAlias(norm, "valorUnitarioPmvg"));
 
     const unitPf = pfUnitExp ?? (pfPkg && pfPkg.gt(0) ? pfPkg.div(fator) : undefined);
@@ -1023,7 +1358,6 @@ export function parseArquivoCatalogoBrasindiceSimpro(params: {
 
   if (extraido.tipo === "brasindice_txt") {
     return {
-      totalLidas: extraido.rows.length,
       formatoDetectado: "brasindice_txt_oficial",
       ...parseLinhasTxtOficialBrasindice(extraido.rows, {
         edicaoPadrao: params.edicao.trim(),
@@ -1200,6 +1534,17 @@ async function persistirLoteCatalogoMerge(
       ? isNull(catalogoBrasindiceSimpro.estabelecimentoId)
       : eq(catalogoBrasindiceSimpro.estabelecimentoId, params.estabelecimentoId);
 
+  const ufsLote = [...new Set(lote.map((item) => normalizarIdentidadeCatalogo(item.uf || "BR")))];
+  const edicoesLote = [...new Set(lote.map((item) => normalizarIdentidadeCatalogo(item.edicao)))];
+  const codigosLote = [...new Set(lote.map((item) => normalizarIdentidadeCatalogo(item.codigo)))];
+  const filtroLote = and(
+    escopoCondicao,
+    inArray(catalogoBrasindiceSimpro.uf, ufsLote),
+    inArray(catalogoBrasindiceSimpro.edicao, edicoesLote),
+    inArray(catalogoBrasindiceSimpro.codigo, codigosLote),
+    eq(catalogoBrasindiceSimpro.fonte, params.fonte),
+  );
+
   const qExistentes = db
     .select({
       id: catalogoBrasindiceSimpro.id,
@@ -1218,12 +1563,7 @@ async function persistirLoteCatalogoMerge(
       registroAnvisa: catalogoBrasindiceSimpro.registroAnvisa,
     })
     .from(catalogoBrasindiceSimpro)
-    .where(
-      and(
-        escopoCondicao,
-        eq(catalogoBrasindiceSimpro.fonte, params.fonte),
-      ),
-    );
+    .where(filtroLote);
   const existentes = (await (typeof qExistentes.for === "function"
     ? qExistentes.for("update")
     : qExistentes)) as Array<{
@@ -1347,7 +1687,7 @@ async function persistirLoteCatalogoMerge(
   const qReadback = db
     .select()
     .from(catalogoBrasindiceSimpro)
-    .where(and(escopoCondicao, eq(catalogoBrasindiceSimpro.fonte, params.fonte)));
+    .where(filtroLote);
   const lidos = (await (typeof qReadback.for === "function"
     ? qReadback.for("update")
     : qReadback)) as CatalogoBrasindiceSimpro[];
@@ -1473,6 +1813,7 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
     importadoPorId?: number;
     importadoPorNome?: string;
     autorizarGlobalAdmin?: boolean;
+    finalizacaoTransacional?: FinalizacaoTransacionalCatalogo;
   },
 ): Promise<ResultadoImportacaoCatalogo> {
 
@@ -1524,7 +1865,7 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
       const errosAmostra: LinhaErroImportacaoCatalogo[] = [];
 
       if (!db.transaction) throw new Error("TRANSACAO_IMPORTACAO_CATALOGO_OBRIGATORIA");
-      await db.transaction(async (tx) => {
+      return await db.transaction(async (tx) => {
         const anchorId = await adquirirAncoraCatalogoEmTransacao(
           tx,
           params.estabelecimentoId,
@@ -1557,7 +1898,10 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
           }
           totalLidas += records.length;
           if (totalErros > 0) {
-            throw new Error("Edição inválida: nenhuma linha será publicada.");
+            const primeiroErro = errosAmostra[0]
+              ? ` Ex.: Linha ${errosAmostra[0].linha}: ${errosAmostra[0].motivo}.`
+              : "";
+            throw new Error(`Edição inválida: nenhuma linha será publicada.${primeiroErro}`);
           }
 
           const { unicos, mescladosOuDuplicados } = mergeCatalogoItemsInMemory(normalizadosChunk);
@@ -1591,17 +1935,20 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
             ignorados,
           },
         });
+        const resultado: ResultadoImportacaoCatalogo = {
+          inseridos,
+          atualizados,
+          ignorados,
+          totalLidas,
+          errosAmostra,
+          totalErros,
+          formatoDetectado: isZipContainer ? "simpro_zip_dbf" : "simpro_dbf",
+        };
+        // Falha no resultado/CAS/hash também aborta lotes e audit. Nada de
+        // HTTP 200 separado depois do COMMIT nem outra transação neste ponto.
+        await params.finalizacaoTransacional?.(tx, resultado);
+        return resultado;
       });
-
-      return {
-        inseridos,
-        atualizados,
-        ignorados,
-        totalLidas,
-        errosAmostra,
-        totalErros,
-        formatoDetectado: isZipContainer ? "simpro_zip_dbf" : "simpro_dbf",
-      };
     }
 
     const fileBuf = await fsp.readFile(targetPath);
@@ -1619,6 +1966,7 @@ export async function importarCatalogoBrasindiceSimproDeArquivo(
       importadoPorId: params.importadoPorId,
       importadoPorNome: params.importadoPorNome,
       autorizarGlobalAdmin: params.autorizarGlobalAdmin,
+      finalizacaoTransacional: params.finalizacaoTransacional,
     });
   } finally {
     await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1643,6 +1991,7 @@ export async function importarCatalogoBrasindiceSimpro(
     importadoPorId?: number;
     importadoPorNome?: string;
     autorizarGlobalAdmin?: boolean;
+    finalizacaoTransacional?: FinalizacaoTransacionalCatalogo;
   },
 ): Promise<ResultadoImportacaoCatalogo> {
 
@@ -1678,6 +2027,7 @@ export async function importarCatalogoBrasindiceSimpro(
         importadoPorId: params.importadoPorId,
         importadoPorNome: params.importadoPorNome,
         autorizarGlobalAdmin: params.autorizarGlobalAdmin,
+        finalizacaoTransacional: params.finalizacaoTransacional,
       });
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1714,9 +2064,13 @@ export async function importarCatalogoBrasindiceSimpro(
         }),
       };
 
-  const { unicos: itensUnicos, mescladosOuDuplicados: ignorados } = mergeCatalogoItemsInMemory(
+  const { unicos: itensUnicos, mescladosOuDuplicados } = mergeCatalogoItemsInMemory(
     parsed.itens,
   );
+  const ignoradosParser = "ignorados" in parsed && typeof parsed.ignorados === "number"
+    ? parsed.ignorados
+    : 0;
+  const ignorados = mescladosOuDuplicados + ignoradosParser;
 
   let inseridos = 0;
   let atualizados = 0;
@@ -1726,9 +2080,19 @@ export async function importarCatalogoBrasindiceSimpro(
     throw new Error("Importação global bloqueada sem autorização explícita de administrador (F07).");
   }
   if (!db.transaction) throw new Error("TRANSACAO_IMPORTACAO_CATALOGO_OBRIGATORIA");
-  if (parsed.totalErros) throw new Error("Edição inválida: nenhuma linha será publicada.");
+  if (parsed.totalErros) {
+    const primeiroErro = parsed.errosAmostra[0]
+      ? ` Ex.: Linha ${parsed.errosAmostra[0].linha}: ${parsed.errosAmostra[0].motivo}.`
+      : "";
+    throw new Error(`Edição inválida: nenhuma linha será publicada.${primeiroErro}`);
+  }
+  if (!itensUnicos.length) {
+    throw new Error(
+      `Nenhum item válido com código, descrição e preço positivo foi encontrado no arquivo (formato: ${parsed.formatoDetectado ?? "desconhecido"}). Verifique se o arquivo é o TXT Delimitado oficial do Brasíndice ou planilha com colunas Código, Descrição e PF/PMC.`,
+    );
+  }
   try {
-    await db.transaction(async tx => {
+    return await db.transaction(async tx => {
       const anchorId = await adquirirAncoraCatalogoEmTransacao(
         tx,
         params.estabelecimentoId,
@@ -1762,6 +2126,17 @@ export async function importarCatalogoBrasindiceSimpro(
           ignorados,
         },
       });
+      const resultado: ResultadoImportacaoCatalogo = {
+        inseridos,
+        atualizados,
+        ignorados,
+        totalLidas: parsed.totalLidas,
+        errosAmostra: parsed.errosAmostra,
+        totalErros: parsed.totalErros,
+        formatoDetectado: parsed.formatoDetectado,
+      };
+      await params.finalizacaoTransacional?.(tx, resultado);
+      return resultado;
     });
   } catch (error) {
     if (isMissingCatalogoTissTableError(error)) {
@@ -1771,16 +2146,6 @@ export async function importarCatalogoBrasindiceSimpro(
     }
     throw error;
   }
-
-  return {
-    inseridos,
-    atualizados,
-    ignorados,
-    totalLidas: parsed.totalLidas,
-    errosAmostra: parsed.errosAmostra,
-    totalErros: parsed.totalErros,
-    formatoDetectado: parsed.formatoDetectado,
-  };
 }
 
 export async function listarCatalogoBrasindiceSimpro(
@@ -2186,8 +2551,10 @@ export function selecionarReferenciaMatMedAplicavel(
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
     .sort(
       (a, b) =>
-        b.matchRank - a.matchRank ||
+        // Um alias da fonte solicitada não pode perder para código exato de outra fonte.
+        // Os filtros de escopo/UF/vigência e a preferência hospitalar permanecem acima/abaixo.
         b.fonteMatch - a.fonteMatch ||
+        b.matchRank - a.matchRank ||
         b.estabMatch - a.estabMatch ||
         b.ufMatch - a.ufMatch ||
         b.vigMs - a.vigMs ||

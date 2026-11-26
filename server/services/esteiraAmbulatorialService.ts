@@ -17,7 +17,10 @@ import {
   avaliarPrazoEnvioTiss,
   buscarReferenciaMatMedNoMapa,
   construirRegraPadrao,
+  decidirFonteMatMedItem,
+  itemRestritoRoteadoTabelaPropria,
   obterRegraAuditoriaPorConvenioHospital,
+  podeConsultarTabelaPropriaParaItem,
   resolverReferenciasMatMedParaItens,
   type RegraAuditoriaContratoConfig,
 } from "../contratoRegrasAuditoriaService";
@@ -405,6 +408,8 @@ export async function validarGuiaAmbulatorial(
     precoContratado: (Omit<PrecoAplicavel, "valor"> & { valor: number }) | undefined;
     regra: RegraAuditoriaContratoConfig;
     catRef: ReturnType<typeof buscarReferenciaMatMedNoMapa>;
+    restritoPropria: boolean;
+    ehMatMed: boolean;
   }> = [];
   for (const proc of guia.procedimentos) {
     const codBruto = String(proc.codigo || "").trim(), codNorm = normalizarCodigoProcedimento(codBruto);
@@ -415,30 +420,59 @@ export async function validarGuiaAmbulatorial(
     });
     if (!regra || !regra.salvaNoBanco || regra.origemConfiguracao !== "manual") throw falhaValidacaoAmbulatorial();
     const candidatos = contexto.mapaPrecosPorCodigo.get(codBruto) || contexto.mapaPrecosPorCodigo.get(codNorm) || [];
-    const somenteCatalogo = ["brasindice_simpro", "somente_brasindice", "somente_simpro"].includes(String(regra.tipoTabelaMatMed));
+    const codigoTabelaProc = proc.codigoTabela ?? proc.codigoDespesa ?? null;
+    const tipoDespesaProc = proc.tipoDespesa ?? null;
     const ehMatMed = candidatos.some(p => p.tipo === "mat_med") ||
-      /material|medicamento|mat_med|opme/i.test(String(proc.tipoDespesa ?? "")) || ["18", "19", "20"].includes(String(proc.codigoTabela ?? ""));
-    const precoSelecionado = somenteCatalogo && ehMatMed ? undefined : selecionarPrecosAplicaveis(candidatos, {
+      /material|medicamento|mat_med|opme/i.test(String(tipoDespesaProc ?? "")) || ["18", "19", "20"].includes(String(codigoTabelaProc ?? ""));
+    let catRef;
+    let restritoPropria = false;
+    if (ehMatMed && regra.tipoTabelaMatMed !== "tabela_propria") {
+      const mapa = await resolverReferenciasMatMedParaItens(db, { estabelecimentoId: contexto.hospitalEstabId, regra,
+        itens: [{ codigoItem: codBruto, dataExecucao: dataReferencia, codigoTabela: codigoTabelaProc,
+          tipoItem: tipoDespesaProc }] });
+      catRef = buscarReferenciaMatMedNoMapa(mapa, { codigoItem: codBruto, dataExecucao: dataReferencia,
+        codigoTabela: codigoTabelaProc, tipoItem: tipoDespesaProc });
+      restritoPropria = itemRestritoRoteadoTabelaPropria(mapa, { codigoItem: codBruto, dataExecucao: dataReferencia,
+        codigoTabela: codigoTabelaProc, tipoItem: tipoDespesaProc });
+    }
+    const permitePropria = !ehMatMed || podeConsultarTabelaPropriaParaItem({
+      regra,
+      codigoTabela: codigoTabelaProc,
+      tipoItem: tipoDespesaProc,
+      restritoRoteadoTabelaPropria: restritoPropria,
+      ehMatMedExplicito: true,
+    });
+    const precoSelecionado = !permitePropria ? undefined : selecionarPrecosAplicaveis(candidatos, {
       estabelecimentoId: contexto.hospitalEstabId, convenioId: contexto.convenioId,
       dataReferencia, codigos: [codBruto, codNorm].filter(Boolean),
     })[0];
     const precoContratado = precoSelecionado ? { ...precoSelecionado, valor: Number(precoSelecionado.valor) } : undefined;
-    let catRef;
-    if (ehMatMed && regra.tipoTabelaMatMed !== "tabela_propria") {
-      const mapa = await resolverReferenciasMatMedParaItens(db, { estabelecimentoId: contexto.hospitalEstabId, regra,
-        itens: [{ codigoItem: codBruto, dataExecucao: dataReferencia, codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null,
-          tipoItem: proc.tipoDespesa ?? null }] });
-      catRef = buscarReferenciaMatMedNoMapa(mapa, { codigoItem: codBruto, dataExecucao: dataReferencia,
-        codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null, tipoItem: proc.tipoDespesa ?? null });
-      if (!catRef && somenteCatalogo) throw falhaValidacaoAmbulatorial();
+    if (ehMatMed) {
+      const decisao = decidirFonteMatMedItem({
+        tabelaPortal: precoContratado
+          ? {
+              origem: "tabela_portal",
+              valorUnitarioBase: precoContratado.valor,
+              descricao: precoContratado.nome,
+              fonteTexto: `Tabela Portal (${contexto.convenioNome})`,
+            }
+          : undefined,
+        catalogoMatMed: catRef,
+        restritoRoteadoTabelaPropria: restritoPropria,
+        regra,
+        codigoTabela: codigoTabelaProc,
+        tipoItem: tipoDespesaProc,
+        ehMatMedExplicito: true,
+      });
+      if (decisao.exigeCatalogoSemFallback) throw falhaValidacaoAmbulatorial();
     }
-    candidatosPorProc.push({ proc, codBruto, codNorm, dataReferencia, precoContratado, regra, catRef });
+    candidatosPorProc.push({ proc, codBruto, codNorm, dataReferencia, precoContratado, regra, catRef, restritoPropria, ehMatMed });
   }
   const hojeIso = new Date().toISOString().slice(0, 10);
   const codigosComErroPrecoTabela = new Set<string>();
   let prazoGuiaVerificado = false;
 
-  for (const { proc, codBruto, codNorm, dataReferencia, precoContratado, regra: regraEfetiva, catRef } of candidatosPorProc) {
+  for (const { proc, codBruto, codNorm, dataReferencia, precoContratado, regra: regraEfetiva, catRef, restritoPropria, ehMatMed } of candidatosPorProc) {
     const qtd = Number(proc.quantidade);
     if (!Number.isFinite(qtd) || qtd <= 0) throw falhaValidacaoAmbulatorial();
     const vuXml =
@@ -490,6 +524,8 @@ export async function validarGuiaAmbulatorial(
           }
         : undefined,
       catalogoMatMed: catRef,
+      restritoRoteadoTabelaPropria: restritoPropria,
+      ehMatMedExplicito: ehMatMed,
       metadadosTiss: {
         codigoTabela: proc.codigoTabela ?? proc.codigoDespesa ?? null,
         tipoItem: proc.tipoDespesa ?? null,
