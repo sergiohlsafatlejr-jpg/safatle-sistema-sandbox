@@ -2551,8 +2551,10 @@ export function selecionarReferenciaMatMedAplicavel(
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
     .sort(
       (a, b) =>
-        b.matchRank - a.matchRank ||
+        // Um alias da fonte solicitada não pode perder para código exato de outra fonte.
+        // Os filtros de escopo/UF/vigência e a preferência hospitalar permanecem acima/abaixo.
         b.fonteMatch - a.fonteMatch ||
+        b.matchRank - a.matchRank ||
         b.estabMatch - a.estabMatch ||
         b.ufMatch - a.ufMatch ||
         b.vigMs - a.vigMs ||
