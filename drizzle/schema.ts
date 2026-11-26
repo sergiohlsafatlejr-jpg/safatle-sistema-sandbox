@@ -521,7 +521,6 @@ export const historicoContestacoes = mysqlTable("historicoContestacoes", {
   feedbackUsuario: text("feedbackUsuario"),
   
   // Métricas para IA
-  taxaSucessoCalculada: decimal("taxaSucessoCalculada", { precision: 5, scale: 2 }),
   
   dataContestacao: timestamp("dataContestacao").defaultNow().notNull(),
   dataResultado: timestamp("dataResultado"),
@@ -543,12 +542,8 @@ export const argumentosConvenio = mysqlTable("argumentosConvenio", {
   codigoGlosa: varchar("codigoGlosa", { length: 20 }).notNull(),
   
   // Argumento customizado para este convênio
-  argumentoCustomizado: text("argumentoCustomizado").notNull(),
   
   // Estatísticas
-  vezesUtilizado: int("vezesUtilizado").default(0),
-  vezesDeferido: int("vezesDeferido").default(0),
-  vezesIndeferido: int("vezesIndeferido").default(0),
   taxaSucesso: decimal("taxaSucesso", { precision: 5, scale: 2 }),
   
   // Ativo
@@ -1349,9 +1344,6 @@ export const insightsIA = mysqlTable("insightsIA", {
   descricaoProcedimento: varchar("descricaoProcedimento", { length: 255 }),
   
   // Item sugerido (se aplicável)
-  codigoItemSugerido: varchar("codigoItemSugerido", { length: 50 }),
-  descricaoItemSugerido: varchar("descricaoItemSugerido", { length: 255 }),
-  quantidadeSugerida: decimal("quantidadeSugerida", { precision: 10, scale: 2 }),
   valorEstimado: decimal("valorEstimado", { precision: 12, scale: 2 }),
   
   // Valores atuais vs esperados
@@ -1801,63 +1793,7 @@ export type InsertItemPagoTasy = typeof itensPagosTasy.$inferInsert;
  * Itens do Demonstrativo de Retorno
  * Armazena os itens extraídos dos arquivos de demonstrativo de pagamento dos convênios
  */
-export const demonstrativoItens = mysqlTable("demonstrativoItens", {
-  id: int("id").autoincrement().primaryKey(),
-  estabelecimentoId: int("estabelecimentoId").notNull(),
-  arquivoId: int("arquivoId").notNull(), // Referência ao arquivo de demonstrativo
-  convenioId: int("convenioId").notNull(),
-  
-  // Dados do item
-  codigo: varchar("codigo", { length: 50 }),
-  descricao: text("descricao"),
-  quantidade: decimal("quantidade", { precision: 10, scale: 4 }).default("1"),
-  valorUnitario: decimal("valorUnitario", { precision: 12, scale: 4 }),
-  valorTotal: decimal("valorTotal", { precision: 12, scale: 4 }),
-  
-  // Dados de pagamento
-  valorPago: decimal("valorPago", { precision: 12, scale: 4 }),
-  valorGlosado: decimal("valorGlosado", { precision: 12, scale: 4 }),
-  motivoGlosa: text("motivoGlosa"),
-  codigoGlosa: varchar("codigoGlosa", { length: 20 }),
-  
-  // Status do item
-  status: mysqlEnum("status", ["pago", "glosado", "pago_parcial"]).default("pago").notNull(),
-  
-  // Dados da guia/atendimento
-  guiaNumero: varchar("guiaNumero", { length: 100 }),
-  dataExecucao: timestamp("dataExecucao"),
-  dataReferencia: timestamp("dataReferencia"), // Mês/ano de referência
-  
-  // Dados do paciente
-  pacienteNome: varchar("pacienteNome", { length: 255 }),
-  pacienteCarteirinha: varchar("pacienteCarteirinha", { length: 100 }),
-  
-  // Dados do profissional
-  nomeMedico: varchar("nomeMedico", { length: 255 }),
-  crmMedico: varchar("crmMedico", { length: 50 }),
-  
-  // Tipo do item
-  tipoDespesa: mysqlEnum("tipoDespesa", [
-    "gas",
-    "medicamento",
-    "material",
-    "diaria",
-    "taxa",
-    "procedimento",
-    "outros"
-  ]).default("procedimento"),
-  
-  // Dados extras em JSON
-  dadosExtras: json("dadosExtras"),
-  
-  // Referência ao procedimento original (se houver match)
-  procedimentoOrigemId: int("procedimentoOrigemId"),
-  
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
 
-export type DemonstrativoItem = typeof demonstrativoItens.$inferSelect;
-export type InsertDemonstrativoItem = typeof demonstrativoItens.$inferInsert;
 
 
 /**
@@ -1874,18 +1810,14 @@ export const conciliacao = mysqlTable("conciliacao", {
   convenioId: int("convenioId"),
   
   // Referências aos dados originais
-  dadoTasyId: int("dadoTasyId"), // Referência ao registro do Tasy (se houver)
   demonstrativoItemId: int("demonstrativoItemId"), // Referência ao item do demonstrativo (se houver)
   
   // Dados do item faturado (Tasy)
   guiaTasy: varchar("guiaTasy", { length: 100 }),
-  atendimentoTasy: varchar("atendimentoTasy", { length: 50 }),
   codigoTasy: varchar("codigoTasy", { length: 50 }),
   descricaoTasy: text("descricaoTasy"),
   quantidadeTasy: decimal("quantidadeTasy", { precision: 10, scale: 4 }),
   valorTasy: decimal("valorTasy", { precision: 12, scale: 4 }),
-  dataTasy: timestamp("dataTasy"),
-  pacienteTasy: varchar("pacienteTasy", { length: 255 }),
   
   // Dados do item pago (Demonstrativo)
   guiaDemo: varchar("guiaDemo", { length: 100 }),
@@ -1895,8 +1827,6 @@ export const conciliacao = mysqlTable("conciliacao", {
   valorPagoDemo: decimal("valorPagoDemo", { precision: 12, scale: 4 }),
   valorGlosadoDemo: decimal("valorGlosadoDemo", { precision: 12, scale: 4 }),
   motivoGlosaDemo: text("motivoGlosaDemo"),
-  dataDemo: timestamp("dataDemo"),
-  pacienteDemo: varchar("pacienteDemo", { length: 255 }),
   
   // Resultado da conciliação
   statusConciliacao: mysqlEnum("statusConciliacao", [
@@ -2603,55 +2533,6 @@ export type InsertRecebimentoExcel = typeof recebimentosExcel.$inferInsert;
 /**
  * Retorno TISS Unificado - Tabela unificada para dados de retorno de XML e Excel
  */
-export const retornoTissUnificado = mysqlTable("retorno_tiss_unificado", {
-  id: int("id").autoincrement().primaryKey(),
-  
-  // Vínculo com a tabela 'arquivos'
-  arquivoId: int("arquivo_id").notNull(),
-  
-  // Identificação da Operadora/Demonstrativo
-  numeroDemonstrativo: varchar("numero_demonstrativo", { length: 50 }),
-  nomeOperadora: varchar("nome_operadora", { length: 150 }),
-  cnpjOperadora: varchar("cnpj_operadora", { length: 20 }),
-  dataEmissao: date("data_emissao"),
-  
-  // Dados do Protocolo/Lote
-  numeroLotePrestador: varchar("numero_lote_prestador", { length: 50 }),
-  numeroProtocolo: varchar("numero_protocolo", { length: 50 }),
-  situacaoProtocolo: varchar("situacao_protocolo", { length: 10 }),
-  
-  // Dados da Guia e Beneficiário
-  numeroGuiaPrestador: varchar("numero_guia_prestador", { length: 50 }),
-  numeroGuiaOperadora: varchar("numero_guia_operadora", { length: 50 }),
-  senha: varchar("senha", { length: 50 }),
-  numeroCarteira: varchar("numero_carteira", { length: 50 }),
-  nomeBeneficiario: varchar("nome_beneficiario", { length: 150 }),
-  situacaoGuia: varchar("situacao_guia", { length: 10 }),
-  
-  // Detalhes do Item (Procedimento/Insumo)
-  sequencialItem: int("sequencial_item"),
-  dataRealizacao: date("data_realizacao"),
-  codigoTabela: varchar("codigo_tabela", { length: 10 }),
-  codigoItem: varchar("codigo_item", { length: 20 }),
-  descricaoItem: varchar("descricao_item", { length: 255 }),
-  
-  // Valores de Conciliação
-  quantidadeExecutada: decimal("quantidade_executada", { precision: 10, scale: 3 }),
-  valorInformado: decimal("valor_informado", { precision: 12, scale: 2 }),
-  valorProcessado: decimal("valor_processado", { precision: 12, scale: 2 }),
-  valorLiberado: decimal("valor_liberado", { precision: 12, scale: 2 }),
-  // valor_glosado é calculado automaticamente pelo banco (GENERATED ALWAYS AS)
-  
-  // Motivos de Glosa
-  codigoGlosa: varchar("codigo_glosa", { length: 20 }),
-  descricaoGlosa: text("descricao_glosa"),
-  
-  // Metadados
-  origemDado: mysqlEnum("origem_dado", ["xml", "excel", "txt"]).notNull(),
-  dataImportacao: timestamp("data_importacao").defaultNow().notNull(),
-});
-export type RetornoTissUnificado = typeof retornoTissUnificado.$inferSelect;;
-export type InsertRetornoTissUnificado = typeof retornoTissUnificado.$inferInsert;
 
 
 // ============================================
@@ -2844,7 +2725,6 @@ export const atendimentos = mysqlTable("atendimentos", {
   
   // Informações clínicas
   tipoAtendimento: varchar("tipoAtendimento", { length: 50 }), // 'Internação', 'Ambulatório', 'Emergência'
-  tipoSaida: varchar("tipoSaida", { length: 50 }), // 'Alta', 'Óbito', 'Transferência'
   
   // Localização
   local: varchar("local", { length: 100 }), // Setor, ala, leito
@@ -3621,7 +3501,6 @@ export const tabelaCbhpm = mysqlTable("tabelaCbhpm", {
   incidencia: decimal("incidencia", { precision: 5, scale: 2 }),
   
   // Filme radiológico (quantidade padrão)
-  filmeRadiologico: int("filmeRadiologico").default(0),
   
   // Grupo/Subgrupo do procedimento
   grupo: varchar("grupo", { length: 100 }),
@@ -4401,8 +4280,6 @@ export const contratos = mysqlTable("contratos", {
   dataFim: date("dataFim"),
   status: mysqlEnum("status", ["rascunho", "ativo", "suspenso", "encerrado", "renovacao"]).default("rascunho").notNull(),
   dadosCompletos: json("dadosCompletos"), // JSON com todas as cláusulas e seções
-  docxUrl: text("docxUrl"), // URL do DOCX no S3
-  docxKey: varchar("docxKey", { length: 512 }),
   userId: int("userId"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
@@ -4519,24 +4396,15 @@ export const tasyFaturadoStaging = mysqlTable("tasy_faturado_staging", {
   convenio: varchar("convenio", { length: 255 }),                     // 2
   prod: varchar("prod", { length: 100 }),                             // 3
   competencia: varchar("competencia", { length: 20 }),                // 4
-  dtReferencia: varchar("dtReferencia", { length: 50 }),              // 5
   entrega: varchar("entrega", { length: 50 }),                        // 6
   protocolo: varchar("protocolo", { length: 100 }),                   // 7
   nrProtocolo: varchar("nrProtocolo", { length: 100 }),               // 8
   nrTitulo: varchar("nrTitulo", { length: 100 }),                     // 9
-  nmUsuario: varchar("nmUsuario", { length: 255 }),                   // 10
-  dtAtualizacao: varchar("dtAtualizacao", { length: 50 }),            // 11
-  statusProt: varchar("statusProt", { length: 100 }),                 // 12
-  tipoProt: varchar("tipoProt", { length: 100 }),                     // 13
-  docConvenio: varchar("docConvenio", { length: 100 }),               // 14
   atend: varchar("atend", { length: 50 }),                            // 15
   entrada: varchar("entrada", { length: 50 }),                        // 16
-  stEntrada: varchar("stEntrada", { length: 100 }),                   // 17
   conta: varchar("conta", { length: 50 }),                            // 18
   autorizacao: varchar("autorizacao", { length: 100 }),               // 19
   senha: varchar("senha", { length: 100 }),                           // 20
-  dtInicio: varchar("dtInicio", { length: 50 }),                      // 21
-  dtFim: varchar("dtFim", { length: 50 }),                            // 22
   encerramento: varchar("encerramento", { length: 50 }),              // 23
   matricula: varchar("matricula", { length: 100 }),                   // 24
   paciente: varchar("paciente", { length: 255 }),                     // 25
@@ -4557,16 +4425,11 @@ export const tasyFaturadoStaging = mysqlTable("tasy_faturado_staging", {
   // Campos de valor (39-45) - armazenados como TEXT para preservar formato original
   // Os valores no CSV usam vírgula decimal (ex: "11,02") que conflita com separador CSV
   // Armazenamos o bloco bruto de valores para parsing posterior
-  valoresRaw: text("valoresRaw"),  // Campos 39-45 concatenados com pipe: "11,02|0|0|0|11,02|0|0"
   
   // Campos de valor parseados (preenchidos quando possível)
-  vlProduzido: decimal("vlProduzido", { precision: 14, scale: 2 }),
-  vlMedico: decimal("vlMedico", { precision: 14, scale: 2 }),
   aReceber: decimal("aReceber", { precision: 14, scale: 2 }),
   vlPago: decimal("vlPago", { precision: 14, scale: 2 }),
   vlGlosa: decimal("vlGlosa", { precision: 14, scale: 2 }),
-  vlAmaior: decimal("vlAmaior", { precision: 14, scale: 2 }),
-  tReceb: decimal("tReceb", { precision: 14, scale: 2 }),
   
   // Campos finais (46-49)
   motivoGlosa: text("motivoGlosa"),                                   // 46
@@ -4575,9 +4438,7 @@ export const tasyFaturadoStaging = mysqlTable("tasy_faturado_staging", {
   dtPgto: varchar("dtPgto", { length: 50 }),                          // 49 - Data do pagamento
   
   // Metadados
-  linhaOriginal: int("linhaOriginal"), // Número da linha no CSV original
   parseStatus: mysqlEnum("parseStatus", ["ok", "ambiguo", "erro"]).default("ok").notNull(),
-  parseNotas: text("parseNotas"), // Notas sobre problemas de parsing
   
   createdAt: timestamp("createdAt").defaultNow().notNull(),
 }, (table) => ({
@@ -4609,163 +4470,15 @@ export type GlobalAuditLog = typeof auditLogs.$inferSelect;
 export type InsertGlobalAuditLog = typeof auditLogs.$inferInsert;
 
 
-export const recebimentoUnificado = mysqlTable("recebimento_unificado", {
-  id: int("id").primaryKey().autoincrement(),
-  origemSistema: varchar("origemSistema", { length: 50 }).notNull(),
-  origemId: varchar("origemId", { length: 100 }),
-  estabelecimentoId: int("estabelecimentoId").notNull(),
-  convenioId: int("convenioId"),
-  convenio: varchar("convenio", { length: 255 }),
-  numeroConta: varchar("numeroConta", { length: 100 }),
-  numeroGuia: varchar("numeroGuia", { length: 50 }),
-  numeroGuiaOperadora: varchar("numeroGuiaOperadora", { length: 50 }),
-  pacienteNome: varchar("pacienteNome", { length: 255 }),
-  carteiraBeneficiario: varchar("carteiraBeneficiario", { length: 50 }),
-  competencia: varchar("competencia", { length: 20 }),
-  tipoItem: varchar("tipoItem", { length: 50 }),
-  codigoItem: varchar("codigoItem", { length: 50 }),
-  descricaoItem: text("descricaoItem"),
-  quantidade: decimal("quantidade", { precision: 12, scale: 4 }),
-  valorFaturado: decimal("valorFaturado", { precision: 12, scale: 4 }),
-  valorPago: decimal("valorPago", { precision: 12, scale: 4 }),
-  valorGlosa: decimal("valorGlosa", { precision: 12, scale: 4 }),
-  motivoGlosa: text("motivoGlosa"),
-  codigoGlosa: varchar("codigoGlosa", { length: 50 }),
-  dataExecucao: datetime("dataExecucao"),
-  dataPagamento: datetime("dataPagamento"),
-  codigoPrestadorExecutante: varchar("codigoPrestadorExecutante", { length: 50 }),
-  statusConciliacao: varchar("statusConciliacao", { length: 50 }),
-  arquivoId: int("arquivoId"),
-  criadoEm: timestamp("criadoEm").defaultNow(),
-  atualizadoEm: timestamp("atualizadoEm").defaultNow().onUpdateNow(),
-});
-
-export type InsertRecebimentoUnificado = typeof recebimentoUnificado.$inferInsert;
-export type SelectRecebimentoUnificado = typeof recebimentoUnificado.$inferSelect;
 
 
-export const staging_faturamento_warleine = mysqlTable("staging_faturamento_warleine", {
-  id: int("id").primaryKey().autoincrement(),
-  importacaoId: int("importacaoId"),
-  estabelecimentoId: int("estabelecimentoId").notNull(),
-  
-  // Mapeamento Primario (Basico para De/Para)
-  numeroConta: varchar("numeroConta", { length: 100 }),
-  numeroGuia: varchar("numeroGuia", { length: 100 }),
-  convenioNome: varchar("convenioNome", { length: 255 }),
-  pacienteNome: varchar("pacienteNome", { length: 255 }),
-  
-  // Dados do Item
-  codigoItem: varchar("codigoItem", { length: 100 }),
-  descricaoItem: text("descricaoItem"),
-  quantidade: decimal("quantidade", { precision: 12, scale: 4 }),
-  valorUnitario: decimal("valorUnitario", { precision: 12, scale: 4 }),
-  valorTotal: decimal("valorTotal", { precision: 12, scale: 4 }),
-  
-  dataExecucao: datetime("dataExecucao"),
-  competencia: varchar("competencia", { length: 20 }),
-  
-  // Dump Completo do Original
-  rawData: json("rawData"),
-  
-  processado: boolean("processado").default(false),
-  criadoEm: timestamp("criadoEm").defaultNow(),
-});
-export type InsertStagingFaturamentoWarleine = typeof staging_faturamento_warleine.$inferInsert;
-export type SelectStagingFaturamentoWarleine = typeof staging_faturamento_warleine.$inferSelect;
 
 
-export const staging_faturamento_omni = mysqlTable("staging_faturamento_omni", {
-  id: int("id").primaryKey().autoincrement(),
-  importacaoId: int("importacaoId"),
-  estabelecimentoId: int("estabelecimentoId").notNull(),
-  
-  // Mapeamento Primario (Basico para De/Para)
-  numeroConta: varchar("numeroConta", { length: 100 }),
-  numeroGuia: varchar("numeroGuia", { length: 100 }),
-  convenioNome: varchar("convenioNome", { length: 255 }),
-  pacienteNome: varchar("pacienteNome", { length: 255 }),
-  
-  // Dados do Item
-  codigoItem: varchar("codigoItem", { length: 100 }),
-  descricaoItem: text("descricaoItem"),
-  quantidade: decimal("quantidade", { precision: 12, scale: 4 }),
-  valorUnitario: decimal("valorUnitario", { precision: 12, scale: 4 }),
-  valorTotal: decimal("valorTotal", { precision: 12, scale: 4 }),
-  
-  dataExecucao: datetime("dataExecucao"),
-  competencia: varchar("competencia", { length: 20 }),
-  
-  // Dump Completo do Original
-  rawData: json("rawData"),
-  
-  processado: boolean("processado").default(false),
-  criadoEm: timestamp("criadoEm").defaultNow(),
-});
-export type InsertStagingFaturamentoOmni = typeof staging_faturamento_omni.$inferInsert;
-export type SelectStagingFaturamentoOmni = typeof staging_faturamento_omni.$inferSelect;
 
 
-export const staging_faturamento_promedico = mysqlTable("staging_faturamento_promedico", {
-  id: int("id").primaryKey().autoincrement(),
-  importacaoId: int("importacaoId"),
-  estabelecimentoId: int("estabelecimentoId").notNull(),
-  
-  // Mapeamento Primario (Basico para De/Para)
-  numeroConta: varchar("numeroConta", { length: 100 }),
-  numeroGuia: varchar("numeroGuia", { length: 100 }),
-  convenioNome: varchar("convenioNome", { length: 255 }),
-  pacienteNome: varchar("pacienteNome", { length: 255 }),
-  
-  // Dados do Item
-  codigoItem: varchar("codigoItem", { length: 100 }),
-  descricaoItem: text("descricaoItem"),
-  quantidade: decimal("quantidade", { precision: 12, scale: 4 }),
-  valorUnitario: decimal("valorUnitario", { precision: 12, scale: 4 }),
-  valorTotal: decimal("valorTotal", { precision: 12, scale: 4 }),
-  
-  dataExecucao: datetime("dataExecucao"),
-  competencia: varchar("competencia", { length: 20 }),
-  
-  // Dump Completo do Original
-  rawData: json("rawData"),
-  
-  processado: boolean("processado").default(false),
-  criadoEm: timestamp("criadoEm").defaultNow(),
-});
-export type InsertStagingFaturamentoPromedico = typeof staging_faturamento_promedico.$inferInsert;
-export type SelectStagingFaturamentoPromedico = typeof staging_faturamento_promedico.$inferSelect;
 
 
-export const staging_faturamento_easyvision = mysqlTable("staging_faturamento_easyvision", {
-  id: int("id").primaryKey().autoincrement(),
-  importacaoId: int("importacaoId"),
-  estabelecimentoId: int("estabelecimentoId").notNull(),
-  
-  // Mapeamento Primario (Basico para De/Para)
-  numeroConta: varchar("numeroConta", { length: 100 }),
-  numeroGuia: varchar("numeroGuia", { length: 100 }),
-  convenioNome: varchar("convenioNome", { length: 255 }),
-  pacienteNome: varchar("pacienteNome", { length: 255 }),
-  
-  // Dados do Item
-  codigoItem: varchar("codigoItem", { length: 100 }),
-  descricaoItem: text("descricaoItem"),
-  quantidade: decimal("quantidade", { precision: 12, scale: 4 }),
-  valorUnitario: decimal("valorUnitario", { precision: 12, scale: 4 }),
-  valorTotal: decimal("valorTotal", { precision: 12, scale: 4 }),
-  
-  dataExecucao: datetime("dataExecucao"),
-  competencia: varchar("competencia", { length: 20 }),
-  
-  // Dump Completo do Original
-  rawData: json("rawData"),
-  
-  processado: boolean("processado").default(false),
-  criadoEm: timestamp("criadoEm").defaultNow(),
-});
-export type InsertStagingFaturamentoEasyvision = typeof staging_faturamento_easyvision.$inferInsert;
-export type SelectStagingFaturamentoEasyvision = typeof staging_faturamento_easyvision.$inferSelect;
+
 
 
 /**
@@ -4828,35 +4541,12 @@ export type InsertContratoConvenioDocumento = typeof contratosConveniosDocumento
 /**
  * Tabelas de Preços Negociadas (Anexas ao Contrato)
  */
-export const contratosTabelasFechadas = mysqlTable("contratos_tabelas_fechadas", {
-  id: int("id").autoincrement().primaryKey(),
-  contratoId: int("contratoId").notNull(),
-  nomeTabela: varchar("nomeTabela", { length: 255 }).notNull(), // Ex: 'Tabela de Diárias', 'Procedimentos Cirúrgicos'
-  tipoItem: varchar("tipoItem", { length: 100 }), // Ex: DIARIA, MEDICAMENTO, MATERIAL
-  arquivoUrl: text("arquivoUrl"), 
-  observacoes: text("observacoes"),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
 
-export type ContratoTabelaFechada = typeof contratosTabelasFechadas.$inferSelect;
-export type InsertContratoTabelaFechada = typeof contratosTabelasFechadas.$inferInsert;
 
 /**
  * Itens Fechados em Contrato Carga (Valores Importados)
  */
-export const contratosTabelasValores = mysqlTable("contratos_tabelas_valores", {
-  id: int("id").autoincrement().primaryKey(),
-  tabelaId: int("tabelaId").notNull(),
-  codigoProcedimento: varchar("codigoProcedimento", { length: 50 }),
-  nomeProcedimento: varchar("nomeProcedimento", { length: 255 }),
-  valorAcordado: decimal("valorAcordado", { precision: 10, scale: 2 }),
-  codigoPorte: varchar("codigoPorte", { length: 50 }),
-  ativo: boolean("ativo").default(true),
-});
 
-export type ContratoTabelaValor = typeof contratosTabelasValores.$inferSelect;
-export type InsertContratoTabelaValor = typeof contratosTabelasValores.$inferInsert;
 
 
 /**
@@ -5208,7 +4898,6 @@ export const lotesFaturamento = mysqlTable("lotes_faturamento", {
   xmlUrl: text("xml_url"),
   xmlKey: varchar("xml_key", { length: 512 }),
   excelUrl: text("excel_url"),
-  excelKey: varchar("excel_key", { length: 512 }),
   dataEnvio: timestamp("data_envio"),
   criadoPor: int("criado_por"),
   criadoPorNome: varchar("criado_por_nome", { length: 255 }),
