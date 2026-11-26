@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TRPCError } from "@trpc/server";
+import { eq } from "drizzle-orm";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import {
   auditLog,
@@ -73,6 +74,7 @@ function criarDbBasesMock(init?: {
   catalogo?: any[];
   missingBasesTable?: boolean;
   transformarLeitura?: (table: any, rows: any[], numeroLeitura: number) => any[];
+  semBloqueio?: (table: any, cond: any) => boolean;
 }) {
   const state = {
     bases: (init?.bases ?? []).map((b, i) => ({
@@ -150,6 +152,8 @@ function criarDbBasesMock(init?: {
     return [];
   };
 
+  // Fora do state para que o rollback não apague a prova das solicitações de lock.
+  const bloqueios: Array<{ table: any; cond: any; sql: string; params: unknown[]; modo: string }> = [];
   const makeChain = (table: any, cond?: any) => {
     const resolveRows = () => {
       const rows = evalWhere(getRows(table), cond);
@@ -157,17 +161,24 @@ function criarDbBasesMock(init?: {
       leituras.set(table, n);
       return init?.transformarLeitura?.(table, rows, n) ?? rows;
     };
+    const bloquear = async (modo: string, limite?: number) => {
+      const { sql, params } = cond ? dialect.sqlToQuery(cond) : { sql: "", params: [] };
+      bloqueios.push({ table, cond, sql, params, modo });
+      const rows = resolveRows();
+      return limite === undefined ? rows : rows.slice(0, limite);
+    };
+    const semBloqueio = init?.semBloqueio?.(table, cond) ?? false;
     const chain: any = {
       where: (w: any) => makeChain(table, w),
       orderBy: () => chain,
       limit: (n: number) => {
         const limitedChain: any = {
-          for: async () => resolveRows().slice(0, n),
+          for: semBloqueio ? undefined : (modo: string) => bloquear(modo, n),
           then: (res: any, rej: any) => Promise.resolve(resolveRows().slice(0, n)).then(res, rej),
         };
         return limitedChain;
       },
-      for: async () => resolveRows(),
+      for: semBloqueio ? undefined : (modo: string) => bloquear(modo),
       then: (res: any, rej: any) => Promise.resolve(resolveRows()).then(res, rej),
     };
     return chain;
@@ -176,6 +187,7 @@ function criarDbBasesMock(init?: {
   const leituras = new Map<any, number>();
   const db: any = {
     state,
+    bloqueios,
     select: () => ({
       from: (table: any) => makeChain(table),
     }),
@@ -236,6 +248,22 @@ function criarDbBasesMock(init?: {
   };
 
   return db;
+}
+
+function verificarBloqueiosClone(db: any, origemId: number, destinoId: number, quantidade = 4) {
+  const consultas = [
+    ...[origemId, destinoId].sort((a, b) => a - b).map((id) =>
+      [contratosConvenios, eq(contratosConvenios.id, id)] as const),
+    [contratoRegrasAuditoria, eq(contratoRegrasAuditoria.contratoId, origemId)] as const,
+    [contratoRegrasAuditoria, eq(contratoRegrasAuditoria.contratoId, destinoId)] as const,
+  ].slice(0, quantidade);
+  expect(db.bloqueios).toHaveLength(quantidade);
+  consultas.forEach(([table, cond], indice) => {
+    const { sql, params } = new MySqlDialect().sqlToQuery(cond);
+    expect(db.bloqueios[indice].table).toBe(table);
+    expect(db.bloqueios[indice].cond).toBeDefined();
+    expect(db.bloqueios[indice]).toMatchObject({ sql, params, modo: "update" });
+  });
 }
 
 beforeEach(() => {
@@ -1626,15 +1654,25 @@ describe("PR253 — opção A: histórico MAT/MED restrito ao fingerprint integr
     "tnummBaseMatMedId", "tnummBasePreco", "tnummMargemDeflator", "priorizarTabelaFixaSobreCatalogo",
   ].map((key) => [key, row[key]]));
 
-  it.each(["inativa", "fonte", "tipo", "todos"])(
-    "save e clone qualificados preservam exatamente preços quando cadastro mudou: %s", async (mudanca) => {
+  it.each([
+    ["inativa", null, { ativo: "nao" }],
+    ["fonte Brasíndice", 11, { fonte: "simpro" }],
+    ["fonte Restrito", 12, { fonte: "tnumm" }],
+    ["fonte Simpro", 13, { fonte: "brasindice" }],
+    ["tipo Brasíndice", 11, { basePreco: "pmvg" }],
+    ["tipo Restrito", 12, { basePreco: "auto" }],
+    ["tipo Simpro", 13, { basePreco: "auto" }],
+    ["fonte/tipo TNUMM Tabela Própria", 14, { fonte: "tnumm", basePreco: "auto" }],
+    ["todos", null, { ativo: "nao", fonte: "tnumm", basePreco: "auto" }],
+  ] as Array<[string, number | null, Record<string, string>]>) (
+    "save e clone qualificados preservam exatamente preços quando cadastro mudou: %s", async (_mudanca, id, patch) => {
       const { db, input } = await fixture();
       const antes = financeiro(structuredClone(db.state.regrasSalvas[0]));
       for (const base of db.state.bases) {
-        if (["inativa", "todos"].includes(mudanca)) base.ativo = "nao";
-        if (["fonte", "todos"].includes(mudanca)) base.fonte = "tnumm";
-        if (["tipo", "todos"].includes(mudanca)) base.basePreco = "auto";
-        base.percentualPadrao = "999.00";
+        if (id === null || base.id === id) Object.assign(base, patch);
+        // Mudar só fonte/tipo em um catálogo não pode fabricar um par cadastral corrupto.
+        expect((base.fonte === "tabela_propria") !== (base.basePreco === "nao_aplica")).toBe(false);
+        base.percentualPadrao = base.fonte === "tabela_propria" ? "0.00" : "999.00";
       }
       const salva = await salvarRegrasAuditoriaContrato(db, {
         ...input, observacoesRegra: "Metadado sem alteração financeira", prazoEnvioDias: 90,
@@ -1653,8 +1691,35 @@ describe("PR253 — opção A: histórico MAT/MED restrito ao fingerprint integr
       });
       expect(financeiro(db.state.regrasSalvas.find((r: any) => r.contratoId === 2531))).toEqual(antes);
       expect(mockRouterState.access).toHaveBeenCalledWith(1, 2, 1, "gerenciar", db);
+      verificarBloqueiosClone(db, paramsClone.contratoOrigemId, paramsClone.contratoDestinoId);
       expect(db.state.auditorias).toHaveLength(1);
       expect(db.state.auditorias[0]).toMatchObject({ tipoAcao: "clone", usuarioId: 1, estabelecimentoId: 1 });
+    },
+  );
+
+  it.each([11, 12, 13, 14])(
+    "pares fonte/tipo conhecidos inválidos no vínculo #%s não autorizam save nem clone histórico", async (id) => {
+      for (const par of [
+        { fonte: "tnumm", basePreco: "nao_aplica" },
+        { fonte: "tabela_propria", basePreco: "auto" },
+      ]) {
+        const { db, input } = await fixture();
+        Object.assign(db.state.bases.find((base: any) => base.id === id), par);
+        const antes = structuredClone(db.state);
+        const insert = vi.spyOn(db, "insert");
+        const update = vi.spyOn(db, "update");
+        await expect(salvarRegrasAuditoriaContrato(db, input)).rejects.toThrow(
+          "Estado, fonte ou tipo cadastral MAT/MED não confirmado",
+        );
+        expect(db.state).toEqual(antes);
+        await expect(clonarRegrasParaNovaVigencia(db, paramsClone)).rejects.toThrow(
+          "Estado, fonte ou tipo cadastral MAT/MED não confirmado",
+        );
+        expect(db.state).toEqual(antes);
+        expect(insert).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+        expect(db.state.auditorias).toEqual([]);
+      }
     },
   );
 
@@ -1946,10 +2011,11 @@ describe("PR253 — gates DAL complementares da prova histórica", () => {
       construirRegraPadrao({ contratoId: 2540, estabelecimentoId: 1, convenioId: 2 });
     return { ...input, brasindiceBaseMatMedId: 1, brasindiceMargemDeflator: 15 };
   }
-  async function fixture() {
+  async function fixture(init: Parameters<typeof criarDbBasesMock>[0] = {}) {
     const db = criarDbBasesMock({
       bases: [{ id: 1, nome: "PF", fonte: "brasindice", basePreco: "pf", percentualPadrao: "80.00" }],
       contratos: [{ id: 2540, estabelecimentoId: 1, convenioId: 2 }, { id: 2541, estabelecimentoId: 1, convenioId: 2 }],
+      ...init,
     });
     await salvarRegrasAuditoriaContrato(db, config());
     db.state.bases[0].ativo = "nao";
@@ -1983,19 +2049,50 @@ describe("PR253 — gates DAL complementares da prova histórica", () => {
     expect(db.state.auditorias).toEqual([]);
   });
 
-  it("origem sem suporte for(update) não constitui prova server-only bloqueada", async () => {
+  it.each([
+    ["contrato origem", contratosConvenios, 2540, "Bloqueio contratual obrigatório indisponível para clonagem", 0],
+    ["contrato destino", contratosConvenios, 2541, "Bloqueio contratual obrigatório indisponível para clonagem", 1],
+    ["regra origem", contratoRegrasAuditoria, 2540, "Bloqueio de origem obrigatório indisponível para clonagem", 2],
+    ["regra destino", contratoRegrasAuditoria, 2541, "Bloqueio de destino obrigatório indisponível para clonagem", 3],
+  ] as const)("%s sem suporte for(update) chega ao próprio guard, sem mutação ou auditoria", async (_nome, tabelaAlvo, id, mensagem, anteriores) => {
+    let adverso = false;
+    let retiradas = 0;
+    const dialect = new MySqlDialect();
+    const predicadoAlvo = dialect.sqlToQuery(tabelaAlvo === contratosConvenios
+      ? eq(contratosConvenios.id, id) : eq(contratoRegrasAuditoria.contratoId, id));
+    const db = await fixture({
+      semBloqueio: (table, cond) => {
+        if (!adverso || table !== tabelaAlvo || !cond) return false;
+        const query = dialect.sqlToQuery(cond);
+        const retirar = query.sql === predicadoAlvo.sql && query.params.length === 1 && query.params[0] === id;
+        if (retirar) retiradas++;
+        return retirar;
+      },
+    });
+    const antes = structuredClone(db.state);
+    const insert = vi.spyOn(db, "insert");
+    const update = vi.spyOn(db, "update");
+    adverso = true;
+    await expect(clonarRegrasParaNovaVigencia(db, cloneParams)).rejects.toThrow(mensagem);
+    expect(retiradas).toBe(1);
+    verificarBloqueiosClone(db, cloneParams.contratoOrigemId, cloneParams.contratoDestinoId, anteriores);
+    expect(db.state).toEqual(antes);
+    expect(insert).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(db.state.auditorias).toEqual([]);
+  });
+
+  it.each([false, true])("clone positivo solicita for(update) com tabela/predicado corretos (destino persistido=%s)", async (destinoPersistido) => {
     const db = await fixture();
-    const selectReal = db.select;
-    db.select = (...args: any[]) => {
-      const result = selectReal(...args);
-      return { from: (table: any) => {
-        const chain = result.from(table);
-        return { ...chain, where: (cond: any) => ({ ...chain.where(cond), for: undefined }) };
-      } };
-    };
-    const antes = structuredClone(db.state.regrasSalvas);
-    await expect(clonarRegrasParaNovaVigencia(db, cloneParams)).rejects.toThrow(/Bloqueio/);
-    expect(db.state.regrasSalvas).toEqual(antes);
+    if (destinoPersistido) {
+      await clonarRegrasParaNovaVigencia(db, cloneParams);
+      db.bloqueios.length = 0;
+      db.state.auditorias = [];
+    }
+    expect((await clonarRegrasParaNovaVigencia(db, cloneParams)).copiadas).toBe(true);
+    verificarBloqueiosClone(db, cloneParams.contratoOrigemId, cloneParams.contratoDestinoId);
+    expect(db.state.regrasSalvas).toHaveLength(2);
+    expect(db.state.auditorias).toHaveLength(1);
   });
 
   it("update noop affectedRows=0 exige readback e mantém preço exato", async () => {

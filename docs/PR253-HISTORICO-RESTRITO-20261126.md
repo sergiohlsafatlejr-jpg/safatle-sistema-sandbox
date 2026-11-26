@@ -1,12 +1,24 @@
 # PR253 — preservação histórica MAT/MED restrita (opção A)
 
-**Registro da etapa de implementação:** as frases “não executados” e “SHA pendente” abaixo descrevem a entrega inicial ao coordenador. A identidade Git e os resultados posteriores de QA devem ser consultados na PR corretiva e no parecer de entrega; este documento não constitui autorização de merge ou produção.
+**Registro de etapas, não liberação:** a entrega inicial foi implementada sem execução de gates pelo autor. O QA posterior da revisão `adc7dada79bdba7520a382b431a327f74c82ba32` falhou: **972/973 testes, 1 falha**, não suite verde. A etapa corretiva v2 abaixo ainda exige novo SHA/revisão e QA fresh do coordenador. Este documento não constitui aprovação humana, autorização de merge, deploy, produção ou DDL.
 
 ## Escopo e revisão
 
 Implementação da opção A autorizada por Sergio em **26/11/2026 às 07:04:21**, limitada a preservar/duplicar os IDs, tipos e margens da **regra manual realmente persistida**, no **mesmo estabelecimento e convênio**, quando uma base cadastrada foi inativada ou teve fonte/tipo alterados. A autorização não abrange nova escolha, ampliação de escopo, reprecificação, snapshot fabricado, merge, deploy ou operação de banco.
 
 Base informada: `acbbe7ab26a604787f3bccf8f39b22700ea978e9`. Branch designada: `fix/pr253-preservacao-historica-restrita-20261126`. A implementação foi preparada exclusivamente no worktree privado autorizado, sem comandos Git. **Novo SHA ainda pendente do coordenador; a revisão exata e os resultados dos gates devem ser apresentados a Sergio antes de qualquer merge.** Nenhum commit, push ou merge foi realizado nesta etapa.
+
+### Etapa corretiva v2 — 26/11/2026
+
+Base desta etapa: `adc7dada79bdba7520a382b431a327f74c82ba32`; branch designada `fix/pr253-preservacao-historica-restrita-v2-20261126`. O relatório histórico do QA inicial registra falha em `server/contratoRegrasAuditoria.test.ts`, caso de clonagem de vigência, com `Contrato 30 não encontrado ou ambíguo para clonagem de regras`. O double legado precisa cobrir seleção dos contratos pelo novo guard; não se deve afrouxar esse guard para tornar o teste verde. Os resultados históricos não são execução da corretiva v2. O TSC global também não pode ser declarado verde por equivalência de baseline.
+
+A revisão independente estática exigiu três P2: **P2-01**, pares cadastrais fonte/tipo inconsistentes que usavam valores de enum individualmente válidos; **P2-02**, hidratação/submit da UI que materializavam overrides e perdiam representação raw em saves só de metadados; **P2-03**, teste de lock de origem que falhava antes no guard de contrato e não comprovava `update` no alvo pretendido. P2-01/P2-03 e o double legado são frentes backend/teste coordenadas separadamente; sua conclusão exige diff e QA novos. Não são dispensados por esta correção UI.
+
+**P2-02 implementado nesta etapa, sem testes executados pelo autor UI:** hidratação valida os campos originais da resposta e o escopo contrato/estabelecimento sem substituir tipo null por fallback nem zerar margem histórica inválida de Tabela Própria. A exibição já usa `?? matMedBasePreco` e mantém o mesmo layout, controles, condições de visibilidade e padrões. Muda o comportamento de serialização, não o layout.
+
+O form e uma origem local opaca são capturados juntos de uma única resposta manual persistida validada. O snapshot financeiro raw é privado ao helper, sem cache por contrato, sem origem/descritivo/prova no JSON. O argumento opcional de origem existe apenas no helper UI. Antes de não normalizar o payload, o helper exige contrato/estabelecimento iguais e comparação estrita dos quatro IDs, legado, todos os tipos/margens MAT/MED e prioridade. Não restaura campos editados. Com qualquer divergência financeira — inclusive null versus override equivalente — ou sem origem qualificada, aplica o caminho normalizador preexistente. O componente invalida form/origem em mudança de escopo, fechamento, erro ou refetch; não submete o par de uma resposta anterior nem uma closure substituída.
+
+Assim, sem edição financeira, Restrito PF explícito com margem null conserva null (sem coerção a zero), Restrito tipo null mantém herança e eventual margem raw inoperante, e Restrito desabilitado conserva seus campos raw. Campos inválidos na resposta não viram histórico corrigido silenciosamente. Resposta padrão/inferida/não persistida não cria origem histórica local; o servidor continua recusando vínculos indevidos. O fingerprint e a prova server-authoritative permanecem inalterados nesta frente UI: o serviço relê a row manual real e pode rejeitar até um payload preservado se a origem persistida mudou desde a resposta.
 
 ## Mudança de comportamento
 
@@ -40,7 +52,9 @@ As invariantes do schema compartilhado não foram relaxadas: Tabela Própria exi
 
 ## Testes preparados (não executados)
 
-Todos os casos foram acrescentados a `server/basesMatMed.test.ts`, sem novo arquivo de teste. `vitest.config.ts` inclui `server/**/*.test.ts`, e o script `test` existente é `vitest run`; portanto não foi necessária alteração de descoberta. A execução e a comprovação da inclusão no gate real do QA pertencem ao coordenador.
+Na etapa inicial, os casos DAL foram acrescentados a `server/basesMatMed.test.ts`. Na corretiva P2-02, foram ampliados os roundtrips/negativos de `client/src/lib/regrasPrecoContrato220Ui.test.ts` e criado **`server/basesMatMedUiHistorico.test.ts`**, sem editar o teste DAL da outra frente. `vitest.config.ts` já inclui `server/**/*.test.ts` e `client/src/lib/**/*.test.ts`; o script `test` é `vitest run`, sem mudança de configuração. **O coordenador deve incluir explicitamente o novo arquivo no inventário/gate selecionado somente porque ele agora existe, e comprovar sua coleta/execução no novo SHA.** A prova DOM montada será separada; `renderToStaticMarkup` no teste existente é SSR, não interação DOM.
+
+O arquivo novo executa helpers de hidratação/submit, schema e serviço real sobre fakeDB scoped com predicates Drizzle de contrato/estabelecimento/convênio, writes e readback. Prepara positivos de tipos raw null com base PF alterada para PMC; Restrito PF explícito/margem null/base inativa; Restrito null herdado com margem raw; campos Restrito desabilitados. Os negativos verificam edições financeiras não restauradas e recusadas pelo guard, null para override efetivamente igual, token cross-scope, origem não manual e alteração da row persistida após a resposta. Também exige nenhuma escrita nas falhas e preservação das rows de outros contratos/hospitais. Doubles são sintéticos; não homologam DB físico, router/auth reais ou concorrência distribuída.
 
 Os doubles DAL exercitam as funções reais, queries Drizzle, mutações, readback, auditoria e rollback transacional sintético. Casos preparados:
 
@@ -63,6 +77,6 @@ Dois testes anteriores foram adaptados por mudança expressa de requisito, sem r
 
 **Concorrência:** o clone usa a TX existente e requer locks nos contratos e regras lidos. Não se promete isolamento completo de concorrência: save público continua sem uma nova TX própria; bases e modo do convênio não recebem locks novos; comportamento de gap locks/unique constraints/isolation e alterações cadastrais concorrentes depende do banco/driver. A rejeição de readback divergente não transforma um save público não transacional em rollback garantido.
 
-**Execução física:** não foram executados testes, verificação de tipos, build, app, comandos de DB, migrações, rede ou operações Git nesta etapa, conforme delegação. Doubles não comprovam comportamento físico MySQL/TiDB. QA isolado, baseline/diff-check, revisão do diff, novo SHA e apresentação a Sergio estão pendentes. DB físico/preflight/homologação continuam pendentes; nenhum sucesso físico, migração aplicada, deploy ou aprovação de merge é alegado.
+**Execução nesta frente UI v2:** não foram executados testes/DOM, verificação de tipos, build, app, comandos de DB, migrações, rede, locks, commit ou push, conforme delegação. Houve somente leitura local, inventário, edição nos caminhos autorizados e leitura da branch. Doubles não comprovam comportamento físico MySQL/TiDB. QA isolado fresh, baseline/diff-check, revisão do diff, novo SHA, prova DOM nova e apresentação a Sergio continuam pendentes. A falha 972/973 inicial e os três P2 não são apagados pela preparação de novos casos. DB físico/preflight/homologação continuam pendentes; nenhum sucesso físico, migração aplicada, deploy ou aprovação de merge é alegado.
 
-Não foram modificados schema, SQL, journal, core0152, store, router, client ou helpers globais. Outros repositórios permaneceram sem alterações por este trabalho.
+Na frente UI v2 foram modificados somente `client/src/lib/regrasPrecoContrato220Ui.ts`, seu `.test.ts`, `client/src/components/RegrasPrecoContrato220.tsx`, este documento e o novo teste `server/basesMatMedUiHistorico.test.ts`. Não foram modificados schema, SQL, journal, core0152, store, router, backend de produto ou helpers globais por esta frente. Outros repositórios e harnesses privados foram apenas inventariados/lidos.

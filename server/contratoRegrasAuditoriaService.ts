@@ -1907,7 +1907,8 @@ async function salvarRegrasAuditoriaContratoInterno(
       }
       if (!["sim", "nao"].includes(String(base.ativo)) ||
           !["brasindice", "simpro", "tnumm", "tabela_propria"].includes(base.fonte) ||
-          !["pf", "pmc", "pmvg", "auto", "nao_aplica"].includes(base.basePreco)) {
+          !["pf", "pmc", "pmvg", "auto", "nao_aplica"].includes(base.basePreco) ||
+          (base.fonte === "tabela_propria") !== (base.basePreco === "nao_aplica")) {
         throw new Error("Estado, fonte ou tipo cadastral MAT/MED não confirmado");
       }
       const tipoEsperadoDaBase =

@@ -27,6 +27,7 @@ import {
   normalizarPayloadRegras220,
   type BaseFonteValor220,
   type BaseRestritoValor220,
+  type OrigemRegras220Ui,
 } from "@/lib/regrasPrecoContrato220Ui";
 import { CadastroBasesMatMedSection } from "@/components/CadastroBasesMatMedSection";
 import { Layers, Pill, Package, ShieldAlert } from "lucide-react";
@@ -71,11 +72,25 @@ export function RegrasPrecoContrato220({
     enabled: open,
   });
 
-  const [form, setForm] = useState<RegrasContrato220Input | null>(() => {
+  const [estadoForm, setEstadoForm] = useState<{
+    form: RegrasContrato220Input;
+    origem: OrigemRegras220Ui | null;
+    convenioId: number | undefined;
+    resposta: typeof consulta.data;
+  } | null>(() => {
     if (!consulta.data || !open || consulta.error || consulta.isFetching) return null;
     const hidratado = hidratarFormRegras220(consulta.data, contratoId, estabelecimentoId);
-    return hidratado.ok ? hidratado.data : null;
+    return hidratado.ok
+      ? { form: hidratado.data, origem: hidratado.origem, convenioId, resposta: consulta.data }
+      : null;
   });
+  // Form e origem têm a mesma resposta/vida útil; não reutilizar em outro escopo.
+  const form = estadoForm?.convenioId === convenioId && estadoForm?.resposta === consulta.data
+    ? estadoForm?.form ?? null : null;
+  const estadoFormAtual = useRef({ estadoForm, resposta: consulta.data,
+    erro: consulta.error, buscando: consulta.isFetching });
+  estadoFormAtual.current = { estadoForm, resposta: consulta.data,
+    erro: consulta.error, buscando: consulta.isFetching };
   const [confirmado, setConfirmado] = useState(false);
   const [contratoOrigemId, setContratoOrigemId] = useState<number>(0);
   const [gerenciarBasesAberto, setGerenciarBasesAberto] = useState(false);
@@ -135,23 +150,27 @@ export function RegrasPrecoContrato220({
   });
 
   useEffect(() => {
-    setForm(null);
+    setEstadoForm(null);
     setConfirmado(false);
     setContratoOrigemId(0);
     setErro("");
   }, [contratoId, estabelecimentoId, convenioId, open]);
 
   useEffect(() => {
-    if (!consulta.data || !open || consulta.error || consulta.isFetching) return;
+    if (!consulta.data || !open || consulta.error || consulta.isFetching) {
+      setEstadoForm(null);
+      return;
+    }
     const hidratado = hidratarFormRegras220(consulta.data, contratoId, estabelecimentoId);
     if (hidratado.ok) {
-      setForm(hidratado.data);
+      setEstadoForm({ form: hidratado.data, origem: hidratado.origem, convenioId, resposta: consulta.data });
+      setConfirmado(false);
     } else {
-      setForm(null);
+      setEstadoForm(null);
       setConfirmado(false);
       setErro(hidratado.erro);
     }
-  }, [consulta.data, consulta.error, consulta.isFetching, contratoId, estabelecimentoId, open]);
+  }, [consulta.data, consulta.error, consulta.isFetching, contratoId, estabelecimentoId, convenioId, open]);
 
   useEffect(() => {
     if (consulta.error || consulta.isFetching) setConfirmado(false);
@@ -180,13 +199,17 @@ export function RegrasPrecoContrato220({
   );
 
   const alterar = (key: keyof RegrasContrato220Input, value: unknown) => {
-    setForm((f) => (f ? { ...f, [key]: value } : f));
+    setEstadoForm((estado) => estado
+      ? { ...estado, form: { ...estado.form, [key]: value } }
+      : estado);
     setConfirmado(false);
     setErro("");
   };
 
   const aplicarMultiplos = (patch: Partial<RegrasContrato220Input>) => {
-    setForm((f) => (f ? { ...f, ...patch } : f));
+    setEstadoForm((estado) => estado
+      ? { ...estado, form: { ...estado.form, ...patch } }
+      : estado);
     setConfirmado(false);
     setErro("");
   };
@@ -358,9 +381,12 @@ export function RegrasPrecoContrato220({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (!mesmoEscopo(form) || salvar.isPending || consulta.error || consulta.isFetching)
+                  if (!mesmoEscopo(form) || estadoForm !== estadoFormAtual.current.estadoForm ||
+                      estadoForm?.resposta !== estadoFormAtual.current.resposta ||
+                      estadoFormAtual.current.erro || estadoFormAtual.current.buscando ||
+                      salvar.isPending || consulta.error || consulta.isFetching)
                     return;
-                  const payloadNormalizado = normalizarPayloadRegras220(form);
+                  const payloadNormalizado = normalizarPayloadRegras220(form, estadoForm?.origem);
                   const parsed = regrasContrato220Schema.safeParse(payloadNormalizado);
                   if (!parsed.success) {
                     setErro(

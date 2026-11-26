@@ -8,6 +8,7 @@ import {
   aplicarSelecaoBaseSimpro220,
   aplicarSelecaoBaseTnumm220,
   filtrarBasesParaFonte220,
+  hidratarFormRegras220,
   margemBloqueadaParaBase220,
   margemRestritoBloqueada220,
   normalizarPayloadRegras220,
@@ -380,5 +381,126 @@ describe("UI / DOM — RegrasPrecoContrato220 e CadastroBasesMatMedSection", () 
     });
     expect(decisaoSimpro.origemEscolhida).toBe("tabela_portal");
     expect(decisaoSimpro.referencia?.valorUnitarioBase).toBe(40);
+  });
+});
+
+describe("P2-02 — serialização raw local de resposta validada", () => {
+  function hidratarManual(over: Partial<RegrasContrato220Input> = {}) {
+    const resposta = {
+      ...formBase(over),
+      salvaNoBanco: true,
+      origemConfiguracao: "manual",
+    };
+    const h = hidratarFormRegras220(resposta, 10, 1);
+    if (!h.ok) throw new Error(h.erro);
+    return { ...h, resposta };
+  }
+
+  it("metadados conservam null nas três fontes, legado divergente e IDs sem materializar fallback", () => {
+    const h = hidratarManual({
+      matMedBasePreco: "pf",
+      brasindiceBaseMatMedId: 1,
+      brasindiceBasePreco: null,
+      simproBasePreco: null,
+      simproMargemDeflator: 12,
+      tnummBasePreco: null,
+      tnummMargemDeflator: -10,
+    });
+    expect(h.data.brasindiceBasePreco).toBeNull();
+    expect(h.data.brasindiceBasePreco ?? h.data.matMedBasePreco).toBe("pf");
+    const form = { ...h.data, observacoesRegra: "Só metadados", prazoEnvioDias: 90 };
+    expect(normalizarPayloadRegras220(form, h.origem)).toEqual(form);
+    expect(Object.keys(normalizarPayloadRegras220(form, h.origem))).toEqual(Object.keys(form));
+    expect(regrasContrato220Schema.safeParse(normalizarPayloadRegras220(form, h.origem)).success).toBe(true);
+
+    const legadoDivergente = hidratarManual({ matMedBasePreco: "pf" });
+    expect(normalizarPayloadRegras220(legadoDivergente.data, legadoDivergente.origem).matMedBasePreco).toBe("pf");
+    expect(normalizarPayloadRegras220(legadoDivergente.data).matMedBasePreco).toBe("pmc");
+  });
+
+  it.each([
+    { brasindiceRestritoBasePreco: "pf" as const, brasindiceRestritoMargemDeflator: null },
+    { brasindiceRestritoBasePreco: null, brasindiceRestritoMargemDeflator: 27 },
+    { brasindiceBasePreco: "pf" as const, brasindiceRestritoBasePreco: "pmvg" as const, brasindiceRestritoMargemDeflator: 32 },
+  ])("preserva Restrito explícito null, herança e campos desabilitados sem edição: %j", (over) => {
+    const h = hidratarManual({ ...over, brasindiceRestritoBaseMatMedId: 99 });
+    const form = { ...h.data, observacoesRegra: "Metadata" };
+    expect(normalizarPayloadRegras220(form, h.origem)).toEqual(form);
+    expect(normalizarPayloadRegras220(form)).not.toEqual(form);
+  });
+
+  it.each([
+    ["matMedBasePreco", "pmvg"],
+    ["brasindiceBaseMatMedId", 4], ["brasindiceBasePreco", "pf"], ["brasindiceMargemDeflator", 16],
+    ["brasindiceRestritoBaseMatMedId", 4], ["brasindiceRestritoBasePreco", "pmvg"], ["brasindiceRestritoMargemDeflator", 2],
+    ["simproBaseMatMedId", 4], ["simproBasePreco", "pf"], ["simproMargemDeflator", 16],
+    ["tnummBaseMatMedId", 4], ["tnummBasePreco", "pmvg"], ["tnummMargemDeflator", 16],
+    ["priorizarTabelaFixaSobreCatalogo", "nao"],
+  ] as const)("qualquer divergência raw em %s usa normalização normal, sem restaurar origem", (campo, valor) => {
+    const h = hidratarManual({ brasindiceRestritoBasePreco: "pf", brasindiceRestritoMargemDeflator: null });
+    const editado = { ...h.data, [campo]: valor };
+    const payload = normalizarPayloadRegras220(editado, h.origem);
+    expect(payload).toEqual(normalizarPayloadRegras220(editado));
+    expect(payload).not.toEqual(h.data);
+  });
+
+  it("mudança null -> override efetivamente igual é financeira; snapshot não acompanha mutação do form", () => {
+    const h = hidratarManual({ matMedBasePreco: "pf", brasindiceBasePreco: null,
+      brasindiceRestritoBasePreco: "pf", brasindiceRestritoMargemDeflator: null });
+    h.data.brasindiceBasePreco = "pf";
+    expect(normalizarPayloadRegras220(h.data, h.origem)).toEqual(normalizarPayloadRegras220(h.data));
+    expect(normalizarPayloadRegras220(h.data, h.origem).brasindiceRestritoBasePreco).toBeNull();
+  });
+
+  it("compara undefined/null estritamente e não deriva valores financeiros ausentes", () => {
+    const h = hidratarManual({ brasindiceRestritoBasePreco: "pf",
+      brasindiceRestritoMargemDeflator: undefined });
+    const form = { ...h.data, brasindiceRestritoMargemDeflator: null };
+    expect(normalizarPayloadRegras220(form, h.origem)).toEqual(normalizarPayloadRegras220(form));
+    expect(normalizarPayloadRegras220(form, h.origem).brasindiceRestritoMargemDeflator).toBe(0);
+    for (const over of [
+      { brasindiceMargemDeflator: undefined }, { simproMargemDeflator: Number.NaN },
+      { tnummMargemDeflator: Infinity }, { brasindiceBaseMatMedId: -1 },
+    ]) {
+      expect(hidratarFormRegras220({ ...formBase(), ...over, salvaNoBanco: true,
+        origemConfiguracao: "manual" }, 10, 1).ok).toBe(false);
+    }
+  });
+
+  it.each(["padrao_sistema", "inferido_pdf"])("origem %s não gera token ou histórico no payload", (origemConfiguracao) => {
+    const h = hidratarFormRegras220({ ...formBase({ brasindiceRestritoBasePreco: "pf" }),
+      origemConfiguracao, salvaNoBanco: true }, 10, 1);
+    if (!h.ok) throw new Error(h.erro);
+    expect(h.origem).toBeNull();
+    expect(normalizarPayloadRegras220(h.data, h.origem)).toEqual(normalizarPayloadRegras220(h.data));
+  });
+
+  it("não promove resposta manual não persistida nem token fabricado/deserializado", () => {
+    const h = hidratarFormRegras220({ ...formBase(), origemConfiguracao: "manual", salvaNoBanco: false }, 10, 1);
+    if (!h.ok) throw new Error(h.erro);
+    expect(h.origem).toBeNull();
+    const manual = hidratarManual({ brasindiceRestritoBasePreco: "pf" });
+    const falso = JSON.parse(JSON.stringify(manual.origem));
+    expect(normalizarPayloadRegras220(manual.data, falso)).toEqual(normalizarPayloadRegras220(manual.data));
+  });
+
+  it.each([{ contratoId: 11 }, { estabelecimentoId: 2 }])("recusa resposta cross-scope e não preserva com token stale: %j", (escopo) => {
+    const h = hidratarManual({ brasindiceRestritoBasePreco: "pf" });
+    const outroForm = { ...h.data, ...escopo };
+    expect(hidratarFormRegras220({ ...h.resposta, ...escopo }, 10, 1).ok).toBe(false);
+    expect(normalizarPayloadRegras220(outroForm, h.origem)).toEqual(normalizarPayloadRegras220(outroForm));
+    const outro = hidratarFormRegras220({ ...h.resposta, ...escopo }, outroForm.contratoId, outroForm.estabelecimentoId);
+    if (!outro.ok) throw new Error(outro.erro);
+    expect(outro.origem).not.toBe(h.origem);
+  });
+
+  it.each([
+    { brasindiceBasePreco: "tabela_propria" as const, brasindiceMargemDeflator: 15 },
+    { simproBasePreco: "tabela_propria" as const, simproMargemDeflator: 15 },
+    { tnummBasePreco: "tabela_propria" as const, tnummMargemDeflator: 15 },
+    { brasindiceRestritoBasePreco: "tabela_propria" as const, brasindiceRestritoMargemDeflator: 15 },
+  ])("hidratação rejeita margem histórica inválida de Tabela Própria, não zera: %j", (over) => {
+    expect(hidratarFormRegras220({ ...formBase(over), salvaNoBanco: true,
+      origemConfiguracao: "manual" }, 10, 1).ok).toBe(false);
   });
 });
