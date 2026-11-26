@@ -1791,7 +1791,7 @@ export async function salvarRegrasAuditoriaContrato(
       idAnteriorNoContrato: number | null | undefined,
       fontesAceitas: string[],
       rotulo: string,
-      tipoInformado: string | null | undefined,
+      tipoEfetivo: string,
       somenteRestrito = false
     ) => {
       if (!id) return;
@@ -1827,9 +1827,9 @@ export async function salvarRegrasAuditoriaContrato(
       }
       const tipoEsperadoDaBase =
         base.fonte === "tabela_propria" ? "tabela_propria" : base.basePreco;
-      if (tipoInformado && tipoInformado !== tipoEsperadoDaBase) {
+      if (tipoEfetivo !== tipoEsperadoDaBase) {
         throw new Error(
-          `Tipo de preço '${tipoInformado}' diverge da Base MAT/MED #${id} (${rotulo}: '${tipoEsperadoDaBase}').`
+          `Tipo de preço '${tipoEfetivo}' diverge da Base MAT/MED #${id} (${rotulo}: '${tipoEsperadoDaBase}').`
         );
       }
     };
@@ -1839,7 +1839,7 @@ export async function salvarRegrasAuditoriaContrato(
       (existenteRegra as any)?.brasindiceBaseMatMedId,
       ["brasindice", "tabela_propria"],
       "Brasíndice",
-      input.brasindiceBasePreco
+      brasindiceBaseEfetiva
     );
     if (restritoHabilitado) {
       exigirBaseCompativel(
@@ -1847,7 +1847,8 @@ export async function salvarRegrasAuditoriaContrato(
         (existenteRegra as any)?.brasindiceRestritoBaseMatMedId,
         ["brasindice", "tabela_propria"],
         "Restrito Hospitalar",
-        input.brasindiceRestritoBasePreco,
+        // Sem override, o motor CMED usa PF no Restrito e mantém a margem herdada.
+        input.brasindiceRestritoBasePreco ?? "pf",
         true
       );
     }
@@ -1856,14 +1857,14 @@ export async function salvarRegrasAuditoriaContrato(
       (existenteRegra as any)?.simproBaseMatMedId,
       ["simpro", "tabela_propria"],
       "Simpro",
-      input.simproBasePreco
+      input.simproBasePreco ?? input.matMedBasePreco
     );
     exigirBaseCompativel(
       input.tnummBaseMatMedId,
       (existenteRegra as any)?.tnummBaseMatMedId,
       ["tnumm", "tabela_propria"],
       "TNUMM",
-      input.tnummBasePreco
+      input.tnummBasePreco ?? input.matMedBasePreco
     );
   }
 

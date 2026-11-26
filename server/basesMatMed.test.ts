@@ -1417,3 +1417,118 @@ describe("Motor de preços do contrato — Brasíndice, Simpro, Restrito Hospita
     },
   );
 });
+
+
+describe("P2 #248 — coerência do tipo efetivo no vínculo ao preset", () => {
+  function payloadP2() {
+    return {
+      contratoId: 90,
+      matMedBasePreco: "pf" as const,
+      brasindiceMargemDeflator: 15,
+      simproMargemDeflator: -5,
+      tnummMargemDeflator: 0,
+      priorizarTabelaFixaSobreCatalogo: "sim" as const,
+      prazoEnvioDias: 60,
+      alertaPreventivoPercentual: 80,
+      permiteAcrescimoUrgencia: "nao" as const,
+      percentualAcrescimoUrgencia: 30,
+      horaInicioNoturno: "22:00",
+      horaFimNoturno: "07:00",
+      horarioEspecialFds: "sim" as const,
+      aplicaAcrescimoEm: "honorarios_e_sadt" as const,
+    };
+  }
+
+  const campos = [
+    ["brasindice", "brasindiceBaseMatMedId", "brasindiceBasePreco"],
+    ["simpro", "simproBaseMatMedId", "simproBasePreco"],
+    ["tnumm", "tnummBaseMatMedId", "tnummBasePreco"],
+  ] as const;
+
+  it.each(campos)("%s: tipo null/omitido precisa concordar com o fallback legado", async (fonte, campoId, campoTipo) => {
+    for (const tipo of [null, undefined]) {
+      for (const basePreco of ["pmc", "pmvg", "auto", "nao_aplica"]) {
+        const db = criarDbBasesMock({
+          bases: [{ id: 1, nome: "Preset divergente", fonte: basePreco === "nao_aplica" ? "tabela_propria" : fonte, basePreco }],
+          contratos: [{ id: 90, estabelecimentoId: 1, convenioId: 2 }],
+        });
+        const entrada = { ...payloadP2(), [campoId]: 1, ...(tipo === null ? { [campoTipo]: null } : {}) };
+        await expect(salvarRegrasAuditoriaContrato(db, entrada)).rejects.toThrow(/Tipo de preço 'pf' diverge da Base/);
+        expect(db.state.regrasSalvas).toEqual([]);
+      }
+    }
+  });
+
+  it.each(campos)("%s: aceita fallback coerente sem materializar tipo nem copiar margem do preset", async (fonte, campoId, campoTipo) => {
+    for (const tipo of [null, undefined]) {
+      const db = criarDbBasesMock({
+        bases: [{ id: 1, nome: "Preset PF +80", fonte, basePreco: "pf", percentualPadrao: "80.00" }],
+        contratos: [{ id: 90, estabelecimentoId: 1, convenioId: 2 }],
+      });
+      const entrada = { ...payloadP2(), [campoId]: 1, ...(tipo === null ? { [campoTipo]: null } : {}) };
+      const salva = await salvarRegrasAuditoriaContrato(db, entrada);
+      expect(salva[campoId]).toBe(1);
+      expect(salva[campoTipo]).toBeNull();
+      expect(baseContratoPorFonte(fonte, salva)).toBe("pf");
+      expect(db.state.regrasSalvas[0]).toMatchObject({
+        [campoTipo]: null,
+        brasindiceMargemDeflator: "15.00",
+        simproMargemDeflator: "-5.00",
+        tnummMargemDeflator: "0.00",
+      });
+    }
+  });
+
+  it("tipo efetivo considera o legado informado, não um PF fixo; sem ID não exige preset", async () => {
+    const db = criarDbBasesMock({
+      bases: [{ id: 1, nome: "PMC", fonte: "brasindice", basePreco: "pmc" }],
+      contratos: [{ id: 90, estabelecimentoId: 1, convenioId: 2 }],
+    });
+    const salva = await salvarRegrasAuditoriaContrato(db, {
+      ...payloadP2(), matMedBasePreco: "pmc", brasindiceBaseMatMedId: 1,
+    });
+    expect(salva.brasindiceBasePreco).toBeNull();
+    expect(baseContratoPorFonte("brasindice", salva)).toBe("pmc");
+    expect(await salvarRegrasAuditoriaContrato(db, payloadP2())).toMatchObject({ matMedBasePreco: "pf" });
+  });
+
+  it("Restrito null/omitido valida PF efetivo sem criar override nem perder margem herdada", async () => {
+    for (const tipo of [null, undefined]) {
+      for (const basePreco of ["pf", "pmvg", "nao_aplica"]) {
+        const db = criarDbBasesMock({
+          bases: [{ id: 1, nome: "Restrito", fonte: basePreco === "nao_aplica" ? "tabela_propria" : "brasindice", basePreco }],
+          contratos: [{ id: 90, estabelecimentoId: 1, convenioId: 2 }],
+        });
+        const entrada = {
+          ...payloadP2(),
+          matMedBasePreco: "pmc" as const,
+          brasindiceRestritoBaseMatMedId: 1,
+          ...(tipo === null ? { brasindiceRestritoBasePreco: null } : {}),
+          brasindiceRestritoMargemDeflator: null,
+        };
+        if (basePreco === "pf") {
+          const salva = await salvarRegrasAuditoriaContrato(db, entrada);
+          expect(salva.brasindiceRestritoBasePreco).toBeNull();
+          expect(salva.brasindiceRestritoMargemDeflator).toBeNull();
+          expect(salva.brasindiceMargemDeflator).toBe(15);
+        } else {
+          await expect(salvarRegrasAuditoriaContrato(db, entrada)).rejects.toThrow(/Tipo de preço 'pf' diverge da Base/);
+          expect(db.state.regrasSalvas).toEqual([]);
+        }
+      }
+    }
+  });
+
+  it("não reprecifica regra persistida quando preset passa a divergir; save falha antes de escrever", async () => {
+    const db = criarDbBasesMock({
+      bases: [{ id: 1, nome: "PF", fonte: "brasindice", basePreco: "pf", percentualPadrao: "80.00" }],
+      contratos: [{ id: 90, estabelecimentoId: 1, convenioId: 2 }],
+    });
+    const entrada = { ...payloadP2(), brasindiceBaseMatMedId: 1, brasindiceBasePreco: null };
+    await salvarRegrasAuditoriaContrato(db, entrada);
+    const antes = structuredClone(db.state.regrasSalvas);
+    db.state.bases[0].basePreco = "pmc";
+    await expect(salvarRegrasAuditoriaContrato(db, entrada)).rejects.toThrow(/diverge da Base/);
+    expect(db.state.regrasSalvas).toEqual(antes);
+  });
+});
