@@ -137,11 +137,10 @@ export class OracleConnector {
       
       const { oracleQuery, oracledbParams } = this.processarQueryEParams(query, params);
 
-      console.log('DEBUG ORACLE BIND: ', { oracleQuery, oracledbParams });
 
       try {
           const result = await this.connection.execute(oracleQuery, oracledbParams, { maxRows: 0 });
-          logger.info({ message: "DEBUG ORACLE RAW RESULT", query: oracleQuery, hasParams: !!params, rowCount: result.rows?.length });
+          logger.info({ message: "Consulta Oracle executada", query: oracleQuery, hasParams: !!params, rowCount: result.rows?.length });
           return (result.rows as any[]) || [];
       } catch (err: any) {
           throw err;
@@ -201,11 +200,6 @@ export class OracleConnector {
     let oracleQuery = query;
     let oracledbParams: any = Array.isArray(params) ? [] : { ...(params || {}) };
 
-    // DEBUG: Gravar consulta para inspeção
-    try {
-      const fs = require('fs');
-      fs.writeFileSync("oracle_debug_query.sql", `-- ${new Date().toISOString()}\n${oracleQuery}`);
-    } catch(e) {}
 
     // Substituição ultra-agressiva: Varremos a string em busca de qualquer variação de :last_sync_date
     const replacement = (oracledbParams && oracledbParams.last_sync_date instanceof Date)

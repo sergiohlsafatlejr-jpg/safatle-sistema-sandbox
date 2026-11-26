@@ -5,7 +5,7 @@
 **Banco:** MySQL/TiDB  
 **Ferramenta de migração:** Drizzle Kit
 
-**Atualização de governança — 26/10/2026:** Sergio é o único aprovador obrigatório das PRs. Danilo e Paulo podem revisar tecnicamente, mas não são revisores obrigatórios. Cada merge, publicação ou ação de produção continua exigindo autorização dele para o escopo apresentado. Consulte `docs/trabalho-em-equipe-manus-github-banco.md` para o protocolo vigente; este documento conserva exemplos históricos de comandos e layouts, não é autorização de execução.
+**Atualização de governança — 26/10/2026:** Sergio é o único aprovador obrigatório das PRs. Danilo e Paulo podem revisar tecnicamente, mas não são revisores obrigatórios. Cada merge, publicação ou ação de produção continua exigindo autorização dele para o escopo apresentado. Consulte o `CONTRIBUTING.md` na raiz do repositório para o protocolo vigente; este documento conserva exemplos históricos de comandos e layouts, não é autorização de execução.
 
 **Regra de banco vigente:** manter uma única migração ativa, coordenada na Issue privada #34. Enquanto o histórico legado estiver divergente, não executar `pnpm db:migrate` geral nem `db:push` em produção: aplicar somente procedimento restrito da SQL versionada, aprovado por Sergio, com backup/recuperação e homologação aplicáveis. Os exemplos de migrador abaixo se limitam a ambientes isolados com histórico consistente. A aprovação exclusiva de Sergio não dispensa requisitos técnicos nem autoriza importações, rotinas ou exclusões.
 

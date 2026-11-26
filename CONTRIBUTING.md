@@ -1,317 +1,154 @@
-# Guia de Contribuição - Portal Safatle
+# Guia de Contribuição — Portal Safatle
 
-Este documento descreve como configurar o ambiente de desenvolvimento local para contribuir com o projeto **Portal Safatle** (Gerenciamento Hospitalar). Leia atentamente antes de iniciar.
+Este guia orienta quem vai trabalhar no repositório `sergiohlsafatlejr-jpg/safatle-sistema`. Ele cobre a preparação do ambiente, o fluxo obrigatório de branch e Pull Request, os testes esperados, o processo de banco de dados e as regras de segredos e de dados hospitalares. A visão geral do sistema, os módulos e a estrutura de pastas estão no [README.md](README.md).
 
----
-
-## Visão Geral do Projeto
-
-O Portal Safatle é uma plataforma de automação de processos hospitalares focada em faturamento, conciliação de contas, análise de glosas e geração de XML de recurso TISS. O sistema é composto por um frontend React e um backend Express com tRPC, utilizando banco de dados MySQL/TiDB.
-
-| Componente             | Tecnologia                | Versão |
-| ---------------------- | ------------------------- | ------ |
-| Runtime                | Node.js                   | 22.x   |
-| Gerenciador de pacotes | pnpm                      | 10.4.x |
-| Frontend               | React 19 + Tailwind CSS 4 | -      |
-| Backend                | Express 4 + tRPC 11       | -      |
-| ORM                    | Drizzle ORM               | 0.44.x |
-| Banco de dados         | MySQL / TiDB              | 8.x    |
-| Linguagem              | TypeScript                | 5.9.x  |
-| Testes                 | Vitest                    | 2.1.x  |
-| Build                  | Vite 7 + esbuild          | -      |
+> **Regras inegociáveis:** nunca faça push direto em `main`. Nunca execute `pnpm db:push` ou `pnpm db:migrate` contra produção. Nunca registre credenciais ou dados de pacientes no repositório, em Issues, em PRs ou em logs.
 
 ---
 
-## Pré-requisitos
+## 1. Papéis e aprovação
 
-Antes de começar, certifique-se de ter instalado em sua máquina:
+| Pessoa | Papel |
+| --- | --- |
+| **Sergio** | Único aprovador obrigatório das PRs. É o responsável final por prioridades, ações destrutivas, migrações e liberações em produção. |
+| Danilo e Paulo | Desenvolvem em branches próprias e podem fazer revisão técnica opcional, que não substitui o aceite de Sergio. |
+| Manus (agente) | Apoia implementação, análise, testes e coordenação. Só executa ações de produção com autorização específica de Sergio. |
 
-1. **Node.js 22.x** (LTS) — recomendamos usar o [nvm](https://github.com/nvm-sh/nvm) para gerenciar versões.
-2. **pnpm 10.x** — instale com `npm install -g pnpm@10` ou via [corepack](https://nodejs.org/api/corepack.html).
-3. **Git** — para clonar o repositório e gerenciar branches.
-4. **IDE** — recomendamos VS Code ou Antigravity com as extensões: ESLint, Prettier, Tailwind CSS IntelliSense e TypeScript.
+A aprovação de uma PR vale para o escopo e a revisão apresentados. Ela não autoriza outras PRs nem, por si só, migrações, cargas, exclusões, importações ou ativação de automações. Cada uma dessas ações precisa de autorização própria. Pareceres automatizados ajudam na análise, mas nunca são registrados como aprovação humana.
 
 ---
 
-## Clonando o Repositório
+## 2. Preparando o ambiente
+
+**Pré-requisitos:** Node.js 22.x, pnpm 10.4.x (`corepack enable` usa a versão fixada em `package.json`), Git e um editor com suporte a TypeScript, Prettier e Tailwind CSS.
 
 ```bash
 git clone https://github.com/sergiohlsafatlejr-jpg/safatle-sistema.git
 cd safatle-sistema
-```
-
----
-
-## Instalando Dependências
-
-```bash
 pnpm install
 ```
 
-Esse comando instala todas as dependências do frontend e backend. O projeto usa um monorepo com `client/` (frontend) e `server/` (backend) na mesma raiz.
-
----
-
-## Configuração de Variáveis de Ambiente
-
-Crie um arquivo `.env` na raiz do projeto com as seguintes variáveis. Solicite os valores ao administrador do projeto (Sergio Safatle).
-
-```env
-# Banco de dados principal (TiDB/MySQL)
-DATABASE_URL=mysql://usuario:senha@host:porta/banco?ssl={"rejectUnauthorized":true}
-
-# Autenticação OAuth (Manus)
-JWT_SECRET=sua_chave_secreta
-VITE_APP_ID=id_do_app
-OAUTH_SERVER_URL=https://api.manus.im
-VITE_OAUTH_PORTAL_URL=https://portal.manus.im
-
-# Proprietário do sistema
-OWNER_OPEN_ID=open_id_do_owner
-OWNER_NAME=Nome do Owner
-
-# APIs internas Manus (LLM, Storage, etc.)
-BUILT_IN_FORGE_API_URL=url_da_api
-BUILT_IN_FORGE_API_KEY=chave_da_api
-VITE_FRONTEND_FORGE_API_KEY=chave_frontend
-VITE_FRONTEND_FORGE_API_URL=url_frontend
-
-# Banco PostgreSQL - Atendimentos (opcional)
-PG_ATENDIMENTOS_HOST=host
-PG_ATENDIMENTOS_PORT=5432
-PG_ATENDIMENTOS_DATABASE=banco
-PG_ATENDIMENTOS_USER=usuario
-PG_ATENDIMENTOS_PASSWORD=senha
-
-# Banco PostgreSQL - Warleine (opcional)
-WARLEINE_DB_HOST=host
-WARLEINE_DB_PORT=5432
-WARLEINE_DB_NAME=banco
-WARLEINE_DB_USER=usuario
-WARLEINE_DB_PASSWORD=senha
-
-# SMTP para envio de e-mails (opcional)
-SMTP_HOST=smtp.exemplo.com
-SMTP_PORT=587
-SMTP_USER=usuario
-SMTP_PASS=senha
-SMTP_FROM=noreply@exemplo.com
-
-# Redis (opcional)
-REDIS_URL=redis://host:porta
-```
-
-> **Importante:** O arquivo `.env` nunca deve ser commitado no repositório. Ele já está listado no `.gitignore`.
-
----
-
-## Executando o Projeto
-
-### Modo desenvolvimento
+Crie um `.env` local na raiz. Ele é ignorado pelo Git. A lista de variáveis está na seção 5 do [README.md](README.md). Peça os valores de **homologação** ao Sergio. Colaboradores não precisam de credenciais de produção e não devem usá-las para desenvolver.
 
 ```bash
-pnpm dev
+pnpm dev     # http://localhost:3000
 ```
 
-O servidor de desenvolvimento inicia na porta **3000** com hot-reload habilitado para frontend e backend. Acesse em `http://localhost:3000`.
+Nunca aponte o ambiente de desenvolvimento ou uma prévia para o banco de produção para testar mutações, importações ou migrações. Use homologação ou um banco local isolado com dados sintéticos ou desidentificados autorizados.
 
-### Build de produção
+---
+
+## 3. Fluxo de trabalho com Git
+
+Toda alteração, inclusive as urgentes e as somente de documentação, entra em `main` por Pull Request.
 
 ```bash
-pnpm build
+git fetch origin
+git switch -c feat/descricao-curta origin/main   # branch própria a partir da main atual
+# ... implemente, teste e revise o diff ...
+git add -p
+git commit -m "feat: descrição objetiva em português"
+git push -u origin feat/descricao-curta
+gh pr create --base main                         # ou abra a PR pelo GitHub
 ```
 
-Gera o bundle de produção em `dist/`. Para testar localmente:
+| Item | Padrão |
+| --- | --- |
+| Nome da branch | `feat/...`, `fix/...`, `chore/...`, `docs/...` ou `hotfix/...`, sempre curto e descritivo |
+| Commits | Mensagens em português, no imperativo e com prefixo (`feat:`, `fix:`, `chore:`, `docs:`, `test:`) |
+| Escopo | PRs pequenas, com um único objetivo. Não misture refatoração com funcionalidade nova. |
+| Descrição da PR | Use o modelo `.github/pull_request_template.md`: escopo, testes executados, limitações, impacto e pendências |
+| Arquivos críticos | `drizzle/`, `drizzle.config.ts`, `package.json`, `pnpm-lock.yaml` e `.github/workflows/` exigem a revisão de Sergio (CODEOWNERS) |
+
+Depois do merge, apague a branch. Branches antigas não devem ser reaproveitadas. Para uma nova entrega, crie outra branch a partir da `main` atualizada.
+
+---
+
+## 4. Testes e verificações antes da PR
+
+Execute e registre na PR os resultados de:
 
 ```bash
-pnpm start
+pnpm check                               # tipos
+pnpm build                               # build completo
+npx vitest run caminho/do/arquivo.test.ts  # testes focados no que você alterou
+pnpm test                                # suíte completa, comparada com o baseline
+git diff --check                         # espaços e marcadores de conflito
+pnpm db:check                            # obrigatório quando houver mudança em drizzle/
 ```
 
-### Verificação de tipos TypeScript
+A `main` ainda tem dívida técnica conhecida: erros de tipo preexistentes e testes que dependem de banco ou rede. A regra é **não introduzir nada novo**. Rode o baseline da `main` no mesmo ambiente e compare os resultados. Por exemplo, use uma worktree com `git worktree add ../base-main origin/main` e rode `npx vitest run --reporter=json` nas duas árvores. Nunca declare como aprovada uma verificação que falhou. Se uma falha preexistente aparecer, identifique-a como tal na PR.
 
-```bash
-pnpm check
-```
-
-Executa `tsc --noEmit` para verificar erros de tipo sem gerar arquivos.
-
-### Executar testes
-
-```bash
-pnpm test
-```
-
-Executa todos os testes com Vitest. Para rodar um teste específico:
-
-```bash
-npx vitest run server/nomeDoArquivo.test.ts
-```
-
-### Migrações de banco de dados
-
-```bash
-pnpm db:generate
-pnpm db:check
-```
-
-Esses comandos geram e validam a migração do Drizzle ORM sem aplicá-la em produção. Execute-os sempre que alterar `drizzle/schema.ts` ou `drizzle/schema-integracao.ts`.
-
-O comando `pnpm db:migrate` aplica as migrações pendentes e é reservado à homologação e ao responsável pela liberação em produção. O comando legado `pnpm db:push`, que gera e aplica na mesma execução, não deve ser usado durante o desenvolvimento normal.
+Mudanças visuais devem vir com uma prévia que use dados sintéticos e backend isolado de produção, além de capturas sem dados reais.
 
 ---
 
-## Estrutura do Projeto
+## 5. Padrões de código
 
-```
-hospital_file_manager/
-├── client/                    # Frontend React
-│   ├── public/                # Arquivos estáticos
-│   └── src/
-│       ├── components/        # Componentes reutilizáveis (shadcn/ui)
-│       ├── contexts/          # React contexts
-│       ├── hooks/             # Custom hooks
-│       ├── lib/               # Utilitários (trpc, dateUtils, etc.)
-│       ├── pages/             # Páginas da aplicação
-│       ├── App.tsx            # Rotas e layout
-│       ├── main.tsx           # Providers
-│       └── index.css          # Estilos globais e tema
-├── server/                    # Backend Express + tRPC
-│   ├── _core/                 # Infraestrutura (NÃO EDITAR)
-│   ├── connectors/            # Conectores externos (Warleine, Inter)
-│   ├── routers/               # Routers tRPC por módulo
-│   ├── services/              # Serviços de negócio
-│   ├── validators/            # Validadores Zod
-│   ├── db.ts                  # Helpers de banco de dados
-│   ├── routers.ts             # Router principal tRPC
-│   └── storage.ts             # Helpers S3
-├── drizzle/                   # Schema e migrações do banco
-│   ├── schema.ts              # Schema principal
-│   ├── schema-integracao.ts   # Schema de integração
-│   └── meta/                  # Metadados de migração
-├── shared/                    # Tipos e constantes compartilhados
-├── types/                     # Tipos TypeScript adicionais
-├── docs/                      # Documentação
-└── scripts/                   # Scripts utilitários
-```
+O backend segue o modelo de domínio. Os procedimentos tRPC ficam em `server/routers/<dominio>Router.ts` e são registrados em `server/routers.ts`. A lógica reutilizável fica em `server/services/` ou em módulos de serviço em `server/`. Use `protectedProcedure` em rotas autenticadas e aplique sempre o filtro de estabelecimento do usuário. Os arquivos de `server/_core/` são infraestrutura e só devem ser alterados quando a mudança for realmente de infraestrutura.
 
-> **Atenção:** Os arquivos dentro de `server/_core/` são infraestrutura do framework e **não devem ser editados** a menos que esteja estendendo a infraestrutura.
+No frontend, consuma os dados com `trpc.<router>.<procedimento>.useQuery` e `useMutation`. Reutilize os componentes de `@/components/ui/*` (shadcn/ui) e o `DashboardLayout`. Cada página nova precisa ser registrada em `client/src/App.tsx` e, quando aparecer no menu, em `DashboardLayout.tsx` ou `SettingsMenu.tsx`, com o `modulo` de permissão correspondente.
+
+Para datas vindas do banco, use `safeParseDate` e `formatDateBR` de `@/lib/dateUtils`. Nunca use `new Date(string)` diretamente, porque isso desloca o dia por causa do fuso UTC-3. Para valores financeiros, use precisão decimal e nunca arredonde com ponto flutuante antes de persistir.
+
+Não deixe `console.log` de depuração, arquivos temporários, dumps, planilhas, XML ou PDF de exemplo no commit. Logs de produção devem usar o logger (`server/_core/logger.ts`) e nunca imprimir parâmetros de consulta, tokens ou dados de pacientes. Formate o código com `pnpm format` (Prettier).
 
 ---
 
-## Fluxo de Desenvolvimento
+## 6. Banco de dados: fluxo obrigatório
 
-O ciclo de desenvolvimento segue quatro etapas principais:
+O schema TypeScript em `drizzle/schema*.ts` é a fonte de verdade. O histórico Drizzle de produção diverge do journal. Por isso, as migrações são aplicadas somente por **executores restritos** (`scripts/migrations/01xx-*.mjs`), e **`pnpm db:migrate` e `pnpm db:push` não podem ser usados**.
 
-1. **Schema** — Atualize as tabelas em `drizzle/schema.ts` e execute `pnpm db:push` para aplicar as migrações.
+1. **Reserve.** Só pode haver uma migração ativa por vez. Antes de gerar qualquer migração, consulte a Issue privada [#34 — Coordenação de migrações](https://github.com/sergiohlsafatlejr-jpg/safatle-sistema/issues/34) e registre `MIGRAÇÃO RESERVADA` com número, responsável, branch, PR e escopo. A próxima migração aguarda a liberação da atual.
+2. **Gere.** Altere o schema e rode `pnpm db:generate` e depois `pnpm db:check`. Revise o SQL gerado. O schema, a nova SQL, o snapshot e o journal entram juntos na mesma PR.
+3. **Não reescreva o passado.** Nunca edite, renumere ou apague uma migração já integrada, nem altere snapshots ou o journal à mão. Toda correção é feita com uma nova migração coordenada.
+4. **Crie o executor restrito.** Siga o modelo dos executores existentes: hash fixado da SQL, preflight físico e do histórico, aplicação única, pós-validação e registro controlado. Inclua testes em `tests/scripts/` ou `scripts/migrations/*.test.mjs` e documente o procedimento em `docs/migrations/`.
+5. **Homologue.** Teste no TiDB de homologação, compatível com produção, e valide estruturas, índices, contagens, somatórios e o isolamento por estabelecimento. MariaDB local não conta como homologação de TiDB.
+6. **Faça backup e aplique.** Antes da janela, é preciso ter backup restaurável demonstrado e um responsável pela recuperação. Somente Sergio ou um delegado formal aplica em produção, apenas o escopo autorizado, uma única vez, em janela exclusiva. Na primeira falha ou incerteza, pare, preserve as evidências e não repita comandos às cegas.
+7. **Libere.** Faça a pós-validação em conexão independente e registre na Issue #34 a revisão, o arquivo, o horário, o executor e os resultados agregados, sem segredos ou dados. Só então registre `MIGRAÇÃO LIBERADA`.
 
-2. **Backend** — Adicione helpers de banco em `server/db.ts`, crie ou estenda procedures em `server/routers.ts` (ou em `server/routers/*.ts` para módulos específicos). Use `protectedProcedure` para rotas autenticadas e `publicProcedure` para rotas públicas.
+Remoção de tabela ou coluna, `TRUNCATE`, exclusão em massa, redução de tipo ou qualquer outra ação destrutiva exige alvo, impacto, backup e **autorização explícita de Sergio**, separada da aprovação da PR. Antes de propor a remoção de uma estrutura, confirme que ela não é usada em nenhum lugar: no schema, em SQL bruto (algumas tabelas legadas só existem fora do Drizzle), em testes ou em scripts.
 
-3. **Frontend** — Consuma os dados via hooks tRPC (`trpc.*.useQuery` / `trpc.*.useMutation`). Use componentes shadcn/ui de `@/components/ui/*` e Tailwind CSS para estilização.
-
-4. **Testes** — Escreva testes em `server/*.test.ts` usando Vitest. Execute com `pnpm test` antes de enviar o PR.
-
----
-
-## Padrões de Código
-
-### Formatação de datas
-
-Todas as datas vindas do banco devem ser tratadas com `safeParseDate` antes de exibição para evitar problemas de fuso horário (UTC-3 mostrando um dia a menos).
-
-```tsx
-import { safeParseDate, formatDateBR } from "@/lib/dateUtils";
-
-// Correto
-const dataFormatada = formatDateBR(item.dataExecucao);
-
-// Incorreto - NÃO FAÇA ISSO
-const data = new Date(item.dataExecucao).toLocaleDateString("pt-BR");
-```
-
-### Convenções gerais
-
-| Aspecto            | Padrão                                                             |
-| ------------------ | ------------------------------------------------------------------ |
-| Estilo de código   | Prettier (configuração do projeto)                                 |
-| Nomes de variáveis | camelCase                                                          |
-| Nomes de tabelas   | camelCase (Drizzle)                                                |
-| Nomes de arquivos  | PascalCase para componentes, camelCase para serviços               |
-| Commits            | Mensagens descritivas em português                                 |
-| Branches           | `feat/nome-da-feature`, `fix/descricao-do-bug`, `hotfix/descricao` |
-
-### Componentes UI
-
-Antes de criar um novo componente, verifique se já existe um equivalente em `client/src/components/`. O projeto usa extensivamente shadcn/ui e componentes customizados como `DashboardLayout`, `AIChatBox` e `Map`.
+O processo detalhado e os exemplos históricos estão em `docs/migrations/processo-migracoes-banco-equipe.md`.
 
 ---
 
-## Fluxo de Contribuição (Git)
+## 7. Segredos e dados hospitalares
 
-O fluxo completo de trabalho simultâneo entre Sergio, Danilo e Paulo está descrito em [`docs/trabalho-em-equipe-manus-github-banco.md`](docs/trabalho-em-equipe-manus-github-banco.md). Quando houver alteração de banco, também é obrigatório seguir [`docs/processo-migracoes-banco-equipe.md`](docs/processo-migracoes-banco-equipe.md).
+Credenciais, chaves, strings de conexão e tokens ficam em gerenciadores seguros ou no `.env` local. Eles nunca podem aparecer em código, chat, Issues, PRs, documentos, logs ou capturas de tela. Não registre nomes de pacientes, carteirinhas, guias, protocolos, valores individuais nem o conteúdo de XML, PDF ou planilhas de hospitais e convênios. Para evidências, use metadados mínimos, contagens e agregados sanitizados.
 
-1. Certifique-se de estar na branch `main` atualizada:
+Se um dado sensível for commitado por engano, **não tente corrigir com um novo commit**. Avise o Sergio imediatamente, porque o dado continua no histórico do Git e precisa de expurgo coordenado.
 
-   ```bash
-   git checkout main
-   git pull origin main
-   ```
-
-2. Crie uma branch para sua feature ou correção:
-
-   ```bash
-   git checkout -b feat/minha-nova-feature
-   ```
-
-3. Faça suas alterações, commite e envie:
-
-   ```bash
-   git add .
-   git commit -m "Implementar nova funcionalidade X"
-   git push origin feat/minha-nova-feature
-   ```
-
-4. Abra um **Pull Request** no GitHub para a branch `main`.
-
-5. Aguarde a revisão e aprovação antes do merge.
-
-> **Regra importante:** Nunca faça push direto na branch `main`. Sempre use Pull Requests. Toda alteração em `drizzle/` precisa ser revisada por outra pessoa antes da aplicação.
+As inspeções de produção, quando autorizadas, devem ser somente de leitura, com TLS e com consultas restritas.
 
 ---
 
-## Módulos do Sistema
+## 8. Organização do repositório
 
-O sistema é dividido nos seguintes módulos principais:
+| Local | O que colocar |
+| --- | --- |
+| `docs/arquitetura/` | Desenho técnico, fluxos de dados e análises de padrões (TISS, integrações) |
+| `docs/operacao/` | Guias de uso e de operação de funcionalidades em produção |
+| `docs/migrations/` | Procedimentos de migração e de executores restritos e SQL de reparos excepcionais |
+| `docs/releases/` | Procedimentos de release referenciados por executores |
+| `scripts/` | Somente scripts mantidos e documentados em `scripts/README.md`. Scripts de uso único não devem ser versionados. |
+| `tests/` | Testes offline, de DOM e de scripts |
 
-| Módulo           | Descrição                                    | Arquivos principais                                               |
-| ---------------- | -------------------------------------------- | ----------------------------------------------------------------- |
-| Faturamento      | Upload e processamento de XMLs TISS          | `server/faturamentoUnificadoService.ts`, `ConciliacaoCruzada.tsx` |
-| Conciliação      | Comparação automática XML enviado vs retorno | `server/faturamentoUnificadoService.ts`                           |
-| Análise de Glosa | Identificação e recurso de glosas            | `AnaliseGlosa.tsx`, `server/xmlRecursoService.ts`                 |
-| XML Recurso      | Geração de XML de recurso de glosa TISS      | `server/xmlRecursoService.ts`                                     |
-| Demonstrativo    | Visualização de retornos dos convênios       | `Demonstrativo.tsx`                                               |
-| Financeiro       | Contas a receber, repasses, fluxo de caixa   | `FinanceiroModule.tsx`, `server/routers/financeiroRouter.ts`      |
-| Atendimentos     | Integração com sistema Tasy                  | `Atendimentos.tsx`, `server/connectors/`                          |
-| Tabelas de Preço | Cadastro de tabelas por convênio             | `TabelasPreco.tsx`                                                |
-| Integrador       | Conexões com sistemas externos               | `client/src/components/integrador/`                               |
+Não versione anotações pessoais, listas de tarefas, relatórios gerados, logs, dumps, arquivos de debug ou arquivos de dados na raiz. Use Issues para pendências e a descrição da PR para registros da entrega.
 
 ---
 
-## Resolução de Problemas
+## 9. Checklist antes de pedir o merge
 
-**O servidor não inicia:**
-Verifique se o arquivo `.env` está configurado corretamente e se o banco de dados está acessível. As variáveis `DATABASE_URL` e `JWT_SECRET` são obrigatórias.
+Antes de pedir o merge, confirme estes pontos:
 
-**Erros de migração:**
-Se uma migração falhar porque a coluna ou tabela já existe, interrompa a execução e registre o erro. Não edite uma migração antiga e não marque a migração manualmente na tabela `__drizzle_migrations` sem diagnóstico, backup e autorização do responsável pela liberação. A correção normal é criar uma nova migração versionada.
+1. A branch é própria, foi criada a partir da `main` atual e está sincronizada no GitHub.
+2. A PR tem escopo, testes, limitações e impacto descritos.
+3. `pnpm check`, `pnpm build` e os testes não introduzem erros novos em relação ao baseline.
+4. `git diff --check` está limpo e não há segredos, dados hospitalares nem arquivos temporários no diff.
+5. Se houver banco: há reserva na Issue #34, a SQL foi gerada pelo Drizzle, `pnpm db:check` passou, o executor restrito tem testes e o plano de backup, recuperação e homologação está descrito.
+6. O pedido de aprovação ao Sergio indica a revisão (commit) exata.
 
-**Datas aparecendo com um dia a menos:**
-Sempre use `safeParseDate()` do `@/lib/dateUtils` ao converter strings de data do banco. Nunca use `new Date(string)` diretamente.
+Depois do merge, verifique o ambiente publicado antes de declarar que a mudança foi implantada. Um checkpoint de código não comprova deploy.
 
-**Erros de TypeScript:**
-Execute `pnpm check` para listar todos os erros. O projeto deve compilar com 0 erros antes de abrir um PR.
-
----
-
-## Contato
-
-Em caso de dúvidas sobre o projeto, entre em contato com o administrador do repositório ou abra uma issue no GitHub.
+Em caso de dúvida, abra uma Issue ou fale com o Sergio antes de executar qualquer ação em produção.
