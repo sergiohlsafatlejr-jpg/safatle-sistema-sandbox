@@ -21,6 +21,10 @@ export interface CatalogoFinalizacaoClaim {
   executionId: string;
   expiresAt: number;
   now: number;
+  /** JSON imutável gerado pela rota, nunca recebido pronto do cliente. */
+  metadataJson?: string;
+  /** Manifesto validado/ordenado pela rota, sem bytes do arquivo. */
+  partsJson?: string;
 }
 
 export type CatalogoFinalizacaoDecisao =
@@ -39,8 +43,11 @@ export type CatalogoFinalizacaoDecisao =
  * Claimed em crash/timeout fica ocupado/incerto, NUNCA automaticamente adquirível
  * por TTL/lease. Hash/escopo diferente retorna conflito, inclusive em replay.
  *
- * concluir: CAS pelo executionId E identidade; persiste resposta JSON integral
- * antes do ACK. Operação terminal idempotente, sem sobrescrever outro resultado.
+ * concluirEmTransacao: CAS pelo executionId E identidade; grava HTTP 200, JSON
+ * integral/hash e terminal na MESMA tx de preços/readback/audit, antes do COMMIT.
+ * concluir: para HTTP 200 só confirma ACK/readback do terminal já gravado nessa
+ * tx; jamais converte processing em sucesso fora dela. Falhas anteriores ao
+ * importador podem ser persistidas por CAS. Terminal é idempotente e imutável.
  * marcarIncerta: CAS de claim não terminal; NÃO reabre nem altera terminal.
  * Se qualquer ACK se perder, manter o claim não adquirível para reconciliação.
  *
@@ -55,6 +62,9 @@ export interface CatalogoFinalizacaoStore {
   adquirir(claim: CatalogoFinalizacaoClaim): Promise<CatalogoFinalizacaoDecisao>;
   concluir(claim: CatalogoFinalizacaoClaim, resposta: CatalogoFinalizacaoResposta): Promise<void>;
   marcarIncerta(claim: CatalogoFinalizacaoClaim): Promise<void>;
+  /** Opcionais apenas para DI/fakes legados; o adapter real deve incluir ambos. */
+  obterMetadadosPersistidos?(sessionId: string, userId: number): Promise<string | null>;
+  concluirEmTransacao?(tx: any, claim: CatalogoFinalizacaoClaim, resposta: CatalogoFinalizacaoResposta): Promise<void>;
 }
 
 export function erroFinalizacaoIndisponivel(): Error & { status: number; code: string } {

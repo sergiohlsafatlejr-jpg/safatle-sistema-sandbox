@@ -1,5 +1,6 @@
 import { int, mysqlEnum, mysqlTable, text, longtext, timestamp, varchar, decimal, json, date, datetime, boolean, index, uniqueIndex } from "drizzle-orm/mysql-core";
 import { sql } from "drizzle-orm";
+export * from "./schema-catalogo-upload";
 
 /**
  * Core user table backing auth flow.

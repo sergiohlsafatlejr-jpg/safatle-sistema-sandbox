@@ -104,10 +104,11 @@ function fixture(overrides: Partial<CatalogoUploadDeps> = {}) {
 }
 
 describe("PR249F04 — contrato de coordenação (fake explícito, não prova distribuída)", () => {
-  it("factory default não importa SDK/env/storage/db na coleta; iniciar e finalizar falham fechado sem store", async () => {
+  it("factory default é lazy; iniciar e finalizar falham fechado se o DB injetado não oferece persistência", async () => {
     expect(() => criarCatalogoMatMedUploadRouter()).not.toThrow();
     const f = fixture();
     delete (f.deps as Partial<CatalogoUploadDeps>).finalizacao;
+    expect(f.getDb).not.toHaveBeenCalled();
     await comRouter(f.app(), async contexto => {
       for (const response of [await f.iniciar(contexto), await f.finalizar(contexto)]) {
         expect(response.status).toBe(503);
@@ -115,7 +116,7 @@ describe("PR249F04 — contrato de coordenação (fake explícito, não prova di
           code: "CATALOGO_FINALIZACAO_PERSISTENTE_INDISPONIVEL", retryable: false,
         });
       }
-      expect(f.getDb).not.toHaveBeenCalled();
+      expect(f.getDb).toHaveBeenCalledTimes(2);
       expect(f.importarArquivo).not.toHaveBeenCalled();
     });
   });

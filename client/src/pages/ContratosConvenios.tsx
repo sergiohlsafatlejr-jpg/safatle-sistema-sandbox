@@ -12,9 +12,10 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
 import { toast } from "sonner";
 import { formatDateBR } from "@/lib/dateUtils";
-import { Building2, Search, Plus, Pencil, Trash2, FileText, AlertTriangle, Eye, UploadCloud, Mail, Loader2, CheckCircle2, FileSearch, Download, FileWarning, Sparkles, BookOpen, FileCode2, Gavel } from "lucide-react";
+import { Building2, Search, Plus, Pencil, Trash2, FileText, AlertTriangle, Eye, UploadCloud, Mail, Loader2, CheckCircle2, FileSearch, Download, FileWarning, Sparkles, BookOpen, FileCode2, Gavel, Layers } from "lucide-react";
 import { adicionarPdfsAoLote, batchIdContratosPdf, chaveArquivoContrato, exigirIdNovoContrato, uploadContratoPdf, validarLoteContratosPdf, type UploadProgress, type UploadResult } from "@/lib/contratosUploadChunks";
 import { RegrasPrecoContrato220 } from "@/components/RegrasPrecoContrato220";
+import { CadastroBasesMatMedSection } from "@/components/CadastroBasesMatMedSection";
 import { ContratoDossieModal } from "@/components/ContratoDossieModal";
 import { chaveOcr, useContratosOcrIssue188, type OrigemOcr } from "@/lib/contratosOcrIssue188";
 import { documentoPendenteOcrLocal, OCR_LOCAL_AVISO } from "@/lib/contratosOcrLocal";
@@ -42,6 +43,7 @@ function formatarTamanho(bytes: number): string {
 
 export default function ContratosConvenios() {
   const [regraContrato, setRegraContrato] = useState<{ id: number; estabelecimentoId: number; convenioId?: number } | null>(null);
+  const [basesModalAberto, setBasesModalAberto] = useState(false);
   const [modalAberto, setModalAberto] = useState(false);
   const [contratoEditando, setContratoEditando] = useState<any>(null);
   const [busca, setBusca] = useState("");
@@ -358,6 +360,13 @@ export default function ContratosConvenios() {
         <div className="flex items-center gap-2">
           <Button
             variant="outline"
+            onClick={() => setBasesModalAberto(true)}
+            className="gap-2"
+          >
+            <Layers className="h-4 w-4" /> Cadastro Base MAT/MED
+          </Button>
+          <Button
+            variant="outline"
             onClick={() => {
               ocr.revogar();
               documentosEscopoOrigem.current = dossieEscopoAtual;
@@ -529,7 +538,13 @@ export default function ContratosConvenios() {
         <RegrasPrecoContrato220
           contratoId={regraContrato.id}
           estabelecimentoId={regraContrato.estabelecimentoId}
+          estabelecimentoUf={
+            (estabelecimentos?.find((e: any) => e.id === regraContrato.estabelecimentoId) as any)?.uf ??
+            (estabelecimentoAtual as any)?.uf ??
+            null
+          }
           convenioId={regraContrato.convenioId}
+          convenioNome={regraContrato.convenioId ? getConvenioNome(regraContrato.convenioId) : null}
           contratosMesmoConvenio={(contratos.data ?? [])
             .filter(
               (x) =>
@@ -542,6 +557,15 @@ export default function ContratosConvenios() {
           onClose={() => setRegraContrato(null)}
         />
       )}
+
+      <Dialog open={basesModalAberto} onOpenChange={setBasesModalAberto}>
+        <DialogContent className="max-w-4xl max-h-[88vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Cadastro Global de Bases MAT/MED</DialogTitle>
+          </DialogHeader>
+          <CadastroBasesMatMedSection compact />
+        </DialogContent>
+      </Dialog>
       <Dialog open={documentosModalAberto} onOpenChange={(open) => {
         if (!open) { uploadAbortRef.current?.abort(); ocr.revogar(); setDocumentoDetalheId(null); }
         setDocumentosModalAberto(open);
