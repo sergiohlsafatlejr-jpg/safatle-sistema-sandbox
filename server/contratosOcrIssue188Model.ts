@@ -209,6 +209,8 @@ function pageParts(pages: PaginaRenderizada[], paginas: number) {
   });
 }
 
+const GEMINI_COMPAT_COMPLETIONS = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+
 /** Caller must first authorize/canonicalize scope, PDF bytes and actual page count. */
 export async function invokeContratoOcr188(
   params: InvokeParams, signal: AbortSignal, paginas: number, deps?: SyntheticDependencies,
@@ -216,6 +218,48 @@ export async function invokeContratoOcr188(
   const budget = deadline(signal, OCR188_LIMITES.tempoDocumentoMs, new Ocr188Error("prazo_esgotado"));
   try {
     check(budget.signal);
+    const geminiKey = !deps && !ENV.forgeApiUrl ? (ENV.geminiApiKey ?? "").trim() : "";
+    if (geminiKey && !/[\r\n]/.test(geminiKey)) {
+      const geminiModel = (ENV.geminiModel ?? "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+      const input = validateInput(params, paginas);
+      check(budget.signal);
+      const render = (await import("./contratosOcrIssue188Render")).renderizarPaginasOcr188;
+      check(budget.signal);
+      const pages = await boundedWait(render(input.bytes, paginas, budget.signal), budget.signal);
+      const body = JSON.stringify({
+        model: geminiModel,
+        max_tokens: 16384,
+        messages: [
+          { role: "system", content: input.system },
+          { role: "user", content: [{ type: "text", text: input.text }, ...pageParts(pages, paginas)] },
+        ],
+        response_format: {
+          type: "json_schema",
+          json_schema: { name: SCHEMA_NAME, strict: true, schema: JSON.parse(SCHEMA_JSON) },
+        },
+      });
+      if (Buffer.byteLength(body) > REQUEST_BYTES) throw unavailable();
+      check(budget.signal);
+      const response = await boundedWait(
+        globalThis.fetch(GEMINI_COMPAT_COMPLETIONS, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${geminiKey}`,
+            accept: "application/json",
+            "content-type": "application/json",
+          },
+          body,
+          redirect: "error",
+          signal: budget.signal,
+        }),
+        budget.signal
+      );
+      const result = await readJson(response, GEMINI_COMPAT_COMPLETIONS, OCR188_LIMITES.respostaBytes, budget.signal);
+      if (!record(result) || typeof result.model !== "string" || !result.model.trim()) throw unavailable();
+      check(budget.signal);
+      return result as unknown as InvokeResult;
+    }
+
     const config = configuration(deps);
     const input = validateInput(params, paginas);
     const transport = deps?.fetch ?? globalThis.fetch;

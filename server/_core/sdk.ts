@@ -24,6 +24,7 @@ export type SessionPayload = {
   appId: string;
   name: string;
   sessionVersion?: number;
+  taskUid?: string;
 };
 
 const EXCHANGE_TOKEN_PATH = `/webdev.v1.WebDevAuthPublicService/ExchangeToken`;
@@ -56,11 +57,10 @@ function buildCronUser(userInfo: GetUserInfoWithJwtResponse): AuthenticatedUser 
 
 class OAuthService {
   constructor(private client: ReturnType<typeof axios.create>) {
-    console.log("[OAuth] Initialized");
-    if (!ENV.oAuthServerUrl) {
-      console.error(
-        "[OAuth] ERROR: OAUTH_SERVER_URL is not configured! Set OAUTH_SERVER_URL environment variable."
-      );
+    if (ENV.oAuthServerUrl.trim()) {
+      console.log("[OAuth] Initialized");
+    } else {
+      console.log("[Auth] Standalone password/JWT authentication active");
     }
   }
 
@@ -220,6 +220,7 @@ class SDKServer {
         appId: payload.appId,
         name: payload.name,
         sessionVersion: payload.sessionVersion ?? 0,
+        ...(payload.taskUid ? { taskUid: payload.taskUid } : {}),
     })
       .setProtectedHeader({ alg: "HS256", typ: "JWT" })
       .setExpirationTime(expirationSeconds)
@@ -228,7 +229,7 @@ class SDKServer {
 
   async verifySession(
     cookieValue: string | undefined | null
-  ): Promise<{ openId: string; appId: string; name: string; sessionVersion: number } | null> {
+  ): Promise<{ openId: string; appId: string; name: string; sessionVersion: number; taskUid?: string } | null> {
     if (!cookieValue) {
       console.warn("[Auth] Missing session cookie");
       return null;
@@ -239,7 +240,7 @@ class SDKServer {
       const { payload } = await jwtVerify(cookieValue, secretKey, {
         algorithms: ["HS256"],
       });
-      const { openId, appId, name, sessionVersion } = payload as Record<string, unknown>;
+      const { openId, appId, name, sessionVersion, taskUid } = payload as Record<string, unknown>;
 
       if (
         !isNonEmptyString(openId) ||
@@ -255,6 +256,7 @@ class SDKServer {
         appId,
         name,
         sessionVersion: typeof sessionVersion === "number" ? sessionVersion : 0,
+        ...(isNonEmptyString(taskUid) ? { taskUid } : {}),
       };
     } catch (error) {
       console.warn("[Auth] Session verification failed", String(error));
@@ -296,9 +298,19 @@ class SDKServer {
       throw ForbiddenError("Invalid session cookie");
     }
 
-    // Cron é uma identidade de plataforma; nunca sincronizá-la na tabela users
+    // Cron é uma identidade de plataforma/agendador interno; nunca sincronizá-la na tabela users
     // nem deixá-la atravessar o fluxo de autorização interativo.
     if (session.openId.startsWith(CRON_OPEN_ID_PREFIX)) {
+      if (session.taskUid) {
+        return buildCronUser({
+          openId: session.openId,
+          name: session.name || "Internal Scheduled Task",
+          taskUid: session.taskUid,
+        } as GetUserInfoWithJwtResponse);
+      }
+      if (!ENV.oAuthServerUrl.trim()) {
+        throw ForbiddenError("Cron session missing task_uid");
+      }
       const userInfo = await this.getUserInfoWithJwt(sessionCookie ?? "");
       if (!userInfo.taskUid) throw ForbiddenError("Cron session missing task_uid");
       return buildCronUser(userInfo);
@@ -308,8 +320,8 @@ class SDKServer {
     const signedInAt = new Date();
     let user = await db.getUserByOpenId(sessionUserId);
 
-    // If user not in DB, sync from OAuth server automatically
-    if (!user) {
+    // If user not in DB, sync from OAuth server only when an external OAuth server is configured
+    if (!user && ENV.oAuthServerUrl.trim()) {
       try {
         const userInfo = await this.getUserInfoWithJwt(sessionCookie ?? "");
         await db.upsertUser({

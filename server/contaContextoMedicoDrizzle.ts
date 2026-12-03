@@ -499,6 +499,8 @@ function origensStoragePermitidas(
   deps: LeitorXmlSeguroDependencias
 ): Set<string> {
   const candidatas = deps.origensStoragePermitidas ?? [
+    ENV.s3PublicEndpoint,
+    ENV.s3Endpoint,
     ENV.forgeApiUrl,
     ENV.publicAppUrl,
   ];

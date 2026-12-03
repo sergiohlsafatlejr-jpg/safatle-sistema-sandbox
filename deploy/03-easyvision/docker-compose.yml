@@ -1,0 +1,112 @@
+name: 03-easyvision
+
+services:
+  easyvision-mysql:
+    image: mysql:8.0
+    container_name: easyvision-mysql
+    restart: unless-stopped
+    environment:
+      TZ: America/Sao_Paulo
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-easyvision}
+      MYSQL_USER: ${MYSQL_USER:-easyvision_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_bin
+      - --sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+      - --innodb-buffer-pool-size=3G
+      - --innodb-redo-log-capacity=1G
+      - --performance-schema=OFF
+      - --skip-log-bin
+      - --max-connections=250
+      - --max-allowed-packet=128M
+    volumes:
+      - /data/easyvision_mysql:/var/lib/mysql
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        reservations:
+          memory: 2560M
+        limits:
+          memory: 4608M
+          cpus: "3.0"
+
+  easyvision-redis:
+    image: redis:7-alpine
+    container_name: easyvision-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --maxmemory
+      - 512mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    volumes:
+      - /data/easyvision_redis:/data
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        reservations:
+          memory: 256M
+        limits:
+          memory: 640M
+          cpus: "1.0"
+
+  easyvision-app:
+    build:
+      context: /data/easyvision_src
+      dockerfile: Dockerfile
+      args:
+        VITE_APP_ID: ${VITE_APP_ID:-easyvision-portal}
+        VITE_APP_TITLE: ${VITE_APP_TITLE:-Portal EasyVision}
+        VITE_APP_LOGO: ${VITE_APP_LOGO:-}
+    image: easyvision-app:latest
+    container_name: easyvision-app
+    restart: unless-stopped
+    init: true
+    shm_size: "1536m"
+    depends_on:
+      easyvision-mysql:
+        condition: service_healthy
+      easyvision-redis:
+        condition: service_healthy
+    env_file:
+      - ./.env
+    environment:
+      TZ: America/Sao_Paulo
+      NODE_ENV: production
+      PORT: "3000"
+      NODE_OPTIONS: "--max-old-space-size=4096"
+    networks:
+      - frontend_net
+      - backend_net
+    deploy:
+      resources:
+        reservations:
+          memory: 1536M
+        limits:
+          memory: 6963M
+          cpus: "5.0"
+
+networks:
+  frontend_net:
+    external: true
+  backend_net:
+    external: true

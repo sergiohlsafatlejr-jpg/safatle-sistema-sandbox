@@ -5,12 +5,27 @@ import { ENV } from "./env";
 
 export const LOCAL_DEV_STORAGE_SCHEME = "local-dev://";
 
-export function forgeStorageConfigurado(): boolean {
+export function s3StorageConfigurado(): boolean {
   return Boolean(
-    (ENV.forgeApiUrl && ENV.forgeApiKey) ||
+    ENV.s3Endpoint.trim() &&
+      ENV.s3Bucket.trim() &&
+      ENV.s3AccessKeyId.trim() &&
+      ENV.s3SecretAccessKey.trim()
+  );
+}
+
+export function forgeProxyConfigurado(): boolean {
+  return Boolean(
+    (ENV.forgeApiUrl.trim() && ENV.forgeApiKey.trim()) ||
       (process.env.BUILT_IN_FORGE_API_URL?.trim() && process.env.BUILT_IN_FORGE_API_KEY?.trim())
   );
 }
+
+export function forgeStorageConfigurado(): boolean {
+  return s3StorageConfigurado() || forgeProxyConfigurado();
+}
+
+export const storageDuravelConfigurado = forgeStorageConfigurado;
 
 /**
  * Storage local exclusivo para desenvolvimento na máquina do operador quando

@@ -8,6 +8,10 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { initializeJobScheduler } from "./jobScheduler";
+import {
+  initializeInternalHeartbeatScheduler,
+  shutdownInternalHeartbeatScheduler,
+} from "./heartbeat";
 import { fileProcessorRouter } from "../fileProcessor";
 import { uploadMultipartRouter } from "../uploadMultipart";
 import { catalogoMatMedUploadRouter } from "../catalogoMatMedUpload";
@@ -97,17 +101,26 @@ async function startServer() {
     console.log(`Server running on http://localhost:${port}/`);
   });
 
-  // Inicializar JobScheduler
+  // Inicializar JobScheduler e Heartbeat interno
   try {
     await initializeJobScheduler();
   } catch (error) {
     console.error("Erro ao inicializar JobScheduler:", error);
   }
+  try {
+    await initializeInternalHeartbeatScheduler();
+  } catch (error) {
+    console.error("Erro ao inicializar InternalHeartbeatScheduler:", error);
+  }
   initializeWarleineImportWorker();
   initializeXmlImportacaoLoteWorker();
-  server.once("close", shutdownXmlImportacaoLoteWorker);
-  process.once("SIGTERM", shutdownXmlImportacaoLoteWorker);
-  process.once("SIGINT", shutdownXmlImportacaoLoteWorker);
+  const handleShutdown = () => {
+    shutdownInternalHeartbeatScheduler();
+    shutdownXmlImportacaoLoteWorker();
+  };
+  server.once("close", handleShutdown);
+  process.once("SIGTERM", handleShutdown);
+  process.once("SIGINT", handleShutdown);
 }
 
 startServer().catch(console.error);

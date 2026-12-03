@@ -6,10 +6,16 @@ import {
 
 export { COOKIE_NAME, ONE_YEAR_MS } from "@shared/const";
 
-// Privado: só a ação startLogin pode criar o estado no momento de navegar.
+const PUBLIC_AUTH_PATHS = new Set(["/login", "/esqueci-senha", "/redefinir-senha"]);
+
+// Privado: quando OAuth externo estiver configurado, constrói URL OAuth;
+// em modo autônomo (servidor dedicado), usa a página local /login.
 const buildLoginUrl = () => {
-  const oauthPortalUrl = import.meta.env.VITE_OAUTH_PORTAL_URL;
-  const appId = import.meta.env.VITE_APP_ID;
+  const oauthPortalUrl = import.meta.env.VITE_OAUTH_PORTAL_URL?.trim();
+  const appId = import.meta.env.VITE_APP_ID?.trim();
+  if (!oauthPortalUrl || !appId) {
+    return "/login";
+  }
   const redirectUri = `${window.location.origin}/api/oauth/callback`;
   const state = encodeOAuthState({
     redirectUri,
@@ -37,9 +43,13 @@ let loginNavigationStarted = false;
 // Queries, mutations, hooks e cliques compartilham a mesma guarda síncrona.
 export const startLogin = (redirectPath?: string): boolean => {
   if (typeof window === "undefined" || loginNavigationStarted) return false;
+  const target = redirectPath ?? buildLoginUrl();
+  if (target === "/login" && PUBLIC_AUTH_PATHS.has(window.location.pathname)) {
+    return false;
+  }
   loginNavigationStarted = true;
   try {
-    window.location.assign(redirectPath ?? buildLoginUrl());
+    window.location.assign(target);
     return true;
   } catch (error) {
     // Uma navegação que falhou pode ser iniciada novamente por ação explícita.

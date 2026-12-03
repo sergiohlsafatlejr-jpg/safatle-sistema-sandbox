@@ -17,6 +17,7 @@ export default function LoginSenha() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const oauthEnabled = Boolean(import.meta.env.VITE_OAUTH_PORTAL_URL?.trim());
   const authFeedback = getOAuthLoginFeedback(window.location.search, Boolean(user));
 
   useEffect(() => {
@@ -41,7 +42,14 @@ export default function LoginSenha() {
   };
 
   return (
-    <AuthPageShell title="Acesse o Portal Safatle" description="Entre com seu e-mail e senha ou continue usando seu provedor habitual.">
+    <AuthPageShell
+      title="Acesse o Portal EasyVision"
+      description={
+        oauthEnabled
+          ? "Entre com seu e-mail e senha ou continue usando seu provedor habitual."
+          : "Entre com seu e-mail e senha cadastrados."
+      }
+    >
       {authFeedback && (
         <div
           role="alert"
@@ -81,8 +89,12 @@ export default function LoginSenha() {
         <Button type="submit" className="h-11 w-full bg-slate-950 text-white hover:bg-slate-800" disabled={login.isPending}>{login.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Entrar</Button>
       </form>
 
-      <div className="my-7 flex items-center gap-3"><div className="h-px flex-1 bg-slate-200" /><span className="text-xs font-medium uppercase tracking-wider text-slate-400">ou</span><div className="h-px flex-1 bg-slate-200" /></div>
-      <Button type="button" variant="outline" className="h-11 w-full bg-white" onClick={handleProviderLogin}>Continuar com Google, Microsoft ou Apple</Button>
+      {oauthEnabled && (
+        <>
+          <div className="my-7 flex items-center gap-3"><div className="h-px flex-1 bg-slate-200" /><span className="text-xs font-medium uppercase tracking-wider text-slate-400">ou</span><div className="h-px flex-1 bg-slate-200" /></div>
+          <Button type="button" variant="outline" className="h-11 w-full bg-white" onClick={handleProviderLogin}>Continuar com Google, Microsoft ou Apple</Button>
+        </>
+      )}
       <p className="mt-6 text-center text-xs leading-5 text-slate-500">O acesso continua limitado aos estabelecimentos e módulos autorizados para sua conta.</p>
     </AuthPageShell>
   );
