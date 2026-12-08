@@ -1434,6 +1434,7 @@ async function consultarBaseXmlOficial(
   if (canUseTempTable) {
     const conn = await pool.getConnection();
     try {
+      await conn.query("DROP TEMPORARY TABLE IF EXISTS tmp_bi_retornos_glosados");
       await conn.query("DROP TEMPORARY TABLE IF EXISTS tmp_bi_retorno_final");
       await conn.query(
         `CREATE TEMPORARY TABLE tmp_bi_retorno_final AS
@@ -1477,21 +1478,42 @@ async function consultarBaseXmlOficial(
          GROUP BY d.tipo_dimensao`,
         filterRetParams,
       );
-      [recRows] = await conn.query<RowDataPacket[]>(
-        `WITH retornos_glosados_periodo AS (
-           SELECT d.*, ${periodoRetornoSql} AS competencia_recurso,
-             COALESCE(NULLIF(TRIM(c.nome),''),CONCAT('Convênio ',d.convenio_id)) AS convenio_recurso
-           FROM tmp_bi_retorno_final d
-           LEFT JOIN convenios c ON c.id=d.convenio_id
-           ${retWhere}
-             AND COALESCE(d.valor_glosa,0)>0
-         ), vinculos_legados AS (
+      await conn.query(
+        `CREATE TEMPORARY TABLE tmp_bi_retornos_glosados AS
+         SELECT d.*, ${periodoRetornoSql} AS competencia_recurso,
+           COALESCE(NULLIF(TRIM(c.nome),''),CONCAT('Convênio ',d.convenio_id)) AS convenio_recurso
+         FROM tmp_bi_retorno_final d
+         LEFT JOIN convenios c ON c.id=d.convenio_id
+         ${retWhere}
+           AND COALESCE(d.valor_glosa,0)>0`,
+        filterRetParams,
+      );
+      const [recNovosRows] = await conn.query<RowDataPacket[]>(
+        `WITH recursos_novos AS (
+           SELECT d.competencia_recurso AS competencia,
+             d.convenio_recurso AS convenio,
+             COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) AS glosa_recursada,
+             CASE WHEN d.recurso_status IN ('recurso_criado','recurso_enviado') THEN COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) ELSE 0 END AS glosa_em_recurso,
+             0 AS glosa_recuperada
+           FROM tmp_bi_retornos_glosados d
+           WHERE d.recurso_status IN ('recurso_criado','recurso_enviado','recurso_deferido','recurso_indeferido')
+         )
+         SELECT competencia, convenio,
+           SUM(glosa_recursada) AS glosa_recursada,
+           SUM(glosa_em_recurso) AS glosa_em_recurso,
+           SUM(glosa_recuperada) AS glosa_recuperada,
+           COUNT(*) AS quantidade
+         FROM recursos_novos
+         GROUP BY competencia, convenio`,
+      );
+      const [recLegadosRows] = await conn.query<RowDataPacket[]>(
+        `WITH vinculos_legados AS (
            SELECT rg.id AS recurso_id,
              MIN(d.competencia_recurso) AS competencia,
              MIN(d.convenio_recurso) AS convenio,
              MAX(CASE WHEN d.recurso_status IN ('recurso_criado','recurso_enviado','recurso_deferido','recurso_indeferido') THEN 1 ELSE 0 END) AS possui_recurso_novo
            FROM recursosGlosa rg
-           LEFT JOIN retornos_glosados_periodo d
+           LEFT JOIN tmp_bi_retornos_glosados d
              ON d.estabelecimentoId=rg.estabelecimentoId
              AND d.numero_guia=rg.guiaNumero
              AND TRIM(COALESCE(d.codigo_item,''))=TRIM(COALESCE(rg.codigoProcedimento,''))
@@ -1501,14 +1523,7 @@ async function consultarBaseXmlOficial(
              AND COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0)>0
              ${exigirVinculoNoRecorte}
            GROUP BY rg.id
-         ), recursos_unificados AS (
-           SELECT d.competencia_recurso AS competencia, d.convenio_recurso AS convenio,
-             COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) AS glosa_recursada,
-             CASE WHEN d.recurso_status IN ('recurso_criado','recurso_enviado') THEN COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) ELSE 0 END AS glosa_em_recurso,
-             0 AS glosa_recuperada
-           FROM retornos_glosados_periodo d
-           WHERE d.recurso_status IN ('recurso_criado','recurso_enviado','recurso_deferido','recurso_indeferido')
-           UNION ALL
+         ), recursos_legados AS (
            SELECT vl.competencia,
              COALESCE(vl.convenio,NULLIF(TRIM(c.nome),''),CONCAT('Convênio ',rg.convenioId)) AS convenio,
              COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0) AS glosa_recursada,
@@ -1524,10 +1539,32 @@ async function consultarBaseXmlOficial(
            SUM(glosa_em_recurso) AS glosa_em_recurso,
            SUM(glosa_recuperada) AS glosa_recuperada,
            COUNT(*) AS quantidade
-         FROM recursos_unificados
+         FROM recursos_legados
          GROUP BY competencia, convenio`,
-        [...filterRetParams, input.estabelecimentoId],
+        [input.estabelecimentoId],
       );
+      const recAggMap = new Map<string, RowDataPacket>();
+      for (const r of [...recNovosRows, ...recLegadosRows]) {
+        const compKey = r.competencia == null ? "__NULL__" : String(r.competencia);
+        const convKey = r.convenio == null ? "__NULL__" : String(r.convenio);
+        const key = `${compKey}\u0000${convKey}`;
+        const existing = recAggMap.get(key);
+        if (!existing) {
+          recAggMap.set(key, {
+            ...r,
+            glosa_recursada: Number(r.glosa_recursada || 0),
+            glosa_em_recurso: Number(r.glosa_em_recurso || 0),
+            glosa_recuperada: Number(r.glosa_recuperada || 0),
+            quantidade: Number(r.quantidade || 0),
+          } as RowDataPacket);
+        } else {
+          existing.glosa_recursada = Number(existing.glosa_recursada || 0) + Number(r.glosa_recursada || 0);
+          existing.glosa_em_recurso = Number(existing.glosa_em_recurso || 0) + Number(r.glosa_em_recurso || 0);
+          existing.glosa_recuperada = Number(existing.glosa_recuperada || 0) + Number(r.glosa_recuperada || 0);
+          existing.quantidade = Number(existing.quantidade || 0) + Number(r.quantidade || 0);
+        }
+      }
+      recRows = [...recAggMap.values()];
       [motivoRows] = await conn.query<RowDataPacket[]>(
         `WITH motivos_resolvidos AS (
            SELECT codigo, descricao FROM (
@@ -1570,6 +1607,7 @@ async function consultarBaseXmlOficial(
         filterRetParams,
       );
     } finally {
+      await conn.query("DROP TEMPORARY TABLE IF EXISTS tmp_bi_retornos_glosados").catch(() => undefined);
       await conn.query("DROP TEMPORARY TABLE IF EXISTS tmp_bi_retorno_final").catch(() => undefined);
       conn.release();
     }
