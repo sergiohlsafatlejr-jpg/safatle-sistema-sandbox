@@ -134,7 +134,7 @@ As variáveis de ambiente ficam num arquivo `.env` local, ignorado pelo Git (use
 | Flags operacionais | `ENABLE_MODULO_*`, `RELATORIOS_INTELIGENTES_CRON_ENABLED`, `XML_IMPORTACAO_HTTP_DISPATCH_ENABLED`, `ATENDIMENTOS_PARADOS_PUBLICACAO_HABILITADA`, `RPA_HEADLESS`, `RPA_LOCAL_STORAGE`, `REDIS_URL` |
 | Legado (desativado em produção) | `OAUTH_SERVER_URL`, `VITE_OAUTH_PORTAL_URL`, `BUILT_IN_FORGE_API_URL`, `BUILT_IN_FORGE_API_KEY` |
 
-> **Atenção sobre `APP_DATABASE_URL`:** em `server/db.ts`, `APP_DATABASE_URL` tem precedência sobre `DATABASE_URL`. Em produção Docker, **nunca** defina `APP_DATABASE_URL` apontando para banco externo. Em desenvolvimento, **nunca aponte `DATABASE_URL` para o banco de produção** para testar mutações, importações ou migrações — use um container MySQL 8.0 local isolado (`utf8mb4_bin`) com dados sintéticos.
+> **Atenção sobre `APP_DATABASE_URL`:** em `server/db.ts`, `APP_DATABASE_URL` tem precedência sobre `DATABASE_URL`. Em produção Docker, **nunca** defina `APP_DATABASE_URL` apontando para banco externo. Em desenvolvimento, **nunca aponte `DATABASE_URL` para o banco de produção** para testar mutações, importações ou migrações — use um container MySQL 8.0 local isolado (`utf8mb4_bin`). Desenvolvedores que tiverem permissão podem obter uma cópia do último backup do banco no bucket privado **`easyvision-dump`** (`https://data.safatle.com.br`), solicitando acesso ao **Administrador**, para restaurar exclusivamente no ambiente local de desenvolvimento (nunca commitar o dump nem compartilhar dados hospitalares).
 
 ---
 

@@ -95,6 +95,7 @@ docker logs --tail 50 easyvision-app
 - **Artefatos gerados (em `/data/dumps`, permissão `chmod 700`):**
   - `/data/dumps/easyvision_mysql_latest.sql.gz` (dump lógico completo do `easyvision-mysql`)
   - `/data/dumps/configs_latest.tar.gz` (arquivos de configuração das stacks)
+- **Publicação para desenvolvimento (`easyvision-dump`):** ao final do próprio `backup-cloud-daily.sh`, o arquivo `easyvision_mysql_latest.sql.gz` já gerado pode ser sincronizado (sobrescrevendo sempre a mesma chave única, sem rodar um segundo `mysqldump` nem acumular cópias) para o bucket privado **`easyvision-dump`** no RustFS (`https://data.safatle.com.br`). Desenvolvedores autorizados solicitam credencial somente leitura para esse bucket ao **Administrador**.
 
 ### Execução manual de backup antes de janelas críticas
 ```bash
