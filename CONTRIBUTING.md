@@ -12,7 +12,7 @@ Este guia orienta quem vai trabalhar no repositório `sergiohlsafatlejr-jpg/safa
 | --- | --- |
 | **Sergio** | Único aprovador obrigatório das PRs. É o responsável final por prioridades, ações destrutivas, migrações e liberações em produção. |
 | Danilo e Paulo | Desenvolvem em branches próprias e podem fazer revisão técnica opcional, que não substitui o aceite de Sergio. |
-| Manus (agente) | Apoia implementação, análise, testes e coordenação. Só executa ações de produção com autorização específica de Sergio. |
+| Agentes de IA / Automação | Apoiam implementação, análise, testes e coordenação em branches próprias e Pull Requests. Só executam ações em produção com autorização específica de Sergio. |
 
 A aprovação de uma PR vale para o escopo e a revisão apresentados. Ela não autoriza outras PRs nem, por si só, migrações, cargas, exclusões, importações ou ativação de automações. Cada uma dessas ações precisa de autorização própria. Pareceres automatizados ajudam na análise, mas nunca são registrados como aprovação humana.
 
@@ -103,7 +103,7 @@ O schema TypeScript em `drizzle/schema*.ts` é a fonte de verdade. O histórico 
 2. **Gere.** Altere o schema e rode `pnpm db:generate` e depois `pnpm db:check`. Revise o SQL gerado. O schema, a nova SQL, o snapshot e o journal entram juntos na mesma PR.
 3. **Não reescreva o passado.** Nunca edite, renumere ou apague uma migração já integrada, nem altere snapshots ou o journal à mão. Toda correção é feita com uma nova migração coordenada.
 4. **Crie o executor restrito.** Siga o modelo dos executores existentes: hash fixado da SQL, preflight físico e do histórico, aplicação única, pós-validação e registro controlado. Inclua testes em `tests/scripts/` ou `scripts/migrations/*.test.mjs` e documente o procedimento em `docs/migrations/`.
-5. **Homologue.** Teste no TiDB de homologação, compatível com produção, e valide estruturas, índices, contagens, somatórios e o isolamento por estabelecimento. MariaDB local não conta como homologação de TiDB.
+5. **Homologue.** Teste em um container **MySQL 8.0 em Docker** configurado de forma idêntica à produção (`--character-set-server=utf8mb4 --collation-server=utf8mb4_bin` e `ONLY_FULL_GROUP_BY` ativo, conforme `deploy/03-easyvision/docker-compose.yml`), validando estruturas, índices, contagens, somatórios e o isolamento por estabelecimento. Atenção especial a queries SQL brutas compatíveis com MySQL 8.0 estrito: evite aliases no `GROUP BY` que possam colidir com colunas de tabelas em `JOIN` e não referencie a mesma `TEMPORARY TABLE` mais de uma vez na mesma consulta (`ER_CANT_REOPEN_TABLE`).
 6. **Faça backup e aplique.** Antes da janela, é preciso ter backup restaurável demonstrado e um responsável pela recuperação. Somente Sergio ou um delegado formal aplica em produção, apenas o escopo autorizado, uma única vez, em janela exclusiva. Na primeira falha ou incerteza, pare, preserve as evidências e não repita comandos às cegas.
 7. **Libere.** Faça a pós-validação em conexão independente e registre na Issue #34 a revisão, o arquivo, o horário, o executor e os resultados agregados, sem segredos ou dados. Só então registre `MIGRAÇÃO LIBERADA`.
 
@@ -149,6 +149,6 @@ Antes de pedir o merge, confirme estes pontos:
 5. Se houver banco: há reserva na Issue #34, a SQL foi gerada pelo Drizzle, `pnpm db:check` passou, o executor restrito tem testes e o plano de backup, recuperação e homologação está descrito.
 6. O pedido de aprovação ao Sergio indica a revisão (commit) exata.
 
-Depois do merge, verifique o ambiente publicado antes de declarar que a mudança foi implantada. Um checkpoint de código não comprova deploy.
+Depois do merge, siga o procedimento de deploy em `docs/operacao/infraestrutura-docker-srv-cloud-01.md` e verifique o ambiente publicado (`https://app.easyvision.com.br`) antes de declarar que a mudança foi implantada. Um checkpoint de código não comprova deploy.
 
 Em caso de dúvida, abra uma Issue ou fale com o Sergio antes de executar qualquer ação em produção.
