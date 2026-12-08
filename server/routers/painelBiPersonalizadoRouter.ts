@@ -47,7 +47,8 @@ export const painelBiPersonalizadoRouter = router({
     .query(async ({ input }) => {
       try {
         return await buscarDadosPainelBiExecutivo(input);
-      } catch {
+      } catch (err) {
+        console.error("[PainelBiPersonalizado] Erro ao carregar dados:", err);
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
           message: "Não foi possível carregar o Painel BI Executivo. Nenhum dado anterior foi aplicado.",

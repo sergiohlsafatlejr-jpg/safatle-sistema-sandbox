@@ -1312,19 +1312,24 @@ async function consultarBaseXmlOficial(
     ? "DATE_FORMAT(data_pagamento,'%Y/%m')"
     : "DATE_FORMAT(data_referencia,'%Y/%m')";
 
+  const baseRetParams = retParams.slice(0, 4);
+  const filterRetParams = retParams.slice(4);
+  const canUseTempTable = typeof (pool as unknown as { getConnection?: unknown }).getConnection === "function";
+
+  let retRows: RowDataPacket[];
+  let retSetorRows: RowDataPacket[];
+  let retTipoRows: RowDataPacket[];
+  let recRows: RowDataPacket[];
+  let motivoRows: RowDataPacket[];
+  let procGlosaRows: RowDataPacket[];
+
   const [
     [fatRows],
     [fatSetorRows],
     [fatTipoRows],
     [fatProcRows],
     [fatCountRows],
-    [retRows],
-    [retSetorRows],
-    [retTipoRows],
     [manualRows],
-    [recRows],
-    [motivoRows],
-    [procGlosaRows],
     [dispSetorRows],
     [dispCompRows],
     [dispConvRows],
@@ -1379,45 +1384,6 @@ async function consultarBaseXmlOficial(
        ${fatWhere}`,
       fatParams,
     ),
-    pool.query<RowDataPacket[]>(
-      `${retornoVinculadoCte}
-       SELECT ${periodoRetornoSql} AS competencia,
-              COALESCE(NULLIF(TRIM(c.nome),''),'Sem convênio') AS convenio,
-              SUM(COALESCE(d.valor_pago,0)) AS recebido,
-              SUM(CASE WHEN d.status_vinculo='vinculado' THEN COALESCE(d.valor_pago,0) ELSE 0 END) AS recebido_vinculado,
-              SUM(CASE WHEN d.status_vinculo='sem_vinculo' THEN COALESCE(d.valor_pago,0) ELSE 0 END) AS recebido_sem_vinculo,
-              SUM(COALESCE(d.valor_glosa,0)) AS glosado,
-              SUM(CASE WHEN COALESCE(d.glosa_aceita,0)=1 OR d.classificacao_glosa IN ('aceitar','auto_aceitar') THEN COALESCE(d.valor_glosa,0) ELSE 0 END) AS glosa_aceita,
-              COUNT(*) AS quantidade
-       FROM retorno_final d
-       LEFT JOIN convenios c ON c.id = d.convenio_id
-       ${retWhere}
-       GROUP BY ${periodoRetornoSql}, COALESCE(NULLIF(TRIM(c.nome),''),'Sem convênio')`,
-      retParams,
-    ),
-    pool.query<RowDataPacket[]>(
-      `${retornoVinculadoCte}
-       SELECT d.dim_setor AS setor,
-              SUM(COALESCE(d.valor_pago,0)) AS recebido,
-              SUM(COALESCE(d.valor_glosa,0)) AS glosado,
-              COUNT(DISTINCT d.numero_guia) AS qtdGuias
-       FROM retorno_final d
-       LEFT JOIN convenios c ON c.id = d.convenio_id
-       ${retWhere}
-       GROUP BY d.dim_setor`,
-      retParams,
-    ),
-    pool.query<RowDataPacket[]>(
-      `${retornoVinculadoCte}
-       SELECT d.tipo_dimensao AS tipo,
-              SUM(COALESCE(d.valor_pago,0)) AS recebido,
-              SUM(COALESCE(d.valor_glosa,0)) AS glosado
-       FROM retorno_final d
-       LEFT JOIN convenios c ON c.id = d.convenio_id
-       ${retWhere}
-       GROUP BY d.tipo_dimensao`,
-      retParams,
-    ),
     temFiltroSetor
       ? Promise.resolve([[] as RowDataPacket[], []] as unknown as [RowDataPacket[], any])
       : pool.query<RowDataPacket[]>(
@@ -1431,101 +1397,6 @@ async function consultarBaseXmlOficial(
            ${manualWhere}`,
           manualParams,
         ),
-    pool.query<RowDataPacket[]>(
-      `${retornoVinculadoCte}
-       , retornos_glosados_periodo AS (
-         SELECT d.*, ${periodoRetornoSql} AS competencia_recurso,
-           COALESCE(NULLIF(TRIM(c.nome),''),CONCAT('Convênio ',d.convenio_id)) AS convenio_recurso
-         FROM retorno_final d
-         LEFT JOIN convenios c ON c.id=d.convenio_id
-         ${retWhere}
-           AND COALESCE(d.valor_glosa,0)>0
-       ), vinculos_legados AS (
-         SELECT rg.id AS recurso_id,
-           MIN(d.competencia_recurso) AS competencia,
-           MIN(d.convenio_recurso) AS convenio,
-           MAX(CASE WHEN d.recurso_status IN ('recurso_criado','recurso_enviado','recurso_deferido','recurso_indeferido') THEN 1 ELSE 0 END) AS possui_recurso_novo
-         FROM recursosGlosa rg
-         LEFT JOIN retornos_glosados_periodo d
-           ON d.estabelecimentoId=rg.estabelecimentoId
-           AND d.numero_guia=rg.guiaNumero
-           AND TRIM(COALESCE(d.codigo_item,''))=TRIM(COALESCE(rg.codigoProcedimento,''))
-           AND ROUND(COALESCE(d.valor_glosa,0),2)=ROUND(COALESCE(rg.valorGlosado,0),2)
-         WHERE rg.estabelecimentoId=?
-           AND rg.status<>'cancelado'
-           AND COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0)>0
-           ${exigirVinculoNoRecorte}
-         GROUP BY rg.id
-       ), recursos_unificados AS (
-         SELECT d.competencia_recurso AS competencia, d.convenio_recurso AS convenio,
-           COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) AS glosa_recursada,
-           CASE WHEN d.recurso_status IN ('recurso_criado','recurso_enviado') THEN COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) ELSE 0 END AS glosa_em_recurso,
-           0 AS glosa_recuperada
-         FROM retornos_glosados_periodo d
-         WHERE d.recurso_status IN ('recurso_criado','recurso_enviado','recurso_deferido','recurso_indeferido')
-         UNION ALL
-         SELECT vl.competencia,
-           COALESCE(vl.convenio,NULLIF(TRIM(c.nome),''),CONCAT('Convênio ',rg.convenioId)) AS convenio,
-           COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0) AS glosa_recursada,
-           CASE WHEN rg.status IN ('rascunho','pendente_envio','enviado','em_analise') THEN COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0) ELSE 0 END AS glosa_em_recurso,
-           GREATEST(COALESCE(rg.valorRecebido,0),COALESCE(rg.valorRecuperado,0)) AS glosa_recuperada
-         FROM vinculos_legados vl
-         JOIN recursosGlosa rg ON rg.id=vl.recurso_id
-         LEFT JOIN convenios c ON c.id=rg.convenioId
-         WHERE COALESCE(vl.possui_recurso_novo,0)=0
-       )
-       SELECT competencia, convenio,
-         SUM(glosa_recursada) AS glosa_recursada,
-         SUM(glosa_em_recurso) AS glosa_em_recurso,
-         SUM(glosa_recuperada) AS glosa_recuperada,
-         COUNT(*) AS quantidade
-       FROM recursos_unificados
-       GROUP BY competencia, convenio`,
-      recParams,
-    ),
-    pool.query<RowDataPacket[]>(
-      `${retornoVinculadoCte}
-       , motivos_resolvidos AS (
-         SELECT codigo, descricao FROM (
-           SELECT TRIM(codigo) AS codigo, descricao,
-             ROW_NUMBER() OVER (
-               PARTITION BY TRIM(codigo)
-               ORDER BY CASE WHEN estabelecimentoId IS NULL THEN 1 ELSE 0 END, id ASC
-             ) AS prioridade
-           FROM motivosGlosa
-           WHERE ativo='sim' AND (estabelecimentoId = ? OR estabelecimentoId IS NULL)
-         ) catalogo_autorizado WHERE prioridade=1
-       )
-       SELECT COALESCE(NULLIF(TRIM(d.codigo_glosa),''),'S/MOTIVO') AS codigo,
-         COALESCE(NULLIF(TRIM(mg.descricao),''),NULLIF(TRIM(d.erro_tiss),''),'Glosa sem motivo informado') AS motivo,
-         SUM(COALESCE(d.valor_glosa,0)) AS valor_glosado,
-         COUNT(*) AS quantidade
-       FROM retorno_final d
-       LEFT JOIN convenios c ON c.id=d.convenio_id
-       LEFT JOIN motivos_resolvidos mg ON mg.codigo=TRIM(d.codigo_glosa)
-       ${retWhere} AND COALESCE(d.valor_glosa,0) > 0
-       GROUP BY COALESCE(NULLIF(TRIM(d.codigo_glosa),''),'S/MOTIVO'), COALESCE(NULLIF(TRIM(mg.descricao),''),NULLIF(TRIM(d.erro_tiss),''),'Glosa sem motivo informado')
-       ORDER BY valor_glosado DESC
-       LIMIT 30`,
-      [...retParams.slice(0, 4), input.estabelecimentoId, ...retParams.slice(4)],
-    ),
-    pool.query<RowDataPacket[]>(
-      `${retornoVinculadoCte}
-       SELECT COALESCE(NULLIF(TRIM(d.codigo_item),''),'S/CÓDIGO') AS codigo,
-         COALESCE(NULLIF(TRIM(d.descricao_item),''),'Item sem descrição') AS descricao,
-         COALESCE(NULLIF(TRIM(d.tipo_lancamento),''),NULLIF(TRIM(d.tipo_item),''),'Não informado') AS tipo,
-         SUM(COALESCE(d.valor_informado, d.valor_pago + d.valor_glosa, 0)) AS faturado,
-         SUM(COALESCE(d.valor_pago,0)) AS recebido,
-         SUM(COALESCE(d.valor_glosa,0)) AS glosado,
-         COUNT(*) AS quantidade
-       FROM retorno_final d
-       LEFT JOIN convenios c ON c.id=d.convenio_id
-       ${retWhere} AND COALESCE(d.valor_glosa,0) > 0
-       GROUP BY codigo, descricao, tipo
-       ORDER BY glosado DESC
-       LIMIT 30`,
-      retParams,
-    ),
     pool.query<RowDataPacket[]>(
       `SELECT DISTINCT ${dimCiSql} AS valor,
               COALESCE(NULLIF(TRIM(ci.setor),''), '') AS setorBruto
@@ -1559,6 +1430,294 @@ async function consultarBaseXmlOficial(
       [input.estabelecimentoId, input.estabelecimentoId, input.estabelecimentoId],
     ),
   ]);
+
+  if (canUseTempTable) {
+    const conn = await pool.getConnection();
+    try {
+      await conn.query("DROP TEMPORARY TABLE IF EXISTS tmp_bi_retorno_final");
+      await conn.query(
+        `CREATE TEMPORARY TABLE tmp_bi_retorno_final AS
+         ${retornoVinculadoCte}
+         SELECT * FROM retorno_final`,
+        baseRetParams,
+      );
+      [retRows] = await conn.query<RowDataPacket[]>(
+        `SELECT ${periodoRetornoSql} AS competencia,
+                COALESCE(NULLIF(TRIM(c.nome),''),'Sem convênio') AS convenio,
+                SUM(COALESCE(d.valor_pago,0)) AS recebido,
+                SUM(CASE WHEN d.status_vinculo='vinculado' THEN COALESCE(d.valor_pago,0) ELSE 0 END) AS recebido_vinculado,
+                SUM(CASE WHEN d.status_vinculo='sem_vinculo' THEN COALESCE(d.valor_pago,0) ELSE 0 END) AS recebido_sem_vinculo,
+                SUM(COALESCE(d.valor_glosa,0)) AS glosado,
+                SUM(CASE WHEN COALESCE(d.glosa_aceita,0)=1 OR d.classificacao_glosa IN ('aceitar','auto_aceitar') THEN COALESCE(d.valor_glosa,0) ELSE 0 END) AS glosa_aceita,
+                COUNT(*) AS quantidade
+         FROM tmp_bi_retorno_final d
+         LEFT JOIN convenios c ON c.id = d.convenio_id
+         ${retWhere}
+         GROUP BY ${periodoRetornoSql}, COALESCE(NULLIF(TRIM(c.nome),''),'Sem convênio')`,
+        filterRetParams,
+      );
+      [retSetorRows] = await conn.query<RowDataPacket[]>(
+        `SELECT d.dim_setor AS setor,
+                SUM(COALESCE(d.valor_pago,0)) AS recebido,
+                SUM(COALESCE(d.valor_glosa,0)) AS glosado,
+                COUNT(DISTINCT d.numero_guia) AS qtdGuias
+         FROM tmp_bi_retorno_final d
+         LEFT JOIN convenios c ON c.id = d.convenio_id
+         ${retWhere}
+         GROUP BY d.dim_setor`,
+        filterRetParams,
+      );
+      [retTipoRows] = await conn.query<RowDataPacket[]>(
+        `SELECT d.tipo_dimensao AS tipo,
+                SUM(COALESCE(d.valor_pago,0)) AS recebido,
+                SUM(COALESCE(d.valor_glosa,0)) AS glosado
+         FROM tmp_bi_retorno_final d
+         LEFT JOIN convenios c ON c.id = d.convenio_id
+         ${retWhere}
+         GROUP BY d.tipo_dimensao`,
+        filterRetParams,
+      );
+      [recRows] = await conn.query<RowDataPacket[]>(
+        `WITH retornos_glosados_periodo AS (
+           SELECT d.*, ${periodoRetornoSql} AS competencia_recurso,
+             COALESCE(NULLIF(TRIM(c.nome),''),CONCAT('Convênio ',d.convenio_id)) AS convenio_recurso
+           FROM tmp_bi_retorno_final d
+           LEFT JOIN convenios c ON c.id=d.convenio_id
+           ${retWhere}
+             AND COALESCE(d.valor_glosa,0)>0
+         ), vinculos_legados AS (
+           SELECT rg.id AS recurso_id,
+             MIN(d.competencia_recurso) AS competencia,
+             MIN(d.convenio_recurso) AS convenio,
+             MAX(CASE WHEN d.recurso_status IN ('recurso_criado','recurso_enviado','recurso_deferido','recurso_indeferido') THEN 1 ELSE 0 END) AS possui_recurso_novo
+           FROM recursosGlosa rg
+           LEFT JOIN retornos_glosados_periodo d
+             ON d.estabelecimentoId=rg.estabelecimentoId
+             AND d.numero_guia=rg.guiaNumero
+             AND TRIM(COALESCE(d.codigo_item,''))=TRIM(COALESCE(rg.codigoProcedimento,''))
+             AND ROUND(COALESCE(d.valor_glosa,0),2)=ROUND(COALESCE(rg.valorGlosado,0),2)
+           WHERE rg.estabelecimentoId=?
+             AND rg.status<>'cancelado'
+             AND COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0)>0
+             ${exigirVinculoNoRecorte}
+           GROUP BY rg.id
+         ), recursos_unificados AS (
+           SELECT d.competencia_recurso AS competencia, d.convenio_recurso AS convenio,
+             COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) AS glosa_recursada,
+             CASE WHEN d.recurso_status IN ('recurso_criado','recurso_enviado') THEN COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) ELSE 0 END AS glosa_em_recurso,
+             0 AS glosa_recuperada
+           FROM retornos_glosados_periodo d
+           WHERE d.recurso_status IN ('recurso_criado','recurso_enviado','recurso_deferido','recurso_indeferido')
+           UNION ALL
+           SELECT vl.competencia,
+             COALESCE(vl.convenio,NULLIF(TRIM(c.nome),''),CONCAT('Convênio ',rg.convenioId)) AS convenio,
+             COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0) AS glosa_recursada,
+             CASE WHEN rg.status IN ('rascunho','pendente_envio','enviado','em_analise') THEN COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0) ELSE 0 END AS glosa_em_recurso,
+             GREATEST(COALESCE(rg.valorRecebido,0),COALESCE(rg.valorRecuperado,0)) AS glosa_recuperada
+           FROM vinculos_legados vl
+           JOIN recursosGlosa rg ON rg.id=vl.recurso_id
+           LEFT JOIN convenios c ON c.id=rg.convenioId
+           WHERE COALESCE(vl.possui_recurso_novo,0)=0
+         )
+         SELECT competencia, convenio,
+           SUM(glosa_recursada) AS glosa_recursada,
+           SUM(glosa_em_recurso) AS glosa_em_recurso,
+           SUM(glosa_recuperada) AS glosa_recuperada,
+           COUNT(*) AS quantidade
+         FROM recursos_unificados
+         GROUP BY competencia, convenio`,
+        [...filterRetParams, input.estabelecimentoId],
+      );
+      [motivoRows] = await conn.query<RowDataPacket[]>(
+        `WITH motivos_resolvidos AS (
+           SELECT codigo, descricao FROM (
+             SELECT TRIM(codigo) AS codigo, descricao,
+               ROW_NUMBER() OVER (
+                 PARTITION BY TRIM(codigo)
+                 ORDER BY CASE WHEN estabelecimentoId IS NULL THEN 1 ELSE 0 END, id ASC
+               ) AS prioridade
+             FROM motivosGlosa
+             WHERE ativo='sim' AND (estabelecimentoId = ? OR estabelecimentoId IS NULL)
+           ) catalogo_autorizado WHERE prioridade=1
+         )
+         SELECT COALESCE(NULLIF(TRIM(d.codigo_glosa),''),'S/MOTIVO') AS codigo,
+           COALESCE(NULLIF(TRIM(mg.descricao),''),NULLIF(TRIM(d.erro_tiss),''),'Glosa sem motivo informado') AS motivo,
+           SUM(COALESCE(d.valor_glosa,0)) AS valor_glosado,
+           COUNT(*) AS quantidade
+         FROM tmp_bi_retorno_final d
+         LEFT JOIN convenios c ON c.id=d.convenio_id
+         LEFT JOIN motivos_resolvidos mg ON mg.codigo=TRIM(d.codigo_glosa)
+         ${retWhere} AND COALESCE(d.valor_glosa,0) > 0
+         GROUP BY COALESCE(NULLIF(TRIM(d.codigo_glosa),''),'S/MOTIVO'), COALESCE(NULLIF(TRIM(mg.descricao),''),NULLIF(TRIM(d.erro_tiss),''),'Glosa sem motivo informado')
+         ORDER BY valor_glosado DESC
+         LIMIT 30`,
+        [input.estabelecimentoId, ...filterRetParams],
+      );
+      [procGlosaRows] = await conn.query<RowDataPacket[]>(
+        `SELECT COALESCE(NULLIF(TRIM(d.codigo_item),''),'S/CÓDIGO') AS codigo,
+           COALESCE(NULLIF(TRIM(d.descricao_item),''),'Item sem descrição') AS descricao,
+           COALESCE(NULLIF(TRIM(d.tipo_lancamento),''),NULLIF(TRIM(d.tipo_item),''),'Não informado') AS tipo,
+           SUM(COALESCE(d.valor_informado, d.valor_pago + d.valor_glosa, 0)) AS faturado,
+           SUM(COALESCE(d.valor_pago,0)) AS recebido,
+           SUM(COALESCE(d.valor_glosa,0)) AS glosado,
+           COUNT(*) AS quantidade
+         FROM tmp_bi_retorno_final d
+         LEFT JOIN convenios c ON c.id=d.convenio_id
+         ${retWhere} AND COALESCE(d.valor_glosa,0) > 0
+         GROUP BY codigo, descricao, tipo
+         ORDER BY glosado DESC
+         LIMIT 30`,
+        filterRetParams,
+      );
+    } finally {
+      await conn.query("DROP TEMPORARY TABLE IF EXISTS tmp_bi_retorno_final").catch(() => undefined);
+      conn.release();
+    }
+  } else {
+    [
+      [retRows],
+      [retSetorRows],
+      [retTipoRows],
+      [recRows],
+      [motivoRows],
+      [procGlosaRows],
+    ] = await Promise.all([
+      pool.query<RowDataPacket[]>(
+        `${retornoVinculadoCte}
+         SELECT ${periodoRetornoSql} AS competencia,
+                COALESCE(NULLIF(TRIM(c.nome),''),'Sem convênio') AS convenio,
+                SUM(COALESCE(d.valor_pago,0)) AS recebido,
+                SUM(CASE WHEN d.status_vinculo='vinculado' THEN COALESCE(d.valor_pago,0) ELSE 0 END) AS recebido_vinculado,
+                SUM(CASE WHEN d.status_vinculo='sem_vinculo' THEN COALESCE(d.valor_pago,0) ELSE 0 END) AS recebido_sem_vinculo,
+                SUM(COALESCE(d.valor_glosa,0)) AS glosado,
+                SUM(CASE WHEN COALESCE(d.glosa_aceita,0)=1 OR d.classificacao_glosa IN ('aceitar','auto_aceitar') THEN COALESCE(d.valor_glosa,0) ELSE 0 END) AS glosa_aceita,
+                COUNT(*) AS quantidade
+         FROM retorno_final d
+         LEFT JOIN convenios c ON c.id = d.convenio_id
+         ${retWhere}
+         GROUP BY ${periodoRetornoSql}, COALESCE(NULLIF(TRIM(c.nome),''),'Sem convênio')`,
+        retParams,
+      ),
+      pool.query<RowDataPacket[]>(
+        `${retornoVinculadoCte}
+         SELECT d.dim_setor AS setor,
+                SUM(COALESCE(d.valor_pago,0)) AS recebido,
+                SUM(COALESCE(d.valor_glosa,0)) AS glosado,
+                COUNT(DISTINCT d.numero_guia) AS qtdGuias
+         FROM retorno_final d
+         LEFT JOIN convenios c ON c.id = d.convenio_id
+         ${retWhere}
+         GROUP BY d.dim_setor`,
+        retParams,
+      ),
+      pool.query<RowDataPacket[]>(
+        `${retornoVinculadoCte}
+         SELECT d.tipo_dimensao AS tipo,
+                SUM(COALESCE(d.valor_pago,0)) AS recebido,
+                SUM(COALESCE(d.valor_glosa,0)) AS glosado
+         FROM retorno_final d
+         LEFT JOIN convenios c ON c.id = d.convenio_id
+         ${retWhere}
+         GROUP BY d.tipo_dimensao`,
+        retParams,
+      ),
+      pool.query<RowDataPacket[]>(
+        `${retornoVinculadoCte}
+         , retornos_glosados_periodo AS (
+           SELECT d.*, ${periodoRetornoSql} AS competencia_recurso,
+             COALESCE(NULLIF(TRIM(c.nome),''),CONCAT('Convênio ',d.convenio_id)) AS convenio_recurso
+           FROM retorno_final d
+           LEFT JOIN convenios c ON c.id=d.convenio_id
+           ${retWhere}
+             AND COALESCE(d.valor_glosa,0)>0
+         ), vinculos_legados AS (
+           SELECT rg.id AS recurso_id,
+             MIN(d.competencia_recurso) AS competencia,
+             MIN(d.convenio_recurso) AS convenio,
+             MAX(CASE WHEN d.recurso_status IN ('recurso_criado','recurso_enviado','recurso_deferido','recurso_indeferido') THEN 1 ELSE 0 END) AS possui_recurso_novo
+           FROM recursosGlosa rg
+           LEFT JOIN retornos_glosados_periodo d
+             ON d.estabelecimentoId=rg.estabelecimentoId
+             AND d.numero_guia=rg.guiaNumero
+             AND TRIM(COALESCE(d.codigo_item,''))=TRIM(COALESCE(rg.codigoProcedimento,''))
+             AND ROUND(COALESCE(d.valor_glosa,0),2)=ROUND(COALESCE(rg.valorGlosado,0),2)
+           WHERE rg.estabelecimentoId=?
+             AND rg.status<>'cancelado'
+             AND COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0)>0
+             ${exigirVinculoNoRecorte}
+           GROUP BY rg.id
+         ), recursos_unificados AS (
+           SELECT d.competencia_recurso AS competencia, d.convenio_recurso AS convenio,
+             COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) AS glosa_recursada,
+             CASE WHEN d.recurso_status IN ('recurso_criado','recurso_enviado') THEN COALESCE(NULLIF(d.valor_recurso,0),d.valor_glosa,0) ELSE 0 END AS glosa_em_recurso,
+             0 AS glosa_recuperada
+           FROM retornos_glosados_periodo d
+           WHERE d.recurso_status IN ('recurso_criado','recurso_enviado','recurso_deferido','recurso_indeferido')
+           UNION ALL
+           SELECT vl.competencia,
+             COALESCE(vl.convenio,NULLIF(TRIM(c.nome),''),CONCAT('Convênio ',rg.convenioId)) AS convenio,
+             COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0) AS glosa_recursada,
+             CASE WHEN rg.status IN ('rascunho','pendente_envio','enviado','em_analise') THEN COALESCE(NULLIF(rg.valorGlosado,0),rg.valorCobrado,0) ELSE 0 END AS glosa_em_recurso,
+             GREATEST(COALESCE(rg.valorRecebido,0),COALESCE(rg.valorRecuperado,0)) AS glosa_recuperada
+           FROM vinculos_legados vl
+           JOIN recursosGlosa rg ON rg.id=vl.recurso_id
+           LEFT JOIN convenios c ON c.id=rg.convenioId
+           WHERE COALESCE(vl.possui_recurso_novo,0)=0
+         )
+         SELECT competencia, convenio,
+           SUM(glosa_recursada) AS glosa_recursada,
+           SUM(glosa_em_recurso) AS glosa_em_recurso,
+           SUM(glosa_recuperada) AS glosa_recuperada,
+           COUNT(*) AS quantidade
+         FROM recursos_unificados
+         GROUP BY competencia, convenio`,
+        recParams,
+      ),
+      pool.query<RowDataPacket[]>(
+        `${retornoVinculadoCte}
+         , motivos_resolvidos AS (
+           SELECT codigo, descricao FROM (
+             SELECT TRIM(codigo) AS codigo, descricao,
+               ROW_NUMBER() OVER (
+                 PARTITION BY TRIM(codigo)
+                 ORDER BY CASE WHEN estabelecimentoId IS NULL THEN 1 ELSE 0 END, id ASC
+               ) AS prioridade
+             FROM motivosGlosa
+             WHERE ativo='sim' AND (estabelecimentoId = ? OR estabelecimentoId IS NULL)
+           ) catalogo_autorizado WHERE prioridade=1
+         )
+         SELECT COALESCE(NULLIF(TRIM(d.codigo_glosa),''),'S/MOTIVO') AS codigo,
+           COALESCE(NULLIF(TRIM(mg.descricao),''),NULLIF(TRIM(d.erro_tiss),''),'Glosa sem motivo informado') AS motivo,
+           SUM(COALESCE(d.valor_glosa,0)) AS valor_glosado,
+           COUNT(*) AS quantidade
+         FROM retorno_final d
+         LEFT JOIN convenios c ON c.id=d.convenio_id
+         LEFT JOIN motivos_resolvidos mg ON mg.codigo=TRIM(d.codigo_glosa)
+         ${retWhere} AND COALESCE(d.valor_glosa,0) > 0
+         GROUP BY COALESCE(NULLIF(TRIM(d.codigo_glosa),''),'S/MOTIVO'), COALESCE(NULLIF(TRIM(mg.descricao),''),NULLIF(TRIM(d.erro_tiss),''),'Glosa sem motivo informado')
+         ORDER BY valor_glosado DESC
+         LIMIT 30`,
+        [...retParams.slice(0, 4), input.estabelecimentoId, ...retParams.slice(4)],
+      ),
+      pool.query<RowDataPacket[]>(
+        `${retornoVinculadoCte}
+         SELECT COALESCE(NULLIF(TRIM(d.codigo_item),''),'S/CÓDIGO') AS codigo,
+           COALESCE(NULLIF(TRIM(d.descricao_item),''),'Item sem descrição') AS descricao,
+           COALESCE(NULLIF(TRIM(d.tipo_lancamento),''),NULLIF(TRIM(d.tipo_item),''),'Não informado') AS tipo,
+           SUM(COALESCE(d.valor_informado, d.valor_pago + d.valor_glosa, 0)) AS faturado,
+           SUM(COALESCE(d.valor_pago,0)) AS recebido,
+           SUM(COALESCE(d.valor_glosa,0)) AS glosado,
+           COUNT(*) AS quantidade
+         FROM retorno_final d
+         LEFT JOIN convenios c ON c.id=d.convenio_id
+         ${retWhere} AND COALESCE(d.valor_glosa,0) > 0
+         GROUP BY codigo, descricao, tipo
+         ORDER BY glosado DESC
+         LIMIT 30`,
+        retParams,
+      ),
+    ]);
+  }
 
   // Consolidação oficial idêntica ao Faturado x Recebido Oficial
   const registros: RegistroFinanceiroUnificado[] = [];
