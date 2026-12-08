@@ -15,15 +15,15 @@ Este README é o ponto de entrada técnico do repositório e substitui o antigo 
 | Runtime e pacotes | Node.js 22.x e pnpm 10.4.x (versão fixada em `packageManager`) |
 | Frontend | React 19, Vite 7, Tailwind CSS 4, shadcn/ui (Radix), Wouter e TanStack Query |
 | API | Express 4 e tRPC 11 com SuperJSON |
-| Banco principal | MySQL/TiDB com Drizzle ORM 0.44 |
+| Banco principal | MySQL 8.0 (`utf8mb4_bin`) em container Docker dedicado (`easyvision-mysql`), com Drizzle ORM 0.44 |
 | Bancos externos | PostgreSQL (Warleine, atendimentos e EASYLocal) e Oracle (Tasy), acessados para leitura |
-| Armazenamento de arquivos | Storage da plataforma Manus (S3), via `server/storage.ts` |
-| IA | LLM da plataforma (`server/_core/llm.ts`) e integrações opcionais com Gemini e OpenAI |
-| Automação | Agendador interno (`server/_core/jobScheduler.ts`) e RPA com Playwright (`server/rpa/`) |
+| Armazenamento de arquivos | RustFS S3 API (`server/storage.ts` via `@aws-sdk/client-s3` + Presigned URLs SigV4), endpoint interno `http://rustfs:9000` e público `https://data.safatle.com.br` |
+| IA | Google Gemini API direta (`gemini-2.5-flash` via `server/_core/llm.ts` e `server/contratosOcrIssue188Model.ts`), com fallback opcional OpenAI |
+| Automação | Agendador interno (`node-cron` em UTC + tabela `internal_heartbeat_jobs` em `server/_core/heartbeat.ts`), `server/_core/jobScheduler.ts` e RPA com Playwright (`server/rpa/`) |
 | Testes | Vitest e testes offline e de DOM em `tests/` |
 | Build | Vite para o cliente e esbuild para o servidor (`dist/index.js`) |
 
-Em produção, um único processo Node serve a API tRPC em `/api/trpc` e o frontend compilado. Em desenvolvimento, o mesmo processo executa o Vite como middleware. A autenticação usa o OAuth da plataforma Manus e também login por senha (`passwordAuthRouter`), com sessão em cookie JWT. O acesso às telas é controlado por módulo, perfil e estabelecimento (`server/_core/permissionsConsolidated.ts`).
+Em produção (`https://app.easyvision.com.br`, stack Docker `/data/stacks/03-easyvision`), um único processo Node serve a API tRPC em `/api/trpc` e o frontend compilado atrás do Nginx Proxy Manager. Em desenvolvimento, o mesmo processo executa o Vite como middleware. A autenticação principal em produção é nativa por e-mail e senha (`passwordAuthRouter`), com sessão em cookie JWT (`COOKIE_NAME`) e alertas administrativos enviados via SMTP (`server/_core/notification.ts`). O suporte a OAuth permanece opcional caso `OAUTH_SERVER_URL` e `VITE_OAUTH_PORTAL_URL` sejam definidos em homologação. O acesso às telas é controlado por módulo, perfil e estabelecimento (`server/_core/permissionsConsolidated.ts`).
 
 O sistema é **multiestabelecimento**. Quase todas as tabelas operacionais têm `estabelecimentoId`, e toda consulta nova precisa respeitar o isolamento por estabelecimento do usuário.
 
@@ -53,8 +53,10 @@ scripts/                  Scripts operacionais mantidos (veja scripts/README.md)
   migrations/             Executores restritos de migração (01xx-*.mjs) e seus testes
   qa/                     Scripts de QA e homologação
 tests/                    Testes offline, de DOM e de scripts
-docs/                     Documentação técnica (veja a seção 7)
-references/               Guias das integrações da plataforma Manus (storage, LLM, OAuth etc.)
+deploy/                   Infraestrutura Docker de produção
+  03-easyvision/          docker-compose.yml e .env.example da stack no srv-cloud-01
+docs/                     Documentação técnica e operacional (veja a seção 7)
+references/               Referências legadas da antiga plataforma Manus (não usada em produção)
 patches/                  Patches de dependências aplicados pelo pnpm
 glosas_tiss_completa.tsv  Tabela TISS de motivos de glosa, lida por server/seedMotivosGlosa.ts
 ```
@@ -100,7 +102,7 @@ O schema TypeScript em `drizzle/` é a fonte de verdade e está dividido por dom
 | `schema-relatorios-inteligentes.ts`, `schema-bi-personalizado.ts` | Relatórios inteligentes e painéis de BI personalizados |
 | `schema-banco.ts` | Conciliação bancária e XML (migração 0135, pendente e ainda não aplicada em produção) |
 
-Algumas tabelas legadas são acessadas somente por SQL bruto e não aparecem no schema Drizzle. Entre elas estão `process_logs`, `xml_recursos_gerados`, `warleine_faturamento_itens_ativos`, `recursos_glosa_*`, `vinculacoes_padrao`, `integ_faturado_x_recebido`, `justificativas_recurso` e `samaritano_custo_staging`. Elas estão em uso e não devem ser removidas sem uma análise de uso.
+Algumas tabelas operacionais e legadas são acessadas somente por SQL bruto e não aparecem no schema Drizzle. Entre elas estão `internal_heartbeat_jobs` (agendador interno `node-cron`), `process_logs`, `xml_recursos_gerados`, `warleine_faturamento_itens_ativos` (view), `recursos_glosa_*`, `vinculacoes_padrao`, `integ_faturado_x_recebido`, `justificativas_recurso` e `samaritano_custo_staging`. Elas estão em uso e não devem ser removidas sem uma análise de uso.
 
 **Migrações.** As migrações SQL ficam em `drizzle/*.sql`, e os snapshots e o journal ficam em `drizzle/meta/`. O histórico Drizzle de produção (`__drizzle_migrations`) diverge do journal. Por isso **é proibido executar `pnpm db:push` ou `pnpm db:migrate` contra produção**. Cada migração é aplicada por um executor restrito em `scripts/migrations/01xx-*.mjs`, com hash fixado, preflight, aplicação e pós-validação. O processo está descrito no [CONTRIBUTING.md](CONTRIBUTING.md) e em `docs/migrations/processo-migracoes-banco-equipe.md`.
 
@@ -119,19 +121,20 @@ pnpm db:generate    # gera migração a partir do schema (somente com reserva na
 pnpm db:check       # valida a consistência das migrações
 ```
 
-As variáveis de ambiente ficam num arquivo `.env` local, ignorado pelo Git, ou no gerenciador de segredos da plataforma. Os valores devem ser pedidos ao Sergio e nunca podem ser registrados no repositório.
+As variáveis de ambiente ficam num arquivo `.env` local, ignorado pelo Git (use `deploy/03-easyvision/.env.example` como referência em produção). Os valores devem ser pedidos ao Sergio e nunca podem ser registrados no repositório.
 
 | Grupo | Variáveis |
 | --- | --- |
-| Essenciais | `DATABASE_URL`, `JWT_SECRET`, `VITE_APP_ID`, `OAUTH_SERVER_URL`, `VITE_OAUTH_PORTAL_URL`, `OWNER_OPEN_ID`, `OWNER_NAME` |
-| Plataforma Manus (LLM e storage) | `BUILT_IN_FORGE_API_URL`, `BUILT_IN_FORGE_API_KEY`, `VITE_FRONTEND_FORGE_API_URL`, `VITE_FRONTEND_FORGE_API_KEY` |
-| Bancos externos (opcionais) | `WARLEINE_DB_HOST/PORT/NAME/USER/PASSWORD`, `PG_ATENDIMENTOS_HOST/PORT/DATABASE/USER/PASSWORD`, `EASYLOCAL_PG_CA_CERT` |
-| Chaves de cifragem | `WARLEINE_FILE_ENCRYPTION_KEY`, `WARLEINE_FILE_ENCRYPTION_PREVIOUS_KEYS`, `EASYLOCAL_CONNECTION_ENCRYPTION_KEY`, `RPA_COFRE_SECRET_KEY`, `XML_IMPORTACAO_FILE_KEY`, `RETORNOS_RECURSOS_FILE_KEY`, `PRONTUARIO_PDF_FILE_KEY`, `RETORNOS_RECURSOS_CONFIRMATION_SECRET`, `INTERNAL_PROCESSING_SECRET_KEY` |
-| E-mail (opcional) | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` |
-| IA (opcional) | `GEMINI_API_KEY`, `OPENAI_API_KEY` |
-| Flags operacionais | `ENABLE_MODULO_*`, `RELATORIOS_INTELIGENTES_CRON_ENABLED`, `XML_IMPORTACAO_HTTP_DISPATCH_ENABLED`, `ATENDIMENTOS_PARADOS_PUBLICACAO_HABILITADA`, `RPA_HEADLESS`, `RPA_LOCAL_STORAGE`, `PUBLIC_APP_URL`, `REDIS_URL` |
+| Essenciais | `DATABASE_URL`, `JWT_SECRET`, `PUBLIC_APP_URL` (`https://app.easyvision.com.br`), `VITE_APP_ID`, `VITE_APP_TITLE`, `VITE_APP_LOGO`, `OWNER_OPEN_ID`, `OWNER_NAME` |
+| Armazenamento S3 (RustFS) | `S3_ENDPOINT` (`http://rustfs:9000`), `S3_PUBLIC_ENDPOINT` (`https://data.safatle.com.br`), `S3_REGION`, `S3_BUCKET` (`easyvision-files`), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_PRESIGN_TTL_SECONDS` |
+| IA | `GEMINI_API_KEY`, `GEMINI_MODEL` (`gemini-2.5-flash`), `OPENAI_API_KEY` (opcional) |
+| Bancos externos (opcionais) | `EASYLOCAL_PG_HOST/PORT/DATABASE/USER/PASSWORD/CA_CERT`, `PG_ATENDIMENTOS_HOST/PORT/DATABASE/USER/PASSWORD`, `WARLEINE_DB_HOST/PORT/NAME/USER/PASSWORD` |
+| Chaves de cifragem | `BANCO_INTER_ENCRYPTION_KEY`, `EASYLOCAL_CONNECTION_ENCRYPTION_KEY`, `INTERNAL_PROCESSING_SECRET_KEY`, `RETORNOS_RECURSOS_FILE_KEY`, `RPA_COFRE_SECRET_KEY`, `XML_IMPORTACAO_FILE_KEY`, `PRONTUARIO_PDF_FILE_KEY`, `WARLEINE_FILE_ENCRYPTION_KEY`, `WARLEINE_FILE_ENCRYPTION_PREVIOUS_KEYS`, `RETORNOS_RECURSOS_CONFIRMATION_SECRET` |
+| E-mail e alertas | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `ADMIN_NOTIFICATION_EMAIL` |
+| Flags operacionais | `ENABLE_MODULO_*`, `RELATORIOS_INTELIGENTES_CRON_ENABLED`, `XML_IMPORTACAO_HTTP_DISPATCH_ENABLED`, `ATENDIMENTOS_PARADOS_PUBLICACAO_HABILITADA`, `RPA_HEADLESS`, `RPA_LOCAL_STORAGE`, `REDIS_URL` |
+| Legado (desativado em produção) | `OAUTH_SERVER_URL`, `VITE_OAUTH_PORTAL_URL`, `BUILT_IN_FORGE_API_URL`, `BUILT_IN_FORGE_API_KEY` |
 
-Em desenvolvimento, **nunca aponte `DATABASE_URL` para o banco de produção** para testar mutações, importações ou migrações. Use a homologação ou um banco local isolado, com dados sintéticos.
+> **Atenção sobre `APP_DATABASE_URL`:** em `server/db.ts`, `APP_DATABASE_URL` tem precedência sobre `DATABASE_URL`. Em produção Docker, **nunca** defina `APP_DATABASE_URL` apontando para banco externo. Em desenvolvimento, **nunca aponte `DATABASE_URL` para o banco de produção** para testar mutações, importações ou migrações — use um container MySQL 8.0 local isolado (`utf8mb4_bin`). Desenvolvedores que tiverem permissão podem obter uma cópia do último backup do banco no bucket privado **`easyvision-dump`** (`https://data.safatle.com.br`), solicitando acesso ao **Administrador**, para restaurar exclusivamente no ambiente local de desenvolvimento (nunca commitar o dump nem compartilhar dados hospitalares).
 
 ---
 
@@ -146,7 +149,7 @@ Os testes unitários e de integração ficam ao lado do código (`server/**/*.te
 | Pasta | Conteúdo |
 | --- | --- |
 | `docs/arquitetura/` | Fluxo de dados completo, faturamento Warleine, atendimentos Tasy multiestabelecimento, VPN com hospitais, dicionário de dados Warleine, perfis canônicos da fábrica de XML e análises do padrão TISS (XSD e recurso de glosa) |
-| `docs/operacao/` | Guias de operação: atendimentos HOP diário, BI de atendimentos, contexto médico, contratos em PDF, dashboard de IA, conexão e integrador EASYLocal, importação do integrador, login OAuth, elegibilidade e envio de recursos, chave de processamento interno e homologação isolada de autenticação |
+| `docs/operacao/` | Guias de operação: infraestrutura Docker em `srv-cloud-01` (`infraestrutura-docker-srv-cloud-01.md`), atendimentos HOP diário, BI de atendimentos, contexto médico, contratos em PDF, dashboard de IA, conexão e integrador EASYLocal, importação do integrador, login OAuth, elegibilidade e envio de recursos, chave de processamento interno e homologação isolada de autenticação |
 | `docs/migrations/` | Processo de migrações da equipe, procedimentos dos executores restritos (0137 em diante), plano de reconciliação do histórico Drizzle e SQL de reparos excepcionais (`sql/`) |
 | `docs/releases/` | Procedimentos de release referenciados pelos executores, como o da 0152 |
 

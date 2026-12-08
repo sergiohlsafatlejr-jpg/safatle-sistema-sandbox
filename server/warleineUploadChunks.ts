@@ -9,6 +9,7 @@ import {
 } from "../shared/warleineUploadProtocol";
 import { encryptWarleineFile, decryptWarleineFile } from "./warleineFileVault";
 import { storageGet, storagePut } from "./storage";
+import { s3StorageConfigurado } from "./_core/localDevStorage";
 
 const CONTROL_PREFIX = "warleine-upload:v1:";
 const FILE_PREFIX = "warleine-chunks:v1:";
@@ -284,6 +285,14 @@ export function createWarleineUploadService(deps: WarleineUploadDependencies) {
 export function createWarleineUploadCloudStorage(): WarleineUploadCloud {
   return {
     ready() {
+      if (s3StorageConfigurado()) {
+        try {
+          if (!["http:", "https:"].includes(new URL(process.env.S3_ENDPOINT!).protocol)) fail(503);
+          return;
+        } catch {
+          fail(503);
+        }
+      }
       const url = process.env.BUILT_IN_FORGE_API_URL;
       if (!url || !process.env.BUILT_IN_FORGE_API_KEY) fail(503);
       try { if (!["http:", "https:"].includes(new URL(url).protocol)) fail(503); } catch { fail(503); }

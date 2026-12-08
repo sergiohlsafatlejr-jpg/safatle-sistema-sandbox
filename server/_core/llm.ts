@@ -209,15 +209,46 @@ const normalizeToolChoice = (
   return toolChoice;
 };
 
-const resolveApiUrl = () =>
-  ENV.forgeApiUrl && ENV.forgeApiUrl.trim().length > 0
-    ? `${ENV.forgeApiUrl.replace(/\/$/, "")}/v1/chat/completions`
-    : "https://forge.manus.im/v1/chat/completions";
+type LlmProviderResolution = {
+  provider: "gemini" | "openai" | "forge";
+  apiUrl: string;
+  apiKey: string;
+  model: string;
+};
 
-const assertApiKey = () => {
-  if (!ENV.forgeApiKey) {
-    throw new Error("OPENAI_API_KEY is not configured");
+const resolveLlmProvider = (): LlmProviderResolution => {
+  const geminiKey = ENV.geminiApiKey.trim();
+  if (geminiKey) {
+    return {
+      provider: "gemini",
+      apiUrl: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+      apiKey: geminiKey,
+      model: ENV.geminiModel.trim() || "gemini-2.5-flash",
+    };
   }
+
+  const forgeKey = ENV.forgeApiKey.trim();
+  if (forgeKey) {
+    const base = ENV.forgeApiUrl.trim();
+    return {
+      provider: "forge",
+      apiUrl: base ? `${base.replace(/\/$/, "")}/v1/chat/completions` : "https://forge.manus.im/v1/chat/completions",
+      apiKey: forgeKey,
+      model: "gemini-2.5-flash",
+    };
+  }
+
+  const openAiKey = (process.env.OPENAI_API_KEY ?? "").trim();
+  if (openAiKey) {
+    return {
+      provider: "openai",
+      apiUrl: "https://api.openai.com/v1/chat/completions",
+      apiKey: openAiKey,
+      model: process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini",
+    };
+  }
+
+  throw new Error("GEMINI_API_KEY is not configured");
 };
 
 const normalizeResponseFormat = ({
@@ -266,13 +297,15 @@ const normalizeResponseFormat = ({
 };
 
 export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
-  assertApiKey();
+  const resolved = resolveLlmProvider();
 
   const {
     messages,
     tools,
     toolChoice,
     tool_choice,
+    maxTokens,
+    max_tokens,
     outputSchema,
     output_schema,
     responseFormat,
@@ -280,7 +313,7 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
   } = params;
 
   const payload: Record<string, unknown> = {
-    model: "gemini-2.5-flash",
+    model: resolved.model,
     messages: messages.map(normalizeMessage),
   };
 
@@ -296,9 +329,11 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     payload.tool_choice = normalizedToolChoice;
   }
 
-  payload.max_tokens = 32768
-  payload.thinking = {
-    "budget_tokens": 128
+  payload.max_tokens = maxTokens ?? max_tokens ?? 32768;
+  if (resolved.provider === "forge") {
+    payload.thinking = {
+      budget_tokens: 128,
+    };
   }
 
   const normalizedResponseFormat = normalizeResponseFormat({
@@ -323,11 +358,11 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
 
-    const response = await fetch(resolveApiUrl(), {
+    const response = await fetch(resolved.apiUrl, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: `Bearer ${ENV.forgeApiKey}`,
+        authorization: `Bearer ${resolved.apiKey}`,
       },
       body: JSON.stringify(payload),
     });

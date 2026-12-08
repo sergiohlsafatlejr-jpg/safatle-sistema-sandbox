@@ -18,7 +18,7 @@
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0" />
-    <title>Safatle Gerenciamento</title>
+    <title>Portal EasyVision</title>
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
     <link rel="icon" type="image/png" sizes="32x32" href="/logo-192.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
@@ -77,13 +77,17 @@
     </script>
     <script type="module" src="/src/main.tsx"></script>
     <script>
-      if (window.location.pathname !== '/painel-tv') {
+      (function() {
+        if (window.location.pathname === '/painel-tv') return;
+        var endpoint = '%VITE_ANALYTICS_ENDPOINT%';
+        var siteId = '%VITE_ANALYTICS_WEBSITE_ID%';
+        if (!/^https?:\/\//.test(endpoint) || !siteId || siteId.indexOf('VITE_') !== -1) return;
         var analytics = document.createElement('script');
         analytics.defer = true;
-        analytics.src = '%VITE_ANALYTICS_ENDPOINT%/umami';
-        analytics.setAttribute('data-website-id', '%VITE_ANALYTICS_WEBSITE_ID%');
+        analytics.src = endpoint.replace(/\/+$/, '') + '/umami';
+        analytics.setAttribute('data-website-id', siteId);
         document.body.appendChild(analytics);
-      }
+      })();
     </script>
   </body>
 

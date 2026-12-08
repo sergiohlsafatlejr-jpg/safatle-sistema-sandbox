@@ -484,6 +484,7 @@ export function createContratosUploadRepository(getDatabase: () => Promise<Await
 export function createContratosUploadCloudStorage(options: {
   put: (key: string, bytes: Uint8Array, mime: string, options?: { signal?: AbortSignal }) => Promise<unknown>;
   get: (key: string, options?: { signal?: AbortSignal }) => Promise<{ url: string }>;
+  putFile?: (key: string, filePath: string, options?: { signal?: AbortSignal }) => Promise<unknown>;
   configuration: () => { baseUrl: string; apiKey: string };
   transport?: typeof fetch;
 }): ContratosUploadStorage {
@@ -526,10 +527,15 @@ export function createContratosUploadCloudStorage(options: {
       const budget = operationBudget(optionsForCall?.signal);
       try {
         budget.signal.throwIfAborted();
-        const config = options.configuration();
-        if (!config.baseUrl || !config.apiKey) fail(412, "Armazenamento durável indisponível.");
         const size = (await fs.stat(filePath)).size;
         if (!positiveInt(size) || size > CONTRATOS_UPLOAD_MAX_FILE_BYTES) fail(413, "PDF excede o limite permitido.");
+        if (options.putFile) {
+          await options.putFile(key, filePath, { signal: budget.signal });
+          budget.signal.throwIfAborted();
+          return;
+        }
+        const config = options.configuration();
+        if (!config.baseUrl || !config.apiKey) fail(412, "Armazenamento durável indisponível.");
         const url = new URL("v1/storage/upload", `${config.baseUrl.replace(/\/+$/, "")}/`);
         url.searchParams.set("path", key);
         const form = new FormData();
@@ -553,7 +559,8 @@ type PdfFileService = Omit<typeof import("./contratosConveniosPdfService"), "ler
   lerContratoPdfArquivo?: (filePath: string, signal?: AbortSignal) => Promise<ContratoConvenioPdfLeitura>;
 };
 export async function assertContratosUploadReady(byteLength: number): Promise<void> {
-  if (!process.env.BUILT_IN_FORGE_API_URL || !process.env.BUILT_IN_FORGE_API_KEY) fail(412, "Armazenamento durável de PDFs não configurado.");
+  const { forgeStorageConfigurado } = await import("./_core/localDevStorage");
+  if (!forgeStorageConfigurado()) fail(412, "Armazenamento durável de PDFs não configurado.");
   const service: PdfFileService = await import("./contratosConveniosPdfService");
   if (byteLength > CONTRATOS_UPLOAD_CHUNK_BYTES && !service.lerContratoPdfArquivo) fail(412, "Processamento PDF por arquivo ainda não está disponível para este tamanho.");
 }
@@ -746,6 +753,7 @@ export function createContratosUploadProductionDependencies(): ContratosUploadHt
   const cloud = createContratosUploadCloudStorage({
     async put(key, bytes, mime, options) { const { storagePut } = await import("./storage"); return storagePut(key, bytes, mime, options?.signal); },
     async get(key, options) { const { storageGet } = await import("./storage"); return storageGet(key, options?.signal); },
+    async putFile(key, filePath, options) { const { storagePutFile } = await import("./storage"); return storagePutFile(key, filePath, "application/pdf", options?.signal); },
     configuration,
   });
   return {

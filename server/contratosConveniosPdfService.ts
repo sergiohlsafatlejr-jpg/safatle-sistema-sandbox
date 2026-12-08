@@ -8,6 +8,7 @@ import { contratosConvenios, contratosConveniosDocumentos, convenios, regrasNego
 import { buscarPrecosAplicaveis, normalizarDataExecucao, validarDataReferenciaIso } from "./contratosPrecoAplicavel";
 import { getDb } from "./db";
 import { storagePut, storageGet } from "./storage";
+import { forgeStorageConfigurado } from "./_core/localDevStorage";
 import { criarLeitorContratoPdfArquivo } from "./contratosPdfArquivo";
 import { OCR188_LIMITES, OCR188_SCHEMA, OCR188_SLOTS_LOCAIS, Ocr188Error, contarPaginasOcr188, criarOrcamentoOcr188, fingerprintOcr188, operacaoOcr188Id, validarRespostaOcr188, type Ocr188Motivo, type Ocr188Autorizacao, type Ocr188Efeitos } from "./contratosOcrIssue188";
 import { executarPopplerLimitado, ContratoPdfArquivoError } from "./contratosPdfArquivo";
@@ -388,10 +389,7 @@ export async function salvarPdfContratoStorage(
   storageKey: string,
   buffer: Buffer
 ): Promise<{ url: string; modo: "cloud" }> {
-  if (
-    !process.env.BUILT_IN_FORGE_API_URL ||
-    !process.env.BUILT_IN_FORGE_API_KEY
-  ) {
+  if (!forgeStorageConfigurado()) {
     throw new Error(
       "Storage em nuvem não configurado para persistência durável de PDFs contratuais."
     );

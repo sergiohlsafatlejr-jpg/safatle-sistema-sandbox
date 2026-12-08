@@ -1,5 +1,5 @@
 # Extra runtime binaries required by PDF contract reader, Python RPA (Playwright) and Puppeteer/Chromium.
-# util-linux supplies prlimit; libatomic1 + ca-certificates are required before Playwright's bundled Node driver runs.
+# util-linux supplies prlimit; libatomic1 + ca-certificates + curl support Playwright driver and container healthchecks.
 # /opt/rpa-venv and /ms-playwright live outside /app so COPY . . never shadows them.
 FROM node:22-bookworm-slim
 
@@ -10,6 +10,7 @@ ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        ca-certificates \
+       curl \
        libatomic1 \
        poppler-utils \
        tesseract-ocr \
@@ -42,11 +43,28 @@ RUN python3 -m venv --system-site-packages /opt/rpa-venv \
     && rm -rf /var/lib/apt/lists/* \
     && /opt/rpa-venv/bin/python -c "import playwright; print('playwright ok')"
 
+RUN npm install -g pnpm@10.4.1 && pnpm --version
+
+# Cache de dependências isolado do código-fonte para builds rápidos no servidor dedicado
+COPY package.json pnpm-lock.yaml ./
+COPY patches ./patches
+RUN pnpm install --frozen-lockfile
+
 COPY . .
-RUN npm install -g pnpm@10.4.1 \
-    && pnpm --version \
-    && pnpm install --frozen-lockfile \
-    && pnpm run build
+
+ARG VITE_APP_ID=easyvision-portal
+ARG VITE_APP_TITLE="Portal EasyVision"
+ARG VITE_APP_LOGO=""
+ENV VITE_APP_ID=$VITE_APP_ID
+ENV VITE_APP_TITLE=$VITE_APP_TITLE
+ENV VITE_APP_LOGO=$VITE_APP_LOGO
+
+RUN pnpm run build
 
 ENV NODE_ENV=production
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:3000/login >/dev/null || exit 1
+
 CMD ["node", "dist/index.js"]

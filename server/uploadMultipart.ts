@@ -18,7 +18,8 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { and, eq } from "drizzle-orm";
 import * as db from "./db";
-import { storagePut, storageGet } from "./storage";
+import { storagePut, storagePutFile, storageGet } from "./storage";
+import { forgeStorageConfigurado } from "./_core/localDevStorage";
 import { sdk } from "./_core/sdk";
 import {
   contratosConvenios,
@@ -424,6 +425,7 @@ router.post(
           const cloud = createContratosUploadCloudStorage({
             put: (key, bytes, mime, options) => storagePut(key, bytes, mime, options?.signal),
             get: (key, options) => storageGet(key, options?.signal),
+            putFile: (key, filePath, options) => storagePutFile(key, filePath, "application/pdf", options?.signal),
             configuration: () => ({
               baseUrl: process.env.BUILT_IN_FORGE_API_URL ?? "",
               apiKey: process.env.BUILT_IN_FORGE_API_KEY ?? "",
@@ -527,10 +529,7 @@ router.get(
       if (documento.status !== "concluido" && documento.status !== "ocr_necessario") {
         return res.status(409).json({ error: "O PDF ainda não está disponível para download." });
       }
-      if (
-        process.env.BUILT_IN_FORGE_API_URL &&
-        process.env.BUILT_IN_FORGE_API_KEY
-      ) {
+      if (forgeStorageConfigurado()) {
         const cloud = await storageGet(documento.storageKey);
         if (cloud?.url) {
           const upstream = await fetch(cloud.url);

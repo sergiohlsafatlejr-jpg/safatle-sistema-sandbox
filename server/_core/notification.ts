@@ -68,18 +68,26 @@ export async function notifyOwner(
 ): Promise<boolean> {
   const { title, content } = validatePayload(payload);
 
-  if (!ENV.forgeApiUrl) {
-    throw new TRPCError({
-      code: "INTERNAL_SERVER_ERROR",
-      message: "Notification service URL is not configured.",
-    });
-  }
-
-  if (!ENV.forgeApiKey) {
-    throw new TRPCError({
-      code: "INTERNAL_SERVER_ERROR",
-      message: "Notification service API key is not configured.",
-    });
+  if (!ENV.forgeApiUrl.trim() || !ENV.forgeApiKey.trim()) {
+    const recipient = (process.env.ADMIN_NOTIFICATION_EMAIL || ENV.smtpFrom || "").trim();
+    if (ENV.smtpHost.trim() && recipient) {
+      try {
+        const { enviarEmail } = await import("../emailService");
+        const escaped = content.replace(/[&<>'"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[ch] || ch);
+        const sent = await enviarEmail({
+          destinatario: recipient,
+          assunto: `[Portal EasyVision] ${title.slice(0, 180)}`,
+          conteudoHtml: `<pre style="font-family:sans-serif;white-space:pre-wrap">${escaped}</pre>`,
+          conteudoTexto: content,
+        });
+        return Boolean(sent.ok);
+      } catch (error) {
+        console.warn("[Notification] Falha ao enviar alerta via SMTP:", String(error));
+        return false;
+      }
+    }
+    console.info(`[Notification] ${title}`);
+    return false;
   }
 
   const endpoint = buildEndpointUrl(ENV.forgeApiUrl);
