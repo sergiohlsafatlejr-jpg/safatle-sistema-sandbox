@@ -524,7 +524,7 @@ async function consultarBancoWarleine(
               COUNT(*) AS quantidade
        FROM warleine_faturamento_itens_ativos
        WHERE ${whereSql}
-       GROUP BY codigo, descricao, tipo
+       GROUP BY COALESCE(NULLIF(TRIM(codigoTuss),''), NULLIF(TRIM(codigoItemInterno),''), 'S/COD'), COALESCE(NULLIF(TRIM(servicoNome),''), 'Item sem descrição'), COALESCE(NULLIF(TRIM(tipoItem),''), 'Não informado')
        ORDER BY faturado DESC
        LIMIT 30`,
       params,
@@ -539,7 +539,7 @@ async function consultarBancoWarleine(
               COUNT(*) AS quantidade
        FROM warleine_faturamento_itens_ativos
        WHERE ${whereSql} AND valorGlosa > 0
-       GROUP BY codigo, descricao, tipo
+       GROUP BY COALESCE(NULLIF(TRIM(codigoTuss),''), NULLIF(TRIM(codigoItemInterno),''), 'S/COD'), COALESCE(NULLIF(TRIM(servicoNome),''), 'Item sem descrição'), COALESCE(NULLIF(TRIM(tipoItem),''), 'Não informado')
        ORDER BY glosa DESC
        LIMIT 30`,
       params,
@@ -828,7 +828,7 @@ async function consultarBancoRecebimentoGeral(
               COUNT(*) AS quantidade
        FROM recebimento_geral
        WHERE ${whereSql} AND COALESCE(vl_glosas, 0) > 0
-       GROUP BY codigo, motivo
+       GROUP BY COALESCE(NULLIF(TRIM(codigo_tiss),''), 'SEM_COD'), COALESCE(NULLIF(TRIM(descricao_motivo),''), 'Motivo não informado')
        ORDER BY glosa DESC LIMIT 30`,
       params,
     ),
@@ -841,7 +841,7 @@ async function consultarBancoRecebimentoGeral(
               COALESCE(SUM(vl_glosas), 0) AS glosa,
               COUNT(*) AS quantidade
        FROM recebimento_geral WHERE ${whereSql}
-       GROUP BY codigo, descricao, tipo
+       GROUP BY COALESCE(NULLIF(TRIM(codigo_sistema),''), 'S/COD'), COALESCE(NULLIF(TRIM(descricao_item),''), 'Item sem descrição'), COALESCE(NULLIF(TRIM(tipo_procedimento),''), 'Não informado')
        ORDER BY faturado DESC LIMIT 30`,
       params,
     ),
@@ -854,7 +854,7 @@ async function consultarBancoRecebimentoGeral(
               COALESCE(SUM(vl_glosas), 0) AS glosa,
               COUNT(*) AS quantidade
        FROM recebimento_geral WHERE ${whereSql} AND COALESCE(vl_glosas, 0) > 0
-       GROUP BY codigo, descricao, tipo
+       GROUP BY COALESCE(NULLIF(TRIM(codigo_sistema),''), 'S/COD'), COALESCE(NULLIF(TRIM(descricao_item),''), 'Item sem descrição'), COALESCE(NULLIF(TRIM(tipo_procedimento),''), 'Não informado')
        ORDER BY glosa DESC LIMIT 30`,
       params,
     ),
@@ -1373,7 +1373,7 @@ async function consultarBaseXmlOficial(
               COUNT(*) AS quantidade
        FROM contas_convenio_itens ci
        ${fatWhere}
-       GROUP BY codigo, descricao, tipo
+       GROUP BY COALESCE(NULLIF(TRIM(ci.codigoItemTuss),''), NULLIF(TRIM(ci.codigoItem),''), 'S/COD'), COALESCE(NULLIF(TRIM(ci.descricaoItem),''), 'Item sem descrição'), COALESCE(NULLIF(TRIM(ci.tipoItem),''), 'Outros')
        ORDER BY faturado DESC
        LIMIT 30`,
       fatParams,
@@ -1601,7 +1601,7 @@ async function consultarBaseXmlOficial(
          FROM tmp_bi_retorno_final d
          LEFT JOIN convenios c ON c.id=d.convenio_id
          ${retWhere} AND COALESCE(d.valor_glosa,0) > 0
-         GROUP BY codigo, descricao, tipo
+         GROUP BY COALESCE(NULLIF(TRIM(d.codigo_item),''),'S/CÓDIGO'), COALESCE(NULLIF(TRIM(d.descricao_item),''),'Item sem descrição'), COALESCE(NULLIF(TRIM(d.tipo_lancamento),''),NULLIF(TRIM(d.tipo_item),''),'Não informado')
          ORDER BY glosado DESC
          LIMIT 30`,
         filterRetParams,
@@ -1749,7 +1749,7 @@ async function consultarBaseXmlOficial(
          FROM retorno_final d
          LEFT JOIN convenios c ON c.id=d.convenio_id
          ${retWhere} AND COALESCE(d.valor_glosa,0) > 0
-         GROUP BY codigo, descricao, tipo
+         GROUP BY COALESCE(NULLIF(TRIM(d.codigo_item),''),'S/CÓDIGO'), COALESCE(NULLIF(TRIM(d.descricao_item),''),'Item sem descrição'), COALESCE(NULLIF(TRIM(d.tipo_lancamento),''),NULLIF(TRIM(d.tipo_item),''),'Não informado')
          ORDER BY glosado DESC
          LIMIT 30`,
         retParams,
