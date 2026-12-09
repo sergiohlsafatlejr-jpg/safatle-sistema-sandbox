@@ -36,6 +36,39 @@ pnpm dev     # http://localhost:3000
 
 Nunca aponte o ambiente de desenvolvimento ou uma prévia para o banco de produção para testar mutações, importações ou migrações. Use um banco **MySQL 8.0 local em Docker** (`utf8mb4_bin`). Desenvolvedores autorizados podem baixar uma cópia do último backup no bucket privado **`easyvision-dump`** (`https://data.safatle.com.br`) — basta solicitar o acesso (somente leitura) ao **Administrador**. O arquivo de backup deve permanecer apenas na máquina local de desenvolvimento, nunca ser versionado no Git e seguir integralmente a seção 7 (segredos e dados hospitalares).
 
+Para baixar o último backup sem instalar ferramentas extras além das dependências do projeto (`pnpm install`), execute na raiz do repositório (funciona em Windows PowerShell, Linux e macOS):
+
+```bash
+node --input-type=module -e '
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline/promises";
+import { pipeline } from "node:stream/promises";
+import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
+
+const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+const accessKeyId = (await rl.question("Access Key (usuario): ")).trim();
+const secretAccessKey = (await rl.question("Secret Key (senha): ")).trim();
+rl.close();
+
+const outDir = path.join(os.homedir(), "easyvision-dumps");
+fs.mkdirSync(outDir, { recursive: true });
+const outFile = path.join(outDir, "easyvision_mysql_latest.sql.gz");
+
+const s3 = new S3Client({
+  endpoint: "https://data.safatle.com.br",
+  region: "us-east-1",
+  forcePathStyle: true,
+  credentials: { accessKeyId, secretAccessKey },
+});
+
+const res = await s3.send(new GetObjectCommand({ Bucket: "easyvision-dump", Key: "easyvision_mysql_latest.sql.gz" }));
+await pipeline(res.Body, fs.createWriteStream(outFile));
+console.log("Concluido:", outFile);
+'
+```
+
 ---
 
 ## 3. Fluxo de trabalho com Git
