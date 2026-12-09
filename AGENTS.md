@@ -26,5 +26,5 @@ O sistema opera em infraestrutura Docker dedicada (`srv-cloud-01`, `https://app.
 ## 3. Segurança, LGPD e Fluxo Git
 
 - **Nunca versione** `.env`, credenciais, tokens, chaves, dumps (`.sql`/`.sql.gz`) ou dados hospitalares/de pacientes (nomes, carteirinhas, guias, XML/PDF/planilhas reais).
-- **Backup para desenvolvimento local:** devs autorizados podem baixar o último dump no bucket privado **`easyvision-dump`** (`https://data.safatle.com.br`) solicitando credencial somente leitura ao **Administrador**. O arquivo deve permanecer fora do Git e apenas na máquina local.
+- **Backup para desenvolvimento local:** devs autorizados podem baixar o último dump no bucket privado **`easyvision-dump`** (`https://data.safatle.com.br`, chave `easyvision_mysql_latest.sql.gz`) solicitando credencial somente leitura ao **Administrador**. Use o comando Node.js com `@aws-sdk/client-s3` (seção 2 do [CONTRIBUTING.md](CONTRIBUTING.md) ou skill `dev-local-setup-easyvision`) para salvar em `~/easyvision-dumps/easyvision_mysql_latest.sql.gz` — sempre fora do repositório Git e apenas na máquina local.
 - **Fluxo obrigatório de PR:** nunca faça push direto em `main`. Trabalhe em branch própria (`feat/...`, `fix/...`, `docs/...`), valide `pnpm check`, `pnpm build`, testes focados e `git diff --check` comparando com o baseline da `main`, e abra PR para aprovação do Sergio.
