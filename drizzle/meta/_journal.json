@@ -505,6 +505,13 @@
       "when": 1795721918902,
       "tag": "0153_limpeza_estruturas_vazias",
       "breakpoints": true
+    },
+    {
+      "idx": 154,
+      "version": "5",
+      "when": 1796938000000,
+      "tag": "0154_arquitetura_convenios_precos_regras",
+      "breakpoints": true
     }
   ]
 }

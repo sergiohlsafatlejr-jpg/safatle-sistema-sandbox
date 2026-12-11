@@ -255,7 +255,6 @@ const menuItems: MenuItem[] = [
   { icon: LayoutGrid, label: "Painel Executivo", path: "/painel-executivo", modulo: "painelExecutivo", estabelecimentoIds: [SAFATLE_ESTABELECIMENTO_ID] },
   { icon: DollarSign, label: "Financeiro", path: "/financeiro", modulo: "financeiro", estabelecimentoIds: [SAFATLE_ESTABELECIMENTO_ID] },
   { icon: FileText, label: "Contratos", path: "/contratos", modulo: "contratos", estabelecimentoIds: [SAFATLE_ESTABELECIMENTO_ID] },
-  { icon: Building2, label: "Contratos Hosp x Convênio", path: "/contratos-convenios", modulo: "convenios" },
   { icon: FileSpreadsheet, label: "Propostas", path: "/propostas", modulo: "propostas", estabelecimentoIds: [SAFATLE_ESTABELECIMENTO_ID] },
   { icon: Shield, label: "Permissões Safatle", path: "/permissoes-safatle", modulo: "permissoes", adminOnly: true, estabelecimentoIds: [SAFATLE_ESTABELECIMENTO_ID] },
   { icon: Shield, label: "Logs do Sistema", path: "/auditoria-sistema", modulo: "permissoes", adminOnly: true },

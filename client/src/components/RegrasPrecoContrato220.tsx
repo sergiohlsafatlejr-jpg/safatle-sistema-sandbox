@@ -284,7 +284,7 @@ export function RegrasPrecoContrato220({
           if (!v && !salvar.isPending && !clonar.isPending) onClose();
         }}
       >
-        <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
+        <DialogContent className="w-[95vw] max-w-4xl sm:max-w-4xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
               <DialogTitle>Parâmetros de preço do contrato</DialogTitle>
@@ -524,12 +524,18 @@ export function RegrasPrecoContrato220({
                         </p>
                       )}
 
+                    {brasBaseAtual !== "pmc" && brasBaseAtual !== "tabela_propria" && brasBaseAtual !== "nao_aplica" && (
+                      <p className="text-[11px] text-indigo-800/80 dark:text-indigo-300/80">
+                        Para configurar <strong>PMC + PF com %</strong> juntos (itens com PMC vs. itens somente PF / Restrito Hospitalar), selecione <strong>PMC (Consumidor)</strong> em Tipo de Preço.
+                      </p>
+                    )}
+
                     {/* Regra alternativa para Restrito Hospitalar quando Brasíndice = PMC */}
                     {brasBaseAtual === "pmc" && (
                       <div className="rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-2.5 space-y-2">
                         <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-900 dark:text-amber-200">
                           <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                          Restrito Hospitalar (CMED não permite PMC)
+                          Brasíndice — Itens somente PF / Restrito Hospitalar (sem PMC)
                         </div>
                         <div className="space-y-1">
                           <Label htmlFor="baseRestritoCadastro220" className="text-[11px]">

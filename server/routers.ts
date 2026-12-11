@@ -147,6 +147,7 @@ import { warleineFaturamentoRouter } from "./routers/warleineFaturamentoRouter";
 import { painelBiPersonalizadoRouter } from "./routers/painelBiPersonalizadoRouter";
 import { relatoriosInteligentesRouter } from "./routers/relatoriosInteligentesRouter";
 import { catalogoMatMedRouter } from "./routers/catalogoMatMedRouter";
+import { convenioArquiteturaRouter } from "./routers/convenioArquiteturaRouter";
 import { atendimentosBiRouter } from "./routers/atendimentosBiRouter";
 import { relatorioVisitaRouter } from "./routers/relatorioVisitaRouter";
 import { passwordAuthRouter } from "./routers/passwordAuthRouter";
@@ -423,6 +424,7 @@ export const appRouter = router({
   painelBiPersonalizado: painelBiPersonalizadoRouter,
   relatoriosInteligentes: relatoriosInteligentesRouter,
   catalogoMatMed: catalogoMatMedRouter,
+  convenioArquitetura: convenioArquiteturaRouter,
   atendimentosBi: atendimentosBiRouter,
   relatorioVisita: relatorioVisitaRouter,
   passwordAuth: passwordAuthRouter,

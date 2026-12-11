@@ -1006,6 +1006,173 @@ function extrairLinhasDeXmlSimpro(textoXml: string): Record<string, unknown>[] {
   return coletados;
 }
 
+/**
+ * Detecta e converte o layout oficial Brasíndice TXT F (Posicional / largura fixa, ~441 colunas),
+ * que traz PMC e PFB na mesma linha, para a matriz canônica consumida por `parseLinhasTxtOficialBrasindice`.
+ */
+export function extrairMatrizTxtFixoBrasindice(texto: string): string[][] | null {
+  const linhasBrutas = texto.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const linhasUteis = linhasBrutas.filter(l => l.trim().length > 0 && l.trim() !== "\x1a");
+  if (linhasUteis.length === 0) return null;
+
+  // Amostra inicial para confirmar layout posicional Brasíndice TXT F (>= 360 chars, tp1 na pos 317..320)
+  const amostra = linhasUteis.slice(0, Math.min(10, linhasUteis.length));
+  let reconhecidas = 0;
+  for (const l of amostra) {
+    if (l.length < 358) continue;
+    const codLab = l.slice(0, 4).trim();
+    const codMed = l.slice(44, 49).trim();
+    const tp1 = l.slice(317, 320).trim().toUpperCase();
+    if (/^\d{1,4}$/.test(codLab) && /^\d{1,5}$/.test(codMed) && TIPOS_PRECO_TXT_BRASINDICE.has(tp1)) {
+      reconhecidas++;
+    }
+  }
+  if (reconhecidas === 0 || reconhecidas < Math.ceil(amostra.length * 0.6)) {
+    return null;
+  }
+
+  const matriz: string[][] = [];
+  for (const rawLine of linhasBrutas) {
+    const line = rawLine.replace(/\x1a+$/, "");
+    if (!line.trim()) continue;
+    if (line.length < 358) {
+      matriz.push([line]);
+      continue;
+    }
+
+    const codLab = line.slice(0, 4).trim();
+    const lab = line.slice(4, 44).trim();
+    const codMed = line.slice(44, 49).trim();
+    const nomeMed = line.slice(49, 129).trim();
+    const codApres = line.slice(129, 133).trim();
+    const apres = line.slice(133, 283).trim();
+    const precoEmb1 = line.slice(283, 298).trim();
+    const precoEmb2 = line.slice(298, 313).trim();
+    const fatorRaw = line.slice(313, 317).trim();
+    const fator = !fatorRaw || Number(fatorRaw) <= 0 ? "1" : fatorRaw;
+    const tp1 = line.slice(317, 320).trim().toUpperCase();
+    const precoUnit1 = line.slice(320, 335).trim();
+    const tp2 = line.slice(335, 338).trim().toUpperCase();
+    const precoUnit2 = line.slice(338, 353).trim();
+    const edicao = line.slice(353, 358).trim();
+    const ipi = line.slice(358, 363).trim();
+    const pisCofins = line.slice(363, 364).trim();
+    const ean = line.slice(364, 377).trim();
+    const tiss = line.slice(377, 387).trim();
+    const generico = line.slice(387, 388).trim();
+    const tuss = line.slice(388, 396).trim();
+
+    const p1Positivo = (Number(precoEmb1) > 0) || (Number(precoUnit1) > 0);
+    const p2Valido = TIPOS_PRECO_TXT_BRASINDICE.has(tp2);
+    const p2Positivo = p2Valido && ((Number(precoEmb2) > 0) || (Number(precoUnit2) > 0));
+
+    const montarLinha = (emb: string, tp: string, unit: string): string[] => [
+      codLab,
+      lab,
+      codMed,
+      nomeMed,
+      codApres,
+      apres,
+      emb,
+      fator,
+      tp,
+      unit,
+      edicao,
+      ipi,
+      pisCofins,
+      ean,
+      tiss,
+      generico,
+      tuss,
+    ];
+
+    if (p1Positivo || !p2Positivo) {
+      matriz.push(montarLinha(precoEmb1, tp1, precoUnit1));
+    }
+    if (p2Positivo) {
+      matriz.push(montarLinha(precoEmb2, tp2, precoUnit2));
+    }
+  }
+
+  return matriz;
+}
+
+/**
+ * Detecta e expande o layout oficial Brasíndice TXT D com preço duplo (PMC + PFB na mesma linha:
+ * col[6]=emb1, col[7]=emb2, col[8]=fator, col[9]=tp1, col[10]=unit1, col[11]=tp2, col[12]=unit2)
+ * para a matriz canônica consumida por `parseLinhasTxtOficialBrasindice`.
+ */
+export function expandirMatrizTxtDuploBrasindice(matriz: string[][]): string[][] | null {
+  const amostra = matriz.filter(r => r && r.length >= 14).slice(0, 10);
+  if (amostra.length === 0) return null;
+
+  let reconhecidas = 0;
+  for (const cols of amostra) {
+    const col0 = String(cols[0] ?? "").trim();
+    const tp1 = String(cols[9] ?? "").trim().toUpperCase();
+    const tp2 = String(cols[11] ?? "").trim().toUpperCase();
+    if (/^\d{1,6}$/.test(col0) && TIPOS_PRECO_TXT_BRASINDICE.has(tp1) && TIPOS_PRECO_TXT_BRASINDICE.has(tp2)) {
+      reconhecidas++;
+    }
+  }
+  if (reconhecidas === 0 || reconhecidas < Math.ceil(amostra.length * 0.6)) {
+    return null;
+  }
+
+  const saida: string[][] = [];
+  for (const cols of matriz) {
+    if (!cols || cols.length === 0) continue;
+    const col0 = String(cols[0] ?? "").trim();
+    if (cols.length < 14 || !/^\d{1,6}$/.test(col0)) {
+      saida.push(cols);
+      continue;
+    }
+
+    const emb1 = String(cols[6] ?? "").trim();
+    const emb2 = String(cols[7] ?? "").trim();
+    const fatorRaw = String(cols[8] ?? "").trim();
+    const fator = !fatorRaw || Number(fatorRaw) <= 0 ? "1" : fatorRaw;
+    const tp1 = String(cols[9] ?? "").trim().toUpperCase();
+    const unit1 = String(cols[10] ?? "").trim();
+    const tp2 = String(cols[11] ?? "").trim().toUpperCase();
+    const unit2 = String(cols[12] ?? "").trim();
+    const edicao = String(cols[13] ?? "").trim();
+    const ipi = String(cols[14] ?? "").trim();
+    const pisCofins = String(cols[15] ?? "").trim();
+    const extras = cols.slice(16).map(c => String(c ?? "").trim());
+
+    const p1Positivo = Number(emb1) > 0 || Number(unit1) > 0;
+    const p2Valido = TIPOS_PRECO_TXT_BRASINDICE.has(tp2);
+    const p2Positivo = p2Valido && (Number(emb2) > 0 || Number(unit2) > 0);
+
+    const montar = (emb: string, tp: string, unit: string): string[] => [
+      col0,
+      String(cols[1] ?? "").trim(),
+      String(cols[2] ?? "").trim(),
+      String(cols[3] ?? "").trim(),
+      String(cols[4] ?? "").trim(),
+      String(cols[5] ?? "").trim(),
+      emb,
+      fator,
+      tp,
+      unit,
+      edicao,
+      ipi,
+      pisCofins,
+      ...extras,
+    ];
+
+    if (p1Positivo || !p2Positivo) {
+      saida.push(montar(emb1, tp1, unit1));
+    }
+    if (p2Positivo) {
+      saida.push(montar(emb2, tp2, unit2));
+    }
+  }
+
+  return saida;
+}
+
 function lerLinhasBrutasDeArquivo(
   buffer: Buffer,
   nomeArquivo?: string,
@@ -1078,6 +1245,11 @@ function lerLinhasBrutasDeArquivo(
     return { tipo: "objetos", rows: extrairLinhasDeXmlSimpro(texto) };
   }
 
+  const matrizTxtFixo = extrairMatrizTxtFixoBrasindice(texto);
+  if (matrizTxtFixo && matrizTxtFixo.length > 0) {
+    return { tipo: "brasindice_txt", rows: matrizTxtFixo };
+  }
+
   const delimiter = detectarDelimitadorCsv(texto);
   const matriz = parseCsv(texto, {
     columns: false,
@@ -1088,6 +1260,11 @@ function lerLinhasBrutasDeArquivo(
     relax_quotes: true,
     bom: true,
   }) as string[][];
+
+  const matrizDupla = expandirMatrizTxtDuploBrasindice(matriz);
+  if (matrizDupla && matrizDupla.length > 0) {
+    return { tipo: "brasindice_txt", rows: matrizDupla };
+  }
 
   if (ehMatrizTxtOficialBrasindice(matriz)) {
     return { tipo: "brasindice_txt", rows: matriz };

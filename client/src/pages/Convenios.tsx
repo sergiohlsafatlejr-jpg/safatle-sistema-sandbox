@@ -62,7 +62,9 @@ import {
   Database,
   Sparkles,
   Trash2,
+  Layers,
 } from "lucide-react";
+import { ConvenioHubModal } from "@/components/convenio-hub/ConvenioHubModal";
 
 type TipoTabelaMatMedConvenio =
   | "tabela_propria"
@@ -113,6 +115,8 @@ export default function Convenios() {
 
 function ConveniosPorHospital() {
   const [busca, setBusca] = useState("");
+  const [filtroContrato, setFiltroContrato] = useState<"todos" | "vencido" | "vencendo" | "sem_contrato">("todos");
+  const [hubConvenio, setHubConvenio] = useState<any>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editando, setEditando] = useState<any>(null);
   const [nome, setNome] = useState("");
@@ -187,6 +191,69 @@ function ConveniosPorHospital() {
   const { data: convenios, isLoading } = trpc.convenios.list.useQuery({
     estabelecimentoId: hospitalContextoId,
   });
+
+  const contratosResumoQuery = trpc.contratosConvenios.listar.useQuery(
+    { estabelecimentoId: hospitalContextoId },
+    { retry: false }
+  );
+
+  const statusContratoPorConvenio = useMemo(() => {
+    const mapa = new Map<
+      number,
+      { situacao: "vencido" | "vencendo" | "vigente"; label: string }
+    >();
+    const hoje = new Date();
+    hoje.setHours(0, 0, 0, 0);
+
+    for (const c of contratosResumoQuery.data ?? []) {
+      const convId = Number((c as any).convenioId);
+      if (!convId || (c as any).status === "inativo") continue;
+
+      const dataFimRaw = (c as any).dataFim ? String((c as any).dataFim).slice(0, 10) : null;
+      const diasAviso = Number((c as any).diasAvisoVencimento ?? 45) || 45;
+      let situacao: "vencido" | "vencendo" | "vigente" = "vigente";
+      let label = dataFimRaw
+        ? `Contrato até ${dataFimRaw.split("-").reverse().join("/")}`
+        : "Contrato vigente";
+
+      if ((c as any).status === "vencido") {
+        situacao = "vencido";
+        label = dataFimRaw
+          ? `Contrato vencido (${dataFimRaw.split("-").reverse().join("/")})`
+          : "Contrato vencido";
+      } else if (dataFimRaw) {
+        const dtFim = new Date(`${dataFimRaw}T00:00:00`);
+        const diffDias = Math.ceil((dtFim.getTime() - hoje.getTime()) / (1000 * 60 * 60 * 24));
+        if (diffDias < 0) {
+          situacao = "vencido";
+          label = `Contrato vencido há ${Math.abs(diffDias)}d`;
+        } else if (diffDias <= diasAviso || (c as any).status === "vencendo") {
+          situacao = "vencendo";
+          label = `Contrato vence em ${diffDias}d`;
+        }
+      }
+
+      const atual = mapa.get(convId);
+      const peso = (s: "vencido" | "vencendo" | "vigente") => (s === "vencido" ? 3 : s === "vencendo" ? 2 : 1);
+      if (!atual || peso(situacao) > peso(atual.situacao)) {
+        mapa.set(convId, { situacao, label });
+      }
+    }
+    return mapa;
+  }, [contratosResumoQuery.data]);
+
+  const resumoContratos = useMemo(() => {
+    let vencidos = 0;
+    let vencendo = 0;
+    let semContrato = 0;
+    for (const c of convenios || []) {
+      const st = statusContratoPorConvenio.get(Number((c as any).id));
+      if (!st) semContrato++;
+      else if (st.situacao === "vencido") vencidos++;
+      else if (st.situacao === "vencendo") vencendo++;
+    }
+    return { vencidos, vencendo, semContrato };
+  }, [convenios, statusContratoPorConvenio]);
 
   const { data: calendarioCarregado, isLoading: calendarioCarregando, isFetching: calendarioBuscando, isError: calendarioErro } =
     trpc.convenios.listarCalendarioFechamento.useQuery(
@@ -562,6 +629,12 @@ function ConveniosPorHospital() {
           return false;
         }
       }
+      if (filtroContrato !== "todos") {
+        const st = statusContratoPorConvenio.get(Number(c.id));
+        if (filtroContrato === "sem_contrato" && st) return false;
+        if (filtroContrato === "vencido" && st?.situacao !== "vencido") return false;
+        if (filtroContrato === "vencendo" && st?.situacao !== "vencendo") return false;
+      }
       if (!termo) return true;
       return (
         c.nome?.toLowerCase().includes(termo) ||
@@ -669,6 +742,40 @@ function ConveniosPorHospital() {
                   className="pl-10"
                 />
               </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant={filtroContrato === "todos" ? "default" : "outline"}
+                  className="h-8 text-xs"
+                  onClick={() => setFiltroContrato("todos")}
+                >
+                  Todos
+                </Button>
+                <Button
+                  size="sm"
+                  variant={filtroContrato === "vencido" ? "destructive" : "outline"}
+                  className={`h-8 text-xs ${filtroContrato !== "vencido" && resumoContratos.vencidos > 0 ? "border-red-300 text-red-700" : ""}`}
+                  onClick={() => setFiltroContrato("vencido")}
+                >
+                  Vencidos ({resumoContratos.vencidos})
+                </Button>
+                <Button
+                  size="sm"
+                  variant={filtroContrato === "vencendo" ? "default" : "outline"}
+                  className={`h-8 text-xs ${filtroContrato !== "vencendo" && resumoContratos.vencendo > 0 ? "border-amber-300 text-amber-700" : ""}`}
+                  onClick={() => setFiltroContrato("vencendo")}
+                >
+                  Vencendo ({resumoContratos.vencendo})
+                </Button>
+                <Button
+                  size="sm"
+                  variant={filtroContrato === "sem_contrato" ? "secondary" : "outline"}
+                  className="h-8 text-xs"
+                  onClick={() => setFiltroContrato("sem_contrato")}
+                >
+                  Sem contrato ({resumoContratos.semContrato})
+                </Button>
+              </div>
               {isVisaoCentral && (
                 <div className="w-full sm:w-64">
                   <Select value={filtroHospital} onValueChange={setFiltroHospital}>
@@ -708,6 +815,7 @@ function ConveniosPorHospital() {
                     isExpanded={expandedConvenio === conv.id}
                     onToggleExpand={() => toggleExpand(conv.id)}
                     onEditar={() => abrirEditar(conv)}
+                    onAbrirHub={() => setHubConvenio(conv)}
                     onAbrirCalendario={() => abrirCalendario(conv)}
                     onToggleAtivo={() => toggleAtivo(conv)}
                     onVincularPrestador={() => abrirVincularPrestador(conv.id)}
@@ -715,12 +823,40 @@ function ConveniosPorHospital() {
                       excluirPrestadorMutation.mutate({ id: prestadorId })
                     }
                     estabelecimentos={estabelecimentos || []}
+                    estabelecimentoAtualId={estabelecimentoAtual?.id}
+                    isVisaoCentral={isVisaoCentral}
+                    statusContrato={statusContratoPorConvenio.get(Number(conv.id)) ?? null}
                   />
                 ))}
               </div>
             )}
           </CardContent>
         </Card>
+
+        {/* Hub Unificado do Convênio (Modelo Tasy: Estabelecimento, Planos, Contratos, Preços e Regras) */}
+        {hubConvenio && (
+          <ConvenioHubModal
+            open={Boolean(hubConvenio)}
+            onOpenChange={(open) => {
+              if (!open) setHubConvenio(null);
+            }}
+            estabelecimentoId={
+              estabelecimentoAtual?.id && estabelecimentoAtual.id !== SAFATLE_ESTABELECIMENTO_ID
+                ? estabelecimentoAtual.id
+                : Number(hubConvenio.estabelecimentoId || hospitaisReais[0]?.id || 1)
+            }
+            estabelecimentoNome={
+              estabelecimentoAtual?.id && estabelecimentoAtual.id !== SAFATLE_ESTABELECIMENTO_ID
+                ? estabelecimentoAtual.nome
+                : hospitaisReais.find(
+                    (h: any) => h.id === Number(hubConvenio.estabelecimentoId || hospitaisReais[0]?.id)
+                  )?.nome
+            }
+            convenioId={hubConvenio.id}
+            convenioNome={hubConvenio.nome}
+            registroAns={hubConvenio.registroAns}
+          />
+        )}
 
         {/* Dialog de Criar/Editar Convênio */}
         <Dialog open={dialogOpen} onOpenChange={(open) => { if (!open) fecharDialog(); }}>
@@ -1294,26 +1430,41 @@ function ConvenioRow({
   isExpanded,
   onToggleExpand,
   onEditar,
+  onAbrirHub,
   onAbrirCalendario,
   onToggleAtivo,
   onVincularPrestador,
   onExcluirPrestador,
   estabelecimentos,
+  estabelecimentoAtualId,
+  isVisaoCentral,
+  statusContrato,
 }: {
   convenio: any;
   isExpanded: boolean;
   onToggleExpand: () => void;
   onEditar: () => void;
+  onAbrirHub: () => void;
   onAbrirCalendario: () => void;
   onToggleAtivo: () => void;
   onVincularPrestador: () => void;
   onExcluirPrestador: (id: number) => void;
   estabelecimentos: any[];
+  estabelecimentoAtualId?: number;
+  isVisaoCentral: boolean;
+  statusContrato: { situacao: "vencido" | "vencendo" | "vigente"; label: string } | null;
 }) {
-  const { data: prestadores } = trpc.convenios.listarPrestadores.useQuery(
+  const { data: prestadoresBrutos } = trpc.convenios.listarPrestadores.useQuery(
     { convenioId: convenio.id },
     { enabled: isExpanded }
   );
+
+  // Isolamento multiestabelecimento: fora da visão Central SAFATLE, mostra apenas prestadores do hospital atual
+  const prestadores = useMemo(() => {
+    const lista = prestadoresBrutos ?? [];
+    if (isVisaoCentral || !estabelecimentoAtualId) return lista;
+    return lista.filter((p: any) => Number(p.estabelecimentoId) === Number(estabelecimentoAtualId));
+  }, [prestadoresBrutos, isVisaoCentral, estabelecimentoAtualId]);
 
   const getEstabelecimentoNome = (id: number) => {
     const est = estabelecimentos.find((e: any) => e.id === id);
@@ -1385,6 +1536,25 @@ function ConvenioRow({
                 Cat. {convenio.categoriaHospitalPadrao}
               </Badge>
             )}
+            {statusContrato ? (
+              <Badge
+                variant={statusContrato.situacao === "vencido" ? "destructive" : "outline"}
+                className={`text-[11px] shrink-0 ${
+                  statusContrato.situacao === "vencendo"
+                    ? "border-amber-400 bg-amber-50 text-amber-800 dark:bg-amber-950/30 dark:text-amber-200"
+                    : statusContrato.situacao === "vigente"
+                      ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200"
+                      : ""
+                }`}
+              >
+                <FileText className="h-3 w-3 mr-1" />
+                {statusContrato.label}
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="text-[11px] shrink-0 text-muted-foreground">
+                Sem contrato
+              </Badge>
+            )}
           </div>
           <p className="text-sm text-muted-foreground mt-0.5">
             Guia: {convenio.prazoVencimentoGuiaDias || 25}d pós-alta · SLA hospital:{" "}
@@ -1406,15 +1576,22 @@ function ConvenioRow({
           <Button
             variant="outline"
             size="sm"
+            onClick={onAbrirHub}
+            className="h-8 text-xs gap-1 border-emerald-200 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300"
+            title="Configurar Convênio (Estabelecimento, Planos, Contratos, Preços e Regras)"
+          >
+            <Layers className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Configurar (Hub)</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
             onClick={onAbrirCalendario}
             className="h-8 text-xs gap-1 border-indigo-200 text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300"
             title="Configurar datas variáveis de fechamento mês a mês"
           >
             <CalendarDays className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Calendário Mensal</span>
-          </Button>
-          <Button variant="ghost" size="sm" onClick={onEditar} title="Editar">
-            <Pencil className="h-4 w-4" />
           </Button>
           <Button
             variant="ghost"

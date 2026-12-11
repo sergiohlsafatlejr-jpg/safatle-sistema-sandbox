@@ -4926,3 +4926,4 @@ export * from "./schema-rpa-envio-xml";
 export * from "./schema-bi-personalizado";
 export * from "./schema-relatorios-inteligentes";
 export * from "./schema-catalogo-tiss";
+export * from "./schema-convenio-arquitetura";

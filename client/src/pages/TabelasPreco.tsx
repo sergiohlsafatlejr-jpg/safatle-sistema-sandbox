@@ -40,6 +40,7 @@ import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { CatalogoBrasindiceSimproSection } from "@/components/CatalogoBrasindiceSimproSection";
 import { CadastroBasesMatMedSection } from "@/components/CadastroBasesMatMedSection";
+import { EdicoesTabelaPrecoSection } from "@/components/EdicoesTabelaPrecoSection";
 import { formatDateBR, formatDateTimeBR } from "@/lib/dateUtils";
 import {
   LISTA_MODELOS_IMPORTADOR,
@@ -234,7 +235,7 @@ type SnapshotPreview = {
 };
 
 export default function TabelasPreco() {
-  const [modoVisao, setModoVisaoState] = useState<"convenio" | "catalogo" | "bases">("convenio");
+  const [modoVisao, setModoVisaoState] = useState<"convenio" | "catalogo" | "bases" | "edicoes">("convenio");
   const [convenioId, setConvenioIdState] = useState<number | undefined>();
   const [tipoSelecionado, setTipoSelecionadoState] = useState<TipoTabela>("diarias");
   const [procedimentoFonte, setProcedimentoFonteState] = useState<ProcedimentoFonte>("site");
@@ -1050,7 +1051,7 @@ export default function TabelasPreco() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-lg border bg-muted p-1">
+            <div className="inline-flex flex-wrap rounded-lg border bg-muted p-1 gap-1">
               <Button
                 type="button"
                 variant={modoVisao === "convenio" ? "default" : "ghost"}
@@ -1074,6 +1075,14 @@ export default function TabelasPreco() {
                 onClick={() => setModoVisao("bases")}
               >
                 Cadastro Base MAT/MED
+              </Button>
+              <Button
+                type="button"
+                variant={modoVisao === "edicoes" ? "default" : "ghost"}
+                size="sm"
+                onClick={() => setModoVisao("edicoes")}
+              >
+                Edições Reutilizáveis
               </Button>
             </div>
             {modoVisao === "convenio" && (
@@ -1099,6 +1108,8 @@ export default function TabelasPreco() {
           <CatalogoBrasindiceSimproSection />
         ) : modoVisao === "bases" ? (
           <CadastroBasesMatMedSection />
+        ) : modoVisao === "edicoes" ? (
+          <EdicoesTabelaPrecoSection estabelecimentoId={estabelecimentoAtual?.id} />
         ) : (
           <>
             {/* Seletor de Convênio + Parametrização de Tipo de Tabela */}

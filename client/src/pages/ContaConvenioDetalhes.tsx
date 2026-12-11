@@ -22,6 +22,7 @@ import {
 
 import { trpc } from "@/lib/trpc";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
+import { ConvenioHubModal } from "@/components/convenio-hub/ConvenioHubModal";
 import {
   ArrowLeft,
   Download, 
@@ -556,6 +557,53 @@ function ContaConvenioDetalhesPadrao() {
     },
     { enabled: !!estabelecimentoId }
   );
+
+  // Auditoria automática integrada (Cascata Tasy + Brasíndice + Simpro + detecção automática de acomodação)
+  const [hubConvenioAberto, setHubConvenioAberto] = useState(false);
+  const conveniosListaQuery = trpc.convenios.list.useQuery(
+    {},
+    { enabled: !!estabelecimentoId && !!numeroConta }
+  );
+  const convenioResolvidoConta = useMemo(() => {
+    const lista = conveniosListaQuery.data ?? [];
+    const itemRef = itensData?.items?.[0];
+    if (itemRef?.convenioId) {
+      const porId = lista.find((c: any) => Number(c.id) === Number(itemRef.convenioId));
+      if (porId) return porId;
+    }
+    const alvo = String(itemRef?.convenio ?? "").trim().toLowerCase();
+    if (!alvo) return null;
+    return (
+      lista.find((c: any) => String(c.nome ?? "").trim().toLowerCase() === alvo) ??
+      lista.find((c: any) => {
+        const n = String(c.nome ?? "").trim().toLowerCase();
+        return n.includes(alvo) || alvo.includes(n);
+      }) ??
+      null
+    );
+  }, [conveniosListaQuery.data, itensData?.items]);
+
+  const auditoriaCascataAutoQuery = trpc.convenioArquitetura.simularContaExistente.useQuery(
+    {
+      estabelecimentoId,
+      convenioId: Number(convenioResolvidoConta?.id ?? 0),
+      numeroConta,
+    },
+    {
+      enabled:
+        estabelecimentoId > 0 &&
+        Boolean(numeroConta) &&
+        Number(convenioResolvidoConta?.id ?? 0) > 0,
+    }
+  );
+
+  const mapaAuditoriaCascata = useMemo(() => {
+    const m = new Map<number, (typeof auditoriaCascataAutoQuery.data extends { itens: infer T } ? T extends Array<infer I> ? I : never : never)>();
+    for (const it of auditoriaCascataAutoQuery.data?.itens ?? []) {
+      m.set(it.id, it);
+    }
+    return m;
+  }, [auditoriaCascataAutoQuery.data]);
 
   // Mutations para falhas
   const registrarFalhaMutation = trpc.auditoria.registrarFalha.useMutation({
@@ -2425,11 +2473,44 @@ function ContaConvenioDetalhesPadrao() {
           {/* Tab: Itens */}
           <TabsContent value="itens">
             <Card>
-              <CardHeader>
+              <CardHeader className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
                 <CardTitle className="text-lg flex items-center gap-2">
                   <FileText className="h-5 w-5" />
                   Itens da Conta {tipoFiltro && `- ${tipoFiltro}`}
                 </CardTitle>
+                {auditoriaCascataAutoQuery.data && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    {auditoriaCascataAutoQuery.data.acomodacaoDetectada !== "nao_identificada" && (
+                      <Badge variant="outline" className="border-indigo-300 bg-indigo-50 text-indigo-800 dark:bg-indigo-950/30 dark:text-indigo-200">
+                        Acomodação auto: {auditoriaCascataAutoQuery.data.acomodacaoDetectada} ({auditoriaCascataAutoQuery.data.fatorHonorariosPlano.toFixed(2)}x)
+                      </Badge>
+                    )}
+                    <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-800">
+                      Conformes: {auditoriaCascataAutoQuery.data.resumo.itensConformes}
+                    </Badge>
+                    <Badge variant="outline" className="border-amber-300 bg-amber-50 text-amber-800">
+                      Divergentes: {auditoriaCascataAutoQuery.data.resumo.itensDivergentes}
+                    </Badge>
+                    {auditoriaCascataAutoQuery.data.resumo.itensCodigoInvalido > 0 && (
+                      <Badge variant="destructive" className="text-xs">
+                        ⚠ {auditoriaCascataAutoQuery.data.resumo.itensCodigoInvalido} cód. ausente(s) Simpro/Brasíndice
+                      </Badge>
+                    )}
+                    <Badge variant="secondary">
+                      Dif. Regras: R$ {auditoriaCascataAutoQuery.data.resumo.diferencaTotalAuditada.toFixed(2)}
+                    </Badge>
+                    {convenioResolvidoConta && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs border-emerald-300 text-emerald-700 hover:bg-emerald-50"
+                        onClick={() => setHubConvenioAberto(true)}
+                      >
+                        Hub {convenioResolvidoConta.nome}
+                      </Button>
+                    )}
+                  </div>
+                )}
               </CardHeader>
               <CardContent>
                 {params.get("origem") === "XML" && !fabricaContaIdUrl && !resumoIdUrl && !isLoading && !!itensData?.items.length && (
@@ -2469,6 +2550,13 @@ function ContaConvenioDetalhesPadrao() {
                           <TableHead className="text-right">
                             Valor Total
                           </TableHead>
+                          <TableHead className="text-right">
+                            Esperado (Regra)
+                          </TableHead>
+                          <TableHead className="text-right">
+                            Diferença
+                          </TableHead>
+                          <TableHead>Regra / Origem</TableHead>
                           <TableHead>Status</TableHead>
                         </TableRow>
                       </TableHeader>
@@ -2479,11 +2567,21 @@ function ContaConvenioDetalhesPadrao() {
                           const hasDivergencias =
                             item.divergencias &&
                             (item.divergencias as any[]).length > 0;
+                          const auditItem = mapaAuditoriaCascata.get(Number(item.id));
+                          const ehAlertaCodigo =
+                            auditItem?.camadaVencedora === "codigo_ausente_simpro" ||
+                            auditItem?.camadaVencedora === "codigo_ausente_brasindice";
                           
                           return (
                             <TableRow
                               key={item.id || index}
-                              className={hasDivergencias ? "bg-red-50/50" : ""}
+                              className={
+                                ehAlertaCodigo
+                                  ? "bg-amber-50/60 dark:bg-amber-950/20"
+                                  : hasDivergencias
+                                    ? "bg-red-50/50"
+                                    : ""
+                              }
                             >
                               <TableCell className="font-medium">
                                 {index + 1}
@@ -2526,6 +2624,55 @@ function ContaConvenioDetalhesPadrao() {
                               </TableCell>
                               <TableCell className="text-right font-semibold text-emerald-600">
                                 {formatCurrency(item.valorTotal)}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-xs">
+                                {auditItem?.valorTotalEsperado != null
+                                  ? formatCurrency(auditItem.valorTotalEsperado)
+                                  : "—"}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-xs">
+                                {auditItem?.diferencaTotal != null ? (
+                                  <span
+                                    className={
+                                      Math.abs(auditItem.diferencaTotal) <= 0.05
+                                        ? "text-emerald-600 font-medium"
+                                        : "text-red-600 font-semibold"
+                                    }
+                                  >
+                                    {formatCurrency(auditItem.diferencaTotal)}
+                                  </span>
+                                ) : (
+                                  "—"
+                                )}
+                              </TableCell>
+                              <TableCell className="max-w-[200px]">
+                                {auditItem ? (
+                                  <div className="space-y-0.5" title={auditItem.detalheCalculo}>
+                                    <Badge
+                                      variant={
+                                        auditItem.status === "conforme"
+                                          ? "default"
+                                          : auditItem.status === "divergente" || ehAlertaCodigo
+                                            ? "destructive"
+                                            : "secondary"
+                                      }
+                                      className="text-[10px]"
+                                    >
+                                      {auditItem.camadaVencedora === "codigo_ausente_simpro"
+                                        ? "⚠ Cód. ausente SIMPRO"
+                                        : auditItem.camadaVencedora === "codigo_ausente_brasindice"
+                                          ? "⚠ Cód. ausente BRASÍNDICE"
+                                          : auditItem.camadaVencedora === "sem_tabela_convenio"
+                                            ? "Sem tabela convênio"
+                                            : auditItem.camadaVencedora}
+                                    </Badge>
+                                    <div className="text-[10px] text-muted-foreground truncate">
+                                      {auditItem.detalheCalculo}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  "—"
+                                )}
                               </TableCell>
                               <TableCell>
                                 <StatusBadge
@@ -5690,6 +5837,20 @@ function ContaConvenioDetalhesPadrao() {
             })()}
           </DialogContent>
         </Dialog>
+
+        {hubConvenioAberto && convenioResolvidoConta && estabelecimentoId > 0 && (
+          <ConvenioHubModal
+            open={hubConvenioAberto}
+            onOpenChange={open => {
+              setHubConvenioAberto(open);
+              if (!open) auditoriaCascataAutoQuery.refetch();
+            }}
+            estabelecimentoId={estabelecimentoId}
+            convenioId={Number(convenioResolvidoConta.id)}
+            convenioNome={convenioResolvidoConta.nome}
+            registroAns={convenioResolvidoConta.registroAns}
+          />
+        )}
       </div>
     </DashboardLayout>
   );
