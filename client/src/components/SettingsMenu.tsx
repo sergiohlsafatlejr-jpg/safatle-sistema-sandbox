@@ -84,6 +84,14 @@ const settingsMenuItems: SettingsMenuItem[] = [
   // Integrações
   {
     icon: Database,
+    label: "Integrador Universal",
+    path: "/integrador-universal",
+    description: "Multi-hospital, queries, busca conta e BI",
+    section: "Integrações",
+    adminOnly: true,
+  },
+  {
+    icon: Database,
     label: "Integrador EASYLocal",
     path: "/integracao",
     description: "Conexão em preparação",

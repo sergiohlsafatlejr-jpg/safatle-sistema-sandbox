@@ -44,6 +44,10 @@ import { OracleConnector } from "../connectors/OracleConnector";
 import { SqlServerConnector } from "../connectors/SqlServerConnector";
 import { MysqlConnector } from "../connectors/MysqlConnector";
 import { lerContaFabricaBanco, configuracaoFabricaBanco } from "../fabricaBancoOrigem";
+import {
+  preverLoteAmbulatorialBancoService,
+  importarLoteAmbulatorialBancoService,
+} from "../esteiraLoteBancoService";
 import { prepararColecaoBanco, prepararPreCadastroRecepcaoBanco, versaoContaBanco, exigirEstadoBanco, hashBanco } from "../fabricaBancoSnapshot";
 import { cadastrarRecepcaoBanco, sincronizarEsteiraBanco, tentarReplayEsteiraBanco } from "../fabricaBancoEsteira";
 import {
@@ -1235,7 +1239,13 @@ async function executarBuscaContaBancoHospitalFabrica(params: {
 async function executarPreCadastroRecepcaoBancoFabrica(params: {
   db: any; usuario: UsuarioHospital; hospitalEstabelecimentoId: number; numeroContaInput: string;
 }) {
-  const remote = await lerContaFabricaBanco(params.db, params.hospitalEstabelecimentoId, params.numeroContaInput, params.usuario);
+  const remote = await lerContaFabricaBanco(
+    params.db,
+    params.hospitalEstabelecimentoId,
+    params.numeroContaInput,
+    params.usuario,
+    { preferirBuscaAtendimento: true },
+  );
   const colecao = await prepararPreCadastroRecepcaoBanco(params.db, params.hospitalEstabelecimentoId, params.numeroContaInput.trim(), remote.dados);
   return montarRetornoBuscaBancoFabrica(remote, colecao);
 }
@@ -5038,6 +5048,64 @@ export const fabricaFaturamentoRouter = router({
       }, true);
     }),
 
+  // ============================================================
+  // IMPORTAR LOTE AMBULATORIAL DIRETO DO BANCO DO HOSPITAL (WARLEINE / ERP)
+  // ============================================================
+  preverLoteAmbulatorialBanco: fabricaProcedure
+    .input(
+      z.object({
+        hospitalEstabelecimentoId: z.number().int().positive(),
+        numeroLote: z.string().trim().min(1).max(50),
+        convenioId: z.number().int().positive().optional().nullable(),
+      })
+    )
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await exigirAcessoFabrica(usuario);
+      const db = await obterDbFabrica();
+      await exigirHospitalProprietario(usuario, input.hospitalEstabelecimentoId, "visualizar", db);
+      return preverLoteAmbulatorialBancoService({
+        db,
+        hospitalEstabelecimentoId: input.hospitalEstabelecimentoId,
+        numeroLote: input.numeroLote,
+        convenioId: input.convenioId,
+      });
+    }),
+
+  importarLoteAmbulatorialBanco: fabricaProcedure
+    .input(
+      z.object({
+        hospitalEstabelecimentoId: z.number().int().positive(),
+        numeroLote: z.string().trim().min(1).max(50),
+        tipoAtendimento: z.enum(["ambulatorio_sadt", "pronto_socorro"]).default("ambulatorio_sadt"),
+        convenioId: z.number().int().positive().optional().nullable(),
+        competenciaManual: z.string().trim().max(20).optional().nullable(),
+        destinoInicial: z
+          .enum(["faturamento", "limpeza_prontuario", "enviado_convenio"])
+          .optional()
+          .default("limpeza_prontuario"),
+        protocoloEnvio: z.string().trim().max(120).optional().nullable(),
+      })
+    )
+    .mutation(async ({ input, ctx }) => {
+      const usuario = usuarioFabrica(ctx);
+      await exigirAcessoFabrica(usuario);
+      const db = await obterDbFabrica();
+      await exigirHospitalProprietario(usuario, input.hospitalEstabelecimentoId, "editar", db);
+      return importarLoteAmbulatorialBancoService({
+        db,
+        usuarioId: usuario.id,
+        usuarioNome: ctx.user.name || ctx.user.email || `Usuário #${usuario.id}`,
+        hospitalEstabelecimentoId: input.hospitalEstabelecimentoId,
+        numeroLote: input.numeroLote,
+        tipoAtendimento: input.tipoAtendimento,
+        convenioId: input.convenioId,
+        competenciaManual: input.competenciaManual,
+        destinoInicial: input.destinoInicial,
+        protocoloEnvio: input.protocoloEnvio,
+      });
+    }),
+
   resumoLotesAmbulatoriais: fabricaProcedure
     .input(
       z
@@ -5093,9 +5161,12 @@ export const fabricaFaturamentoRouter = router({
         LEFT JOIN estabelecimentos e ON e.id = fc.hospital_estabelecimento_id
         LEFT JOIN convenios c ON c.id = fc.convenio_id
         LEFT JOIN contas_convenio_resumo snap ON snap.id = fc.conta_convenio_resumo_id
-          AND snap.origem = 'XML' AND snap.estabelecimentoId = fc.hospital_estabelecimento_id
-          AND snap.convenioId = fc.convenio_id AND snap.numeroConta = fc.numero_guia
-          AND snap.numeroLote = fc.numero_lote AND snap.arquivoHospitalId = fc.arquivo_xml_final_id
+          AND snap.estabelecimentoId = fc.hospital_estabelecimento_id
+          AND (
+            (snap.origem = 'XML' AND snap.convenioId = fc.convenio_id AND snap.numeroConta = fc.numero_guia
+              AND snap.numeroLote = fc.numero_lote AND snap.arquivoHospitalId = fc.arquivo_xml_final_id)
+            OR (snap.origem = 'BANCO_CLIENTE' AND snap.numeroLote = fc.numero_lote)
+          )
         WHERE ${whereSql}
         GROUP BY
           COALESCE(fc.numero_lote, 'SEM-LOTE'),

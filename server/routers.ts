@@ -89,6 +89,7 @@ import { easyLocalRouter } from "./routers/easyLocalRouter";
 import { easyLocalIntegradorRouter } from "./routers/easyLocalIntegradorRouter";
 import { easyLocalAgendamentoRouter } from "./routers/easyLocalAgendamentoRouter";
 import { atendimentosHopDiarioRouter } from "./routers/atendimentosHopDiarioRouter";
+import { integradorUniversalRouter } from "./routers/integradorUniversalRouter";
 import { faturamentoUnificadoRouter } from "./routers/faturamentoUnificadoRouter";
 import { hupConciliacaoPilotoRouter } from "./routers/hupConciliacaoPilotoRouter";
 import { contasConvenioRouter } from "./routers/contasConvenioRouter";
@@ -10544,6 +10545,7 @@ export const appRouter = router({
   easyLocalIntegrador: easyLocalIntegradorRouter,
   easyLocalAgendamento: easyLocalAgendamentoRouter,
   atendimentosHopDiario: atendimentosHopDiarioRouter,
+  integradorUniversal: integradorUniversalRouter,
 
   // ============ CONTAS CONVÊNIO (OPERACIONAL) ============
   contasConvenio: contasConvenioRouter,

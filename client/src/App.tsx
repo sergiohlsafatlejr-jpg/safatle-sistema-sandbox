@@ -63,6 +63,7 @@ const HistoricoValidacaoXml = lazy(() => import("./pages/HistoricoValidacaoXml")
 const PopularHistoricoXml = lazy(() => import("./pages/PopularHistoricoXml").then(m => ({ default: m.PopularHistoricoXml })));
 const IntegradorDados = lazy(() => import("./pages/IntegradorDados").then(m => ({ default: m.IntegradorDados })));
 const IntegradorEasyLocal = lazy(() => import("./pages/IntegradorEasyLocal").then(m => ({ default: m.IntegradorEasyLocal })));
+const IntegradorUniversalPage = lazy(() => import("./pages/IntegradorUniversalPage").then(m => ({ default: m.IntegradorUniversalPage })));
 const MapeamentoConvenios = lazy(() => import("./pages/MapeamentoConvenios"));
 const PadroesCobranca = lazy(() => import("./pages/PadroesCobranca"));
 const CriarGabarito = lazy(() => import("./pages/CriarGabarito"));
@@ -224,6 +225,7 @@ function Router() {
         <Route path={"/historico-validacao-xml"} component={HistoricoValidacaoXml} />
         <Route path={"/popular-historico-xml"} component={PopularHistoricoXml} />
         <Route path={"/integracao"} component={IntegradorEasyLocal} />
+        <Route path={"/integrador-universal"} component={IntegradorUniversalPage} />
         <Route path={"/integracao-legado"} component={IntegradorDados} />
         <Route path={"/mapeamento-convenios"} component={MapeamentoConvenios} />
         <Route path={"/padroes-cobranca"} component={PadroesCobranca} />

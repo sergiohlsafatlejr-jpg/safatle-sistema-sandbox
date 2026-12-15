@@ -97,16 +97,28 @@ export async function revisaoDocumentalExterna(db: any, conta: any, lock = true)
   if (lock) query = query.for("update");
   const snapshots = await query;
   const snap = snapshots.length === 1 ? snapshots[0] : null;
-  const integra = !!snap && snap.origem === "XML" && Number(snap.estabelecimentoId) === Number(conta.hospitalEstabelecimentoId)
+  const integraXml = !!snap && snap.origem === "XML" && Number(snap.estabelecimentoId) === Number(conta.hospitalEstabelecimentoId)
     && Number(snap.convenioId) === Number(conta.convenioId) && !!conta.convenioId && !!conta.numeroGuia && snap.numeroConta === conta.numeroGuia
     && !!conta.numeroLote && snap.numeroLote === conta.numeroLote && !!conta.arquivoXmlFinalId && Number(snap.arquivoHospitalId) === Number(conta.arquivoXmlFinalId)
     && /^\d{4}\/(0[1-9]|1[0-2])$/.test(snap.competencia);
+  const integraBanco = !!snap && snap.origem === "BANCO_CLIENTE" && Number(snap.estabelecimentoId) === Number(conta.hospitalEstabelecimentoId)
+    && Number(snap.convenioId) === Number(conta.convenioId) && !!conta.convenioId
+    && !!conta.numeroLote && snap.numeroLote === conta.numeroLote && !conta.arquivoXmlFinalId
+    && (snap.numeroConta === conta.numeroContaHospital || snap.numeroConta === conta.numeroGuia)
+    && /^\d{4}\/(0[1-9]|1[0-2])$/.test(snap.competencia);
+  const integra = integraXml || integraBanco;
   let itens: any[] = [];
-  if (integra) {
+  if (integraXml) {
     let iq = db.select().from(contasConvenioItens).where(and(eq(contasConvenioItens.origem, "XML"),
       eq(contasConvenioItens.estabelecimentoId, Number(conta.hospitalEstabelecimentoId)), eq(contasConvenioItens.convenioId, Number(conta.convenioId)),
       eq(contasConvenioItens.numeroConta, conta.numeroGuia), eq(contasConvenioItens.numeroLote, conta.numeroLote),
       eq(contasConvenioItens.arquivoId, Number(conta.arquivoXmlFinalId)), eq(contasConvenioItens.competencia, snap.competencia)));
+    if (lock) iq = iq.for("update");
+    itens = await iq;
+  } else if (integraBanco) {
+    let iq = db.select().from(contasConvenioItens).where(and(eq(contasConvenioItens.origem, "BANCO_CLIENTE"),
+      eq(contasConvenioItens.estabelecimentoId, Number(conta.hospitalEstabelecimentoId)), eq(contasConvenioItens.convenioId, Number(conta.convenioId)),
+      eq(contasConvenioItens.numeroConta, snap.numeroConta), eq(contasConvenioItens.numeroLote, conta.numeroLote)));
     if (lock) iq = iq.for("update");
     itens = await iq;
   }

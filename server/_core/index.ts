@@ -19,6 +19,7 @@ import { initializeWarleineImportWorker } from "../warleineFaturamentoWorker";
 import { easyLocalAgendamentoHandler } from "../easyLocalAgendamentoCallback";
 import { atendimentosHopDiarioCallback } from "../atendimentosHopDiarioCallback";
 import { atendimentosHopProdutorRouter } from "../atendimentosHopProdutor";
+import { integradorUniversalCallbackHandler } from "../integradorUniversalCallback";
 import { registrarDownloadProntuarioPdf } from "../prontuarioPdfDownload";
 import { registrarUploadProntuarioPdf } from "../prontuarioPdfUpload";
 import { xmlImportacaoLoteUploadRouter } from "../xmlImportacaoLoteUpload";
@@ -70,6 +71,7 @@ async function startServer() {
   // Callback agendado: identidade cron validada pelo SDK; nunca usa o body para escopo.
   app.post("/api/scheduled/easylocal-importar", easyLocalAgendamentoHandler);
   app.post("/api/scheduled/atendimentos-hop-diario", atendimentosHopDiarioCallback);
+  app.post("/api/scheduled/integrador-universal", integradorUniversalCallbackHandler);
   // Produtor Hop só anuncia lotes; sua credencial fixa a unidade no servidor.
   app.use("/api/hop/atendimentos", atendimentosHopProdutorRouter);
   // PDF clínico somente por sessão autenticada; nunca por URL direta de storage.

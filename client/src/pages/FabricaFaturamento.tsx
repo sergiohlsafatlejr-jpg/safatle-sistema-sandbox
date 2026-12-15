@@ -3620,6 +3620,21 @@ export default function FabricaFaturamento() {
 
                                 {/* AÇÕES DO SETOR 5: LIMPEZA DE PRONTUÁRIOS E ENVIO */}
                                 {conta.setorAtual === "limpeza_prontuario" &&
+                                  !(conta.arquivoXmlFinalId || conta.arquivoXmlFaturamentoId) &&
+                                  !conta.dataEnvioConvenio && (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={Boolean(conta.numeroContaHospital) && sincronizarContaBancoEsteiraMutation.isPending}
+                                      onClick={() => sincronizarContaBanco(conta)}
+                                      className="h-8 gap-1 text-xs border-indigo-300 text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100"
+                                      title="Busca ou atualiza a última versão limpa da conta diretamente no banco de dados do hospital"
+                                    >
+                                      <Zap className="h-3.5 w-3.5" />
+                                      {conta.totalItensXml > 0 ? "Atualizar do Banco" : "Buscar Conta no Banco"}
+                                    </Button>
+                                  )}
+                                {conta.setorAtual === "limpeza_prontuario" &&
                                   conta.tipoAtendimento === "ambulatorio_sadt" && (
                                     <>
                                       <Button
@@ -3692,18 +3707,36 @@ export default function FabricaFaturamento() {
                                     </Button>
                                     <Button
                                       size="sm"
-                                      onClick={() =>
+                                      onClick={() => {
+                                        const somenteBanco =
+                                          !(conta.arquivoXmlFinalId || conta.arquivoXmlFaturamentoId) &&
+                                          Number(conta.contaConvenioResumoId || 0) > 0;
+                                        if (somenteBanco) {
+                                          setContaAlvoEnvio(conta);
+                                          setMetodoEnvio("manual");
+                                          setProtocoloEnvio("");
+                                          setModalEnvioOpen(true);
+                                          return;
+                                        }
                                         setAcaoLinhaInternacaoLimpeza({
                                           nonce: Date.now(),
                                           tipo: "enviar_lote",
                                           conta,
-                                        })
-                                      }
+                                        });
+                                      }}
                                       className="h-8 gap-1 text-xs bg-cyan-600 hover:bg-cyan-700"
-                                      title="Enviar todas as contas deste Lote de Internação juntas com um único protocolo"
+                                      title={
+                                        !(conta.arquivoXmlFinalId || conta.arquivoXmlFaturamentoId) &&
+                                        Number(conta.contaConvenioResumoId || 0) > 0
+                                          ? "Registrar envio ao convênio usando a conta sincronizada pelo banco do hospital"
+                                          : "Enviar todas as contas deste Lote de Internação juntas com um único protocolo"
+                                      }
                                     >
                                       <Send className="h-3.5 w-3.5" />
-                                      Enviar Lote
+                                      {!(conta.arquivoXmlFinalId || conta.arquivoXmlFaturamentoId) &&
+                                      Number(conta.contaConvenioResumoId || 0) > 0
+                                        ? "Enviar ao Convênio"
+                                        : "Enviar Lote"}
                                     </Button>
                                   </>
                                 )}

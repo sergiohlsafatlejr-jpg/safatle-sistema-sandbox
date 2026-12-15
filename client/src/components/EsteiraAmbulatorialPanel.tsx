@@ -52,6 +52,7 @@ import {
   Layers,
   CheckCheck,
   Sparkles,
+  Database,
 } from "lucide-react";
 
 interface EsteiraAmbulatorialPanelProps {
@@ -123,6 +124,68 @@ export default function EsteiraAmbulatorialPanel({
   const [confirmacaoJustificativa, setConfirmacaoJustificativa] = useState(false);
   const formularioRef = useRef("0");
   const mudarFormulario = (limparResultado = true) => { formularioRef.current = token(); setConfirmacaoImportacao(false); setImpProtocoloManual(""); if (limparResultado) setUltimoResultadoImportacao(null); };
+
+  // Estado do Importador de Lote Direto do Banco (Warleine / numfatura)
+  const [bancoHospitalId, setBancoHospitalId] = useState<string>(
+    hospitalFiltroGlobal !== "todos" ? hospitalFiltroGlobal : ""
+  );
+  const [bancoNumeroLote, setBancoNumeroLote] = useState<string>("");
+  const [bancoTipoAtendimento, setBancoTipoAtendimento] = useState<
+    "ambulatorio_sadt" | "pronto_socorro"
+  >("ambulatorio_sadt");
+  const [bancoDestinoInicial, setBancoDestinoInicial] = useState<
+    "faturamento" | "limpeza_prontuario" | "enviado_convenio"
+  >("enviado_convenio");
+  const [bancoProtocoloEnvio, setBancoProtocoloEnvio] = useState<string>("");
+  const [previaLoteBanco, setPreviaLoteBanco] = useState<{
+    encontrada: boolean;
+    numeroLote: string;
+    configSource: string;
+    duracaoMs: number;
+    totalGuias: number;
+    totalItens: number;
+    valorTotal: number;
+    convenioId: number | null;
+    convenioNome: string;
+    competencia: string | null;
+    amostraGuias: Array<{
+      numeroConta: string | null;
+      numeroGuia: string;
+      paciente: string;
+      totalItens: number;
+      valorTotal: number;
+    }>;
+  } | null>(null);
+
+  const preverLoteBancoMutation =
+    trpc.fabricaFaturamento.preverLoteAmbulatorialBanco.useMutation({
+      onSuccess: (res) => {
+        setPreviaLoteBanco(res);
+        if (!res.encontrada) {
+          toast.warning(`Nenhuma guia encontrada para o lote #${res.numeroLote} no banco.`);
+        } else {
+          toast.success(
+            `Prévia do Lote #${res.numeroLote}: ${res.totalGuias} guia(s), ${res.totalItens} item(ns) (${res.duracaoMs} ms).`
+          );
+        }
+      },
+      onError: (err) => toast.error(err.message),
+    });
+
+  const importarLoteBancoMutation =
+    trpc.fabricaFaturamento.importarLoteAmbulatorialBanco.useMutation({
+      onSuccess: (res) => {
+        toast.success(
+          `Lote #${res.numeroLote} importado do banco: ${res.criadas} criada(s), ${res.atualizadas} atualizada(s), ${res.totalItensImportados} item(ns).`
+        );
+        setPreviaLoteBanco(null);
+        setBancoNumeroLote("");
+        lotesQuery.refetch();
+        guiasQuery.refetch();
+        onRecarregarEsteiraGeral?.();
+      },
+      onError: (err) => toast.error(err.message),
+    });
 
   // Estado do Importador de Lote XML Ambulatorial
   const hospitaisValidos = useMemo(
@@ -420,6 +483,203 @@ export default function EsteiraAmbulatorialPanel({
 
   return (
     <div className="space-y-6">
+      {/* ============================================================
+          0. IMPORTAÇÃO EM LOTE DIRETO DO BANCO DO HOSPITAL (WARLEINE / NUMFATURA)
+         ============================================================ */}
+      <Card className="border-t-4 border-t-cyan-600 shadow-sm">
+        <CardHeader className="pb-3">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <CardTitle className="text-base flex items-center gap-2">
+              <Database className="h-5 w-5 text-cyan-600" />
+              Importar Lote Direto do Banco do Hospital (Warleine · numfatura)
+            </CardTitle>
+            <Badge variant="outline" className="border-cyan-300 text-cyan-800 bg-cyan-50">
+              Integrador Universal • Todas as guias do lote de uma vez
+            </Badge>
+          </div>
+          <CardDescription>
+            Informe o <strong>Hospital</strong> e o <strong>Nº do Lote / Fatura (<code>numfatura</code>)</strong> para buscar e importar todas as contas/guias e itens do lote direto do ERP sem precisar gerar XML.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+            <div className="space-y-1.5">
+              <Label>Hospital *</Label>
+              <Select
+                value={bancoHospitalId}
+                onValueChange={(v) => {
+                  setBancoHospitalId(v);
+                  setPreviaLoteBanco(null);
+                }}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue placeholder="Selecione o hospital..." />
+                </SelectTrigger>
+                <SelectContent>
+                  {hospitaisValidos.map((h) => (
+                    <SelectItem key={h.id} value={String(h.id)}>
+                      {h.nome}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label>Tipo do Lote</Label>
+              <Select
+                value={bancoTipoAtendimento}
+                onValueChange={(v) => {
+                  if (v === "ambulatorio_sadt" || v === "pronto_socorro") {
+                    setBancoTipoAtendimento(v);
+                  }
+                }}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ambulatorio_sadt">Ambulatório / SADT</SelectItem>
+                  <SelectItem value="pronto_socorro">Pronto Socorro / Urgência</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label>Nº do Lote / Fatura (numfatura) *</Label>
+              <Input
+                placeholder="Ex.: 147898"
+                value={bancoNumeroLote}
+                onChange={(e) => {
+                  setBancoNumeroLote(e.target.value);
+                  setPreviaLoteBanco(null);
+                }}
+              />
+            </div>
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={
+                  !bancoHospitalId ||
+                  !bancoNumeroLote.trim() ||
+                  preverLoteBancoMutation.isPending
+                }
+                onClick={() =>
+                  preverLoteBancoMutation.mutate({
+                    hospitalEstabelecimentoId: Number(bancoHospitalId),
+                    numeroLote: bancoNumeroLote.trim(),
+                  })
+                }
+                className="flex-1 gap-1.5 border-cyan-300 text-cyan-800 hover:bg-cyan-50"
+              >
+                <Search className="h-4 w-4" />
+                {preverLoteBancoMutation.isPending ? "Buscando..." : "Prévia do Lote"}
+              </Button>
+            </div>
+          </div>
+
+          {previaLoteBanco && previaLoteBanco.encontrada && (
+            <div className="rounded-lg border border-cyan-200 bg-cyan-50/40 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-sm">
+                  <strong>Lote #{previaLoteBanco.numeroLote}</strong> · Convênio:{" "}
+                  <strong>{previaLoteBanco.convenioNome}</strong> ·{" "}
+                  <strong>{previaLoteBanco.totalGuias} guia(s)</strong> ·{" "}
+                  <strong>{previaLoteBanco.totalItens} item(ns)</strong> · Total:{" "}
+                  <strong>{formatCurrency(previaLoteBanco.valorTotal)}</strong>
+                  {previaLoteBanco.competencia ? ` · Comp: ${previaLoteBanco.competencia}` : ""}
+                </div>
+              </div>
+              <div className="grid sm:grid-cols-3 gap-3 items-end">
+                <div className="space-y-1">
+                  <Label className="text-xs">Destino do Lote (sem auditoria)</Label>
+                  <Select
+                    value={bancoDestinoInicial}
+                    onValueChange={(v) => {
+                      if (
+                        v === "faturamento" ||
+                        v === "limpeza_prontuario" ||
+                        v === "enviado_convenio"
+                      ) {
+                        setBancoDestinoInicial(v);
+                      }
+                    }}
+                  >
+                    <SelectTrigger className="h-9 bg-background">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="enviado_convenio">Direto p/ Enviado ao Convênio</SelectItem>
+                      <SelectItem value="limpeza_prontuario">Direto p/ Limpeza / Pronto p/ Envio</SelectItem>
+                      <SelectItem value="faturamento">Faturamento (Fila normal)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                {bancoDestinoInicial === "enviado_convenio" && (
+                  <div className="space-y-1">
+                    <Label className="text-xs">Protocolo de Envio (opcional)</Label>
+                    <Input
+                      className="h-9 bg-background"
+                      placeholder={`Padrão: LOTE-${previaLoteBanco.numeroLote}`}
+                      value={bancoProtocoloEnvio}
+                      onChange={(e) => setBancoProtocoloEnvio(e.target.value)}
+                    />
+                  </div>
+                )}
+                <Button
+                  type="button"
+                  disabled={importarLoteBancoMutation.isPending}
+                  onClick={() =>
+                    importarLoteBancoMutation.mutate({
+                      hospitalEstabelecimentoId: Number(bancoHospitalId),
+                      numeroLote: previaLoteBanco.numeroLote,
+                      tipoAtendimento: bancoTipoAtendimento,
+                      convenioId: previaLoteBanco.convenioId,
+                      competenciaManual: previaLoteBanco.competencia,
+                      destinoInicial: bancoDestinoInicial,
+                      protocoloEnvio: bancoProtocoloEnvio.trim() || null,
+                    })
+                  }
+                  className="h-9 gap-1.5 bg-cyan-600 hover:bg-cyan-700 text-white"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  {importarLoteBancoMutation.isPending
+                    ? "Importando Lote..."
+                    : `Importar ${previaLoteBanco.totalGuias} Guia(s)`}
+                </Button>
+              </div>
+              {previaLoteBanco.amostraGuias.length > 0 && (
+                <div className="max-h-40 overflow-auto rounded border bg-background">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="h-8 text-xs">Conta</TableHead>
+                        <TableHead className="h-8 text-xs">Guia</TableHead>
+                        <TableHead className="h-8 text-xs">Paciente</TableHead>
+                        <TableHead className="h-8 text-xs text-right">Itens</TableHead>
+                        <TableHead className="h-8 text-xs text-right">Valor</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {previaLoteBanco.amostraGuias.map((g, i) => (
+                        <TableRow key={`${g.numeroGuia}-${i}`}>
+                          <TableCell className="py-1.5 text-xs font-mono">{g.numeroConta || "-"}</TableCell>
+                          <TableCell className="py-1.5 text-xs font-mono">{g.numeroGuia}</TableCell>
+                          <TableCell className="py-1.5 text-xs">{g.paciente}</TableCell>
+                          <TableCell className="py-1.5 text-xs text-right">{g.totalItens}</TableCell>
+                          <TableCell className="py-1.5 text-xs text-right font-medium">
+                            {formatCurrency(g.valorTotal)}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* ============================================================
           1. PAINEL DE IMPORTAÇÃO DE LOTE XML AMBULATORIAL + REGRAS
          ============================================================ */}

@@ -9,14 +9,66 @@ import { EasyVisionConnector } from "./connectors/EasyVisionConnector";
 import { ESTABELECIMENTO_CENTRAL_SAFATLE, type UsuarioHospital } from "./hospitalScope";
 import { classifyRemoteAccountError, sanitizeRemoteAccountDiagnostic } from "./connectors/remoteAccountDiagnostic";
 import { RemoteAccountReadError, REMOTE_ACCOUNT_READ_MESSAGE, REMOTE_ACCOUNT_CLEANUP_MESSAGE, newRemoteAccountAttempt } from "./remoteAccountReadError";
+import { UNIVERSAL_CONEXAO_MARKER, UNIVERSAL_QUERY_MARKER, type UniversalPerfilTls, type UniversalTipoBanco } from "../shared/integradorUniversal";
+import { decryptUniversalPayload } from "./integradorUniversalVault";
+import { executarQueryUniversal, type UniversalDbConfig } from "./integradorUniversalConnector";
+
+function tentarDecifrarConexaoUniversal(connection: any): UniversalDbConfig | null {
+  if (typeof connection?.descricao !== "string" || !connection.descricao.includes(UNIVERSAL_CONEXAO_MARKER)) {
+    return null;
+  }
+  const desc = JSON.parse(connection.descricao);
+  if (!desc || desc.marker !== UNIVERSAL_CONEXAO_MARKER) return null;
+  const payload = decryptUniversalPayload<{
+    host: string;
+    porta: number;
+    banco: string;
+    usuario: string;
+    password: string;
+    perfilTls: UniversalPerfilTls;
+    caCertPem: string | null;
+  }>(String(connection.senhaEncriptada ?? ""));
+  return {
+    tipo: String(connection.tipo) as UniversalTipoBanco,
+    host: payload.host,
+    port: Number(payload.porta),
+    database: payload.banco,
+    user: payload.usuario,
+    password: payload.password,
+    perfilTls: payload.perfilTls,
+    caCertPem: payload.caCertPem,
+  };
+}
 
 /** Não usa ENV nem cache/query_config sem conexão proprietária. Configuração ambígua não autoriza origem. */
-export async function configuracaoFabricaBanco(db: any, hospitalId: number) {
-  const maps = await db.select().from(integracaoMapeamentos).where(and(
-    eq(integracaoMapeamentos.estabelecimentoId, hospitalId), eq(integracaoMapeamentos.ativo, "sim"), like(integracaoMapeamentos.nome, "%Busca Conta%"),
-  ));
-  if (maps.length !== 1) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Configure exatamente um mapeamento Busca Conta ativo para o hospital proprietário." });
-  const map = maps[0];
+export async function configuracaoFabricaBanco(
+  db: any,
+  hospitalId: number,
+  options?: { preferirBuscaAtendimento?: boolean }
+) {
+  let resolvedMaps: any[] = [];
+  if (options?.preferirBuscaAtendimento) {
+    const atendMaps = await db.select().from(integracaoMapeamentos).where(and(
+      eq(integracaoMapeamentos.estabelecimentoId, hospitalId), eq(integracaoMapeamentos.ativo, "sim"), like(integracaoMapeamentos.nome, "%Busca Atendimento%"),
+    ));
+    const universalAtend = atendMaps.filter(
+      (m: any) => typeof m?.descricao === "string" && m.descricao.includes(UNIVERSAL_QUERY_MARKER)
+    );
+    if (universalAtend.length === 1) {
+      resolvedMaps = universalAtend;
+    }
+  }
+  if (resolvedMaps.length === 0) {
+    const maps = await db.select().from(integracaoMapeamentos).where(and(
+      eq(integracaoMapeamentos.estabelecimentoId, hospitalId), eq(integracaoMapeamentos.ativo, "sim"), like(integracaoMapeamentos.nome, "%Busca Conta%"),
+    ));
+    const universalMaps = maps.filter(
+      (m: any) => typeof m?.descricao === "string" && m.descricao.includes(UNIVERSAL_QUERY_MARKER)
+    );
+    resolvedMaps = universalMaps.length > 0 ? universalMaps : maps;
+  }
+  if (resolvedMaps.length !== 1) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Configure exatamente um mapeamento Busca Conta ativo para o hospital proprietário." });
+  const map = resolvedMaps[0];
   if (Number(map.estabelecimentoId) !== hospitalId || map.ativo !== "sim" || !map.queryOrigem || !map.conexaoOrigemId) {
     throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Mapeamento Busca Conta incompleto ou de outro hospital." });
   }
@@ -32,7 +84,25 @@ export async function configuracaoFabricaBanco(db: any, hospitalId: number) {
   // A query aprovada é a fonte do escopo: não inferir ERP/template nem substituir
   // JOINs, filtros ou identificadores. Binds são compilados pelo connector seguro.
   const query = String(map.queryOrigem);
+  const universalConfig = tentarDecifrarConexaoUniversal(connection);
+  if (universalConfig) {
+    return {
+      query,
+      tipo: String(connection.tipo),
+      configSource: `Integrador #${map.id}`,
+      universalConfig,
+      config: {
+        host: universalConfig.host,
+        port: universalConfig.port,
+        database: universalConfig.database,
+        user: universalConfig.user,
+        password: universalConfig.password,
+        ssl: universalConfig.perfilTls !== "rede_privada",
+      },
+    };
+  }
   return { query, tipo: String(connection.tipo), configSource: `Integrador #${map.id}`,
+    universalConfig: null as UniversalDbConfig | null,
     config: { host: connection.host, port: Number(connection.porta), database: connection.banco, user: connection.usuario,
       password: Buffer.from(connection.senhaEncriptada, "base64").toString("utf8"), ssl: connection.ssl === "sim" } };
 }
@@ -53,10 +123,16 @@ export async function podeVerDiagnosticoBuscaConta(db: any, hospitalId: number, 
   } catch { return false; }
 }
 
-export async function lerContaFabricaBanco(db: any, hospitalId: number, numeroConta: string, usuario?: UsuarioHospital) {
+export async function lerContaFabricaBanco(
+  db: any,
+  hospitalId: number,
+  numeroConta: string,
+  usuario?: UsuarioHospital,
+  options?: { preferirBuscaAtendimento?: boolean }
+) {
   const attempt = newRemoteAccountAttempt();
   let origin: Awaited<ReturnType<typeof configuracaoFabricaBanco>>;
-  try { origin = await configuracaoFabricaBanco(db, hospitalId); }
+  try { origin = await configuracaoFabricaBanco(db, hospitalId, options); }
   catch (error) {
     const safeMessages = [
       "Configure exatamente um mapeamento Busca Conta ativo para o hospital proprietário.",
@@ -73,6 +149,34 @@ export async function lerContaFabricaBanco(db: any, hospitalId: number, numeroCo
     throw new RemoteAccountReadError(REMOTE_ACCOUNT_READ_MESSAGE);
   }
   const params = [numeroConta.trim()];
+  if (origin.universalConfig) {
+    try {
+      const res = await executarQueryUniversal(
+        origin.universalConfig,
+        origin.query,
+        {
+          numero_conta: params[0],
+          numero_atendimento: params[0],
+          numero_guia: params[0],
+          termo: params[0],
+          estabelecimento_id: String(hospitalId),
+        },
+        { maxRows: 2000, timeoutMs: 10_000, aplicarWrapperLimit: true }
+      );
+      return { dados: res.linhas, configSource: origin.configSource, fonteDados: "BANCO_REMOTO" as const };
+    } catch (error) {
+      const tlsMode = origin.universalConfig.tipo === "oracle" ? "unknown" as const
+        : origin.universalConfig.perfilTls === "rede_privada" ? "disabled" as const : "enabled" as const;
+      const details = classifyRemoteAccountError(error, {
+        phase: "query",
+        tlsMode,
+        driver: origin.universalConfig.tipo,
+      });
+      const authorized = await podeVerDiagnosticoBuscaConta(db, hospitalId, usuario);
+      throw new RemoteAccountReadError(REMOTE_ACCOUNT_READ_MESSAGE,
+        authorized ? details : undefined, authorized ? attempt : undefined);
+    }
+  }
   // Validação lexical e dos binds no dialeto ANTES de conectar.
   try { compileReadOnlyAccountQuery(origin.query, params, origin.tipo === "postgresql" ? "postgres" : origin.tipo as "mysql" | "sqlserver" | "oracle"); }
   catch { throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Busca Conta exige uma única consulta parametrizada somente leitura SELECT/WITH." }); }
@@ -118,4 +222,106 @@ export async function lerContaFabricaBanco(db: any, hospitalId: number, numeroCo
       authorized ? details : undefined, authorized ? attempt : undefined);
   }
   return { dados, configSource: origin.configSource, fonteDados: "BANCO_REMOTO" as const };
+}
+
+/**
+ * Busca em lote (ex.: por `numfatura` no Warleine) para a Esteira Ambulatorial.
+ * Exige exatamente 1 query Universal ativa com "Busca Lote" no nome para o hospital.
+ */
+export async function lerLoteAmbulatorialFabricaBanco(
+  db: any,
+  hospitalId: number,
+  numeroLote: string
+) {
+  const loteLimpo = numeroLote.trim();
+  if (!loteLimpo) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Informe o número do lote / fatura para buscar no banco do hospital.",
+    });
+  }
+
+  const maps = await db
+    .select()
+    .from(integracaoMapeamentos)
+    .where(
+      and(
+        eq(integracaoMapeamentos.estabelecimentoId, hospitalId),
+        eq(integracaoMapeamentos.ativo, "sim"),
+        like(integracaoMapeamentos.nome, "%Busca Lote%")
+      )
+    );
+  const universalMaps = maps.filter(
+    (m: any) =>
+      typeof m?.descricao === "string" &&
+      m.descricao.includes(UNIVERSAL_QUERY_MARKER)
+  );
+  if (universalMaps.length !== 1) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message:
+        "Cadastre exatamente uma query ativa com 'Busca Lote' no nome no Integrador Universal para este hospital (ex.: Busca Lote Ambulatorial — Warleine).",
+    });
+  }
+
+  const map = universalMaps[0];
+  const connRows = await db
+    .select()
+    .from(integracaoConexoes)
+    .where(
+      and(
+        eq(integracaoConexoes.id, map.conexaoOrigemId),
+        eq(integracaoConexoes.ativo, "sim")
+      )
+    );
+  const connection = connRows[0];
+  if (
+    !connection ||
+    (connection.estabelecimentoId !== null &&
+      Number(connection.estabelecimentoId) !== hospitalId)
+  ) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "Conexão do lote não encontrada ou pertence a outro estabelecimento.",
+    });
+  }
+
+  const universalConfig = tentarDecifrarConexaoUniversal(connection);
+  if (!universalConfig) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "A conexão de Busca Lote deve estar cadastrada no cofre do Integrador Universal.",
+    });
+  }
+
+  try {
+    const res = await executarQueryUniversal(
+      universalConfig,
+      String(map.queryOrigem),
+      {
+        numero_lote: loteLimpo,
+        numfatura: loteLimpo,
+        numero_conta: loteLimpo,
+        termo: loteLimpo,
+        estabelecimento_id: String(hospitalId),
+      },
+      { maxRows: 25_000, timeoutMs: 30_000, aplicarWrapperLimit: true }
+    );
+    return {
+      dados: res.linhas,
+      totalLido: res.totalLido,
+      truncado: res.truncado,
+      duracaoMs: res.duracaoMs,
+      configSource: `Integrador #${map.id} (${map.nome})`,
+      fonteDados: "BANCO_REMOTO" as const,
+    };
+  } catch (error) {
+    throw new TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message:
+        error instanceof Error
+          ? error.message
+          : "Falha ao consultar o lote no banco do hospital.",
+    });
+  }
 }

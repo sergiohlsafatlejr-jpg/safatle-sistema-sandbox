@@ -1,6 +1,7 @@
 import { useAuth } from "@/_core/hooks/useAuth";
 import { AtendimentosHopDiario } from "@/components/integrador/AtendimentosHopDiario";
 import { EasyLocalIntegradorTabs } from "@/components/integrador/EasyLocalIntegradorTabs";
+import { IntegradorUniversalTabs } from "@/components/integrador/IntegradorUniversalTabs";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useEstabelecimento } from "@/contexts/EstabelecimentoContext";
 import { AlertCircle, Loader2 } from "lucide-react";
@@ -44,13 +45,24 @@ function IntegradorEasyLocalConteudo() {
           Conexão EASYLocal e preparação controlada de tabelas e leituras
         </p>
       </header>
-      <EasyLocalIntegradorTabs
-        key={estabelecimentoAtual?.id ?? "sem-unidade"}
+      <IntegradorUniversalTabs
+        key={`universal-${estabelecimentoAtual?.id ?? "sem-unidade"}`}
         estabelecimentoId={estabelecimentoAtual?.id ?? null}
       />
-      <AtendimentosHopDiario
-        estabelecimentoId={estabelecimentoAtual?.id ?? null}
-      />
+      <details className="rounded-lg border bg-muted/20 p-4">
+        <summary className="cursor-pointer text-sm font-medium text-muted-foreground hover:text-foreground">
+          Módulos anteriores: EASYLocal Central (TLS/DNS) e Rotina Hop Diária
+        </summary>
+        <div className="mt-4 space-y-5">
+          <EasyLocalIntegradorTabs
+            key={estabelecimentoAtual?.id ?? "sem-unidade"}
+            estabelecimentoId={estabelecimentoAtual?.id ?? null}
+          />
+          <AtendimentosHopDiario
+            estabelecimentoId={estabelecimentoAtual?.id ?? null}
+          />
+        </div>
+      </details>
       <p className="text-xs text-muted-foreground">
         As integrações anteriores permanecem separadas em{" "}
         <Link href="/integracao-legado" className="underline">

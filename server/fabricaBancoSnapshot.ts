@@ -191,11 +191,11 @@ export async function prepararPreCadastroRecepcaoBanco(db: any, hospitalId: numb
 }
 
 export function exigirEstadoBanco(conta: any, snapshot?: any) {
-  if (!["recepcao", "faturamento", "auditoria_interna"].includes(conta.setorAtual)
+  if (!["recepcao", "faturamento", "auditoria_interna", "limpeza_prontuario"].includes(conta.setorAtual)
     || !["fila", "em_andamento", "devolvido_erro"].includes(conta.statusSetor)
     || conta.arquivoXmlFaturamentoId || conta.arquivoXmlFinalId || conta.dataEnvioConvenio || conta.protocoloEnvioConvenio
     || (snapshot && snapshot.origem !== "BANCO_CLIENTE")) {
-    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Sincronização bancária permitida somente antes do envio, em Recepção, Faturamento ou Auditoria Interna, sem XML ativo." });
+    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Sincronização bancária permitida somente antes do envio, em Recepção, Faturamento, Auditoria Interna ou Limpeza, sem XML ativo." });
   }
 }
 export function exigirIdentidadeContaBanco(conta: any, colecao: ColecaoBanco) {
